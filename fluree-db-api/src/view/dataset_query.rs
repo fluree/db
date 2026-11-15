@@ -477,7 +477,7 @@ impl Fluree {
             parsed,
             batches,
             dataset.result_t(),
-            None,
+            dataset.composite_overlay(),
             primary.binary_graph(),
         )
         .with_dataset_read_view(dataset, derived);
@@ -489,16 +489,20 @@ impl Fluree {
             format_config = crate::format::FormatterConfig::jsonld();
         }
 
-        // Format with tracking
-        let result = query_result
-            .render_for_view_tracked(
-                primary,
-                &format_config,
-                &tracker,
-                options.render,
-                options.byte_limit(),
-            )
-            .await;
+        // Format with tracking. Dataset-aware, like the untracked path: each
+        // hydrated subject is expanded in its home ledger's view, under that
+        // view's policy. Formatting against the primary alone returned
+        // cross-ledger nested subjects as bare `@id`.
+        let result = crate::format::render_async_dataset(
+            &query_result,
+            &query_result.context,
+            dataset,
+            &format_config,
+            Some(&tracker),
+            options.render,
+            options.byte_limit(),
+        )
+        .await;
 
         Ok(crate::query::TrackedAnswer {
             result,
@@ -602,7 +606,7 @@ impl Fluree {
             parsed,
             batches,
             dataset.result_t(),
-            None,
+            dataset.composite_overlay(),
             primary.binary_graph(),
         )
         .with_dataset_read_view(dataset, derived);
@@ -613,15 +617,16 @@ impl Fluree {
             format_config = crate::format::FormatterConfig::jsonld();
         }
 
-        let result = query_result
-            .render_for_view_tracked(
-                primary,
-                &format_config,
-                &tracker,
-                options.render,
-                options.byte_limit(),
-            )
-            .await;
+        let result = crate::format::render_async_dataset(
+            &query_result,
+            &query_result.context,
+            dataset,
+            &format_config,
+            Some(&tracker),
+            options.render,
+            options.byte_limit(),
+        )
+        .await;
 
         Ok(crate::query::TrackedAnswer {
             result,
