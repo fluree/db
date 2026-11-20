@@ -238,7 +238,10 @@ impl DatasetSpec {
 ///
 /// A named member is known by its [`GraphSource::name`]: its alias when it has
 /// one, else the text as written, pin included, so `FROM NAMED <L@t:2>` is
-/// `GRAPH <L@t:2>` and two pins of one ledger are two members.
+/// `GRAPH <L@t:2>` and two pins of one ledger are two members. A member with no
+/// alias also answers to every other spelling of the address its name spells
+/// ([`GraphSource::name_address`]): `GRAPH <L:main@t:2>` and
+/// `GRAPH <urn:fluree:L:main@t:2>` are `GRAPH <L@t:2>`.
 ///
 /// Two fields stay public for callers that read which ledgers a query names
 /// before running it (an authorizer, for one): [`GraphSource::identifier`] and
@@ -395,15 +398,19 @@ impl GraphSource {
         self
     }
 
-    /// The written text minus its `@` pin (`L@t:2#g` → `L#g`): the name a
-    /// pinned member was known by before members were named as written, kept
-    /// as a non-enumerated alias so a `GRAPH <L>` over `FROM NAMED <L@t:2>`
-    /// still matches. `None` for a member with no pin in its text.
-    pub(crate) fn unpinned_name(&self) -> Option<String> {
+    /// The address a named member's name spells, pin included, when the
+    /// member is known by an address (it has no alias): `L@t:2`,
+    /// `L:main@t:2` and `urn:fluree:L:main@t:2` all spell one. Another
+    /// spelling of that address names the same member.
+    pub(crate) fn name_address(&self) -> Option<LedgerRef> {
+        if self.alias.is_some() {
+            return None;
+        }
         self.address()?;
-        let text = AddressText::split(self.written());
-        text.pin()?;
-        Some(text.unpinned().into_owned())
+        // The parsed reference holds no pin (the member's time does, and a
+        // `t` key or a host's snapshot may set that time without the name
+        // spelling it), so the name is read again for the pin it spells.
+        LedgerRef::parse(self.written()).ok()
     }
 }
 

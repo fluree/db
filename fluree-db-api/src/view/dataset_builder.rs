@@ -74,25 +74,23 @@ macro_rules! build_dataset_view_from_spec {
                 dataset_db = dataset_db.with_named(source.name(), view);
             }
 
-            // A pinned member written `L@t:2` was once known as `L`; that name
-            // still answers `GRAPH <L>` as a non-enumerated alias, when exactly
-            // one member claims it and no member is named it outright.
-            let mut claims: std::collections::HashMap<String, Vec<&str>> =
-                std::collections::HashMap::new();
-            for source in spec.named_graphs.iter().filter(|s| s.alias().is_none()) {
-                if let Some(unpinned) = source.unpinned_name() {
-                    claims.entry(unpinned).or_default().push(source.name());
-                }
-            }
-            for (alias, names) in claims {
-                if let [name] = names.as_slice() {
-                    if !dataset_db.named.contains_key(alias.as_str()) {
-                        dataset_db = dataset_db.with_named_alias(alias, *name);
-                    }
-                }
-            }
-
-            Ok(dataset_db)
+            // Every spelling of the address a member's name spells reaches
+            // that member, not enumerated: `GRAPH <L:main@t:2>` and
+            // `GRAPH <urn:fluree:L:main@t:2>` read `FROM NAMED <L@t:2>`. A
+            // pinned member also answers to its address with no time (`L`,
+            // `L:main`), when it alone claims it and no member is named it.
+            // A graph source in the default graph is named by its id.
+            let named_by_address = spec
+                .named_graphs
+                .iter()
+                .filter_map(|source| Some((source.name_address()?, source.name())))
+                .chain(members.iter().flatten().filter_map(|gs_id| {
+                    Some((
+                        fluree_db_core::LedgerRef::parse(gs_id).ok()?,
+                        gs_id.as_ref(),
+                    ))
+                }));
+            Ok(dataset_db.named_by_address(named_by_address))
         }
     }};
 }

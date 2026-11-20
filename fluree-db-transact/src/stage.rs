@@ -3470,7 +3470,6 @@ async fn stream_where_into_accumulator(
     // a graph named after the alias.
     // (name, g_id, enumerable, canonical IRI), first entry per name wins.
     let mut named: Vec<(Arc<str>, GraphId, bool, Arc<str>)> = Vec::new();
-    let ambient = allowed_named_graphs.is_none();
     if let Some(allowlist) = allowed_named_graphs {
         for (iri, alias) in allowlist {
             let Some(g_id) = where_graph(&iri)? else {
@@ -3549,10 +3548,13 @@ async fn stream_where_into_accumulator(
             runtime_dataset.with_named_graph_alias(name, make_graph_ref(g_id))
         };
     }
-    if ambient {
-        // `GRAPH <iri>` in the ambient WHERE reads what the ledger's
-        // graph-position table reads for `iri`, the table its templates write
-        // through: one lookup per name the dataset holds no key for.
+    // `GRAPH <iri>` in the WHERE reads what the ledger's graph-position table
+    // reads for `iri`, the table its templates write through, when the
+    // dataset holds that graph: every graph of the ambient graph store, or the
+    // `USING NAMED` / `fromNamed` graphs, whichever spelling named them
+    // (`L#<g>` and `<g>`, `L` and `L:main`). A graph outside a restricted
+    // dataset stays outside it: `name_of_graph` holds only the graphs above.
+    {
         let graph_names = &graph_names;
         runtime_dataset = runtime_dataset.with_name_resolver(move |name: &str| {
             match TargetLedger::new(target_ledger, graph_names).graph_position(name) {
@@ -3564,6 +3566,13 @@ async fn stream_where_into_accumulator(
             }
         });
     }
+    // Each `GRAPH <name>` the WHERE spells reads its graph by the key the
+    // dataset holds it under, resolved here once rather than at every lookup.
+    fluree_db_query::ir::rename_pattern_graphs(&mut query_patterns, &|name| {
+        runtime_dataset
+            .member_name(name)
+            .filter(|member| member.as_ref() != name)
+    });
     // Which DELETE templates a WHERE triple witnesses, and whether the
     // ledger can hold a list position at all: together they decide which
     // retractions need no read (see `DeleteResolver`).

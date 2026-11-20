@@ -3948,6 +3948,306 @@ async fn pinned_from_named_members_are_named_as_written() {
     assert!(connection_graph_names(&fluree, &sparql).await.is_empty());
 }
 
+/// Seed `sp:main`: Alice in the default graph and Gina in `<http://ex.org/g>`
+/// at t=1, Dave in the default graph at t=2; then branch `sp:dev` at t=2.
+/// Returns t=1's commit digest.
+async fn seed_spelled_ledger(fluree: &MemoryFluree) -> String {
+    let trig = r#"
+        @prefix ex: <http://example.org/ns/> .
+        @prefix schema: <http://schema.org/> .
+        ex:alice schema:name "Alice" .
+        GRAPH <http://ex.org/g> { ex:gina schema:name "Gina" . }
+    "#;
+    let t1 = fluree
+        .stage_owned(genesis_ledger(fluree, "sp:main"))
+        .upsert_turtle(trig)
+        .execute()
+        .await
+        .expect("t=1");
+    let commit = t1.receipt.commit_id.digest_hex();
+    fluree
+        .insert(
+            t1.ledger,
+            &json!({"@id": "http://example.org/ns/dave", "http://schema.org/name": "Dave"}),
+        )
+        .await
+        .expect("t=2");
+    fluree
+        .create_branch("sp", "dev", None, None)
+        .await
+        .expect("branch sp:dev");
+    commit
+}
+
+/// The `schema:name`s `GRAPH <graph>` reads over the connection dataset
+/// `FROM NAMED <member>`, sorted. SPARQL and JSON-LD (`fromNamed` with a
+/// `["graph", …]` pattern) share one IR, so both run and must agree.
+async fn names_read_through(fluree: &MemoryFluree, member: &str, graph: &str) -> Vec<String> {
+    let sparql = format!(
+        "PREFIX schema: <http://schema.org/> SELECT ?name FROM NAMED <{member}> \
+         WHERE {{ GRAPH <{graph}> {{ ?s schema:name ?name }} }}"
+    );
+    let rows = fluree
+        .query_from()
+        .sparql(&sparql)
+        .format(fluree_db_api::FormatterConfig::sparql_json())
+        .execute_formatted()
+        .await
+        .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+    let mut from_sparql: Vec<String> = rows["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .map(|b| b["name"]["value"].as_str().unwrap().to_string())
+        .collect();
+    from_sparql.sort();
+
+    let query = json!({
+        "@context": {"schema": "http://schema.org/"},
+        "fromNamed": [member],
+        "select": ["?name"],
+        "where": [["graph", graph, {"@id": "?s", "schema:name": "?name"}]]
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&query)
+        .execute_formatted()
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    let mut from_jsonld: Vec<String> = rows
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+            v.as_str().unwrap().to_string()
+        })
+        .collect();
+    from_jsonld.sort();
+
+    assert_eq!(
+        from_sparql, from_jsonld,
+        "FROM NAMED <{member}> GRAPH <{graph}>: SPARQL and JSON-LD disagree"
+    );
+    from_sparql
+}
+
+/// Two spellings of one ledger address name one dataset member: `GRAPH` (or
+/// `["graph", …]`) reaches the `FROM NAMED` / `fromNamed` member whose name
+/// spells the same address, however either spells it — a bare name or
+/// `:main`, the `urn:fluree:` wrapper, `#default`, a `@t:` or `@commit:` pin,
+/// `@iso:` for `@time:`, a `#<graph>`, a branch other than `main`. Unless both
+/// sides were spelled alike, the pattern used to match nothing, silently.
+#[tokio::test]
+async fn every_spelling_of_a_named_members_address_reaches_it() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let commit = seed_spelled_ledger(&fluree).await;
+    let c = &commit[..12];
+    let at_t1: &[&str] = &["Alice"];
+    let head: &[&str] = &["Alice", "Dave"];
+    let in_g: &[&str] = &["Gina"];
+    let iso = "2100-01-01T00:00:00Z";
+    let cases: Vec<(String, String, &[&str])> = vec![
+        ("sp@t:1".into(), "sp@t:1".into(), at_t1),
+        ("sp@t:1".into(), "sp:main@t:1".into(), at_t1),
+        ("sp:main@t:1".into(), "sp@t:1".into(), at_t1),
+        ("sp:main@t:1".into(), "urn:fluree:sp:main@t:1".into(), at_t1),
+        ("urn:fluree:sp@t:1".into(), "sp:main@t:1".into(), at_t1),
+        ("sp".into(), "sp:main".into(), head),
+        ("sp:main".into(), "sp".into(), head),
+        ("sp:main".into(), "urn:fluree:sp:main".into(), head),
+        ("sp:main".into(), "sp:main#default".into(), head),
+        (
+            format!("sp@commit:{c}"),
+            format!("sp:main@commit:{c}"),
+            at_t1,
+        ),
+        (
+            format!("sp:main@commit:{c}"),
+            format!("sp@commit:{c}"),
+            at_t1,
+        ),
+        (format!("sp:main@iso:{iso}"), format!("sp@time:{iso}"), head),
+        (
+            "sp#http://ex.org/g".into(),
+            "sp:main#http://ex.org/g".into(),
+            in_g,
+        ),
+        (
+            "sp:main#http://ex.org/g".into(),
+            "sp#http://ex.org/g".into(),
+            in_g,
+        ),
+        (
+            "sp@t:1#http://ex.org/g".into(),
+            "urn:fluree:sp:main@t:1#http://ex.org/g".into(),
+            in_g,
+        ),
+        ("sp:dev@t:2".into(), "urn:fluree:sp:dev@t:2".into(), head),
+        ("sp:dev".into(), "sp:dev#default".into(), head),
+        // A pinned member still answers to its address with no time, now in
+        // any spelling of it.
+        ("sp@t:1".into(), "sp".into(), at_t1),
+        ("sp@t:1".into(), "sp:main".into(), at_t1),
+        ("sp@t:1".into(), "urn:fluree:sp:main".into(), at_t1),
+    ];
+    for (member, graph, expected) in &cases {
+        assert_eq!(
+            names_read_through(&fluree, member, graph).await,
+            expected
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+            "FROM NAMED <{member}> GRAPH <{graph}>"
+        );
+    }
+
+    // Another spelling reaches its member only: not another branch, time or
+    // graph of the same ledger.
+    for (member, graph) in [
+        ("sp@t:1", "sp:main@t:2"),
+        ("sp", "sp:dev"),
+        ("sp", "sp#http://ex.org/g"),
+        ("sp#http://ex.org/g", "sp"),
+    ] {
+        assert!(
+            names_read_through(&fluree, member, graph).await.is_empty(),
+            "FROM NAMED <{member}> GRAPH <{graph}> reads another member's graph"
+        );
+    }
+}
+
+/// Another spelling reaches a member without making it a second member:
+/// `GRAPH ?g` lists it once, by its name as written, and a `?g` bound before
+/// the pattern (`VALUES`) reaches it by any spelling, as a constant does.
+#[tokio::test]
+async fn a_spelling_is_no_second_member() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_spelled_ledger(&fluree).await;
+    let pair = |g: &str, n: &str| (g.to_string(), n.to_string());
+
+    let sparql = "PREFIX schema: <http://schema.org/> SELECT ?g ?name \
+                  FROM NAMED <sp@t:1> WHERE { GRAPH ?g { ?s schema:name ?name } }";
+    assert_eq!(
+        connection_graph_names(&fluree, sparql).await,
+        vec![pair("sp@t:1", "Alice")]
+    );
+
+    let sparql = "PREFIX schema: <http://schema.org/> SELECT ?g ?name FROM NAMED <sp@t:1> \
+                  WHERE { VALUES ?g { <urn:fluree:sp:main@t:1> } GRAPH ?g { ?s schema:name ?name } }";
+    assert_eq!(
+        connection_graph_names(&fluree, sparql).await,
+        vec![pair("urn:fluree:sp:main@t:1", "Alice")]
+    );
+
+    // JSON-LD twin of the bound `?g`.
+    let query = json!({
+        "@context": {"schema": "http://schema.org/"},
+        "fromNamed": ["sp@t:1"],
+        "select": ["?name"],
+        "values": ["?g", [{"@id": "urn:fluree:sp:main@t:1"}]],
+        "where": [["graph", "?g", {"@id": "?s", "schema:name": "?name"}]]
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&query)
+        .execute_formatted()
+        .await
+        .expect("JSON-LD bound ?g");
+    assert_eq!(rows, json!([["Alice"]]));
+}
+
+/// When a spelling could name either of two members, a member's own name
+/// decides first: a member named `L` outright is what `L:main` names, not a
+/// pinned `L@t:1` that also claims the address with no time. Two members
+/// whose names spell the same address are each reached by their own name,
+/// and a third spelling of it names neither.
+#[tokio::test]
+async fn a_members_own_address_outranks_a_pins_claim() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_spelled_ledger(&fluree).await;
+    let names = |dataset: &str, graph: &str| {
+        format!(
+            "PREFIX schema: <http://schema.org/> SELECT ?g ?name {dataset} \
+             WHERE {{ BIND(<{graph}> AS ?g) GRAPH <{graph}> {{ ?s schema:name ?name }} }}"
+        )
+    };
+    let pair = |g: &str, n: &str| (g.to_string(), n.to_string());
+
+    let sparql = names("FROM NAMED <sp@t:1> FROM NAMED <sp>", "sp:main");
+    assert_eq!(
+        connection_graph_names(&fluree, &sparql).await,
+        vec![pair("sp:main", "Alice"), pair("sp:main", "Dave")]
+    );
+
+    let both = "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:1>";
+    assert_eq!(
+        connection_graph_names(&fluree, &names(both, "sp@t:1")).await,
+        vec![pair("sp@t:1", "Alice")]
+    );
+    assert!(
+        connection_graph_names(&fluree, &names(both, "urn:fluree:sp@t:1"))
+            .await
+            .is_empty()
+    );
+}
+
+/// The within-ledger twin: a view's SPARQL `FROM NAMED` names graphs of its
+/// own ledger, and `GRAPH` reaches a member by any name a graph position of
+/// that ledger gives its graph: `L#<g>` in any spelling of `L` for `<g>`, and
+/// the ledger's address in any spelling, or `urn:default`, for its default
+/// graph. (A view refuses a JSON-LD `fromNamed`, so there is no JSON-LD twin
+/// on this path.)
+#[tokio::test]
+async fn a_view_dataset_member_answers_to_every_name_of_its_graph() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_spelled_ledger(&fluree).await;
+    let ledger = fluree.ledger("sp:main").await.expect("sp:main");
+    let names = |member: &str, graph: &str| {
+        format!(
+            "PREFIX schema: <http://schema.org/> SELECT ?name FROM NAMED <{member}> \
+             WHERE {{ GRAPH <{graph}> {{ ?s schema:name ?name }} }}"
+        )
+    };
+    for (member, graph, expected) in [
+        ("http://ex.org/g", "sp:main#http://ex.org/g", vec!["Gina"]),
+        ("http://ex.org/g", "sp#http://ex.org/g", vec!["Gina"]),
+        ("sp:main#http://ex.org/g", "http://ex.org/g", vec!["Gina"]),
+        (
+            "sp#http://ex.org/g",
+            "urn:fluree:sp:main#http://ex.org/g",
+            vec!["Gina"],
+        ),
+        ("sp:main", "sp", vec!["Alice", "Dave"]),
+        ("sp", "sp:main", vec!["Alice", "Dave"]),
+        ("sp:main", "urn:default", vec!["Alice", "Dave"]),
+        ("http://ex.org/g", "sp:main", vec![]),
+        ("sp:main", "sp#http://ex.org/g", vec![]),
+    ] {
+        let sparql = names(member, graph);
+        let rows = support::query_sparql(&fluree, &ledger, &sparql)
+            .await
+            .unwrap_or_else(|e| panic!("{sparql}: {e}"))
+            .to_jsonld(&ledger.snapshot)
+            .expect("jsonld");
+        let mut got: Vec<String> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+                v.as_str().unwrap().to_string()
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, expected, "FROM NAMED <{member}> GRAPH <{graph}>");
+    }
+}
+
 /// A bare graph IRI names a graph of some ledger, and a connection query has
 /// no ledger to find it in: a 400 naming the fix, not a nameservice lookup of
 /// the IRI as a ledger (which read `http://…` as ledger `http`).

@@ -107,6 +107,98 @@ impl GraphReads {
     }
 }
 
+/// Rename each `GRAPH <iri>` of `query` to the name `rename` gives it, where it
+/// gives one: every graph [`GraphReads::of`] reads by name, in the WHERE, its
+/// subqueries, and the `EXISTS` patterns of its expressions and solution
+/// modifiers. A `SERVICE` body names the graphs of its own endpoint and is left
+/// as written.
+///
+/// A dataset query calls this once, before planning, with the member each
+/// spelling of a member's name reaches, so every reader of the plan sees that
+/// member's own name.
+pub fn rename_graphs(query: &mut Query, rename: &dyn Fn(&str) -> Option<Arc<str>>) {
+    let renamer = GraphRenamer(rename);
+    renamer.patterns(&mut query.patterns);
+    renamer.solution_modifiers(query.grouping.as_mut(), &mut query.order_binds);
+    if let Some(post_values) = &mut query.post_values {
+        for (_, expr) in &mut post_values.then {
+            renamer.expression(expr);
+        }
+    }
+}
+
+/// [`rename_graphs`] for a WHERE with no solution modifiers (an update's).
+pub fn rename_pattern_graphs(patterns: &mut [Pattern], rename: &dyn Fn(&str) -> Option<Arc<str>>) {
+    GraphRenamer(rename).patterns(patterns);
+}
+
+/// The walk of [`rename_graphs`], over the patterns [`GraphReads`] reads.
+struct GraphRenamer<'r>(&'r dyn Fn(&str) -> Option<Arc<str>>);
+
+impl GraphRenamer<'_> {
+    fn patterns(&self, patterns: &mut [Pattern]) {
+        for pattern in patterns {
+            match pattern {
+                Pattern::Graph { name, patterns } => {
+                    if let GraphName::Iri(iri) = name {
+                        if let Some(renamed) = (self.0)(iri) {
+                            *iri = renamed;
+                        }
+                    }
+                    self.patterns(patterns);
+                }
+                Pattern::Service(_) => {}
+                Pattern::Optional(inner)
+                | Pattern::Minus(inner)
+                | Pattern::Exists(inner)
+                | Pattern::NotExists(inner)
+                | Pattern::DefaultGraphSource { patterns: inner }
+                | Pattern::EdgeAnnotation { body: inner, .. }
+                | Pattern::AnnotationTarget { body: inner, .. } => self.patterns(inner),
+                Pattern::Union(branches) => {
+                    for branch in branches {
+                        self.patterns(branch);
+                    }
+                }
+                Pattern::Subquery(sub) => {
+                    self.patterns(&mut sub.patterns);
+                    self.solution_modifiers(sub.grouping.as_mut(), &mut sub.order_binds);
+                }
+                Pattern::Filter(expr)
+                | Pattern::Bind { expr, .. }
+                | Pattern::Unwind { list: expr, .. } => self.expression(expr),
+                Pattern::Triple(_)
+                | Pattern::ListView(_)
+                | Pattern::Values { .. }
+                | Pattern::PropertyPath(_)
+                | Pattern::ShortestPath(_)
+                | Pattern::IndexSearch(_)
+                | Pattern::VectorSearch(_)
+                | Pattern::R2rml(_)
+                | Pattern::GeoSearch(_)
+                | Pattern::S2Search(_) => {}
+            }
+        }
+    }
+
+    fn solution_modifiers(
+        &self,
+        grouping: Option<&mut Grouping>,
+        order_binds: &mut [(VarId, Expression)],
+    ) {
+        if let Some(grouping) = grouping {
+            grouping.for_each_expression_mut(&mut |expr| self.expression(expr));
+        }
+        for (_, expr) in order_binds {
+            self.expression(expr);
+        }
+    }
+
+    fn expression(&self, expr: &mut Expression) {
+        expr.for_each_embedded_patterns_mut(&mut |patterns| self.patterns(patterns));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +300,39 @@ mod tests {
             }))
             .any
         );
+    }
+
+    /// `rename_graphs` reaches every graph `GraphReads` reads by name, nested
+    /// or not, and renames only the names it is given a name for.
+    #[test]
+    fn rename_graphs_reaches_every_graph_a_query_reads_by_name() {
+        const RENAMED: &str = "urn:renamed";
+        let in_g = json!(["graph", "ex:g", {"@id": "?x", "ex:tag": "?tag"}]);
+        for pattern in [
+            in_g.clone(),
+            json!(["optional", in_g]),
+            json!(["union", [in_g], [{"@id": "?x", "ex:tag": "?tag"}]]),
+            json!(["minus", in_g]),
+            json!(["filter", ["exists", in_g]]),
+            json!(["graph", "http://example.org/outer", in_g]),
+            json!(["query", {
+                "@context": {"ex": "http://example.org/"},
+                "select": ["?x"],
+                "where": [in_g]
+            }]),
+        ] {
+            let snapshot = LedgerSnapshot::genesis("graph-reads:main");
+            let mut vars = VarRegistry::new();
+            let query = json!({
+                "@context": {"ex": "http://example.org/"},
+                "select": ["?x"],
+                "where": [{"@id": "?x", "ex:title": "?t"}, pattern]
+            });
+            let mut parsed = parse_query(&query, &snapshot, &mut vars, None).expect("parses");
+            rename_graphs(&mut parsed, &|name| (name == G).then(|| Arc::from(RENAMED)));
+            let mut expected = GraphReads::of(&parsed).named;
+            expected.remove("http://example.org/outer");
+            assert_eq!(expected, named(&[RENAMED]).named, "{pattern}");
+        }
     }
 }

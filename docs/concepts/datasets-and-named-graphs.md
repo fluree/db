@@ -298,6 +298,8 @@ WHERE {
 
 This enables **federated queries** across different data sources.
 
+`GRAPH` reads a member by any spelling of the address its `FROM NAMED` (or `fromNamed`) gives: `GRAPH <pricing>` and `GRAPH <urn:fluree:pricing:main>` read `FROM NAMED <pricing:main>` above, and `GRAPH <pricing:main@t:5>` reads `FROM NAMED <pricing@t:5>`. `GRAPH ?g` binds each member once, under its name as the dataset clause wrote it.
+
 ## Time-Aware Datasets
 
 Named graphs can represent different time periods:

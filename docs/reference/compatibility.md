@@ -539,6 +539,14 @@ Earlier data:
 
   `DROP` takes the old graph's history with it and needs an identity without a restricting policy. `CLEAR GRAPH <mydb:main>` in its place keeps the history, and works under policy.
 
+#### Every spelling of a dataset member's address names it
+
+A `GRAPH <name>` (JSON-LD `["graph", name, …]`) used to read a `FROM NAMED` / `fromNamed` member only when it spelled the member's address exactly as the dataset did; any other spelling matched nothing, with no error. It now reads the member whose name spells the same address: `GRAPH <mydb:main@t:5>` reads `FROM NAMED <mydb@t:5>`, and so do `urn:fluree:mydb:main@t:5`, and `mydb:main#http://ex.org/g` for `mydb#http://ex.org/g`. `mydb` and `mydb:main`, `#default` or none, and `@iso:` or `@time:` are spellings of one address. A `?g` bound before `GRAPH ?g` is read the same way. A member keeps its name as written, and `GRAPH ?g` lists it once, under that name.
+
+- A view's SPARQL `FROM NAMED` and an update's `USING NAMED` / `fromNamed` name graphs of one ledger, and each is now read by any name a graph position gives its graph: `mydb:main#http://ex.org/g` and `http://ex.org/g` are one graph, and `mydb`, `mydb:main` (and, on a view, `urn:default`) the default graph.
+- A pinned member still answers to its address with no time (`GRAPH <mydb>` over `FROM NAMED <mydb@t:5>`), now in any spelling, and still only while no other member claims that address. A member named `mydb` outright is what `GRAPH <mydb:main>` reads; with both `FROM NAMED <mydb@t:5>` and `FROM NAMED <mydb>`, it used to read the pinned one.
+- Two members whose names spell one address (`FROM NAMED <mydb@t:5> FROM NAMED <mydb:main@t:5>`) are each read by their own name, and any other spelling of that address reads neither.
+
 #### Datalog rules derive into named graphs and read the commit time
 
 - A stored JSON-LD rule whose insert names a graph (`{"@id": "ex:g", "@graph": [ … ]}`, or `"@graph": "ex:g"` on an insert node) used to derive into the default graph. It now derives into `ex:g`, and if the ledger has no graph `ex:g`, every datalog query on the ledger fails with an error naming it. Create the graph, or remove the graph name from the rule. See [Named graphs](../query/datalog-rules.md#named-graphs).
