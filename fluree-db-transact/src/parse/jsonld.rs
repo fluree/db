@@ -216,8 +216,7 @@ fn parse_rooted(
 ///
 /// - `opts.unionDefaultGraph` widens a query's default graph, and an update's
 ///   `where` reads the default graph alone.
-/// - The reasoning keys a query reads ([`REASONING_KEYS`]: `reasoning`,
-///   `rules`, `ontology`, `reasoningBudget`, `reasoningTime`) choose what a
+/// - The reasoning keys a query reads ([`REASONING_KEYS`]) choose what a
 ///   query derives, and a write evaluates no reasoning: an update's `where`
 ///   matches stored facts only. Ignored, such a key made an update whose
 ///   `where` names a derived fact match nothing and commit nothing, which
@@ -4673,6 +4672,10 @@ mod tests {
             ("ontology", json!({"@graph": []})),
             ("reasoningBudget", json!({"maxFacts": 10})),
             ("reasoningTime", json!("2026-01-01T00:00:00Z")),
+            (
+                "rulesFrom",
+                json!("rules:main@t:1#http://example.org/rules"),
+            ),
         ];
         let mut listed: Vec<&str> = samples.iter().map(|(key, _)| *key).collect();
         let mut keys = REASONING_KEYS.to_vec();

@@ -65,7 +65,7 @@ Expression format for `filter`/`bind` supports either:
 - **Data expressions** like `["+", "?x", 1]`, `["and", [">=", "?age", 18], ["=", "?status", "pending"]]`
 - **S-expressions** like `"(+ ?x 1)"`
 
-**Reasoning:** a write does not evaluate reasoning. An update's `where` matches stored facts only, never facts that RDFS, OWL or datalog rules derive at query time. The reasoning keys a query accepts (`reasoning`, `rules`, `ontology`, `reasoningBudget`, `reasoningTime`) are refused with a `400` rather than ignored: at the top level of an update, and in `opts` on any write (update, insert, upsert). Any value is refused, `"reasoning": "none"` included. A SPARQL update likewise refuses the `reasoning*` pragmas, whatever their value.
+**Reasoning:** a write does not evaluate reasoning. An update's `where` matches stored facts only, never facts that RDFS, OWL or datalog rules derive at query time. The reasoning keys a query accepts (`reasoning`, `rules`, `rulesFrom`, `ontology`, `reasoningBudget`, `reasoningTime`) are refused with a `400` rather than ignored: at the top level of an update, and in `opts` on any write (update, insert, upsert). Any value is refused, `"reasoning": "none"` included. A SPARQL update likewise refuses the `reasoning*` and `rules-from` pragmas, whatever their value.
 
 ## Graph scoping (named graphs)
 

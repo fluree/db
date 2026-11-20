@@ -316,8 +316,10 @@ SELECT ?a FROM <data:main@commit:bafy…> WHERE { ?a a ex:Candidate }
   rules to the request (`f:allowQueryTimeRules false` under an
   `f:overrideControl` that does not allow it), where the config sets the
   request's reasoning, and where it turns datalog off. A history query
-  refuses it as it refuses any reasoning, and a SPARQL update refuses the
-  pragma (a write evaluates no reasoning).
+  refuses it as it refuses any reasoning, and a write refuses it as it
+  refuses every reasoning key (a write evaluates no reasoning): `rulesFrom`
+  at the top level of an update or in a write's `opts`, and the pragma on
+  a SPARQL update.
 - **The rules are stored rules** of the ledger they are read from: each is
   named by the IRI of its subject, parsed as a stored rule, and one that does
   not parse fails the query naming it and that ledger (400). An `f:rule` value
