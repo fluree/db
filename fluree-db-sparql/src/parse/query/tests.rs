@@ -3238,14 +3238,23 @@ fn test_pragma_form_applicability() {
 /// `writes_refuse_reasoning_keys` in fluree-db-transact.
 #[test]
 fn test_reasoning_pragmas_refused_on_update() {
-    let reasoning: Vec<&str> = crate::pragma_names()
-        .filter(|name| name.starts_with("reasoning"))
-        .collect();
-    assert_eq!(reasoning.len(), 5, "{reasoning:?}");
+    let reasoning: Vec<&str> = super::pragma::reasoning_pragma_names().collect();
+    assert_eq!(
+        reasoning,
+        [
+            "reasoning",
+            "reasoning-max-facts",
+            "reasoning-max-seconds",
+            "reasoning-max-memory-mb",
+            "reasoning-time",
+            "rules-from",
+        ]
+    );
     for name in reasoning {
         let value = match name {
             "reasoning" => "datalog",
             "reasoning-time" => "2026-01-01T00:00:00Z",
+            "rules-from" => "rules:main#http://example.org/rules",
             _ => "10",
         };
         let update = format!(

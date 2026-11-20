@@ -881,31 +881,65 @@ async fn rules_from_is_refused_where_the_config_or_the_query_rules_out_reasoning
     );
 }
 
-/// A write evaluates no reasoning, so a SPARQL update naming a rules source
-/// is refused rather than ignored.
+/// A write evaluates no reasoning, so a write naming a rules source is
+/// refused rather than ignored, on both surfaces and with the same reason:
+/// `rulesFrom` at the top level of a JSON-LD update and in its `opts`, and
+/// the pragma on a SPARQL update.
 #[tokio::test]
-async fn a_sparql_update_refuses_the_rules_from_pragma() {
+async fn a_write_refuses_rules_from() {
     let fluree = FlureeBuilder::memory().build_memory();
     let data_id = "test/rules-from/update:main";
     data_ledger(&fluree, data_id, "").await;
     let t_before = fluree.ledger(data_id).await.unwrap().t();
-    let err = fluree
-        .graph(data_id)
+    let rules_from = "test/rules-from/any:main#http://example.org/rules";
+    let graph = fluree.graph(data_id);
+    let update = |extra: Value| {
+        let mut doc = json!({
+            "@context": {"ex": EX},
+            "where": {"@id": "?a", "@type": "ex:Candidate"},
+            "insert": {"@id": "?a", "ex:flagged": true}
+        });
+        doc.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        doc
+    };
+    let mut refusals = Vec::new();
+    for (shown, extra) in [
+        ("`rulesFrom`", json!({"rulesFrom": rules_from})),
+        (
+            "`opts.rulesFrom`",
+            json!({"opts": {"rulesFrom": rules_from}}),
+        ),
+    ] {
+        let err = graph
+            .transact()
+            .update(&update(extra))
+            .commit()
+            .await
+            .expect_err(shown);
+        refusals.push((shown, err));
+    }
+    let err = graph
         .transact()
-        .sparql_update(
-            "# PRAGMA rules-from: test/rules-from/any:main#http://example.org/rules\n\
+        .sparql_update(&format!(
+            "# PRAGMA rules-from: {rules_from}\n\
              PREFIX ex: <http://example.org/>\n\
-             INSERT { ?a ex:flagged true } WHERE { ?a a ex:Candidate }",
-        )
+             INSERT {{ ?a ex:flagged true }} WHERE {{ ?a a ex:Candidate }}"
+        ))
         .commit()
         .await
         .expect_err("the rules-from pragma on an update");
-    assert_eq!(err.status_code(), 400, "{err}");
-    assert!(
-        err.to_string()
-            .contains("pragma `rules-from` applies to queries, not updates"),
-        "{err}"
-    );
+    refusals.push(("pragma `rules-from`", err));
+    for (shown, err) in refusals {
+        assert_eq!(err.status_code(), 400, "{shown}: {err}");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("{shown} applies to queries, not updates"))
+                && message.contains("does not evaluate reasoning"),
+            "{shown}: {message}"
+        );
+    }
     assert_eq!(fluree.ledger(data_id).await.unwrap().t(), t_before);
 }
 
