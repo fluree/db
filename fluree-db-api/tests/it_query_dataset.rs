@@ -4161,9 +4161,11 @@ async fn a_spelling_is_no_second_member() {
 
 /// When a spelling could name either of two members, a member's own name
 /// decides first: a member named `L` outright is what `L:main` names, not a
-/// pinned `L@t:1` that also claims the address with no time. Two members
-/// whose names spell the same address are each reached by their own name,
-/// and a third spelling of it names neither.
+/// pinned `L:main@t:1` that also claims the address with no time. (Before
+/// spellings were compared, the pinned member answered to its text minus the
+/// pin, `L:main`, so `GRAPH <L:main>` read it at t=1.) Two members whose names
+/// spell the same address are each reached by their own name, and a third
+/// spelling of it names neither.
 #[tokio::test]
 async fn a_members_own_address_outranks_a_pins_claim() {
     assert_index_defaults();
@@ -4177,11 +4179,16 @@ async fn a_members_own_address_outranks_a_pins_claim() {
     };
     let pair = |g: &str, n: &str| (g.to_string(), n.to_string());
 
-    let sparql = names("FROM NAMED <sp@t:1> FROM NAMED <sp>", "sp:main");
-    assert_eq!(
-        connection_graph_names(&fluree, &sparql).await,
-        vec![pair("sp:main", "Alice"), pair("sp:main", "Dave")]
-    );
+    for dataset in [
+        "FROM NAMED <sp:main@t:1> FROM NAMED <sp>",
+        "FROM NAMED <sp@t:1> FROM NAMED <sp>",
+    ] {
+        assert_eq!(
+            connection_graph_names(&fluree, &names(dataset, "sp:main")).await,
+            vec![pair("sp:main", "Alice"), pair("sp:main", "Dave")],
+            "{dataset}"
+        );
+    }
 
     let both = "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:1>";
     assert_eq!(
@@ -4193,6 +4200,19 @@ async fn a_members_own_address_outranks_a_pins_claim() {
             .await
             .is_empty()
     );
+
+    // Two pins claim the address with no time, whichever way each spells it,
+    // so no spelling of it answers. (Before, `sp` and `sp:main` were two texts
+    // and read one pin each.)
+    let two_pins = "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:2>";
+    for graph in ["sp", "sp:main"] {
+        assert!(
+            connection_graph_names(&fluree, &names(two_pins, graph))
+                .await
+                .is_empty(),
+            "{two_pins} GRAPH <{graph}>"
+        );
+    }
 }
 
 /// The within-ledger twin: a view's SPARQL `FROM NAMED` names graphs of its
