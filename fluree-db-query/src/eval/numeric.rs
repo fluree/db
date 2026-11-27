@@ -19,7 +19,14 @@ pub fn eval_abs<R: RowAccess>(
 ) -> Result<Option<ComparableValue>> {
     check_arity(args, 1, "ABS")?;
     match args[0].eval_to_comparable(row, ctx)? {
-        Some(ComparableValue::Long(n)) => Ok(Some(ComparableValue::Long(n.abs()))),
+        Some(ComparableValue::Long(n)) => Ok(Some(n.checked_abs().map_or_else(
+            || {
+                ComparableValue::BigInt(Box::new(
+                    num_bigint::BigInt::from(n).magnitude().clone().into(),
+                ))
+            },
+            ComparableValue::Long,
+        ))),
         Some(ComparableValue::Double(d)) => Ok(Some(ComparableValue::Double(d.abs()))),
         Some(ComparableValue::Decimal(d)) => Ok(Some(ComparableValue::Decimal(Box::new(d.abs())))),
         Some(ComparableValue::BigInt(n)) => Ok(Some(ComparableValue::BigInt(Box::new(

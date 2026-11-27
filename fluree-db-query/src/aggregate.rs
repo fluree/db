@@ -670,9 +670,7 @@ impl NumericAcc {
 /// inputs. Matches IEEE-754 decimal128 precision (34 digits) — well past
 /// xsd:double's ~17 digits of precision but small enough to keep output
 /// compact for typical financial / scientific aggregates.
-// Shared with the AVG fast path (fast_predicate_scalar_agg), whose integer
-// lane must produce byte-identical decimal output to finalize_avg.
-pub(crate) const AVG_DECIMAL_PRECISION: u64 = 34;
+const AVG_DECIMAL_PRECISION: u64 = 34;
 
 /// Best-effort `BigInt → f64`. Saturates at infinity for out-of-range values.
 fn bigint_to_f64(b: &BigInt) -> f64 {
@@ -687,7 +685,7 @@ fn bigint_to_f64(b: &BigInt) -> f64 {
 
 /// Produce an xsd:integer binding from an integer-valued `BigDecimal`.
 /// Returns `Long` when the value fits in `i64`, else `BigInt`.
-fn integer_binding_from_bigdecimal(sum: BigDecimal) -> Binding {
+pub(crate) fn integer_binding_from_bigdecimal(sum: BigDecimal) -> Binding {
     // For NumKind::Integer the accumulator only ever received integer inputs,
     // so the BigDecimal has zero fractional scale; conversion to BigInt is exact.
     let (digits, _scale) = sum.into_bigint_and_exponent();

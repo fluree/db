@@ -500,6 +500,10 @@ name = "it_datetime_component_presence"
 path = "tests/it_datetime_component_presence.rs"
 
 [[test]]
+name = "it_integer_overflow_aggregates"
+path = "tests/it_integer_overflow_aggregates.rs"
+
+[[test]]
 name = "it_timezone_accessors"
 path = "tests/it_timezone_accessors.rs"
 required-features = ["native"]
