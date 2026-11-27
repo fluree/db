@@ -14,8 +14,26 @@ pub mod class_property;
 pub mod class_stats;
 pub mod hashing;
 pub mod id_hook;
+pub mod integer_collector;
 pub mod schema_extractor;
 pub(crate) mod store_io;
+pub use integer_collector::IntegerSummaryCollector;
+
+/// The fewest live values an entry needs before a build keeps its integer
+/// summary (see `IdPropertyHll::kept_integers`). Below it the predicate scan
+/// a summary would replace is already short. Provisional: the
+/// `FLUREE_STATS_INTEGER_MIN_VALUES` environment variable overrides it for
+/// measurement, and 0 keeps a summary for every entry.
+pub fn integer_summary_min_values() -> u64 {
+    const DEFAULT: u64 = 1_000;
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("FLUREE_STATS_INTEGER_MIN_VALUES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT)
+    })
+}
 pub use store_io::{
     add_segments_to_hot, encode_stats_segments, finalized_graph_stats, inline_graph_stats,
     put_build_store, put_encoded_segments, served_graph_stats, EncodedSegment,

@@ -188,6 +188,7 @@ pub(crate) fn to_hll(e: &StatsEntry) -> IdPropertyHll {
         s.datatypes.iter().map(|&(t, n)| (t, n as i64)).collect(),
     );
     hll.seed_historical_tags(s.historical_datatypes.iter().copied());
+    hll.seed_integers(s.integers.as_deref().copied());
     hll
 }
 

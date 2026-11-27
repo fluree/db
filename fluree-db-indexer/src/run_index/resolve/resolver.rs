@@ -211,6 +211,7 @@ impl CommitResolver {
                     t: record.t as i64,
                     op: record.op != 0,
                     lang_id: record.lang_id,
+                    integer: None,
                 });
             }
 

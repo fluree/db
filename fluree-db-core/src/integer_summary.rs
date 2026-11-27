@@ -84,6 +84,23 @@ impl IntegerSummary {
         next.is_valid().then_some(next)
     }
 
+    /// The summary of two disjoint populations' union. `None` past the
+    /// bounds.
+    #[must_use]
+    pub fn combine(self, other: Self) -> Option<Self> {
+        let next = Self {
+            integers: self.integers.checked_add(other.integers)?,
+            others: self.others.checked_add(other.others)?,
+            sum: self.sum.checked_add(other.sum)?,
+        };
+        next.is_valid().then_some(next)
+    }
+
+    /// The number of live values the summary describes.
+    pub fn values(&self) -> Option<u64> {
+        self.integers.checked_add(self.others)
+    }
+
     /// Append the summary: `integers` and `others` as LEB128, then `sum`
     /// zigzagged to LEB128.
     pub fn encode(&self, buf: &mut Vec<u8>) {

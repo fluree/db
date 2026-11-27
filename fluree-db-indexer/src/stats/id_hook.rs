@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::hll::HllSketch256;
+use fluree_db_core::integer_summary::IntegerSummary;
 use fluree_db_core::value_id::ValueTypeTag;
 use fluree_db_core::{GraphId, GraphPropertyStatEntry, GraphStatsEntry, PropertyStatEntry};
 
@@ -39,6 +40,12 @@ pub struct IdPropertyHll {
     /// deliberately included: extra tags can only *decline* an optimization,
     /// never license one.
     historical_tag_bits: [u64; 4],
+    /// The exact live integer summary, moved by the same deltas as `count`;
+    /// `None` is unknown, which no delta changes.
+    integers: Option<IntegerSummary>,
+    /// Whether the store held a summary for this entry before this build,
+    /// which lowers the bar for keeping it.
+    integers_were_kept: bool,
 }
 
 impl IdPropertyHll {
@@ -50,7 +57,24 @@ impl IdPropertyHll {
             last_modified_t: 0,
             datatypes: HashMap::new(),
             historical_tag_bits: [0; 4],
+            integers: None,
+            integers_were_kept: false,
         }
+    }
+
+    /// A new entry of a hook whose population is complete from its first
+    /// record, so its integer summary starts known and empty.
+    fn new_counted_from_empty() -> Self {
+        Self {
+            integers: Some(IntegerSummary::EMPTY),
+            ..Self::new()
+        }
+    }
+
+    /// Seed the integer summary the store held for this entry.
+    pub(crate) fn seed_integers(&mut self, integers: Option<IntegerSummary>) {
+        self.integers = integers;
+        self.integers_were_kept = integers.is_some();
     }
 
     /// Create from loaded sketches (for incremental refresh)
@@ -68,6 +92,8 @@ impl IdPropertyHll {
             last_modified_t,
             datatypes,
             historical_tag_bits: [0; 4],
+            integers: None,
+            integers_were_kept: false,
         }
     }
 
@@ -75,6 +101,11 @@ impl IdPropertyHll {
     /// HLL: register-wise max. Counts: additive. last_modified_t: max.
     pub fn merge_from(&mut self, other: &IdPropertyHll) {
         self.count += other.count;
+        // Merged hooks see disjoint populations.
+        self.integers = self
+            .integers
+            .zip(other.integers)
+            .and_then(|(a, b)| a.combine(b));
         self.values_hll.merge(&other.values_hll);
         self.subjects_hll.merge(&other.subjects_hll);
         self.last_modified_t = self.last_modified_t.max(other.last_modified_t);
@@ -117,6 +148,31 @@ impl IdPropertyHll {
     fn add_count(&mut self, rec: &StatsRecord, delta: i64) {
         self.count += delta;
         *self.datatypes.entry(rec.dt.as_u8()).or_insert(0) += delta;
+        self.integers = self.integers.and_then(|s| s.apply(delta, rec.integer));
+    }
+
+    /// The summary to publish, if it is consistent with `count` and the entry
+    /// is large enough to keep one: at least `min_values` live values, or
+    /// half that for a summary the store already held, so an entry near the
+    /// threshold does not flap.
+    fn kept_integers(&self, count: u64, min_values: u64) -> Option<IntegerSummary> {
+        let s = self.integers?;
+        let values = s.values()?;
+        if values != count {
+            tracing::error!(
+                values,
+                count,
+                ?s,
+                "integer summary disagrees with its entry's count; dropped"
+            );
+            return None;
+        }
+        let bar = if self.integers_were_kept {
+            min_values.div_ceil(2)
+        } else {
+            min_values
+        };
+        (values >= bar).then_some(s)
     }
 
     /// Union prior historical tags into this entry (incremental seeding).
@@ -173,6 +229,11 @@ pub struct StatsRecord {
     pub op: bool,
     /// Language tag dictionary ID (0 = no language tag, >= 1 = lang_id).
     pub lang_id: u16,
+    /// The object's value when it is in the integer family (an `o_type`
+    /// decoding as i64). `None` for every other value, and for records whose
+    /// source carries no `o_type`, whose hooks do not collect integer
+    /// summaries.
+    pub integer: Option<i64>,
 }
 
 /// Construct a `StatsRecord` from a V2 `RunRecordV2` + op byte.
@@ -222,7 +283,17 @@ pub fn stats_record_from_v2(
         t: rec.t as i64,
         op: op != 0,
         lang_id,
+        integer: integer_value(rec.o_type, rec.o_key),
     }
+}
+
+/// An object's value when it is in the integer family: an `o_type` that
+/// decodes as i64, which every SUM lane reads as an `xsd:integer`.
+#[inline]
+pub fn integer_value(o_type: u16, o_key: u64) -> Option<i64> {
+    (fluree_db_core::o_type::OType::from_u16(o_type).decode_kind()
+        == fluree_db_core::o_type::DecodeKind::I64)
+        .then(|| fluree_db_core::value_id::ObjKey::from_u64(o_key).decode_i64())
 }
 
 /// Map an `OType` to a `ValueTypeTag` for stats datatype counting.
@@ -375,6 +446,14 @@ pub struct IdStatsHook {
     term_rows: HashMap<(u32, u32), i64>,
     /// The base root's NDV estimates; see [`Self::set_base_ndv`].
     base_ndv: HashMap<GraphPropertyKey, (u64, u64)>,
+    /// Whether records give each entry's exact live deltas from a known
+    /// starting population (an incremental or full build), so a new entry's
+    /// integer summary starts known. An import's hooks see raw per-chunk
+    /// records instead and take their summaries from
+    /// [`Self::set_integer_summaries`].
+    collect_integers: bool,
+    /// See [`IdPropertyHll::kept_integers`].
+    integer_min_values: u64,
 }
 
 impl IdStatsHook {
@@ -399,6 +478,8 @@ impl IdStatsHook {
         Self {
             hll_only: true,
             track_ref_targets: false,
+            collect_integers: true,
+            integer_min_values: super::integer_summary_min_values(),
             ..Self::default()
         }
     }
@@ -412,7 +493,24 @@ impl IdStatsHook {
         Self {
             properties,
             track_ref_targets: true,
+            collect_integers: true,
+            integer_min_values: super::integer_summary_min_values(),
             ..Self::default()
+        }
+    }
+
+    /// Replace the integer summaries of the entries `summaries` names: those
+    /// of an import, collected from its deduplicated live facts. `None` is
+    /// unknown.
+    pub fn set_integer_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = (GraphPropertyKey, Option<IntegerSummary>)>,
+    ) {
+        self.integer_min_values = super::integer_summary_min_values();
+        for (key, integers) in summaries {
+            if let Some(hll) = self.properties.get_mut(&key) {
+                hll.integers = integers;
+            }
         }
     }
 
@@ -503,12 +601,19 @@ impl IdStatsHook {
 
     #[inline]
     fn property_mut(&mut self, rec: &StatsRecord) -> &mut IdPropertyHll {
+        let collect = self.collect_integers;
         self.properties
             .entry(GraphPropertyKey {
                 g_id: rec.g_id,
                 p_id: rec.p_id,
             })
-            .or_insert_with(IdPropertyHll::new)
+            .or_insert_with(|| {
+                if collect {
+                    IdPropertyHll::new_counted_from_empty()
+                } else {
+                    IdPropertyHll::new()
+                }
+            })
     }
 
     fn apply_record(&mut self, rec: &StatsRecord, delta: i64) {
@@ -649,10 +754,14 @@ impl IdStatsHook {
         }
 
         for (key, other_hll) in other.properties {
-            self.properties
-                .entry(key)
-                .or_insert_with(IdPropertyHll::new)
-                .merge_from(&other_hll);
+            match self.properties.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().merge_from(&other_hll);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(other_hll);
+                }
+            }
         }
 
         // Merge class counts and attribution inputs
@@ -834,7 +943,9 @@ impl IdStatsHook {
                     last_modified_t: hll.last_modified_t,
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
-                    integers: None,
+                    integers: hll
+                        .kept_integers(count, self.integer_min_values)
+                        .map(Box::new),
                     datatypes,
                 });
             }
@@ -1219,7 +1330,67 @@ mod tests {
             t,
             op,
             lang_id: 0,
+            integer: Some(7),
         }
+    }
+
+    fn integers(integers: u64, others: u64) -> IdPropertyHll {
+        IdPropertyHll {
+            integers: Some(IntegerSummary {
+                integers,
+                others,
+                sum: 0,
+            }),
+            ..IdPropertyHll::new()
+        }
+    }
+
+    #[test]
+    fn a_summary_is_kept_from_the_threshold_and_held_down_to_half_of_it() {
+        let fresh = integers(9, 1);
+        assert_eq!(fresh.kept_integers(10, 10).map(|s| s.integers), Some(9));
+        assert_eq!(fresh.kept_integers(10, 11), None, "below the bar");
+
+        let mut held = integers(4, 1);
+        held.integers_were_kept = true;
+        assert!(
+            held.kept_integers(5, 10).is_some(),
+            "half the bar for a held one"
+        );
+        assert!(held.kept_integers(5, 11).is_none(), "below half");
+        assert!(integers(0, 0).kept_integers(0, 0).is_some(), "known-empty");
+    }
+
+    #[test]
+    fn a_summary_that_disagrees_with_its_count_is_dropped() {
+        assert!(integers(3, 1).kept_integers(5, 0).is_none());
+        assert!(
+            IdPropertyHll::new().kept_integers(0, 0).is_none(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn a_reassertion_or_absent_retraction_leaves_the_summary() {
+        let mut hook = IdStatsHook::new_hll_only();
+        let key = GraphPropertyKey { g_id: 0, p_id: 1 };
+        hook.count_present(&record(true, 1));
+        let mut incr = IdStatsHook::with_prior_properties(HashMap::from([(
+            key.clone(),
+            std::mem::replace(hook.properties.get_mut(&key).unwrap(), IdPropertyHll::new()),
+        )]));
+        incr.on_record_with_base_presence(&record(true, 2), true);
+        incr.on_record_with_base_presence(&record(false, 2), false);
+        assert_eq!(
+            incr.properties[&key].integers,
+            Some(IntegerSummary {
+                integers: 1,
+                others: 0,
+                sum: 7
+            })
+        );
+        incr.on_record_with_base_presence(&record(false, 3), true);
+        assert_eq!(incr.properties[&key].integers, Some(IntegerSummary::EMPTY));
     }
 
     fn seeded_hook(count: i64) -> IdStatsHook {
