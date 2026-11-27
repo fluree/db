@@ -192,21 +192,27 @@ fn summary(integers: u64, others: u64, sum: i128) -> Option<IntegerSummary> {
     })
 }
 
-/// The incremental root's summaries equal a full rebuild's, and every entry
-/// has one: with the threshold at 0 an unknown entry is a collection bug.
-async fn assert_matches_rebuild(
-    fluree: &Fluree,
-    ledger_id: &str,
-    incremental: &IndexRoot,
-    step: &str,
-) {
+/// The ledger a full rebuild of each step is taken from: it receives every
+/// update [`update_both`] makes, and only ever full rebuilds, so the ledger
+/// under test keeps a purely incremental history through every step.
+const REFERENCE: &str = "intsum-reference:main";
+
+async fn update_both(fluree: &Fluree, ledger_id: &str, sparql: &str) {
+    update(fluree, ledger_id, sparql).await;
+    update(fluree, REFERENCE, sparql).await;
+}
+
+/// The incremental root's summaries equal a full rebuild's of the same
+/// history, and every entry has one: with the threshold at 0 an unknown
+/// entry is a collection bug.
+async fn assert_matches_rebuild(fluree: &Fluree, incremental: &IndexRoot, step: &str) {
     let got = summaries(incremental);
     let unknown: Vec<_> = got.iter().filter(|(_, s)| s.is_none()).collect();
     assert!(
         unknown.is_empty(),
         "{step}: entries without a summary: {unknown:?}"
     );
-    let rebuilt = reindex(fluree, ledger_id).await;
+    let rebuilt = reindex(fluree, REFERENCE).await;
     assert_eq!(
         user_summaries(incremental),
         user_summaries(&rebuilt),
@@ -225,8 +231,9 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             let fluree = start(&storage, &nameservice);
             let id = "intsum:main";
             fluree.create_ledger(id).await.expect("create");
+            fluree.create_ledger(REFERENCE).await.expect("create");
 
-            update(
+            update_both(
                 &fluree,
                 id,
                 &format!(
@@ -250,12 +257,12 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             // MAX + MAX + MIN.
             assert_eq!(s[&(0, big)], summary(3, 0, i128::from(i64::MAX) - 1));
             assert_eq!(s[&(g1, n)], summary(2, 0, 300));
-            assert_matches_rebuild(&fluree, id, &root, "first build").await;
+            assert_matches_rebuild(&fluree, &root, "first build").await;
 
             // Reassert a present fact and retract an absent one: no change.
             // Retract one value, change another's type, and delete the last
             // non-integer of `ex:mix`. Drop g1 and write it afresh.
-            update(
+            update_both(
                 &fluree,
                 id,
                 &format!(
@@ -274,7 +281,7 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             assert_eq!(s[&(0, n)], summary(3, 1, 5), "0, 1, 4 and \"three\"");
             assert_eq!(s[&(0, mix)], summary(2, 0, 3), "eligible again");
             assert_eq!(s[&(g1, n)], summary(1, 0, 7), "the recreated graph only");
-            assert_matches_rebuild(&fluree, id, &root, "changes").await;
+            assert_matches_rebuild(&fluree, &root, "changes").await;
 
             // Many entries across graphs, so the store compacts and splits.
             let mut many = String::from("INSERT DATA {");
@@ -284,15 +291,15 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
                 ));
             }
             many.push_str(&format!(" GRAPH <{G1}> {{ ex:t9 ex:n -7 }} }}"));
-            update(&fluree, id, &many).await;
+            update_both(&fluree, id, &many).await;
             let root = index(&fluree, id).await;
             assert_eq!(summaries(&root)[&(g1, n)], summary(2, 0, 0));
-            assert_matches_rebuild(&fluree, id, &root, "compaction").await;
+            assert_matches_rebuild(&fluree, &root, "compaction").await;
 
             // After a restart the next build reads every summary from storage.
             drop(fluree);
             let fluree = start(&storage, &nameservice);
-            update(
+            update_both(
                 &fluree,
                 id,
                 "DELETE DATA { ex:b1 ex:big 9223372036854775807 }",
@@ -300,7 +307,7 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             .await;
             let root = index(&fluree, id).await;
             assert_eq!(summaries(&root)[&(0, big)], summary(2, 0, -1));
-            assert_matches_rebuild(&fluree, id, &root, "restart").await;
+            assert_matches_rebuild(&fluree, &root, "restart").await;
         })
         .await;
 }

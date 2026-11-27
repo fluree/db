@@ -143,7 +143,77 @@ fn normalize(rows: &Value) -> String {
     serde_json::to_string(&rows).expect("rows")
 }
 
-async fn run(fluree: &Fluree, id: &str, at: Option<i64>, case: &Case, sparql: bool) -> String {
+/// The graph a query reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    /// The ledger's default graph.
+    Default,
+    /// `FROM <urn:g1>`; JSON-LD `from: "L#urn:g1"`.
+    FromG1,
+    /// `GRAPH <urn:g2> { … }`; JSON-LD `["graph", "urn:g2", …]`.
+    GraphG2,
+}
+
+const G1: &str = "urn:g1";
+const G2: &str = "urn:g2";
+
+async fn run_in(
+    fluree: &Fluree,
+    id: &str,
+    at: Option<i64>,
+    scope: Scope,
+    case: &Case,
+    sparql: bool,
+) -> String {
+    let pattern = json!({"@id": "?s", format!("ex:{}", case.predicate): "?o"});
+    let select = json!([format!("(as ({} ?o) ?v)", case.func.to_lowercase())]);
+    if scope != Scope::Default {
+        assert!(at.is_none(), "named-graph scopes read the head");
+        let out = if sparql {
+            let body = format!("?s ex:{} ?o", case.predicate);
+            let (from, body) = match scope {
+                Scope::FromG1 => (format!("FROM <{G1}>"), body),
+                _ => (String::new(), format!("GRAPH <{G2}> {{ {body} }}")),
+            };
+            let text = format!(
+                "{PREFIX}SELECT ({}(?o) AS ?v) {from} WHERE {{ {body} }}",
+                case.func
+            );
+            fluree
+                .graph(id)
+                .load()
+                .await
+                .expect("load")
+                .query()
+                .sparql(&text)
+                .format(FormatterConfig::jsonld())
+                .execute_formatted()
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            let (from, where_) = match scope {
+                Scope::FromG1 => (json!(format!("{id}#{G1}")), json!([pattern])),
+                _ => (json!(id), json!([["graph", G2, pattern]])),
+            };
+            let query = json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "from": from,
+                "select": select,
+                "where": where_,
+            });
+            let result = fluree
+                .query_connection(&query)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            let ledger = fluree.ledger(id).await.expect("ledger");
+            result
+                .to_jsonld_async(ledger.as_graph_db_ref(0))
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        return normalize(&out);
+    }
     let graph = match at {
         Some(t) => fluree.graph_at(id, TimeSpec::AtT(t)),
         None => fluree.graph(id),
@@ -152,8 +222,8 @@ async fn run(fluree: &Fluree, id: &str, at: Option<i64>, case: &Case, sparql: bo
     let query = snapshot.query();
     let jsonld = json!({
         "@context": {"ex": "http://example.org/ns/"},
-        "select": [format!("(as ({} ?o) ?v)", case.func.to_lowercase())],
-        "where": {"@id": "?s", format!("ex:{}", case.predicate): "?o"}
+        "select": select,
+        "where": pattern
     });
     let sparql_text = format!(
         "{PREFIX}SELECT ({}(?o) AS ?v) WHERE {{ ?s ex:{} ?o }}",
@@ -204,10 +274,24 @@ async fn check(
     store: &support::span_capture::SpanStore,
     failures: &mut Vec<String>,
 ) {
-    for (case, lane) in cases {
+    let cases: Vec<_> = cases.iter().map(|(c, l)| (Scope::Default, c, *l)).collect();
+    check_in(fluree, id, at, condition, &cases, store, failures).await;
+}
+
+/// [`check`] with each case's graph scope.
+async fn check_in(
+    fluree: &Fluree,
+    id: &str,
+    at: Option<i64>,
+    condition: &str,
+    cases: &[(Scope, &Case, Lane)],
+    store: &support::span_capture::SpanStore,
+    failures: &mut Vec<String>,
+) {
+    for &(scope, case, lane) in cases {
         for sparql in [true, false] {
             let label = format!(
-                "[{condition}/{}] {} {}(ex:{})",
+                "[{condition}/{}/{scope:?}] {} {}(ex:{})",
                 if sparql { "sparql" } else { "jsonld" },
                 case.name,
                 case.func,
@@ -215,7 +299,7 @@ async fn check(
             );
             set_fast_paths_disabled(false);
             let before = store.find_events("fast-path outcome").len();
-            let fast = run(fluree, id, at, case, sparql).await;
+            let fast = run_in(fluree, id, at, scope, case, sparql).await;
             let proceeded = |site: &str| {
                 store.find_events("fast-path outcome")[before..]
                     .iter()
@@ -226,7 +310,7 @@ async fn check(
             };
             let (indexed, corrected) = (proceeded(SITE), proceeded(NOVELTY_SITE));
             set_fast_paths_disabled(true);
-            let generic = run(fluree, id, at, case, sparql).await;
+            let generic = run_in(fluree, id, at, scope, case, sparql).await;
             set_fast_paths_disabled(false);
             if fast != case.expected {
                 failures.push(format!("{label}: fast {fast}, expected {}", case.expected));
@@ -564,6 +648,198 @@ async fn novelty_corrects_the_summary_over_the_ranges_it_touches() {
         None,
         "scattered",
         &[(case("scattered", "SUM", expected), Lane::NotSummary)],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    drop(tracing_guard);
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// One subject whose values of the predicate span most of its leaves. A
+/// correction covers every leaf the touched subjects' rows sit in, counted
+/// once — for SUM and for the count lane that shares the partition — and a
+/// change to the spanning subject, whose correction would read most leaves
+/// twice, falls back to the scan.
+#[tokio::test(flavor = "current_thread")]
+async fn novelty_on_a_subject_spanning_leaves_is_corrected_once() {
+    let _guard = FastPathGuard::acquire();
+    let (store, tracing_guard) = support::span_capture::init_test_tracing();
+    let mut failures = Vec::new();
+    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build Fluree");
+    let id = "intsum-span:main";
+    fluree.create_ledger(id).await.expect("create");
+    // Singles on either side of the hub, and the hub's 50 values.
+    let mut triples: Vec<String> = (1..=20).map(|i| format!("ex:a{i} ex:p {i} .")).collect();
+    triples.extend((101..=150).map(|v| format!("ex:hub ex:p {v} .")));
+    triples.extend((21..=40).map(|i| format!("ex:z{i} ex:p {i} .")));
+    insert(
+        &fluree,
+        id,
+        &format!(
+            "@prefix ex: <http://example.org/ns/> .\n{}",
+            triples.join("\n")
+        ),
+    )
+    .await;
+    // Six-row leaves: 90 rows in 15 leaves, the hub's in about nine. (Some
+    // layouts also lose a novelty row from the generic scan — an op sorting
+    // between two leaves — which is the cursor's, not this lane's.)
+    let tiny_leaves = fluree_db_api::IndexerConfig::small()
+        .with_leaflet_rows(2)
+        .with_leaf_rows(6);
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(tiny_leaves),
+        )
+        .await
+        .expect("reindex");
+
+    // 820 + 6275, then + 500.
+    update(&fluree, id, "INSERT DATA { ex:a5 ex:p 500 }").await;
+    check(
+        &fluree,
+        id,
+        None,
+        "single changed",
+        &[
+            (case("single", "SUM", "[[7595]]"), Lane::Corrected),
+            (case("single", "COUNT", "[[91]]"), Lane::NotSummary),
+        ],
+        &store,
+        &mut failures,
+    )
+    .await;
+    update(&fluree, id, "INSERT DATA { ex:hub ex:p 151 }").await;
+    check(
+        &fluree,
+        id,
+        None,
+        "hub changed",
+        &[
+            (case("hub", "SUM", "[[7746]]"), Lane::NotSummary),
+            (case("hub", "COUNT", "[[92]]"), Lane::NotSummary),
+        ],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    drop(tracing_guard);
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The same predicate in the default graph and two dedicated named graphs,
+/// each with its own total: a query scoped to one graph by `FROM` answers
+/// from that graph's summary, and novelty in one graph corrects only its
+/// answer. A `GRAPH` pattern does not reach the lane (the scalar-aggregate
+/// fast path is not planned inside one); its answer must still be right.
+#[tokio::test(flavor = "current_thread")]
+async fn each_graph_answers_from_its_own_summary() {
+    let _guard = FastPathGuard::acquire();
+    let (store, tracing_guard) = support::span_capture::init_test_tracing();
+    let mut failures = Vec::new();
+    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build Fluree");
+    let id = "intsum-graphs:main";
+    fluree.create_ledger(id).await.expect("create");
+    let handle = fluree.ledger_cached(id).await.expect("cache");
+    let trig = format!(
+        "@prefix ex: <http://example.org/ns/> .
+ex:a ex:n 1 . ex:b ex:n 2 .
+GRAPH <{G1}> {{ {} }}
+GRAPH <{G2}> {{ ex:a ex:n 100 . ex:b ex:n 200 . }}
+{}",
+        (1..=20)
+            .map(|i| format!("ex:s{i} ex:n {i} ."))
+            .collect::<Vec<_>>()
+            .join(" "),
+        support::placement::dedicated_named_graphs_trig(id)
+    );
+    fluree
+        .stage(&handle)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed");
+    // Small leaves, so novelty in g1 touches a few of its leaves.
+    let tiny_leaves = fluree_db_api::IndexerConfig::small()
+        .with_leaflet_rows(2)
+        .with_leaf_rows(4);
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(tiny_leaves),
+        )
+        .await
+        .expect("reindex");
+
+    let n = |name, func, expected| Case {
+        name,
+        func,
+        predicate: "n",
+        expected,
+    };
+    let (g0_sum, g1_sum, g1_avg, g2_sum) = (
+        n("g0", "SUM", "[[3]]"),
+        n("g1", "SUM", "[[210]]"),
+        n("g1", "AVG", "[[\"10.5\"]]"),
+        n("g2", "SUM", "[[300]]"),
+    );
+    check_in(
+        &fluree,
+        id,
+        None,
+        "indexed",
+        &[
+            (Scope::Default, &g0_sum, Lane::Summary),
+            (Scope::FromG1, &g1_sum, Lane::Summary),
+            (Scope::FromG1, &g1_avg, Lane::Summary),
+            (Scope::GraphG2, &g2_sum, Lane::NotSummary),
+        ],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    update(
+        &fluree,
+        id,
+        &format!("INSERT DATA {{ GRAPH <{G1}> {{ ex:s3 ex:n 1000 }} }}"),
+    )
+    .await;
+    let g1_changed = n("g1 changed", "SUM", "[[1210]]");
+    check_in(
+        &fluree,
+        id,
+        None,
+        "novelty in g1",
+        &[
+            (Scope::FromG1, &g1_changed, Lane::Corrected),
+            (Scope::GraphG2, &g2_sum, Lane::NotSummary),
+            (Scope::Default, &g0_sum, Lane::Corrected),
+        ],
         &store,
         &mut failures,
     )
