@@ -187,51 +187,80 @@ pub fn predicate_scalar_agg_operator(
 
 /// `fast-path outcome` site of the answer from an entry's integer summary.
 pub const INTEGER_SUMMARY_SITE: &str = "integer summary";
+/// `fast-path outcome` site of the answer from an entry's integer summary
+/// corrected for novelty on its predicate.
+pub const INTEGER_SUMMARY_NOVELTY_SITE: &str = "integer summary + novelty";
 
 /// `SUM(?o)` or `AVG(?o)` from the exact integer summary the index keeps for
-/// the predicate's entry in this graph, with no scan. `None` defers to the
-/// scan: any other aggregate, an index that does not alone answer for the
-/// query (novelty, time travel, policy, several graphs, a pooled graph), stats
-/// that are not that index's, an entry without a summary, or one with a live
-/// value outside the integer family. The result goes through the generic
-/// aggregate's own finalize.
+/// the predicate's entry in this graph, with no scan: as indexed, or
+/// corrected for novelty on the predicate
+/// ([`crate::fast_path_common::integer_summary_overlay_delta`]). `None`
+/// defers to the scan: any other aggregate, a read the index cannot be the
+/// base of (time travel below it, policy, several graphs, a pooled graph),
+/// stats that are not that index's, an entry without a summary, a novelty
+/// correction that declines, or a live value outside the integer family.
+/// The result goes through the generic aggregate's own finalize.
 fn integer_summary_answer(
     ctx: &crate::context::ExecutionContext<'_>,
     predicate: &Ref,
     kind: ScalarAggKind,
 ) -> Result<Option<AggOutput>> {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
     let finalize: fn(NumericAcc) -> Binding = match kind {
         ScalarAggKind::Sum(SumExprI64::Identity) => NumericAcc::finalize_sum,
         ScalarAggKind::AvgNumeric => NumericAcc::finalize_avg,
         _ => return Ok(None),
     };
-    let summary = (|| {
-        let store = crate::fast_path_common::fast_path_store(ctx)?;
-        // The snapshot's stats are those of the root the store serves.
-        if ctx.active_snapshot.t != store.max_t() {
-            return None;
-        }
+    let declined = || {
+        stamp_fast_path(
+            INTEGER_SUMMARY_SITE,
+            FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+        );
+        Ok(None)
+    };
+    let Some(crate::index_scope::IndexScope::One(member)) = ctx.index_scope() else {
+        return declined();
+    };
+    let store = member.store();
+    // At or above the index (novelty corrects it), its stats this root's.
+    if store.is_pooled(member.g_id())
+        || ctx.to_t < store.max_t()
+        || ctx.active_snapshot.t != store.max_t()
+    {
+        return declined();
+    }
+    let indexed = (|| {
         let pred_sid = normalize_pred_sid(store, predicate).ok()?;
         let p_id = store.sid_to_p_id(&pred_sid)?;
         let graphs = ctx.active_snapshot.stats.as_ref()?.graphs.as_ref()?;
-        let graph = graphs.iter().find(|g| g.g_id == ctx.binary_g_id)?;
+        let graph = graphs.iter().find(|g| g.g_id == member.g_id())?;
         let entry = graph.properties.iter().find(|p| p.p_id == p_id)?;
-        let summary = **entry.integers.as_ref()?;
-        summary.all_integers().then_some(summary)
+        Some((pred_sid, p_id, **entry.integers.as_ref()?))
     })();
-    let Some(summary) = summary else {
-        crate::fast_path_outcome::stamp_fast_path(
-            INTEGER_SUMMARY_SITE,
-            crate::fast_path_outcome::FastPathOutcome::Fallback(
-                crate::fast_path_outcome::FastPathFallback::GateDeclined,
-            ),
-        );
-        return Ok(None);
+    let Some((pred_sid, p_id, indexed)) = indexed else {
+        return declined();
     };
-    crate::fast_path_outcome::stamp_fast_path(
-        INTEGER_SUMMARY_SITE,
-        crate::fast_path_outcome::FastPathOutcome::Proceed,
-    );
+    let (summary, site) = if member.index_is_current() {
+        (Some(indexed), INTEGER_SUMMARY_SITE)
+    } else {
+        (
+            crate::fast_path_common::integer_summary_overlay_delta(
+                ctx,
+                store,
+                member.g_id(),
+                &pred_sid,
+                p_id,
+                indexed,
+            )?,
+            INTEGER_SUMMARY_NOVELTY_SITE,
+        )
+    };
+    let Some(summary) =
+        summary.filter(fluree_db_core::integer_summary::IntegerSummary::all_integers)
+    else {
+        return declined();
+    };
+    stamp_fast_path(site, FastPathOutcome::Proceed);
     let acc = NumericAcc::from_exact_total(
         bigdecimal::BigDecimal::from(summary.sum),
         summary.integers,

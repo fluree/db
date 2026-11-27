@@ -304,9 +304,7 @@ pub fn stats_record_from_v2(
 /// decodes as i64, which every SUM lane reads as an `xsd:integer`.
 #[inline]
 pub fn integer_value(o_type: u16, o_key: u64) -> Option<i64> {
-    (fluree_db_core::o_type::OType::from_u16(o_type).decode_kind()
-        == fluree_db_core::o_type::DecodeKind::I64)
-        .then(|| fluree_db_core::value_id::ObjKey::from_u64(o_key).decode_i64())
+    IntegerSummary::integer_of(o_type, o_key)
 }
 
 /// Map an `OType` to a `ValueTypeTag` for stats datatype counting.

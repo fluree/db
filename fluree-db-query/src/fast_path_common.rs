@@ -3999,6 +3999,123 @@ pub fn count_predicate_overlay_delta(
     Ok(Some(total))
 }
 
+/// A predicate's integer summary at HEAD under novelty, from the index's own
+/// summary `indexed`: `indexed − base(touched) + merged(touched)`, over the
+/// per-leaf subject ranges novelty touches, as
+/// [`count_predicate_overlay_delta`] does for a count. Both sides of a range
+/// come from the same subject-bounded cursor, with and without the range's
+/// novelty, so a subject spanning two leaves counts once on each.
+///
+/// Novelty on other predicates leaves `indexed` as the answer. `Ok(None)`
+/// defers to the scan: novelty that failed to translate, a change touching
+/// more than half the predicate's leaves (each touched range is read twice,
+/// where the scan reads every leaf once), or a correction its summary cannot
+/// hold.
+///
+/// CALLER GATE: as for [`count_predicate_overlay_delta`] — `to_t >= max_t`,
+/// a persisted `p_id`, and `indexed` the summary of the index `store` serves.
+pub(crate) fn integer_summary_overlay_delta(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    pred_sid: &Sid,
+    p_id: u32,
+    indexed: fluree_db_core::integer_summary::IntegerSummary,
+) -> Result<Option<fluree_db_core::integer_summary::IntegerSummary>> {
+    use fluree_db_core::integer_summary::IntegerSummary;
+    let Some(ops) = cached_overlay_ops(ctx, store, g_id, RunSortOrder::Psot, pred_sid)? else {
+        return Ok(None);
+    };
+    if ops.is_empty() {
+        return Ok(Some(indexed));
+    }
+    let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Psot, p_id);
+    let n = leaves.len();
+    let range = |i: usize| {
+        let lo = if i == 0 {
+            0
+        } else {
+            leaves[i].first_key.s_id.as_u64()
+        };
+        let hi = if i + 1 < n {
+            leaves[i + 1].first_key.s_id.as_u64()
+        } else {
+            u64::MAX
+        };
+        (lo, hi)
+    };
+    // The touched ranges, each with its slice of `ops` (sorted by subject).
+    let mut touched: Vec<(u64, u64, std::ops::Range<usize>)> = Vec::new();
+    let mut op_idx = 0usize;
+    for i in 0..n {
+        let (lo, hi) = range(i);
+        while op_idx < ops.len() && ops[op_idx].s_id < lo {
+            op_idx += 1;
+        }
+        let start = op_idx;
+        while op_idx < ops.len() && ops[op_idx].s_id < hi {
+            op_idx += 1;
+        }
+        if op_idx > start {
+            touched.push((lo, hi, start..op_idx));
+        }
+    }
+    if n == 0 || touched.len() * 2 > n {
+        return Ok(None);
+    }
+    let fold = |lo: u64,
+                hi: u64,
+                sliced: Vec<fluree_db_binary_index::read::types::OverlayOp>|
+     -> Result<Option<IntegerSummary>> {
+        let Some(mut cursor) = build_overlay_cursor_for_subject_range(
+            store,
+            g_id,
+            p_id,
+            cursor_projection_sid_otype_okey(),
+            lo,
+            hi,
+            sliced,
+            ctx.to_t,
+            &ctx.tracker,
+        ) else {
+            return Ok(None);
+        };
+        let mut summary = IntegerSummary::EMPTY;
+        while let Some(batch) = cursor
+            .next_batch()
+            .map_err(|e| QueryError::from_io("integer summary cursor", e))?
+        {
+            for r in 0..batch.row_count {
+                let s = batch.s_id.get(r);
+                if s < lo || s >= hi {
+                    continue;
+                }
+                let integer =
+                    IntegerSummary::integer_of(batch.o_type.get_or(r, 0), batch.o_key.get(r));
+                let Some(next) = summary.apply(1, integer) else {
+                    return Ok(None);
+                };
+                summary = next;
+            }
+        }
+        Ok(Some(summary))
+    };
+    let mut total = indexed;
+    for (lo, hi, slice) in touched {
+        let (Some(base), Some(merged)) = (
+            fold(lo, hi, Vec::new())?,
+            fold(lo, hi, ops[slice].to_vec())?,
+        ) else {
+            return Ok(None);
+        };
+        let Some(next) = total.remove(base).and_then(|t| t.combine(merged)) else {
+            return Ok(None);
+        };
+        total = next;
+    }
+    Ok(Some(total))
+}
+
 /// Resolve a bound `Ref` (Iri or Sid) to its internal `s_id` (u64).
 ///
 /// Returns `Ok(None)` for `Ref::Var` or if the subject is not found in the store.

@@ -84,6 +84,26 @@ impl IntegerSummary {
         next.is_valid().then_some(next)
     }
 
+    /// An object's value when it is in the integer family: an `o_type` that
+    /// decodes as i64, which every SUM lane reads as an `xsd:integer`.
+    #[inline]
+    pub fn integer_of(o_type: u16, o_key: u64) -> Option<i64> {
+        (crate::o_type::OType::from_u16(o_type).decode_kind() == crate::o_type::DecodeKind::I64)
+            .then(|| crate::value_id::ObjKey::from_u64(o_key).decode_i64())
+    }
+
+    /// This summary less `part`, a sub-population of it. `None` when `part`
+    /// is not one.
+    #[must_use]
+    pub fn remove(self, part: Self) -> Option<Self> {
+        let next = Self {
+            integers: self.integers.checked_sub(part.integers)?,
+            others: self.others.checked_sub(part.others)?,
+            sum: self.sum.checked_sub(part.sum)?,
+        };
+        next.is_valid().then_some(next)
+    }
+
     /// The summary of two disjoint populations' union. `None` past the
     /// bounds.
     #[must_use]

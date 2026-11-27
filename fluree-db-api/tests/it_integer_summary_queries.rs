@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 mod support;
 
 const SITE: &str = "integer summary";
+const NOVELTY_SITE: &str = "integer summary + novelty";
 const PREFIX: &str = "PREFIX ex: <http://example.org/ns/>\n";
 
 const DATA: &str = "@prefix ex: <http://example.org/ns/> .
@@ -34,9 +35,11 @@ ex:a ex:mix 1 . ex:b ex:mix \"one\" .
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
-    /// The summary must answer.
+    /// The index's summary must answer.
     Summary,
-    /// The summary must not answer; another lane gives the same result.
+    /// The summary corrected for novelty must answer.
+    Corrected,
+    /// No summary lane may answer; another lane gives the same result.
     NotSummary,
 }
 
@@ -169,7 +172,22 @@ async fn run(fluree: &Fluree, id: &str, at: Option<i64>, case: &Case, sparql: bo
     normalize(&out)
 }
 
-struct FastPathGuard;
+/// Holds the process-global kill switch for one test: the tests here run on
+/// their own threads, and one's generic phase would otherwise disable the
+/// other's fast phase. Restores the switch, including on panic.
+struct FastPathGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl FastPathGuard {
+    fn acquire() -> Self {
+        static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self(
+            SWITCH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
 impl Drop for FastPathGuard {
     fn drop(&mut self) {
         set_fast_paths_disabled(false);
@@ -198,12 +216,15 @@ async fn check(
             set_fast_paths_disabled(false);
             let before = store.find_events("fast-path outcome").len();
             let fast = run(fluree, id, at, case, sparql).await;
-            let answered = store.find_events("fast-path outcome")[before..]
-                .iter()
-                .any(|e| {
-                    e.fields.get("site").map(String::as_str) == Some(SITE)
-                        && e.fields.get("outcome").map(String::as_str) == Some("proceed")
-                });
+            let proceeded = |site: &str| {
+                store.find_events("fast-path outcome")[before..]
+                    .iter()
+                    .any(|e| {
+                        e.fields.get("site").map(String::as_str) == Some(site)
+                            && e.fields.get("outcome").map(String::as_str) == Some("proceed")
+                    })
+            };
+            let (indexed, corrected) = (proceeded(SITE), proceeded(NOVELTY_SITE));
             set_fast_paths_disabled(true);
             let generic = run(fluree, id, at, case, sparql).await;
             set_fast_paths_disabled(false);
@@ -216,10 +237,15 @@ async fn check(
                     case.expected
                 ));
             }
-            match (lane, answered) {
-                (Lane::Summary, false) => failures.push(format!("{label}: summary did not answer")),
-                (Lane::NotSummary, true) => failures.push(format!("{label}: summary answered")),
-                _ => {}
+            let wrong = match lane {
+                Lane::Summary => !indexed || corrected,
+                Lane::Corrected => indexed || !corrected,
+                Lane::NotSummary => indexed || corrected,
+            };
+            if wrong {
+                failures.push(format!(
+                    "{label}: lane — indexed summary {indexed}, corrected {corrected}"
+                ));
             }
         }
     }
@@ -235,7 +261,7 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
         std::env::var_os("FLUREE_DISABLE_QUERY_FAST_PATHS").is_none(),
         "FLUREE_DISABLE_QUERY_FAST_PATHS is set: the fast phase would pin nothing"
     );
-    let _guard = FastPathGuard;
+    let _guard = FastPathGuard::acquire();
     let (store, tracing_guard) = support::span_capture::init_test_tracing();
     let mut failures = Vec::new();
 
@@ -347,6 +373,197 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
         None,
         "no ID stats",
         &with_lane(cases(), Lane::NotSummary),
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    drop(tracing_guard);
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn case(name: &'static str, func: &'static str, expected: &'static str) -> Case {
+    Case {
+        name,
+        func,
+        predicate: "p",
+        expected,
+    }
+}
+
+async fn update(fluree: &Fluree, id: &str, sparql: &str) {
+    fluree
+        .graph(id)
+        .transact()
+        .sparql_update(&format!("{PREFIX}{sparql}"))
+        .index_config(no_auto_index())
+        .commit()
+        .await
+        .unwrap_or_else(|e| panic!("update {sparql}: {e}"));
+}
+
+/// Novelty on a predicate spread over many leaves: the index's summary,
+/// corrected over the subject ranges novelty touches, answers; unrelated
+/// novelty leaves it as indexed; changes touching most leaves fall back.
+#[tokio::test(flavor = "current_thread")]
+async fn novelty_corrects_the_summary_over_the_ranges_it_touches() {
+    let _guard = FastPathGuard::acquire();
+    let (store, tracing_guard) = support::span_capture::init_test_tracing();
+    let mut failures = Vec::new();
+    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build Fluree");
+    let id = "intsum-spread:main";
+    fluree.create_ledger(id).await.expect("create");
+    let values: Vec<String> = (1..=40).map(|i| format!("ex:p{i} ex:p {i} .")).collect();
+    insert(
+        &fluree,
+        id,
+        &format!(
+            "@prefix ex: <http://example.org/ns/> .\n{}",
+            values.join("\n")
+        ),
+    )
+    .await;
+    let tiny_leaves = fluree_db_api::IndexerConfig::small()
+        .with_leaflet_rows(2)
+        .with_leaf_rows(4);
+    let indexed = fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(tiny_leaves),
+        )
+        .await
+        .expect("reindex");
+    let index_t = indexed.index_t;
+    let sum_40 = "[[820]]";
+    check(
+        &fluree,
+        id,
+        None,
+        "spread indexed",
+        &[(case("indexed", "SUM", sum_40), Lane::Summary)],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    insert(
+        &fluree,
+        id,
+        "@prefix ex: <http://example.org/ns/> .\nex:other ex:q 1 .",
+    )
+    .await;
+    check(
+        &fluree,
+        id,
+        None,
+        "unrelated novelty",
+        &[(case("unrelated", "SUM", sum_40), Lane::Corrected)],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    // A new value, a reassertion and an absent retraction: +41 only.
+    update(
+        &fluree,
+        id,
+        "INSERT DATA { ex:p41 ex:p 41 . ex:p5 ex:p 5 } ; DELETE DATA { ex:p6 ex:p 999 }",
+    )
+    .await;
+    let changed = vec![
+        (case("new value", "SUM", "[[861]]"), Lane::Corrected),
+        (case("new value", "AVG", "[[\"21\"]]"), Lane::Corrected),
+    ];
+    check(
+        &fluree,
+        id,
+        None,
+        "novelty",
+        &changed,
+        &store,
+        &mut failures,
+    )
+    .await;
+    // Read at the index's `t`, the novelty above it is out of view, so the
+    // index alone answers.
+    check(
+        &fluree,
+        id,
+        Some(index_t),
+        "at the index t",
+        &[(case("at index t", "SUM", sum_40), Lane::Summary)],
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    // A value becomes a string: no summary answer, and SUM is a type error.
+    update(
+        &fluree,
+        id,
+        "DELETE DATA { ex:p7 ex:p 7 } ; INSERT DATA { ex:p7 ex:p \"seven\" }",
+    )
+    .await;
+    check(
+        &fluree,
+        id,
+        None,
+        "type change",
+        &[(case("string value", "SUM", "[[null]]"), Lane::NotSummary)],
+        &store,
+        &mut failures,
+    )
+    .await;
+    // Deleting it makes the population all integers again.
+    update(&fluree, id, "DELETE DATA { ex:p7 ex:p \"seven\" }").await;
+    let back = vec![
+        (case("string deleted", "SUM", "[[854]]"), Lane::Corrected),
+        (
+            case("string deleted", "AVG", "[[\"21.35\"]]"),
+            Lane::Corrected,
+        ),
+    ];
+    check(
+        &fluree,
+        id,
+        None,
+        "string deleted",
+        &back,
+        &store,
+        &mut failures,
+    )
+    .await;
+
+    // Changes in most leaves: the scan is cheaper than reading each twice.
+    let scattered: Vec<String> = (1..=40)
+        .step_by(2)
+        .filter(|i| *i != 7)
+        .map(|i| format!("ex:p{i} ex:p {i} ."))
+        .collect();
+    update(
+        &fluree,
+        id,
+        &format!("DELETE DATA {{ {} }}", scattered.join(" ")),
+    )
+    .await;
+    let remaining: i64 = (1..=41).filter(|i| i % 2 == 0 || *i == 41).sum();
+    let expected: &'static str = Box::leak(format!("[[{remaining}]]").into_boxed_str());
+    check(
+        &fluree,
+        id,
+        None,
+        "scattered",
+        &[(case("scattered", "SUM", expected), Lane::NotSummary)],
         &store,
         &mut failures,
     )
