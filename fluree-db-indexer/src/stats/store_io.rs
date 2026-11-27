@@ -277,6 +277,7 @@ fn summary_of(key: StatsKey, stat: &GraphPropertyStatEntry) -> EntrySummary {
         last_modified_t: stat.last_modified_t,
         datatypes,
         historical_datatypes,
+        integers: stat.integers.clone(),
     }
 }
 
@@ -854,6 +855,7 @@ mod tests {
                 last_modified_t: last_t,
                 datatypes: vec![(3, count)],
                 historical_datatypes: vec![3],
+                integers: None,
             },
             values: [0; 256],
             subjects: [0; 256],

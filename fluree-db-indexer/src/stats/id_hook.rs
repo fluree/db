@@ -834,6 +834,7 @@ impl IdStatsHook {
                     last_modified_t: hll.last_modified_t,
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
+                    integers: None,
                     datatypes,
                 });
             }
@@ -964,6 +965,7 @@ impl IdStatsHook {
                     last_modified_t: hll.last_modified_t,
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
+                    integers: None,
                     datatypes,
                 }
             })

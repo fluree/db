@@ -10,6 +10,7 @@ use crate::index_stats::{
     ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
     IndexStats, LinkStatEntry, PropertyStatEntry,
 };
+use crate::integer_summary::IntegerSummary;
 use crate::sid::Sid;
 use crate::GraphId;
 use std::io;
@@ -162,6 +163,7 @@ fn decode_graph_property(data: &[u8], pos: &mut usize) -> io::Result<GraphProper
         datatypes,
         observed_datatypes,
         historical_datatypes: Vec::new(),
+        integers: None,
     })
 }
 
@@ -429,6 +431,75 @@ pub fn encode_link_tail(buf: &mut Vec<u8>, links: &[LinkStatEntry]) {
         buf.extend_from_slice(entry.sid.1.as_bytes());
         encode_varint(entry.count, buf);
     }
+}
+
+/// Wire tag identifying the integer-summary tail.
+const INTEGER_TAIL_TAG: u8 = 4;
+
+/// Append each graph property's integer summary, for the entries that have
+/// one. Written after the other tails; a reader that predates it stops at
+/// this tag and sees every summary as unknown. Nothing is written when no
+/// entry has a summary.
+///
+/// ```text
+/// [tag: u8 = 4]
+/// [entry_count: varint]
+///   per entry, by (g_id, p_id): [g_id: varint][p_id: varint][IntegerSummary]
+/// ```
+pub fn encode_integer_tail(buf: &mut Vec<u8>, graphs: &[GraphStatsEntry]) {
+    use crate::commit::codec::varint::encode_varint;
+    let mut entries: Vec<(GraphId, u32, &IntegerSummary)> = graphs
+        .iter()
+        .flat_map(|g| {
+            g.properties
+                .iter()
+                .filter_map(move |p| p.integers.as_deref().map(|s| (g.g_id, p.p_id, s)))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|&(g_id, p_id, _)| (g_id, p_id));
+    buf.push(INTEGER_TAIL_TAG);
+    encode_varint(entries.len() as u64, buf);
+    for (g_id, p_id, summary) in entries {
+        encode_varint(u64::from(g_id), buf);
+        encode_varint(u64::from(p_id), buf);
+        summary.encode(buf);
+    }
+}
+
+/// Decode the integer tail written by [`encode_integer_tail`] (tag already
+/// consumed) onto `graphs`, each of whose entries it must name.
+fn decode_integer_tail(
+    data: &[u8],
+    pos: &mut usize,
+    graphs: &mut [GraphStatsEntry],
+) -> io::Result<()> {
+    let invalid =
+        |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("integer tail: {what}"));
+    let (n, _) = read_count(data, pos)?;
+    let mut prev: Option<(u64, u64)> = None;
+    for _ in 0..n {
+        let key = (read_varint(data, pos)?, read_varint(data, pos)?);
+        if prev.is_some_and(|p| p >= key) {
+            return Err(invalid(format!("{key:?} out of order")));
+        }
+        prev = Some(key);
+        let summary = IntegerSummary::decode(data, pos).map_err(|e| invalid(e.to_string()))?;
+        let entry = u32::try_from(key.0)
+            .ok()
+            .and_then(|g_id| graphs.binary_search_by_key(&g_id, |g| g.g_id).ok())
+            .and_then(|gi| {
+                let props = graphs[gi].properties.make_mut();
+                let p_id = u32::try_from(key.1).ok()?;
+                let pi = props.binary_search_by_key(&p_id, |p| p.p_id).ok()?;
+                Some(&mut props[pi])
+            })
+            .ok_or_else(|| invalid(format!("{key:?} names no entry the stats hold")))?;
+        entry.integers = Some(Box::new(summary));
+    }
+    Ok(())
 }
 
 /// Decode the link tail written by [`encode_link_tail`] (tag already consumed).
@@ -735,6 +806,10 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
                 pos += 1;
                 graph_classes = decode_class_tail(data, &mut pos, width)?;
                 graph_classes.retain(|(_, classes)| !classes.is_empty());
+            }
+            INTEGER_TAIL_TAG => {
+                pos += 1;
+                decode_integer_tail(data, &mut pos, &mut graphs)?;
             }
             _ => pos = data.len(),
         }

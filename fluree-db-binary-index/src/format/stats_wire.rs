@@ -203,6 +203,10 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
     if let Some(links) = &stats.links {
         fluree_db_core::stats_wire::encode_link_tail(&mut buf, links);
     }
+    fluree_db_core::stats_wire::encode_integer_tail(
+        &mut buf,
+        stats.graphs.as_deref().unwrap_or(&[]),
+    );
 
     buf
 }
@@ -627,6 +631,7 @@ mod tests {
                             datatypes: vec![(3, 8_000), (7, 2_000)],
                             observed_datatypes: vec![3, 7],
                             historical_datatypes: vec![],
+                            integers: None,
                         },
                         GraphPropertyStatEntry {
                             p_id: 5,
@@ -637,6 +642,7 @@ mod tests {
                             datatypes: vec![(1, 30_000)],
                             observed_datatypes: vec![1],
                             historical_datatypes: vec![],
+                            integers: None,
                         },
                     ]
                     .into(),
@@ -900,6 +906,139 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn integer_stats() -> IndexStats {
+        use fluree_db_core::integer_summary::IntegerSummary;
+        let prop = |p_id: u32, integers: Option<IntegerSummary>| GraphPropertyStatEntry {
+            p_id,
+            count: 10,
+            ndv_values: 4,
+            ndv_subjects: 10,
+            last_modified_t: 3,
+            datatypes: vec![(3, 10)],
+            observed_datatypes: vec![3],
+            historical_datatypes: Vec::new(),
+            integers: integers.map(Box::new),
+        };
+        let graph = |g_id, properties: Vec<GraphPropertyStatEntry>| GraphStatsEntry {
+            g_id,
+            flakes: 20,
+            size: 0,
+            properties: properties.into(),
+            classes: None,
+        };
+        let full = IntegerSummary {
+            integers: 10,
+            others: 0,
+            sum: -i128::from(i64::MAX) * 3,
+        };
+        IndexStats {
+            graph_classes: None,
+            flakes: 40,
+            size: 0,
+            properties: None,
+            classes: None,
+            graphs: Some(vec![
+                graph(0, vec![prop(1, Some(full)), prop(2, None)]),
+                graph(
+                    5,
+                    vec![prop(1, Some(IntegerSummary::EMPTY)), prop(9, Some(full))],
+                ),
+            ]),
+            historical_since_t: Some(0),
+            links: None,
+        }
+    }
+
+    fn summaries_of(
+        stats: &IndexStats,
+    ) -> Vec<(
+        u32,
+        u32,
+        Option<fluree_db_core::integer_summary::IntegerSummary>,
+    )> {
+        stats
+            .graphs
+            .iter()
+            .flatten()
+            .flat_map(|g| {
+                g.properties
+                    .iter()
+                    .map(move |p| (g.g_id, p.p_id, p.integers.as_deref().copied()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn integer_summaries_round_trip_through_every_decoder() {
+        let stats = integer_stats();
+        let bytes = encode_stats(&stats);
+        let (via_core, consumed) =
+            fluree_db_core::stats_wire::decode_stats(&bytes, GraphWidth::Wide).unwrap();
+        assert_eq!(consumed, bytes.len());
+        for decoded in [decode_stats(&bytes, GraphWidth::Wide).unwrap(), via_core] {
+            assert_eq!(summaries_of(&decoded), summaries_of(&stats));
+        }
+    }
+
+    /// A reader that predates the integer tail stops at it, so every summary
+    /// reads as unknown.
+    #[test]
+    fn a_reader_without_the_integer_tail_sees_every_summary_unknown() {
+        let with = integer_stats();
+        let mut without = with.clone();
+        for p in without
+            .graphs
+            .iter_mut()
+            .flatten()
+            .flat_map(|g| g.properties.make_mut())
+        {
+            p.integers = None;
+        }
+        let with = encode_stats(&with);
+        let without = encode_stats(&without);
+        assert!(with.len() > without.len());
+        assert_eq!(&with[..without.len()], &without[..]);
+        assert_eq!(with[without.len()], 4, "the integer tail follows");
+    }
+
+    #[test]
+    fn an_integer_tail_naming_a_missing_entry_is_rejected() {
+        let stats = integer_stats();
+        let bytes = encode_stats(&stats);
+        let mut fewer = stats.clone();
+        // Drop graph 5's property 9 but keep the tail that names it.
+        let tail_start = {
+            let mut none = stats.clone();
+            for p in none
+                .graphs
+                .iter_mut()
+                .flatten()
+                .flat_map(|g| g.properties.make_mut())
+            {
+                p.integers = None;
+            }
+            encode_stats(&none).len()
+        };
+        fewer.graphs.as_mut().unwrap()[1]
+            .properties
+            .make_mut()
+            .pop();
+        for p in fewer
+            .graphs
+            .iter_mut()
+            .flatten()
+            .flat_map(|g| g.properties.make_mut())
+        {
+            p.integers = None;
+        }
+        let mut forged = encode_stats(&fewer);
+        forged.extend_from_slice(&bytes[tail_start..]);
+        assert!(
+            fluree_db_core::stats_wire::decode_stats(&forged, GraphWidth::Wide).is_err(),
+            "a summary for an entry the stats lack"
+        );
     }
 
     /// A reader that predates the class tail parses up to it and stops; what
@@ -1195,6 +1334,7 @@ mod tests {
                     datatypes: vec![(1, 2), (7, 1)],
                     observed_datatypes: vec![1, 7],
                     historical_datatypes: vec![1, 7, 9],
+                    integers: None,
                 }]
                 .into(),
                 classes: None,

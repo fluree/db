@@ -5,6 +5,7 @@
 //! selectivity estimation and by the index root for metadata.
 
 use crate::ids::GraphId;
+use crate::integer_summary::IntegerSummary;
 use crate::sid::Sid;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -599,6 +600,10 @@ pub struct GraphPropertyStatEntry {
     /// [`PropertyStatEntry::historical_datatypes`], persisted on the stats
     /// wire and monotone across publishes. Empty means "unknown".
     pub historical_datatypes: Vec<u8>,
+    /// Exact live integer count and sum, when the index snapshot holds a
+    /// complete one for this entry; `None` is unknown. Boxed: most entries
+    /// carry none.
+    pub integers: Option<Box<IntegerSummary>>,
 }
 
 /// Stats for a single named graph within a ledger.

@@ -2610,6 +2610,7 @@ mod tests {
             last_modified_t: 1,
             observed_datatypes: fluree_db_core::PropertyStatEntry::tags_of(&datatypes),
             historical_datatypes: vec![],
+            integers: None,
             datatypes,
         }
     }

@@ -15,7 +15,7 @@
 //!
 //! | field                  | type     |
 //! |------------------------|----------|
-//! | magic                  | `FSS1`   |
+//! | magic                  | `FSS2`   |
 //! | kind                   | u8: 0 segment, 1 hot |
 //! | reserved               | 3 bytes, zero |
 //! | entry count            | u32      |
@@ -31,8 +31,11 @@
 //! **Summary**, one record per entry in key order:
 //! `g_id u32, p_id u32, count u64, ndv_values u64, ndv_subjects u64,
 //! last_modified_t i64, n u16, n × (datatype tag u8, count u64), m u16,
-//! m × historical tag u8, payload length u16`, then the markers in
-//! `(g_id, floor)` order: `g_id u32, floor i64`.
+//! m × historical tag u8, integers state u8, [integer summary],
+//! payload length u16`, then the markers in `(g_id, floor)` order:
+//! `g_id u32, floor i64`. The integers state is 0 when the entry has no
+//! integer summary and 1 when one follows, in
+//! [`IntegerSummary::encode`]'s varints.
 //!
 //! **Payload**, per entry in the same order: the values HLL then the subjects
 //! HLL, each a representation tag and either 256 register bytes (dense) or a
@@ -41,6 +44,7 @@
 
 use std::io::Read;
 
+use fluree_db_core::integer_summary::IntegerSummary;
 use fluree_db_core::GraphId;
 
 /// An entry's key: graph, then property, the order of every store object.
@@ -53,7 +57,9 @@ pub struct StatsKey {
 /// One HLL256's registers.
 pub type Registers = [u8; REGISTERS];
 
-const MAGIC: [u8; 4] = *b"FSS1";
+const MAGIC: [u8; 4] = *b"FSS2";
+const INTEGERS_ABSENT: u8 = 0;
+const INTEGERS_PRESENT: u8 = 1;
 const HEADER_LEN: usize = 32;
 /// Bounds what a corrupt or hostile header can make a decoder allocate, per
 /// section. Far above any segment the compactor writes.
@@ -86,6 +92,9 @@ pub struct EntrySummary {
     pub datatypes: Vec<(u8, u64)>,
     /// Every datatype tag the entry has seen, ascending.
     pub historical_datatypes: Vec<u8>,
+    /// The entry's exact live integer summary; `None` is unknown or not
+    /// collected.
+    pub integers: Option<Box<IntegerSummary>>,
 }
 
 /// One (graph, property) entry's complete statistics state.
@@ -267,9 +276,11 @@ pub fn encode_entries(
         if !e.datatypes.windows(2).all(|w| w[0].0 < w[1].0)
             || e.datatypes.iter().any(|&(_, n)| n == 0)
             || !e.historical_datatypes.windows(2).all(|w| w[0] < w[1])
+            || e.integers.as_ref().is_some_and(|i| !i.is_valid())
         {
             return Err(invalid(&format!(
-                "{:?}: datatypes out of order or zero, or historical tags out of order",
+                "{:?}: datatypes out of order or zero, historical tags out of order, \
+                 or an invalid integer summary",
                 e.key
             )));
         }
@@ -297,6 +308,13 @@ pub fn encode_entries(
         }
         summary.extend_from_slice(&(e.historical_datatypes.len() as u16).to_le_bytes());
         summary.extend_from_slice(&e.historical_datatypes);
+        match &e.integers {
+            None => summary.push(INTEGERS_ABSENT),
+            Some(integers) => {
+                summary.push(INTEGERS_PRESENT);
+                integers.encode(&mut summary);
+            }
+        }
         summary.extend_from_slice(&payload_len.to_le_bytes());
     }
     for m in markers {
@@ -396,8 +414,9 @@ impl Header {
 type SummarySection = (Vec<(EntrySummary, usize)>, Vec<DropMarker>);
 
 fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, StoreDecodeError> {
-    // The smallest record has no datatypes and no historical tags.
-    const MIN_RECORD: usize = 4 + 4 + 8 * 4 + 2 + 2 + 2;
+    // The smallest record has no datatypes, historical tags or integer
+    // summary.
+    const MIN_RECORD: usize = 4 + 4 + 8 * 4 + 2 + 2 + 1 + 2;
     if header.entries > summary.len() / MIN_RECORD {
         return Err(malformed(format!(
             "{} entries cannot fit a {}-byte summary",
@@ -437,6 +456,18 @@ fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, Store
         if historical_datatypes.windows(2).any(|w| w[0] >= w[1]) {
             return Err(malformed(format!("{key:?}: historical tags out of order")));
         }
+        let integers = match r.u8()? {
+            INTEGERS_ABSENT => None,
+            INTEGERS_PRESENT => Some(Box::new(
+                r.integer_summary()
+                    .map_err(|e| malformed(format!("{key:?}: {e}")))?,
+            )),
+            state => {
+                return Err(malformed(format!(
+                    "{key:?}: unknown integers state {state}"
+                )))
+            }
+        };
         let payload_len = r.u16()? as usize;
         records.push((
             EntrySummary {
@@ -447,6 +478,7 @@ fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, Store
                 last_modified_t,
                 datatypes,
                 historical_datatypes,
+                integers,
             },
             payload_len,
         ));
@@ -606,6 +638,15 @@ impl<'a> Cursor<'a> {
         self.array().map(i64::from_le_bytes)
     }
 
+    fn integer_summary(
+        &mut self,
+    ) -> Result<IntegerSummary, fluree_db_core::integer_summary::IntegerSummaryDecodeError> {
+        let mut pos = 0;
+        let summary = IntegerSummary::decode(self.bytes, &mut pos)?;
+        self.bytes = &self.bytes[pos..];
+        Ok(summary)
+    }
+
     fn remaining(&self) -> usize {
         self.bytes.len()
     }
@@ -646,6 +687,16 @@ mod tests {
                     .filter(|&(_, c)| c > 0)
                     .collect(),
                 historical_datatypes: vec![3, 7, 9],
+                // Known-empty, unknown and populated, by size.
+                integers: match n {
+                    0 => Some(Box::new(IntegerSummary::EMPTY)),
+                    n if n % 2 == 1 => None,
+                    n => Some(Box::new(IntegerSummary {
+                        integers: n,
+                        others: 1,
+                        sum: -7 * i128::from(n),
+                    })),
+                },
             },
             values: hll(n, 1),
             subjects: hll(n / 2 + 1, 2),
@@ -750,6 +801,53 @@ mod tests {
         reject(&b, "segment with markers");
     }
 
+    /// `bytes` with its summary section replaced by `edit`'s change to it.
+    fn rewrite_summary(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let header = Header::read(bytes).unwrap();
+        let mut summary = decompress(header.summary_frame(bytes), header.summary_len).unwrap();
+        edit(&mut summary);
+        let frame = zstd::bulk::compress(&summary, 1).unwrap();
+        let mut out = bytes[..HEADER_LEN].to_vec();
+        out[16..20].copy_from_slice(&(summary.len() as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&frame);
+        out.extend_from_slice(header.payload_frame(bytes));
+        out
+    }
+
+    /// The first entry, `(0, 1)`, has no datatypes, three historical tags
+    /// and a known-empty integer summary: its state byte follows the fixed
+    /// fields, the two lengths and the tags.
+    const FIRST_INTEGERS_STATE: usize = 40 + 2 + 2 + 3;
+
+    #[test]
+    fn rejects_a_corrupt_integer_summary() {
+        let bytes = hot().encode(1).unwrap();
+        assert_eq!(
+            StoreObject::decode(&rewrite_summary(&bytes, |_| {})).unwrap(),
+            hot(),
+            "the rewrite alone changes nothing"
+        );
+        let reject = |edit: &dyn Fn(&mut Vec<u8>), why: &str| {
+            let b = rewrite_summary(&bytes, edit);
+            assert!(StoreObject::decode(&b).is_err(), "{why}");
+            assert!(
+                StoreObject::decode_summaries(&b).is_err(),
+                "{why}, summaries only"
+            );
+        };
+        reject(&|s| s[FIRST_INTEGERS_STATE] = 2, "unknown state");
+        // integers 0, others 0, sum zigzag(1): a sum with no integers.
+        reject(
+            &|s| s[FIRST_INTEGERS_STATE + 3] = 2,
+            "a sum without integers",
+        );
+        reject(
+            &|s| s[FIRST_INTEGERS_STATE + 1] = 0x80,
+            "a varint running into the next field",
+        );
+    }
+
     #[test]
     fn refuses_to_encode_out_of_order_or_misplaced_state() {
         let mut object = hot();
@@ -769,6 +867,13 @@ mod tests {
         let mut object = hot();
         object.entries[1].summary.datatypes[0].1 = 0;
         assert!(object.encode(1).is_err(), "a zero datatype count");
+        let mut object = hot();
+        object.entries[0].summary.integers = Some(Box::new(IntegerSummary {
+            integers: 0,
+            others: 0,
+            sum: 1,
+        }));
+        assert!(object.encode(1).is_err(), "an invalid integer summary");
     }
 
     #[test]

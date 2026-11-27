@@ -400,6 +400,7 @@ mod tests {
                 last_modified_t: 1,
                 observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                 historical_datatypes: historical,
+                integers: None,
                 datatypes,
             }]
             .into(),

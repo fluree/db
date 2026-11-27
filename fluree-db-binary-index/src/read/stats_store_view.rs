@@ -219,6 +219,7 @@ impl StatsStoreView {
                 last_modified_t: e.last_modified_t,
                 observed_datatypes: PropertyStatEntry::tags_of(&e.datatypes),
                 historical_datatypes: e.historical_datatypes.clone(),
+                integers: e.integers.clone(),
                 datatypes: e.datatypes.clone(),
             });
         }
@@ -260,6 +261,7 @@ mod tests {
                 last_modified_t: t,
                 datatypes: vec![(1, count)],
                 historical_datatypes: vec![1],
+                integers: None,
             },
             values: [0; 256],
             subjects: [0; 256],

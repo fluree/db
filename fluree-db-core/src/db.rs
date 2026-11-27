@@ -795,6 +795,8 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     // Second extended-flags byte at bytes[7] (v5 only): the statistics store.
     const FLAG_EXT2_HAS_STATS_STORE: u8 = 1 << 0;
     const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
+    // Bit 2 (`FLAG_EXT2_STATS_STORE_FSS2`) names the store's object format;
+    // it changes no layout here.
     let has_stats_store_section = version == 4 && bytes[7] & FLAG_EXT2_HAS_STATS_STORE != 0;
     let graph_stats_in_store =
         has_stats_store_section && bytes[7] & FLAG_EXT2_GRAPH_STATS_IN_STORE != 0;
@@ -1317,6 +1319,7 @@ mod tests {
                 datatypes: vec![(1, 10)],
                 observed_datatypes: vec![1],
                 historical_datatypes: vec![],
+                integers: None,
             }]
             .into(),
             classes: Some(
