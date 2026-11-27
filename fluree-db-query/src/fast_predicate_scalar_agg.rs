@@ -155,6 +155,9 @@ pub fn predicate_scalar_agg_operator(
             if !predicate_fast_path_allowed(ctx, store, &predicate)? {
                 return Ok(None);
             }
+            if let Some(output) = integer_summary_answer(ctx, &predicate, kind)? {
+                return Ok(Some(output.into_batch(out_var)?));
+            }
             // No-overlay HEAD reads take the leaflet-metadata scan (with its
             // constant-folding / directory shortcuts). An uncommitted overlay or
             // `to_t < max_t` would make that scan stale, so fold the same
@@ -180,6 +183,61 @@ pub fn predicate_scalar_agg_operator(
         fallback,
         label,
     )
+}
+
+/// `fast-path outcome` site of the answer from an entry's integer summary.
+pub const INTEGER_SUMMARY_SITE: &str = "integer summary";
+
+/// `SUM(?o)` or `AVG(?o)` from the exact integer summary the index keeps for
+/// the predicate's entry in this graph, with no scan. `None` defers to the
+/// scan: any other aggregate, an index that does not alone answer for the
+/// query (novelty, time travel, policy, several graphs, a pooled graph), stats
+/// that are not that index's, an entry without a summary, or one with a live
+/// value outside the integer family. The result goes through the generic
+/// aggregate's own finalize.
+fn integer_summary_answer(
+    ctx: &crate::context::ExecutionContext<'_>,
+    predicate: &Ref,
+    kind: ScalarAggKind,
+) -> Result<Option<AggOutput>> {
+    let finalize: fn(NumericAcc) -> Binding = match kind {
+        ScalarAggKind::Sum(SumExprI64::Identity) => NumericAcc::finalize_sum,
+        ScalarAggKind::AvgNumeric => NumericAcc::finalize_avg,
+        _ => return Ok(None),
+    };
+    let summary = (|| {
+        let store = crate::fast_path_common::fast_path_store(ctx)?;
+        // The snapshot's stats are those of the root the store serves.
+        if ctx.active_snapshot.t != store.max_t() {
+            return None;
+        }
+        let pred_sid = normalize_pred_sid(store, predicate).ok()?;
+        let p_id = store.sid_to_p_id(&pred_sid)?;
+        let graphs = ctx.active_snapshot.stats.as_ref()?.graphs.as_ref()?;
+        let graph = graphs.iter().find(|g| g.g_id == ctx.binary_g_id)?;
+        let entry = graph.properties.iter().find(|p| p.p_id == p_id)?;
+        let summary = **entry.integers.as_ref()?;
+        summary.all_integers().then_some(summary)
+    })();
+    let Some(summary) = summary else {
+        crate::fast_path_outcome::stamp_fast_path(
+            INTEGER_SUMMARY_SITE,
+            crate::fast_path_outcome::FastPathOutcome::Fallback(
+                crate::fast_path_outcome::FastPathFallback::GateDeclined,
+            ),
+        );
+        return Ok(None);
+    };
+    crate::fast_path_outcome::stamp_fast_path(
+        INTEGER_SUMMARY_SITE,
+        crate::fast_path_outcome::FastPathOutcome::Proceed,
+    );
+    let acc = NumericAcc::from_exact_total(
+        bigdecimal::BigDecimal::from(summary.sum),
+        summary.integers,
+        false,
+    );
+    Ok(Some(AggOutput::Binding(finalize(acc))))
 }
 
 /// The folded result of a scalar aggregate, before batch construction.
