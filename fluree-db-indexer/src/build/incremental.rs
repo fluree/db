@@ -2732,6 +2732,15 @@ pub(crate) async fn index_novelty(
         // stored NDV floors the finalized estimate.
         let mut prior_properties = prior_properties;
         prior_properties.retain(|key, _| !novelty.purged_graphs.contains(&key.g_id));
+        let integer_init_started = Instant::now();
+        let (integers_initialized, integers_deferred) = initialize_integer_summaries(
+            &content_store,
+            base_root,
+            &novelty,
+            &mut prior_properties,
+        )
+        .await;
+        let integer_init_ms = ms(integer_init_started);
         let base_ndv: std::collections::HashMap<stats::GraphPropertyKey, (u64, u64)> = loaded
             .prior
             .iter()
@@ -4392,6 +4401,9 @@ pub(crate) async fn index_novelty(
             store_objects_read = loaded.objects_read,
             store_bytes_read = loaded.bytes_read,
             prior_entries,
+            integers_initialized,
+            integers_deferred,
+            integer_init_ms,
             seed_ms,
             records = novelty.records.len(),
             feed_ms,
@@ -7529,4 +7541,78 @@ mod prefetched_tests {
         let never = ContentId::new(ContentKind::HistorySidecar, b"absent");
         assert!(prefetched.take(&never).unwrap().is_none());
     }
+}
+
+/// Initialize the integer summary of each entry the store holds without one
+/// that this window can bring to the keeping threshold, from the base index
+/// (see [`crate::stats::integer_init`]), smallest first within the build's
+/// budget. Returns how many were initialized and how many did not fit. A base
+/// store that cannot be loaded leaves every one unknown; it costs the build
+/// nothing else.
+async fn initialize_integer_summaries(
+    content_store: &Arc<dyn ContentStore>,
+    base_root: &fluree_db_binary_index::format::index_root::IndexRoot,
+    novelty: &IncrementalNovelty,
+    prior: &mut std::collections::HashMap<
+        crate::stats::GraphPropertyKey,
+        crate::stats::id_hook::IdPropertyHll,
+    >,
+) -> (usize, usize) {
+    use crate::stats::integer_init::{scan_base_integers, IntegerInitBudget};
+    let min_values = crate::stats::integer_summary_min_values();
+    let mut asserts: std::collections::HashMap<crate::stats::GraphPropertyKey, u64> =
+        std::collections::HashMap::new();
+    for (rec, &op) in novelty.records.iter().zip(&novelty.ops) {
+        if op != 0 {
+            *asserts
+                .entry(crate::stats::GraphPropertyKey {
+                    g_id: rec.g_id,
+                    p_id: rec.p_id,
+                })
+                .or_insert(0) += 1;
+        }
+    }
+    let mut candidates: Vec<(u64, crate::stats::GraphPropertyKey)> = prior
+        .iter()
+        .filter(|(_, hll)| hll.integers_unknown())
+        .filter_map(|(key, hll)| {
+            let reach = (hll.count.max(0) as u64).saturating_add(*asserts.get(key).unwrap_or(&0));
+            (reach >= min_values).then(|| (hll.count.max(0) as u64, key.clone()))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return (0, 0);
+    }
+    candidates.sort_unstable();
+    let store =
+        match fluree_db_binary_index::read::binary_index_store::BinaryIndexStore::load_from_root_v6(
+            content_store.clone(),
+            base_root,
+            None,
+        )
+        .await
+        {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!(error = %e, "base store unavailable; integer summaries stay unknown");
+                return (0, candidates.len());
+            }
+        };
+    let mut budget = IntegerInitBudget::default();
+    let mut initialized = 0;
+    for (_, key) in &candidates {
+        match scan_base_integers(&store, key, &mut budget) {
+            Ok(Some(summary)) => {
+                if let Some(hll) = prior.get_mut(key) {
+                    hll.initialize_integers(summary);
+                    initialized += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(?key, error = %e, "integer summary initialization read failed");
+            }
+        }
+    }
+    (initialized, candidates.len() - initialized)
 }

@@ -512,6 +512,10 @@ name = "it_integer_summary_queries"
 path = "tests/it_integer_summary_queries.rs"
 
 [[test]]
+name = "it_integer_summary_init"
+path = "tests/it_integer_summary_init.rs"
+
+[[test]]
 name = "it_timezone_accessors"
 path = "tests/it_timezone_accessors.rs"
 required-features = ["native"]

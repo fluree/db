@@ -15,6 +15,7 @@ pub mod class_stats;
 pub mod hashing;
 pub mod id_hook;
 pub mod integer_collector;
+pub mod integer_init;
 pub mod schema_extractor;
 pub(crate) mod store_io;
 pub use integer_collector::IntegerSummaryCollector;

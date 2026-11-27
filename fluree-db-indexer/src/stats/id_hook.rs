@@ -71,6 +71,19 @@ impl IdPropertyHll {
         }
     }
 
+    /// Whether the entry's integer summary is unknown.
+    pub(crate) fn integers_unknown(&self) -> bool {
+        self.integers.is_none()
+    }
+
+    /// Seed a summary just read from the base index for an entry the store
+    /// held without one: it is kept, like any new summary, from the full
+    /// threshold.
+    pub(crate) fn initialize_integers(&mut self, integers: IntegerSummary) {
+        self.integers = Some(integers);
+        self.integers_were_kept = false;
+    }
+
     /// Seed the integer summary the store held for this entry.
     pub(crate) fn seed_integers(&mut self, integers: Option<IntegerSummary>) {
         self.integers = integers;
