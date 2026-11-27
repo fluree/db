@@ -7546,9 +7546,8 @@ mod prefetched_tests {
 /// Initialize the integer summary of each entry the store holds without one
 /// that this window can bring to the keeping threshold, from the base index
 /// (see [`crate::stats::integer_init`]), smallest first within the build's
-/// budget. Returns how many were initialized and how many did not fit. A base
-/// store that cannot be loaded leaves every one unknown; it costs the build
-/// nothing else.
+/// budget. Returns how many were initialized and how many did not fit. A read
+/// that fails leaves its entry unknown; it costs the build nothing else.
 async fn initialize_integer_summaries(
     content_store: &Arc<dyn ContentStore>,
     base_root: &fluree_db_binary_index::format::index_root::IndexRoot,
@@ -7558,8 +7557,13 @@ async fn initialize_integer_summaries(
         crate::stats::id_hook::IdPropertyHll,
     >,
 ) -> (usize, usize) {
-    use crate::stats::integer_init::{scan_base_integers, IntegerInitBudget};
+    use crate::stats::integer_init::{BaseIntegerScan, IntegerInitBudget};
     let min_values = crate::stats::integer_summary_min_values();
+    let mut scan = BaseIntegerScan::new(
+        content_store.as_ref(),
+        base_root,
+        IntegerInitBudget::default(),
+    );
     let mut asserts: std::collections::HashMap<crate::stats::GraphPropertyKey, u64> =
         std::collections::HashMap::new();
     for (rec, &op) in novelty.records.iter().zip(&novelty.ops) {
@@ -7572,9 +7576,11 @@ async fn initialize_integer_summaries(
                 .or_insert(0) += 1;
         }
     }
+    // A pooled graph's entries are left out before any read: there is no
+    // tree of their own to read them from.
     let mut candidates: Vec<(u64, crate::stats::GraphPropertyKey)> = prior
         .iter()
-        .filter(|(_, hll)| hll.integers_unknown())
+        .filter(|(key, hll)| hll.integers_unknown() && scan.readable(key.g_id))
         .filter_map(|(key, hll)| {
             let reach = (hll.count.max(0) as u64).saturating_add(*asserts.get(key).unwrap_or(&0));
             (reach >= min_values).then(|| (hll.count.max(0) as u64, key.clone()))
@@ -7584,24 +7590,9 @@ async fn initialize_integer_summaries(
         return (0, 0);
     }
     candidates.sort_unstable();
-    let store =
-        match fluree_db_binary_index::read::binary_index_store::BinaryIndexStore::load_from_root_v6(
-            content_store.clone(),
-            base_root,
-            None,
-        )
-        .await
-        {
-            Ok(store) => store,
-            Err(e) => {
-                tracing::warn!(error = %e, "base store unavailable; integer summaries stay unknown");
-                return (0, candidates.len());
-            }
-        };
-    let mut budget = IntegerInitBudget::default();
     let mut initialized = 0;
     for (_, key) in &candidates {
-        match scan_base_integers(&store, key, &mut budget) {
+        match scan.scan(key).await {
             Ok(Some(summary)) => {
                 if let Some(hll) = prior.get_mut(key) {
                     hll.initialize_integers(summary);

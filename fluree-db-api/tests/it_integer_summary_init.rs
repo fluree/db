@@ -30,7 +30,7 @@ const EX: &str = "http://example.org/ns/";
 
 fn configure() {
     std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "50");
-    std::env::set_var("FLUREE_STATS_INTEGER_INIT_LEAVES", "1");
+    std::env::set_var("FLUREE_STATS_INTEGER_INIT_REQUESTS", "1");
 }
 
 fn indexer_config() -> IndexerConfig {

@@ -7,27 +7,36 @@
 //! window's records move it as they move every other summary, so each window
 //! change counts once.
 //!
-//! Each build spends a bounded budget on this, counted in leaves (a storage
-//! request each) and rows (bytes decoded), both known from the leaf manifest
-//! before a read. An entry that does not fit stays unknown and is tried again
-//! by a later build.
+//! The read touches only the root (already in hand), the graph's POST branch
+//! manifest and the leaves that hold the property: no dictionary, arena or
+//! other graph is loaded. Each build spends a bounded budget on it, counted
+//! in storage requests (a branch or a leaf each) and rows (bytes decoded),
+//! both known before the request is made. An entry that does not fit stays
+//! unknown and is tried again by a later build, as is an entry of a pooled
+//! graph, which has no tree of its own to read.
 
+use fluree_db_binary_index::format::branch::{read_branch_from_bytes, BranchManifest};
 use fluree_db_binary_index::format::column_block::ColumnId;
+use fluree_db_binary_index::format::index_root::IndexRoot;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
 use fluree_db_binary_index::format::stats_store::StatsKey;
-use fluree_db_binary_index::read::binary_index_store::BinaryIndexStore;
+use fluree_db_binary_index::read::leaf_access::{FullBlobLeafHandle, LeafHandle};
 use fluree_db_binary_index::{ColumnProjection, ColumnSet};
 use fluree_db_core::integer_summary::IntegerSummary;
 use fluree_db_core::subject_id::SubjectId;
+use fluree_db_core::{ContentStore, GraphId};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// What one build may read to initialize summaries. Provisional: the
-/// `FLUREE_STATS_INTEGER_INIT_LEAVES` and `FLUREE_STATS_INTEGER_INIT_ROWS`
+/// `FLUREE_STATS_INTEGER_INIT_REQUESTS` and `FLUREE_STATS_INTEGER_INIT_ROWS`
 /// environment variables override it for measurement.
 #[derive(Debug, Clone, Copy)]
 pub struct IntegerInitBudget {
-    pub leaves: usize,
+    /// Storage requests: a branch manifest or a leaf each.
+    pub requests: usize,
     pub rows: u64,
 }
 
@@ -37,73 +46,152 @@ impl Default for IntegerInitBudget {
         *BUDGET.get_or_init(|| {
             let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
             Self {
-                leaves: var("FLUREE_STATS_INTEGER_INIT_LEAVES").map_or(256, |v| v as usize),
+                requests: var("FLUREE_STATS_INTEGER_INIT_REQUESTS").map_or(256, |v| v as usize),
                 rows: var("FLUREE_STATS_INTEGER_INIT_ROWS").unwrap_or(4_000_000),
             }
         })
     }
 }
 
-/// The live integer summary of `key` in `store`, when its graph has a tree
-/// of its own and its POST leaves fit what is left of `budget`, which the
-/// read then spends. `None` leaves the entry unknown.
-pub fn scan_base_integers(
-    store: &BinaryIndexStore,
-    key: &StatsKey,
-    budget: &mut IntegerInitBudget,
-) -> std::io::Result<Option<IntegerSummary>> {
-    let Some(branch) = store.dedicated_branch(key.g_id, RunSortOrder::Post) else {
-        return Ok(None);
-    };
-    let bound = |low: bool| RunRecordV2 {
-        s_id: SubjectId(if low { 0 } else { u64::MAX }),
-        o_key: if low { 0 } else { u64::MAX },
-        p_id: key.p_id,
-        t: if low { 0 } else { u32::MAX },
-        o_i: if low { 0 } else { LIST_INDEX_NONE },
-        o_type: if low { 0 } else { u16::MAX },
-        g_id: key.g_id,
-    };
-    let range = branch.find_leaves_in_range(
-        &bound(true),
-        &bound(false),
-        cmp_v2_for_order(RunSortOrder::Post),
-    );
-    let leaves = &branch.leaves[range];
-    // An upper bound: a boundary leaf also holds its neighbours' rows.
-    let rows: u64 = leaves.iter().map(|l| l.row_count).sum();
-    if leaves.len() > budget.leaves || rows > budget.rows {
-        return Ok(None);
-    }
-    budget.leaves -= leaves.len();
-    budget.rows -= rows;
+/// Reads live integer summaries out of one base root within one budget,
+/// fetching each graph's POST branch at most once.
+pub struct BaseIntegerScan<'a> {
+    cs: &'a dyn ContentStore,
+    root: &'a IndexRoot,
+    budget: IntegerInitBudget,
+    branches: HashMap<GraphId, Option<Arc<BranchManifest>>>,
+}
 
-    let mut columns = ColumnSet::EMPTY;
-    columns.insert(ColumnId::OType);
-    columns.insert(ColumnId::OKey);
-    let projection = ColumnProjection {
-        output: ColumnSet::EMPTY,
-        internal: columns,
-    };
-    let mut summary = IntegerSummary::EMPTY;
-    for leaf in leaves {
-        let handle = store.open_leaf_handle(&leaf.leaf_cid, leaf.sidecar_cid.as_ref(), false)?;
-        for (i, entry) in handle.dir().entries.iter().enumerate() {
-            if entry.row_count == 0 || entry.p_const != Some(key.p_id) {
-                continue;
-            }
-            let batch = handle.load_columns(i, &projection, RunSortOrder::Post)?;
-            for row in 0..batch.row_count {
-                let o_type = entry
-                    .o_type_const
-                    .unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                let integer = super::id_hook::integer_value(o_type, batch.o_key.get(row));
-                let Some(next) = summary.apply(1, integer) else {
-                    return Ok(None);
-                };
-                summary = next;
-            }
+impl<'a> BaseIntegerScan<'a> {
+    pub fn new(cs: &'a dyn ContentStore, root: &'a IndexRoot, budget: IntegerInitBudget) -> Self {
+        Self {
+            cs,
+            root,
+            budget,
+            branches: HashMap::new(),
         }
     }
-    Ok(Some(summary))
+
+    /// Whether `g_id` has a POST tree of its own in the root. Costs nothing.
+    pub fn readable(&self, g_id: GraphId) -> bool {
+        if g_id == 0 {
+            return self
+                .root
+                .default_graph_orders
+                .iter()
+                .any(|o| o.order == RunSortOrder::Post);
+        }
+        self.named_post_branch(g_id).is_some()
+    }
+
+    fn named_post_branch(&self, g_id: GraphId) -> Option<&fluree_db_core::ContentId> {
+        let i = self
+            .root
+            .named_graphs
+            .binary_search_by_key(&g_id, |ng| ng.g_id)
+            .ok()?;
+        self.root.named_graphs[i]
+            .orders
+            .iter()
+            .find(|(order, _)| *order == RunSortOrder::Post)
+            .map(|(_, cid)| cid)
+    }
+
+    async fn branch(&mut self, g_id: GraphId) -> std::io::Result<Option<Arc<BranchManifest>>> {
+        if let Some(branch) = self.branches.get(&g_id) {
+            return Ok(branch.clone());
+        }
+        let branch = if g_id == 0 {
+            self.root
+                .default_graph_orders
+                .iter()
+                .find(|o| o.order == RunSortOrder::Post)
+                .map(|o| {
+                    Arc::new(BranchManifest {
+                        leaves: o.leaves.clone(),
+                    })
+                })
+        } else {
+            let Some(cid) = self.named_post_branch(g_id).cloned() else {
+                return Ok(None);
+            };
+            if self.budget.requests == 0 {
+                // Not cached: a later entry of the same graph finds it unread.
+                return Ok(None);
+            }
+            self.budget.requests -= 1;
+            let bytes = self.cs.get(&cid).await.map_err(std::io::Error::other)?;
+            Some(Arc::new(read_branch_from_bytes(&bytes)?))
+        };
+        self.branches.insert(g_id, branch.clone());
+        Ok(branch)
+    }
+
+    /// The live integer summary of `key`, when its graph has a tree of its
+    /// own and its POST leaves fit what is left of the budget, which the read
+    /// then spends. `None` leaves the entry unknown.
+    pub async fn scan(&mut self, key: &StatsKey) -> std::io::Result<Option<IntegerSummary>> {
+        if !self.readable(key.g_id) {
+            return Ok(None);
+        }
+        let Some(branch) = self.branch(key.g_id).await? else {
+            return Ok(None);
+        };
+        let bound = |low: bool| RunRecordV2 {
+            s_id: SubjectId(if low { 0 } else { u64::MAX }),
+            o_key: if low { 0 } else { u64::MAX },
+            p_id: key.p_id,
+            t: if low { 0 } else { u32::MAX },
+            o_i: if low { 0 } else { LIST_INDEX_NONE },
+            o_type: if low { 0 } else { u16::MAX },
+            g_id: key.g_id,
+        };
+        let range = branch.find_leaves_in_range(
+            &bound(true),
+            &bound(false),
+            cmp_v2_for_order(RunSortOrder::Post),
+        );
+        let leaves = &branch.leaves[range];
+        // An upper bound: a boundary leaf also holds its neighbours' rows.
+        let rows: u64 = leaves.iter().map(|l| l.row_count).sum();
+        if leaves.len() > self.budget.requests || rows > self.budget.rows {
+            return Ok(None);
+        }
+        self.budget.requests -= leaves.len();
+        self.budget.rows -= rows;
+
+        let mut columns = ColumnSet::EMPTY;
+        columns.insert(ColumnId::OType);
+        columns.insert(ColumnId::OKey);
+        let projection = ColumnProjection {
+            output: ColumnSet::EMPTY,
+            internal: columns,
+        };
+        let mut summary = IntegerSummary::EMPTY;
+        for leaf in leaves {
+            let bytes = self
+                .cs
+                .get(&leaf.leaf_cid)
+                .await
+                .map_err(std::io::Error::other)?;
+            let handle = FullBlobLeafHandle::new(bytes, None, 0)?;
+            for (i, entry) in handle.dir().entries.iter().enumerate() {
+                if entry.row_count == 0 || entry.p_const != Some(key.p_id) {
+                    continue;
+                }
+                let batch = handle.load_columns(i, &projection, RunSortOrder::Post)?;
+                for row in 0..batch.row_count {
+                    let o_type = entry
+                        .o_type_const
+                        .unwrap_or_else(|| batch.o_type.get_or(row, 0));
+                    let integer = super::id_hook::integer_value(o_type, batch.o_key.get(row));
+                    let Some(next) = summary.apply(1, integer) else {
+                        return Ok(None);
+                    };
+                    summary = next;
+                }
+            }
+        }
+        Ok(Some(summary))
+    }
 }
