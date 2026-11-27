@@ -692,7 +692,7 @@ impl NumericAcc {
         }
         match self.kind {
             NumKind::Integer | NumKind::Decimal => {
-                let count_bd = BigDecimal::from(self.count as i64);
+                let count_bd = BigDecimal::from(self.count);
                 let avg = (self.exact_total() / count_bd)
                     .with_prec(AVG_DECIMAL_PRECISION)
                     .normalized();
@@ -1411,6 +1411,21 @@ mod tests {
         // integers returns xsd:decimal).
         assert_eq!(*val, FlakeValue::Decimal(Box::new(BigDecimal::from(20))));
         assert!(format!("{dtc:?}").contains("decimal"));
+    }
+
+    /// AVG divides by the full unsigned count: a count past i64::MAX must not
+    /// wrap negative.
+    #[test]
+    fn numeric_acc_avg_keeps_an_unsigned_count() {
+        let n = 1_u64 << 63;
+        let acc = NumericAcc::from_exact_total(BigDecimal::from(n), n, false);
+        assert_eq!(
+            acc.finalize_avg(),
+            Binding::lit(
+                FlakeValue::Decimal(Box::new(BigDecimal::from(1))),
+                xsd_decimal()
+            )
+        );
     }
 
     /// The i128 integer lane spills into the BigDecimal instead of overflowing,
