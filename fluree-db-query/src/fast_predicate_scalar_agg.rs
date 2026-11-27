@@ -15,7 +15,7 @@
 //! to a pre-aggregation `BIND` of the expression into a synthetic var, then
 //! `SUM(?synthetic)`; the [`SumExprI64`] variants encode the supported shapes.
 
-use crate::aggregate::{integer_binding_from_bigdecimal, NumericAcc};
+use crate::aggregate::NumericAcc;
 use crate::binding::{Batch, Binding};
 use crate::error::{QueryError, Result};
 use crate::fast_path_common::{
@@ -26,7 +26,6 @@ use crate::fast_path_common::{
 use crate::ir::triple::Ref;
 use crate::operator::BoxedOperator;
 use crate::var_registry::VarId;
-use bigdecimal::BigDecimal;
 use chrono::Datelike;
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
@@ -214,22 +213,22 @@ impl AggOutput {
 
 /// Per-variant accumulator carried across the shared POST scan.
 enum AggState {
+    // SUM and AVG fold into the generic aggregate's own accumulator, so the
+    // lanes share one fold and one finalize: the result type, the empty
+    // identity and AVG's precision (differential harness FD-1).
     Sum {
         scalar: SumExprI64,
-        sum: i128,
+        acc: NumericAcc,
     },
     Avg {
         required_otype: Option<u16>,
-        // Only the integer lane fast-paths. It sums exactly in i128 (checked;
-        // falls back on overflow) and finalizes through the generic pipeline's
-        // own finalize_avg (differential harness FD-1).
+        // Only integers fast-path.
         // xsd:double and other numeric encodings decline in fold_row: f64
         // addition is non-associative and this lane folds in POST (value) order
         // while the generic pipeline folds in scan order, so a fast double sum
         // is NOT guaranteed to match the generic one (harness `avg_double`).
         // Integer arithmetic is exact and order-free, so it is safe to fast-path.
-        int_sum: i128,
-        count: u64,
+        acc: NumericAcc,
     },
     CountDistinct {
         prev_okey: Option<u64>,
@@ -240,11 +239,13 @@ enum AggState {
 impl AggState {
     fn new(kind: ScalarAggKind) -> Self {
         match kind {
-            ScalarAggKind::Sum(scalar) => AggState::Sum { scalar, sum: 0 },
+            ScalarAggKind::Sum(scalar) => AggState::Sum {
+                scalar,
+                acc: NumericAcc::new(),
+            },
             ScalarAggKind::AvgNumeric => AggState::Avg {
                 required_otype: None,
-                int_sum: 0,
-                count: 0,
+                acc: NumericAcc::new(),
             },
             ScalarAggKind::CountDistinctObject => AggState::CountDistinct {
                 prev_okey: None,
@@ -255,17 +256,8 @@ impl AggState {
 
     fn finalize(self) -> Result<AggOutput> {
         Ok(match self {
-            // Both finalize as the generic aggregate does, so the lanes share one
-            // definition of the result type, the empty identity and AVG's precision.
-            AggState::Sum { sum, .. } => {
-                AggOutput::Binding(integer_binding_from_bigdecimal(BigDecimal::from(sum)))
-            }
-            // Only the integer lane accumulates: fold_row declines every other
-            // numeric encoding.
-            AggState::Avg { int_sum, count, .. } => AggOutput::Binding(
-                NumericAcc::from_exact_total(BigDecimal::from(int_sum), count, false)
-                    .finalize_avg(),
-            ),
+            AggState::Sum { acc, .. } => AggOutput::Binding(acc.finalize_sum()),
+            AggState::Avg { acc, .. } => AggOutput::Binding(acc.finalize_avg()),
             AggState::CountDistinct { distinct, .. } => {
                 AggOutput::Integer(count_to_i64(distinct, "COUNT(DISTINCT)")?)
             }
@@ -277,17 +269,9 @@ impl AggState {
     /// The metadata lane's constant-folding shortcut: when a scalar is constant
     /// for a homogeneous leaflet's `o_type`, the whole leaflet folds with no
     /// column IO. No-op for non-SUM kinds (which never request a constant fold).
-    /// Returns `false` when the total leaves i128 and the caller must fall back.
-    fn fold_constant_sum(&mut self, val: i64, count: u32) -> bool {
-        let AggState::Sum { sum, .. } = self else {
-            return true;
-        };
-        match sum.checked_add(i128::from(val) * i128::from(count)) {
-            Some(next) => {
-                *sum = next;
-                true
-            }
-            None => false,
+    fn fold_constant_sum(&mut self, val: i64, count: u32) {
+        if let AggState::Sum { acc, .. } = self {
+            acc.add_integer(i128::from(val) * i128::from(count), u64::from(count));
         }
     }
 
@@ -300,16 +284,15 @@ impl AggState {
     /// COUNT(DISTINCT)) and the caller must fall back to the planned pipeline.
     fn fold_row(&mut self, o_type: u16, o_key: u64) -> Result<bool> {
         match self {
-            AggState::Sum { scalar, sum } => {
-                let Some(next) = scalar.eval(o_type, o_key).and_then(|v| sum.checked_add(v)) else {
+            AggState::Sum { scalar, acc } => {
+                let Some(v) = scalar.eval(o_type, o_key) else {
                     return Ok(false);
                 };
-                *sum = next;
+                acc.add_integer(v, 1);
             }
             AggState::Avg {
                 required_otype,
-                int_sum,
-                count,
+                acc,
             } => {
                 if !OType::from_u16(o_type).is_numeric() {
                     return Ok(false);
@@ -321,14 +304,7 @@ impl AggState {
                 }
                 match OType::from_u16(o_type).decode_kind() {
                     DecodeKind::I64 => {
-                        // Exact, order-free integer accumulation; overflow →
-                        // generic pipeline (which sums in BigDecimal).
-                        let Some(next) =
-                            int_sum.checked_add(i128::from(ObjKey::from_u64(o_key).decode_i64()))
-                        else {
-                            return Ok(false);
-                        };
-                        *int_sum = next;
+                        acc.add_integer(i128::from(ObjKey::from_u64(o_key).decode_i64()), 1);
                     }
                     // xsd:double and every other numeric encoding decline to the
                     // generic pipeline. f64 addition is non-associative and this
@@ -338,7 +314,6 @@ impl AggState {
                     // integer lane is order-free and safe to fast-path.
                     _ => return Ok(false),
                 }
-                *count = count.saturating_add(1);
             }
             AggState::CountDistinct {
                 prev_okey,
@@ -426,9 +401,7 @@ pub(crate) fn scan_predicate_scalar_agg(
             if let ScalarAggKind::Sum(scalar) = kind {
                 if let Some(ot) = entry.o_type_const {
                     if let Some(const_val) = scalar.constant_for_otype(ot) {
-                        if !state.fold_constant_sum(const_val, entry.row_count) {
-                            return Ok(None);
-                        }
+                        state.fold_constant_sum(const_val, entry.row_count);
                         continue;
                     }
                 }
