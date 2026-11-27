@@ -232,9 +232,11 @@ fn integer_summary_answer(
     let indexed = (|| {
         let pred_sid = normalize_pred_sid(store, predicate).ok()?;
         let p_id = store.sid_to_p_id(&pred_sid)?;
-        let graphs = ctx.active_snapshot.stats.as_ref()?.graphs.as_ref()?;
-        let graph = graphs.iter().find(|g| g.g_id == member.g_id())?;
-        let entry = graph.properties.iter().find(|p| p.p_id == p_id)?;
+        let entry = ctx
+            .active_snapshot
+            .stats
+            .as_ref()?
+            .graph_property(member.g_id(), p_id)?;
         Some((pred_sid, p_id, **entry.integers.as_ref()?))
     })();
     let Some((pred_sid, p_id, indexed)) = indexed else {

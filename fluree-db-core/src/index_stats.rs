@@ -411,6 +411,19 @@ impl IndexStats {
         }
     }
 
+    /// The per-graph statistics of `(g_id, p_id)`, by binary search over the
+    /// canonical order ([`Self::canonicalize`]: graphs by `g_id`, properties
+    /// by `p_id`). `None` when the graphs are unknown or hold no such entry.
+    pub fn graph_property(&self, g_id: GraphId, p_id: u32) -> Option<&GraphPropertyStatEntry> {
+        let graphs = self.graphs.as_deref()?;
+        let graph = &graphs[graphs.binary_search_by_key(&g_id, |g| g.g_id).ok()?];
+        let i = graph
+            .properties
+            .binary_search_by_key(&p_id, |p| p.p_id)
+            .ok()?;
+        Some(&graph.properties[i])
+    }
+
     /// Whether the per-graph stats exist but are not here yet: `graphs` is
     /// then unknown, and nothing may be derived from its absence.
     pub fn graphs_unfilled(&self) -> bool {
