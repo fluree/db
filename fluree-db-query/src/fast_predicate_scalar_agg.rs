@@ -29,6 +29,7 @@ use crate::var_registry::VarId;
 use chrono::Datelike;
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
+use fluree_db_binary_index::read::column_types::ColumnData;
 use fluree_db_binary_index::{BinaryIndexStore, ColumnProjection, ColumnSet};
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::temporal::{CalendarField, TemporalKind};
@@ -371,6 +372,41 @@ impl AggState {
     /// Returns `Ok(false)` when the value is unsupported for this aggregate (a
     /// non-numeric/heterogeneous `o_type`, or a non-IRI object for
     /// COUNT(DISTINCT)) and the caller must fall back to the planned pipeline.
+    /// Fold a batch whose rows all have the integer datatype `o_type`, from
+    /// their keys alone, when this state's fold of such rows is the plain
+    /// integer total (`SUM(?o)`, `SUM(?o + ?o)`, `AVG(?o)`). `false` leaves
+    /// the batch to [`Self::fold_batch`].
+    #[inline]
+    fn fold_integer_keys(&mut self, o_type: u16, keys: &[u64]) -> bool {
+        let (factor, acc) = match self {
+            AggState::Sum {
+                scalar: SumExprI64::Identity,
+                acc,
+            } => (1, acc),
+            AggState::Sum {
+                scalar: SumExprI64::AddSelf,
+                acc,
+            } => (2, acc),
+            AggState::Avg {
+                required_otype,
+                acc,
+            } => {
+                if !OType::from_u16(o_type).is_numeric() {
+                    return false;
+                }
+                match *required_otype {
+                    None => *required_otype = Some(o_type),
+                    Some(existing) if existing != o_type => return false,
+                    Some(_) => {}
+                }
+                (1, acc)
+            }
+            _ => return false,
+        };
+        acc.add_integer(sum_integer_keys(keys) * factor, keys.len() as u64);
+        true
+    }
+
     /// [`Self::fold_row`] over `rows` rows. SUM and AVG total the batch
     /// locally and add it to the accumulator once: a batch's widened values
     /// cannot overflow an i128, and the per-row accumulator bookkeeping is
@@ -562,10 +598,23 @@ pub(crate) fn scan_predicate_scalar_agg(
                 RunSortOrder::Post,
                 tracker,
             )?;
-            let folded = state.fold_batch(batch.row_count, |row| {
-                let o_type = const_otype.unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                (o_type, batch.o_key.get(row))
-            })?;
+            // A leaflet of one integer datatype: its keys alone carry the values.
+            let integer_keys = match (const_otype, &batch.o_key) {
+                (Some(ot), ColumnData::Block(keys))
+                    if OType::from_u16(ot).decode_kind() == DecodeKind::I64
+                        && keys.len() == batch.row_count =>
+                {
+                    Some((ot, &keys[..]))
+                }
+                _ => None,
+            };
+            let folded = match integer_keys {
+                Some((ot, keys)) if state.fold_integer_keys(ot, keys) => true,
+                _ => state.fold_batch(batch.row_count, |row| {
+                    let o_type = const_otype.unwrap_or_else(|| batch.o_type.get_or(row, 0));
+                    (o_type, batch.o_key.get(row))
+                })?,
+            };
             if !folded {
                 return Ok(None);
             }
@@ -667,6 +716,23 @@ pub(crate) fn scan_predicate_scalar_agg_overlay(
     }
 
     Ok(Some(state.finalize()?))
+}
+
+/// The exact sum of the integers `keys` encode. Each value's high and low 32
+/// bits are summed in separate `i64` lanes, which vectorize where an `i128`
+/// running total does not; a chunk of 2^30 rows cannot overflow either lane.
+fn sum_integer_keys(keys: &[u64]) -> i128 {
+    keys.chunks(1 << 30)
+        .map(|chunk| {
+            let (mut high, mut low) = (0i64, 0i64);
+            for &key in chunk {
+                let v = ObjKey::from_u64(key).decode_i64();
+                high += v >> 32;
+                low += v & 0xffff_ffff;
+            }
+            (i128::from(high) << 32) + i128::from(low)
+        })
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -775,5 +841,22 @@ fn component_from_otype_okey(o_type: u16, o_key: u64, component: DateComponentFn
             DateComponentFn::Day => day,
         }),
         None => ComponentFold::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum_integer_keys_is_exact_at_the_i64_extremes() {
+        let values = [i64::MAX, i64::MAX, i64::MIN, -1, 0, 1, i64::MIN, 42];
+        let keys: Vec<u64> = values
+            .iter()
+            .map(|&v| ObjKey::encode_i64(v).as_u64())
+            .collect();
+        let expected: i128 = values.iter().map(|&v| i128::from(v)).sum();
+        assert_eq!(sum_integer_keys(&keys), expected);
+        assert_eq!(sum_integer_keys(&[]), 0);
     }
 }
