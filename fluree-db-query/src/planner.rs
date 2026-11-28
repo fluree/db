@@ -2255,9 +2255,24 @@ pub fn reorder_patterns_with_seed(
     stats: Option<&StatsView>,
     seed: &SeedVars,
 ) -> Vec<Pattern> {
+    reorder_patterns_for_goal(patterns, stats, seed, None)
+}
+
+/// [`reorder_patterns_with_seed`] for a plan that needs only its first
+/// `row_goal` rows ([`crate::temporal_mode::PlanningContext::row_goal`]). A
+/// goal small enough to prefer startup latency
+/// ([`crate::hash_join::ROW_GOAL_MAX`]) keeps the greedy start: the seed
+/// look-ahead weighs every row the plan produces, not the first ones.
+pub fn reorder_patterns_for_goal(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+    row_goal: Option<usize>,
+) -> Vec<Pattern> {
     let greedy = reorder_greedy(patterns, stats, seed);
+    let small_goal = row_goal.is_some_and(|goal| goal <= crate::hash_join::ROW_GOAL_MAX);
     match stats {
-        Some(stats) if seed.schema.is_empty() && seed_lookahead_enabled() => {
+        Some(stats) if seed.schema.is_empty() && !small_goal && seed_lookahead_enabled() => {
             look_ahead_seed(patterns, greedy, stats)
         }
         _ => greedy,
@@ -3913,6 +3928,27 @@ mod tests {
             first(&with_counts(10, 4_000)),
             Ref::Sid(sid("kind")),
             "4,000 makers in JP outrun the kind's chain"
+        );
+        let small_goal = crate::hash_join::ROW_GOAL_MAX;
+        let first_for_goal = |goal| match &reorder_patterns_for_goal(
+            &patterns,
+            Some(&with_counts(10, 50)),
+            &SeedVars::default(),
+            Some(goal),
+        )[0]
+        {
+            Pattern::Triple(tp) => tp.p.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            first_for_goal(small_goal),
+            Ref::Sid(sid("kind")),
+            "a small row goal keeps the greedy start"
+        );
+        assert_eq!(
+            first_for_goal(small_goal + 1),
+            Ref::Sid(sid("country")),
+            "a goal past the startup cutoff looks ahead"
         );
         let greedy = reorder_greedy(&patterns, Some(&with_counts(10, 50)), &SeedVars::default());
         assert!(

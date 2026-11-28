@@ -27,7 +27,7 @@ use crate::operator::inline::InlineOperator;
 use crate::operator::{BoxedOperator, Operator};
 use crate::optional::{GroupedPatternOptionalBuilder, OptionalOperator, PlanTreeOptionalBuilder};
 use crate::planner::{
-    analyze_property_join, is_property_join, must_bind_vars, reorder_patterns_with_seed,
+    analyze_property_join, is_property_join, must_bind_vars, reorder_patterns_for_goal,
     BindTargets, SeedVars,
 };
 use crate::property_join::PropertyJoinOperator;
@@ -2858,7 +2858,8 @@ pub fn build_where_operators_seeded_with_needed(
     // (triples, compound patterns like UNION/OPTIONAL/MINUS/EXISTS/Subquery)
     // using selectivity-based cost estimation. This subsumes the per-block
     // reorder_patterns_seeded calls that previously handled triple-only blocks.
-    let reordered_storage = reorder_patterns_with_seed(patterns, stats.as_deref(), &seed_vars);
+    let reordered_storage =
+        reorder_patterns_for_goal(patterns, stats.as_deref(), &seed_vars, planning.row_goal);
     let patterns = &reordered_storage;
 
     // Compute variable stats for emission pruning and join heuristics.
