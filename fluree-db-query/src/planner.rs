@@ -226,6 +226,24 @@ pub(crate) fn estimate_projected_distinct_rows(
     Some(rows)
 }
 
+/// The live rows of a pattern whose object is a constant, from the
+/// predicate's value tables: the published index's, so an estimate.
+fn constant_object_rows(stats: &StatsView, pattern: &TriplePattern) -> Option<u64> {
+    let encode = |iri: &str| stats.iri_encoder.as_ref().map(|e| e.encode(iri));
+    let pred = match &pattern.p {
+        Ref::Sid(sid) => sid.clone(),
+        Ref::Iri(iri) => encode(iri)?,
+        Ref::Var(_) => return None,
+    };
+    let value = match &pattern.o {
+        Term::Sid(sid) => fluree_db_core::FlakeValue::Ref(sid.clone()),
+        Term::Iri(iri) => fluree_db_core::FlakeValue::Ref(encode(iri)?),
+        Term::Value(v) => v.clone(),
+        Term::Var(_) => return None,
+    };
+    stats.value_count(&pred, &value)
+}
+
 fn property_known_absent(stats: &StatsView, pred: &Ref) -> bool {
     stats.has_property_stats()
         && match pred {
@@ -315,6 +333,9 @@ pub(crate) fn estimate_triple_row_count(
 
         PatternType::BoundObject => {
             if let Some(s) = stats {
+                if let Some(rows) = constant_object_rows(s, pattern) {
+                    return (rows as f64).max(HIGHLY_SELECTIVE);
+                }
                 if let Some(prop) = property_stats(s, &pattern.p) {
                     if prop.ndv_values > 0 {
                         return (prop.count as f64 / prop.ndv_values as f64).max(HIGHLY_SELECTIVE);
@@ -3582,6 +3603,50 @@ mod tests {
                 "a permanently unbound input delayed the consumer: {ordered:?}",
             );
         }
+    }
+
+    /// A constant object's estimate is its value's live rows when the
+    /// predicate has value tables, not the property's mean rows per value: a
+    /// skewed property ranks a rare value and a common one apart.
+    #[test]
+    fn a_constant_object_reads_its_value_count() {
+        let country = Sid::new(100, "country");
+        let mut stats = StatsView::default();
+        stats.properties.insert(
+            country.clone(),
+            PropertyStatData {
+                count: 1_000,
+                ndv_values: 10,
+                ndv_subjects: 1_000,
+            },
+        );
+        let pattern =
+            |o: Term| TriplePattern::new(Ref::Var(VarId(0)), Ref::Sid(country.clone()), o);
+        let us = Term::Sid(Sid::new(200, "US"));
+        let mean = estimate_triple_row_count(&pattern(us.clone()), &HashSet::new(), Some(&stats));
+        assert_eq!(mean, 100.0, "count / ndv without tables");
+
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            country.clone(),
+            HashMap::from([
+                (FlakeValue::Ref(Sid::new(200, "US")), 400),
+                (FlakeValue::Ref(Sid::new(200, "DE")), 7),
+            ]),
+        )])));
+        let rows = |o: Term| estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&stats));
+        assert_eq!(rows(us), 400.0);
+        assert_eq!(rows(Term::Sid(Sid::new(200, "DE"))), 7.0);
+        assert_eq!(
+            rows(Term::Sid(Sid::new(200, "FR"))),
+            HIGHLY_SELECTIVE,
+            "a value the tables lack"
+        );
+        let bound = HashSet::from([VarId(1)]);
+        assert_eq!(
+            estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
+            100.0,
+            "a runtime-bound object keeps the mean"
+        );
     }
 
     #[test]

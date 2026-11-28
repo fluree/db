@@ -115,6 +115,7 @@ pub(crate) mod sid_iri;
 pub mod sort;
 pub mod sparql_results;
 pub(crate) mod stats_cache;
+pub use stats_cache::value_counts_for_root;
 pub mod stats_query;
 pub mod subquery;
 pub mod temporal_mode;

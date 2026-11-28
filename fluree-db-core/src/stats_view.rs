@@ -135,7 +135,16 @@ pub struct StatsView {
     /// Inner predicate SID -> live `rdf:reifies` links whose triple term has
     /// it. `None` when the stats carry no link counts.
     pub links: Option<HashMap<Sid, u64>>,
+    /// Predicate SID -> live rows per object value, ledger-wide, for the
+    /// predicates every graph of which holds a value table. Estimates only:
+    /// the tables are the published index's, and novelty is not netted
+    /// against them. Values that decode equal (`"1"^^xsd:int` and
+    /// `"1"^^xsd:integer`) share one count.
+    pub value_counts: Option<Arc<ValueCountsByPredicate>>,
 }
+
+/// See [`StatsView::value_counts`].
+pub type ValueCountsByPredicate = HashMap<Sid, HashMap<crate::value::FlakeValue, u64>>;
 
 /// Per-property statistics within a graph, keyed by numeric IDs.
 #[derive(Debug, Clone)]
@@ -346,6 +355,13 @@ impl StatsView {
         view.source = Some(Arc::clone(stats));
         view.iri_encoder = Some(StatsIriEncoder::from_snapshot(snapshot));
         view
+    }
+
+    /// Live rows of `p` whose object is `value`, when `p` has value tables:
+    /// zero for a value they do not hold. `None` when `p` has none.
+    pub fn value_count(&self, p: &Sid, value: &crate::value::FlakeValue) -> Option<u64> {
+        let counts = self.value_counts.as_deref()?.get(p)?;
+        Some(counts.get(value).copied().unwrap_or(0))
     }
 
     /// Live `rdf:reifies` links whose triple term has inner predicate `p`;

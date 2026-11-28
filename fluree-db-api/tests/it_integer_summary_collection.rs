@@ -489,3 +489,50 @@ async fn an_import_counts_each_duplicated_statement_once() {
         "import vs full rebuild"
     );
 }
+
+/// The planner estimates a constant object from its value's live rows: a
+/// skewed property ranks its common and rare values apart, through the
+/// index's decoded IRIs and literals, where its mean would rank them alike.
+#[tokio::test(flavor = "current_thread")]
+async fn a_constant_object_is_estimated_from_its_value_count() {
+    collect_everywhere();
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let storage = Storage::new();
+            let nameservice = MemoryNameService::new();
+            let fluree = start(&storage, &nameservice);
+            let id = "values-plan:main";
+            fluree.create_ledger(id).await.expect("create");
+            let mut data = String::from("INSERT DATA {");
+            for i in 0..40 {
+                data.push_str(&format!(" ex:p{i} ex:country ex:US ; ex:size 9 ."));
+            }
+            for i in 0..2 {
+                data.push_str(&format!(" ex:q{i} ex:country ex:DE ; ex:size 1 ."));
+            }
+            data.push_str(" }");
+            update(&fluree, id, &data).await;
+            index(&fluree, id).await;
+
+            let db = fluree.db(id).await.expect("db");
+            let estimate = |o: &'static str| {
+                let fluree = &fluree;
+                let db = &db;
+                async move {
+                    let q = format!("PREFIX ex: <{EX}> SELECT ?s WHERE {{ ?s {o} }}");
+                    let explained = fluree.explain_sparql(db, &q).await.expect("explain");
+                    explained["plan"]["logical"][0]["estimate"]["row-count"].clone()
+                }
+            };
+            assert_eq!(estimate("ex:country ex:US").await, serde_json::json!(40));
+            assert_eq!(estimate("ex:country ex:DE").await, serde_json::json!(2));
+            assert_eq!(estimate("ex:size 9").await, serde_json::json!(40));
+            assert_eq!(
+                estimate("ex:country ex:FR").await,
+                serde_json::json!(1),
+                "a value the table lacks"
+            );
+        })
+        .await;
+}
