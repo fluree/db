@@ -15,7 +15,9 @@
 //! and the fast-path routing.
 
 use crate::ir::triple::{Ref, Term, TriplePattern};
-use crate::planner::{classify_pattern, estimate_triple_row_count, PatternType};
+use crate::planner::{
+    classify_pattern, estimate_triple_row_count, reorder_patterns_for_goal, PatternType, SeedVars,
+};
 use crate::var_registry::VarId;
 use crate::{
     execute::{
@@ -110,8 +112,13 @@ pub struct ExecutionStrategyHint {
 /// Generate an explanation of pattern optimization
 ///
 /// Analyzes the input patterns and shows how they would be reordered
-/// based on selectivity scores.
-pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -> ExplainPlan {
+/// based on selectivity scores, for a plan that needs `row_goal` rows
+/// ([`crate::root_row_goal`]; `None` for every row).
+pub fn explain_patterns(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+) -> ExplainPlan {
     // Check both property and class stats
     let statistics_available = stats
         .map(|s| s.has_property_stats() || s.has_class_stats())
@@ -131,7 +138,7 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
         patterns.to_vec()
     } else {
         let wrapped: Vec<Pattern> = patterns.iter().cloned().map(Pattern::Triple).collect();
-        reorder_patterns(&wrapped, stats, &HashSet::new())
+        reorder_patterns_for_goal(&wrapped, stats, &SeedVars::default(), row_goal)
             .into_iter()
             .filter_map(|p| match p {
                 Pattern::Triple(tp) => Some(tp),
@@ -164,11 +171,14 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
     }
 }
 
+/// Execution-strategy hints over the order planned for `row_goal` rows
+/// ([`crate::root_row_goal`]; `None` for every row).
 pub fn explain_execution_hints(
     patterns: &[Pattern],
     stats: Option<&StatsView>,
+    row_goal: Option<usize>,
 ) -> Vec<ExecutionStrategyHint> {
-    let reordered = crate::planner::reorder_patterns(patterns, stats, &HashSet::new());
+    let reordered = reorder_patterns_for_goal(patterns, stats, &SeedVars::default(), row_goal);
     let mut hints = Vec::new();
     let mut i = 0usize;
     while i < reordered.len() {
@@ -725,7 +735,7 @@ mod tests {
     #[test]
     fn test_explain_single_pattern() {
         let patterns = vec![make_pattern(VarId(0), "name", VarId(1))];
-        let explain = explain_patterns(&patterns, None);
+        let explain = explain_patterns(&patterns, None, None);
 
         assert_eq!(explain.optimization, OptimizationStatus::Unchanged);
         assert!(!explain.statistics_available);
@@ -742,7 +752,7 @@ mod tests {
         let p2 = make_bound_subject_pattern(Sid::new(50, "person1"), "age", VarId(2));
 
         let patterns = vec![p1, p2];
-        let explain = explain_patterns(&patterns, None);
+        let explain = explain_patterns(&patterns, None, None);
 
         // Explain now delegates to the real planner (`planner::reorder_patterns`),
         // which orders by estimated cardinality even without stats — the cheaper
@@ -786,7 +796,7 @@ mod tests {
         let p2 = make_pattern(VarId(0), "age", VarId(2));
 
         let patterns = vec![p1, p2];
-        let explain = explain_patterns(&patterns, Some(&stats));
+        let explain = explain_patterns(&patterns, Some(&stats), None);
 
         assert!(explain.statistics_available);
 
@@ -812,7 +822,7 @@ mod tests {
         };
 
         let patterns = vec![make_pattern(VarId(0), "name", VarId(1))];
-        let explain = explain_patterns(&patterns, Some(&stats));
+        let explain = explain_patterns(&patterns, Some(&stats), None);
 
         // Should report statistics_available=true because class stats exist
         assert!(explain.statistics_available);
@@ -824,7 +834,7 @@ mod tests {
             make_pattern(VarId(0), "name", VarId(1)),
             make_pattern(VarId(0), "age", VarId(2)),
         ];
-        let explain = explain_patterns(&patterns, None);
+        let explain = explain_patterns(&patterns, None, None);
 
         let output = format!("{explain}");
         assert!(output.contains("Query Optimization Explain"));
@@ -952,7 +962,7 @@ mod tests {
             })),
         ];
 
-        let hints = explain_execution_hints(&patterns, None);
+        let hints = explain_execution_hints(&patterns, None, None);
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].strategy, "property_join_fused_star");
         assert_eq!(hints[0].fused_optional_triples, 2);

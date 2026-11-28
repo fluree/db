@@ -488,7 +488,9 @@ produced before the consumer is satisfied, not which rows the query returns.
 `LIMIT + OFFSET` is treated as a hint about startup cost. The planner prefers a
 streaming nested-loop join to building a large hash table first (EXPLAIN reports
 the rejected hash join as `small-row-goal`), and probe windows start small and
-grow geometrically. `PropertyJoinOperator` similarly reads a bound-object anchor
+grow geometrically. A short join chain keeps its greedy starting pattern rather than
+the start estimated to produce the fewest rows over the whole chain, since only
+the first rows matter. `PropertyJoinOperator` similarly reads a bound-object anchor
 in growing chunks and emits each chunk's rows before reading the next, so an
 outer `LIMIT` can stop it early. When a row budget reaches this subject-probe
 path, its first window uses `LIMIT + OFFSET` without the general join's minimum

@@ -144,7 +144,7 @@ pub use distinct::DistinctOperator;
 pub use error::{QueryError, Result};
 pub use execute::{
     build_operator_tree, execute, expand_edge_annotation_patterns,
-    expand_edge_annotation_patterns_for, fast_paths_disabled, run_operator,
+    expand_edge_annotation_patterns_for, fast_paths_disabled, root_row_goal, run_operator,
     set_fast_paths_disabled, ContextConfig, ExecutableQuery,
 };
 pub use exists::ExistsOperator;

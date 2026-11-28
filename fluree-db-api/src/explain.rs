@@ -508,7 +508,11 @@ fn explain_from_parsed(
         .as_ref()
         .map(fluree_db_core::StatsView::has_property_stats)
         .unwrap_or(false);
-    let execution_hints = explain_execution_hints(&expanded_patterns, stats_view.as_ref());
+    // The goal execution plans the root for, so every view below shows the
+    // order that runs (a small LIMIT keeps the greedy start).
+    let row_goal = fluree_db_query::root_row_goal(parsed, stats_view.as_ref());
+    let execution_hints =
+        explain_execution_hints(&expanded_patterns, stats_view.as_ref(), row_goal);
 
     // Compound-aware logical plan: the join order `planner::reorder_patterns`
     // produces (the same routine execution uses), rendered with user-facing
@@ -521,10 +525,11 @@ fn explain_from_parsed(
             .cloned()
             .map(|p| normalize_pattern(snapshot, p))
             .collect();
-        let ordered = fluree_db_query::planner::reorder_patterns(
+        let ordered = fluree_db_query::planner::reorder_patterns_for_goal(
             &normalized,
             stats_view.as_ref(),
-            &HashSet::new(),
+            &fluree_db_query::planner::SeedVars::default(),
+            row_goal,
         );
         // Thread the evolving bound-var set through the ordered plan so each node's
         // estimate is context-aware (a bound-subject scan, not a full predicate scan).
@@ -577,7 +582,8 @@ fn explain_from_parsed(
         }));
     }
 
-    let explain = fluree_db_query::explain_patterns(&triples_in_order, stats_view.as_ref());
+    let explain =
+        fluree_db_query::explain_patterns(&triples_in_order, stats_view.as_ref(), row_goal);
     let (original, optimized) =
         plan_patterns_to_json(&explain, &triples_in_order, vars, &compactor);
 
