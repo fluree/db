@@ -239,7 +239,17 @@ Each node has:
 - `op`: the operator (e.g. `ProjectOperator`, `HashJoinOperator`,
   `PropertyJoinOperator`, `CyclicBgpOperator`, `NestedLoopJoinOperator`,
   `DatasetOperator`, a count or other fast-path operator).
-- `est-rows`: build-time cardinality estimate, when the operator exposes one.
+- `est-rows`: the operator's own build-time estimate, when it exposes one. It
+  is a local heuristic (a nested-loop join reports ten times its left input's),
+  not the planner's estimate for the step; that is `details.estimate`.
+- `details.estimate`, on the operator of each join step: the planner's running
+  estimate where it chose the step's physical join. `input-rows` is the rows
+  estimated to enter the step, the size a hash join is weighed against;
+  `pattern-rows` the step's pattern estimated with the variables bound before
+  it (rows per entering row, or absolute for the first step), the figure join
+  ordering ranks on; `output-rows` their product, which the next step enters
+  with. A step's `input-rows` equals the `output-rows` of the step it joins
+  onto.
 - `details`: operator-specific attributes (e.g. a scan's `pattern` and planned
   `index-hint`; a `PropertyJoinOperator`'s fused `predicates`).
 - `children`: child edges, each `{ "rel": ..., "node": { ... } }`.
@@ -419,7 +429,9 @@ The response is an `analyze` object:
 
 Each node has:
 
-- `id`, `op`, `est-rows` and `details`, as in the physical plan.
+- `id`, `op` and `details`, as in the physical plan, with the planner's
+  `details.estimate` on each join step; `operator-est-rows` is the physical
+  plan's `est-rows`.
 - `edge`: how the node relates to its parent. `child` and `fallback` are as in
   the physical plan; `runtime` is a tree the parent built while it ran, such
   as a subquery's body or a correlated branch.
@@ -429,8 +441,10 @@ Each node has:
   path that answered.
 - `actual`: `rows`, `batches`, `opens`, `next-calls`, the count drains it
   answered (`count-drains`, `grouped-count-drains`) and `inclusive-ms`
-  (`open`, `next`, `drain`, `total`). Times are **inclusive**: a parent's
-  time includes the time it waits on its children.
+  (`open`, `next`, `drain`, `total`). Counts are cumulative over every open
+  and every instance; `rows-per-open` divides them for a node opened more than
+  once. Times are **inclusive**: a parent's time includes the time it waits on
+  its children, so node times do not add up.
 - `runtime-details`: what the operator reported once it opened, when that
   differs from its planned `details`.
 - `fast-paths`: the fast-path decisions (`site`, `outcome`, `count`) made by

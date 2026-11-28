@@ -1240,6 +1240,8 @@ pub struct NestedLoopJoinOperator {
     /// this join (shape-eligible but rejected by cost/force), for `EXPLAIN`.
     /// `None` when no hash join was ever a candidate. Never read on the hot path.
     hj_decision: Option<crate::hash_join::HashJoinDecision>,
+    /// The planner's estimate for this step, for `EXPLAIN` only.
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl NestedLoopJoinOperator {
@@ -1490,6 +1492,7 @@ impl NestedLoopJoinOperator {
             union_probe: None,
             mode,
             hj_decision: None,
+            step_estimate: None,
         }
     }
 
@@ -1723,7 +1726,14 @@ impl Operator for NestedLoopJoinOperator {
         if let Some(d) = &self.hj_decision {
             d.write_details(&mut m);
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut m);
+        }
         m
+    }
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.combined_schema)

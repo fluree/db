@@ -103,6 +103,38 @@ impl<'a> PlanChild<'a> {
     }
 }
 
+/// The planner's estimate for one join step, recorded where the step's
+/// physical join is chosen, for `EXPLAIN` only: nothing reads it back.
+///
+/// `input_rows` is the running estimate of the rows entering the step (the
+/// size a hash join is weighed against); `pattern_rows` the step's pattern
+/// estimated with the variables bound before it (rows per entering row, or
+/// absolute for the first step), which is the figure join ordering ranks
+/// on; `output_rows` their product, the running estimate the next step
+/// enters with. Unlike an operator's `est-rows`, these are the planner's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepEstimate {
+    pub input_rows: f64,
+    pub pattern_rows: f64,
+    pub output_rows: f64,
+}
+
+impl StepEstimate {
+    /// Record the estimate under `estimate` in an operator's plan details.
+    pub fn write_details(&self, details: &mut Map<String, Value>) {
+        let rows = |v: f64| Value::from(v.round() as u64);
+        let mut m = Map::new();
+        m.insert("input-rows".into(), rows(self.input_rows));
+        m.insert(
+            "pattern-rows".into(),
+            Value::from((self.pattern_rows * 1000.0).round() / 1000.0),
+        );
+        m.insert("output-rows".into(), rows(self.output_rows));
+        m.insert("basis".into(), "planner running join estimate".into());
+        details.insert("estimate".into(), Value::Object(m));
+    }
+}
+
 /// Strip a fully-qualified type name to its bare type, e.g.
 /// `"fluree_db_query::project::ProjectOperator"` → `"ProjectOperator"`.
 pub(crate) fn short_type_name(full: &str) -> &str {

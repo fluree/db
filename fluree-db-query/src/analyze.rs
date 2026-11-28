@@ -265,8 +265,10 @@ impl QueryProfile {
             node.insert("id".into(), json!(i));
             node.insert("op".into(), json!(n.op));
             node.insert("edge".into(), json!(n.edge.label()));
+            // The operator's own heuristic; the planner's step estimate is
+            // `details.estimate`.
             if let Some(est) = n.est_rows {
-                node.insert("est-rows".into(), json!(est));
+                node.insert("operator-est-rows".into(), json!(est));
             }
             if !n.details.is_empty() {
                 node.insert("details".into(), Value::Object(n.details.clone()));
@@ -278,7 +280,19 @@ impl QueryProfile {
             node.insert("executed".into(), json!(s.opens > 0));
             let ms = |d: Duration| (d.as_secs_f64() * 1e6).round() / 1e3;
             let mut actual = Map::new();
+            actual.insert(
+                "counts".into(),
+                json!("cumulative over opens and instances"),
+            );
             actual.insert("rows".into(), json!(s.rows + s.drained_rows));
+            if s.opens > 1 {
+                actual.insert(
+                    "rows-per-open".into(),
+                    json!(
+                        ((s.rows + s.drained_rows) as f64 / s.opens as f64 * 10.0).round() / 10.0
+                    ),
+                );
+            }
             actual.insert("batches".into(), json!(s.batches));
             actual.insert("opens".into(), json!(s.opens));
             actual.insert("next-calls".into(), json!(s.next_calls));
@@ -605,5 +619,9 @@ impl Operator for ProfiledOperator {
 
     fn is_profiled(&self) -> bool {
         true
+    }
+
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.inner.set_step_estimate(estimate)
     }
 }

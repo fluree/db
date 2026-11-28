@@ -238,6 +238,14 @@ pub trait Operator: Send + Sync {
         Vec::new()
     }
 
+    /// Attach the planner's [`StepEstimate`](crate::plan_node::StepEstimate)
+    /// for the join step this operator implements, for `EXPLAIN` to report.
+    /// Explain-only: it never changes [`Self::estimated_rows`] or any
+    /// decision. Returns whether the operator keeps it. Default: it does not.
+    fn set_step_estimate(&mut self, _estimate: crate::plan_node::StepEstimate) -> bool {
+        false
+    }
+
     /// Whether this is an `EXPLAIN ANALYZE` wrapper, measured already.
     #[doc(hidden)]
     fn is_profiled(&self) -> bool {

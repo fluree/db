@@ -283,3 +283,97 @@ async fn analyze_measures_the_query_that_runs_and_does_not_change_it() {
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Every node in `tree` carrying the planner's step estimate, with the
+/// estimate of the nearest such node below it along first children (the step
+/// it joins onto).
+fn estimate_chain(tree: &Value) -> Vec<(Value, Option<Value>)> {
+    fn first_estimate_below(node: &Value) -> Option<Value> {
+        let mut cur = node["children"].as_array()?.first()?;
+        loop {
+            let cur_node = if cur.get("node").is_some() {
+                &cur["node"]
+            } else {
+                cur
+            };
+            if let Some(e) = cur_node["details"].get("estimate") {
+                return Some(e.clone());
+            }
+            cur = cur_node["children"].as_array()?.first()?;
+        }
+    }
+    fn walk(v: &Value, out: &mut Vec<(Value, Option<Value>)>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("details").and_then(|d| d.get("estimate")) {
+                    out.push((e.clone(), first_estimate_below(v)));
+                }
+                for x in m.values() {
+                    walk(x, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, &mut out);
+    out
+}
+
+/// Both explain modes report the planner's running estimate on each join
+/// step: rows in, the pattern's estimate, rows out, a step's rows in being
+/// the rows out of the step it joins onto. Analyze pairs it with the rows
+/// the step returned.
+#[tokio::test(flavor = "current_thread")]
+async fn both_explain_modes_report_the_planners_step_estimates() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let (fluree, db) = indexed(dir.path()).await;
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?s ?l WHERE {{ ?c a ex:Country . ?s ex:country ?c . ?s ex:label ?l }}"
+    );
+    let plan = fluree.explain_sparql(&db, &sparql).await.expect("explain");
+    let report = fluree
+        .explain_analyze(&db, sparql.as_str(), QueryExecutionOptions::default())
+        .await
+        .expect("analyze");
+    for (mode, tree) in [("explain", &plan), ("analyze", &report)] {
+        let chain = estimate_chain(tree);
+        assert!(
+            chain.len() >= 2,
+            "{mode}: steps with estimates: {chain:?}\n{tree}"
+        );
+        for (estimate, below) in &chain {
+            let input = estimate["input-rows"].as_u64().expect("input-rows");
+            let pattern = estimate["pattern-rows"].as_f64().expect("pattern-rows");
+            let output = estimate["output-rows"].as_u64().expect("output-rows");
+            assert!(
+                (output as f64 - input as f64 * pattern).abs() <= 1.0,
+                "{mode}: {estimate}"
+            );
+            if let Some(below) = below {
+                assert_eq!(
+                    input,
+                    below["output-rows"].as_u64().unwrap(),
+                    "{mode}: {estimate} on {below}"
+                );
+            }
+        }
+    }
+    // Analyze: the step that drives the chain enters with one row, and every
+    // step with an estimate reports the rows it returned beside it.
+    let measured: Vec<&Value> = nodes(&report)
+        .into_iter()
+        .filter(|n| n["details"].get("estimate").is_some())
+        .collect();
+    assert!(
+        measured
+            .iter()
+            .any(|n| n["details"]["estimate"]["input-rows"] == json!(1)),
+        "{report}"
+    );
+    for n in &measured {
+        assert_eq!(n["executed"], json!(true), "{n}");
+        assert!(n["actual"]["rows"].as_u64().is_some(), "{n}");
+    }
+}
