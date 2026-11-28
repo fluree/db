@@ -109,8 +109,9 @@ impl<'a> PlanChild<'a> {
 /// `input_rows` is the running estimate of the rows entering the step (the
 /// size a hash join is weighed against); `pattern_rows` the step's pattern
 /// estimated with the variables bound before it (rows per entering row, or
-/// absolute for the first step), which is the figure join ordering ranks
-/// on; `output_rows` their product, the running estimate the next step
+/// absolute for the first step), as the physical join choice reads it (join
+/// ordering ranks on its own estimate, which may use more); `output_rows`
+/// their product, the running estimate the next step
 /// enters with. Unlike an operator's `est-rows`, these are the planner's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepEstimate {

@@ -246,8 +246,10 @@ Each node has:
   estimate where it chose the step's physical join. `input-rows` is the rows
   estimated to enter the step, the size a hash join is weighed against;
   `pattern-rows` the step's pattern estimated with the variables bound before
-  it (rows per entering row, or absolute for the first step), the figure join
-  ordering ranks on; `output-rows` their product, which the next step enters
+  it (rows per entering row, or absolute for the first step), as the physical
+  join choice reads it. Join ordering ranks on its own estimate, which can use
+  more than the pattern (a predicate a sibling filter pins, for one), so it
+  may differ; `output-rows` their product, which the next step enters
   with. A step's `input-rows` equals the `output-rows` of the step it joins
   onto.
 - `details`: operator-specific attributes (e.g. a scan's `pattern` and planned
