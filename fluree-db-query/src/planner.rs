@@ -2255,6 +2255,149 @@ pub fn reorder_patterns_with_seed(
     stats: Option<&StatsView>,
     seed: &SeedVars,
 ) -> Vec<Pattern> {
+    let greedy = reorder_greedy(patterns, stats, seed);
+    match stats {
+        Some(stats) if seed.schema.is_empty() && seed_lookahead_enabled() => {
+            look_ahead_seed(greedy, stats)
+        }
+        _ => greedy,
+    }
+}
+
+/// The most starting triples [`look_ahead_seed`] completes and scores.
+const SEED_LOOKAHEAD_CANDIDATES: usize = 4;
+/// How many times fewer rows an alternative start must be estimated to
+/// produce before [`look_ahead_seed`] takes it over today's: a near-tie is
+/// estimate noise, not a better plan.
+const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
+/// The group sizes [`look_ahead_seed`] considers: a short chain, where
+/// completing each candidate costs little beside the plan it can save.
+const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
+const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
+
+/// `FLUREE_PLANNER_SEED_LOOKAHEAD=0` plans without [`look_ahead_seed`], to
+/// measure what it changes.
+fn seed_lookahead_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("FLUREE_PLANNER_SEED_LOOKAHEAD").map_or(true, |v| v != "0"))
+}
+
+/// The greedy order picks its first triple by the smallest estimate alone,
+/// blind to what that start costs the steps after it: a small class whose
+/// members fan out can lose to a larger but selective start. For a short,
+/// connected group of plain triples with nothing bound on entry, complete
+/// the greedy order from each of the cheapest starting triples, today's
+/// among them, and keep the order whose steps are estimated to produce the
+/// fewest rows in all ([`chain_rows`]), when that is at most half of
+/// today's ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
+fn look_ahead_seed(greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
+    let triples: Option<Vec<&TriplePattern>> = greedy
+        .iter()
+        .map(|p| match p {
+            Pattern::Triple(tp) => Some(tp),
+            _ => None,
+        })
+        .collect();
+    let Some(triples) = triples else {
+        return greedy;
+    };
+    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len())
+        || !connected(&triples)
+        || !triples.iter().all(|tp| has_stats(tp, stats))
+    {
+        return greedy;
+    }
+    let none = HashSet::new();
+    let mut starts: Vec<(f64, usize)> = triples
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
+        .collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut best_rows = chain_rows(&greedy, stats) / SEED_LOOKAHEAD_MIN_GAIN;
+    let mut best = None;
+    for &(_, start) in starts.iter().take(SEED_LOOKAHEAD_CANDIDATES - 1) {
+        let rest: Vec<Pattern> = greedy
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != start)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let mut order = vec![greedy[start].clone()];
+        order.extend(reorder_greedy(
+            &rest,
+            Some(stats),
+            &SeedVars::all_bound(greedy[start].produced_vars().into_iter().collect()),
+        ));
+        let rows = chain_rows(&order, stats);
+        if rows < best_rows {
+            best_rows = rows;
+            best = Some(order);
+        }
+    }
+    best.unwrap_or(greedy)
+}
+
+/// The estimated rows each step of `order` produces, summed: the running
+/// estimate the physical join choice weighs each step against
+/// ([`crate::hash_join::HashJoinPlanner`]).
+fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
+    let mut bound = HashSet::new();
+    let (mut rows, mut total) = (1.0, 0.0);
+    for p in order {
+        if let Pattern::Triple(tp) = p {
+            rows *= estimate_triple_row_count(tp, &bound, Some(stats));
+            total += rows;
+        }
+        bound.extend(p.produced_vars());
+    }
+    total
+}
+
+/// Whether `tp`'s estimate reads statistics, not a fallback guess: its
+/// predicate is a property with statistics, or it checks membership of a
+/// class that has them.
+fn has_stats(tp: &TriplePattern, stats: &StatsView) -> bool {
+    let class = || match &tp.o {
+        Term::Sid(class) => stats.classes.contains_key(class),
+        _ => false,
+    };
+    match &tp.p {
+        Ref::Sid(p) => stats.get_property(p).is_some() || (tp.p.is_rdf_type() && class()),
+        Ref::Iri(iri) => stats.get_property_by_iri(iri).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the triples form one group joined through shared variables.
+fn connected(triples: &[&TriplePattern]) -> bool {
+    let mut reached: HashSet<VarId> = triples[0].referenced_vars().into_iter().collect();
+    let mut joined = vec![false; triples.len()];
+    joined[0] = true;
+    loop {
+        let mut grew = false;
+        for (i, tp) in triples.iter().enumerate() {
+            if !joined[i] && tp.referenced_vars().iter().any(|v| reached.contains(v)) {
+                joined[i] = true;
+                reached.extend(tp.referenced_vars());
+                grew = true;
+            }
+        }
+        if !grew {
+            return joined.iter().all(|&j| j);
+        }
+    }
+}
+
+/// [`reorder_patterns_with_seed`]'s greedy order, without the seed
+/// look-ahead.
+fn reorder_greedy(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+) -> Vec<Pattern> {
     if patterns.len() <= 1 {
         return patterns.to_vec();
     }
@@ -3700,6 +3843,76 @@ mod tests {
             estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
             100.0,
             "a runtime-bound object keeps the mean"
+        );
+    }
+
+    /// The seed look-ahead starts a short chain where its steps are
+    /// estimated to produce the fewest rows, not at its smallest triple: a
+    /// rare kind whose members fan out loses to a selective country check,
+    /// unless the country is common enough that the kind's chain is cheaper.
+    #[test]
+    fn the_seed_look_ahead_starts_where_the_chain_produces_fewest_rows() {
+        let sid = |n: &str| Sid::new(100, n);
+        let prop = |count, ndv_values, ndv_subjects| PropertyStatData {
+            count,
+            ndv_values,
+            ndv_subjects,
+        };
+        let mut stats = StatsView::default();
+        stats.properties.insert(sid("kind"), prop(100, 10, 100));
+        stats
+            .properties
+            .insert(sid("ptype"), prop(10_000, 10, 10_000));
+        stats
+            .properties
+            .insert(sid("maker"), prop(10_000, 1_000, 10_000));
+        stats
+            .properties
+            .insert(sid("country"), prop(5_000, 10, 5_000));
+        let with_counts = |kind_rows: u64, country_rows: u64| {
+            let mut stats = stats.clone();
+            stats.value_counts = Some(Arc::new(HashMap::from([
+                (
+                    sid("kind"),
+                    HashMap::from([(FlakeValue::Ref(sid("Big")), kind_rows)]),
+                ),
+                (
+                    sid("country"),
+                    HashMap::from([(FlakeValue::Ref(sid("JP")), country_rows)]),
+                ),
+            ])));
+            stats
+        };
+        let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
+        let triple = |s: VarId, pred: &str, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(sid(pred)), o))
+        };
+        let patterns = vec![
+            triple(pt, "kind", Term::Sid(sid("Big"))),
+            triple(p, "ptype", Term::Var(pt)),
+            triple(p, "maker", Term::Var(m)),
+            triple(m, "country", Term::Sid(sid("JP"))),
+        ];
+        let first =
+            |stats: &StatsView| match &reorder_patterns(&patterns, Some(stats), &HashSet::new())[0]
+            {
+                Pattern::Triple(tp) => tp.p.clone(),
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(
+            first(&with_counts(10, 50)),
+            Ref::Sid(sid("country")),
+            "50 makers in JP make far fewer rows than 10 kinds' 10,000 products"
+        );
+        assert_eq!(
+            first(&with_counts(10, 4_000)),
+            Ref::Sid(sid("kind")),
+            "4,000 makers in JP outrun the kind's chain"
+        );
+        let greedy = reorder_greedy(&patterns, Some(&with_counts(10, 50)), &SeedVars::default());
+        assert!(
+            matches!(&greedy[0], Pattern::Triple(tp) if tp.p == Ref::Sid(sid("kind"))),
+            "without the look-ahead the smallest triple seeds"
         );
     }
 
