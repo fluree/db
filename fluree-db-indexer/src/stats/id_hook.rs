@@ -1047,7 +1047,13 @@ impl IdStatsHook {
 
                 let (base_values, base_subjects) =
                     self.base_ndv.get(*key).copied().unwrap_or_default();
-                let ndv_values = hll.values_hll.estimate().max(base_values);
+                let values = hll.kept_values(count, self.integer_min_values);
+                // An exact table counts the live distinct values, which can
+                // fall; the HLL estimate counts every value ever observed.
+                let ndv_values = match &values {
+                    Some(t) => t.counts.len() as u64,
+                    None => hll.values_hll.estimate().max(base_values),
+                };
                 let ndv_subjects = hll.subjects_hll.estimate().max(base_subjects);
 
                 props.push(GraphPropertyStatEntry {
@@ -1061,7 +1067,7 @@ impl IdStatsHook {
                     integers: hll
                         .kept_integers(count, self.integer_min_values)
                         .map(Box::new),
-                    values: hll.kept_values(count, self.integer_min_values),
+                    values,
                     datatypes,
                 });
             }

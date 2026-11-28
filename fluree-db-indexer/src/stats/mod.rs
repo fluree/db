@@ -178,9 +178,12 @@ impl From<&fluree_db_binary_index::format::stats_store::EntrySummary> for Aggreg
 /// `before` state (`None`: the entry is new) to its `after` state, without
 /// reading any other entry: counts and datatype counts by difference, NDV and
 /// `last_modified_t` by maximum, historical tags by union. Sound because an
-/// entry's NDV and `last_modified_t` never fall and its historical tags never
-/// shrink while its graph stands; a graph drop, which removes entries, needs
-/// [`aggregate_property_entries_by_sid`] over every entry instead.
+/// entry's `last_modified_t` never falls and its historical tags never shrink
+/// while its graph stands; a graph drop, which removes entries, needs
+/// [`aggregate_property_entries_by_sid`] over every entry instead. An entry's
+/// NDV falls only when an exact table counts it, so the maximum can stay
+/// above every entry's current NDV until a full roll-up: an estimate that
+/// errs high.
 ///
 /// `properties` is keyed by SID (`resolve_predicate_sid`), as the root holds
 /// it; an aggregate whose count and datatypes reach zero stays, as one rolled

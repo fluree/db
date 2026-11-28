@@ -180,6 +180,15 @@ fn tables(root: &IndexRoot) -> BTreeMap<(GraphId, u32), Table> {
         .collect()
 }
 
+/// An entry's distinct-value count.
+fn ndv(root: &IndexRoot, key: (GraphId, u32)) -> u64 {
+    root.stats
+        .as_ref()
+        .and_then(|s| s.graph_property(key.0, key.1))
+        .expect("entry")
+        .ndv_values
+}
+
 /// The table of inline integers `(value, count)`.
 fn ints(values: &[(i64, u64)]) -> Table {
     let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
@@ -353,6 +362,11 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             assert_eq!(s[&(0, mix)], summary(2, 0, 3), "eligible again");
             assert_eq!(s[&(g1, n)], summary(1, 0, 7), "the recreated graph only");
             let t = tables(&root);
+            assert_eq!(
+                ndv(&root, (0, n)),
+                4,
+                "exact: 0, 1, 4 and \"three\", below the five values ever seen"
+            );
             assert_eq!(
                 t[&(0, mix)],
                 ints(&[(1, 1), (2, 1)]),
