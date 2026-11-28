@@ -141,6 +141,14 @@ pub struct StatsView {
     /// against them. Values that decode equal (`"1"^^xsd:int` and
     /// `"1"^^xsd:integer`) share one count.
     pub value_counts: Option<Arc<ValueCountsByPredicate>>,
+    /// Property SID -> the `rdf:type` facts per fact of the property: its
+    /// flakes counted once for each class their subject is an instance of,
+    /// over its flakes. The average number of types of a subject reached
+    /// through one of its edges, untyped subjects counting zero. Pooled over
+    /// every graph's class table against the ledger-wide property count: a
+    /// graph without a class table types no subject, so its facts count as
+    /// untyped. Empty when the stats carry no class tables at all.
+    pub types_per_subject_edge: HashMap<Sid, f64>,
 }
 
 /// See [`StatsView::value_counts`].
@@ -178,6 +186,34 @@ pub struct PropertyStatData {
     pub ndv_values: u64,
     /// Estimated number of distinct subjects using this property (from HLL)
     pub ndv_subjects: u64,
+}
+
+/// See [`StatsView::types_per_subject_edge`]. The per-graph class tables when
+/// the stats carry them, else the ledger-wide one (their union).
+fn types_per_subject_edge(
+    stats: &IndexStats,
+    properties: &HashMap<Sid, PropertyStatData>,
+) -> HashMap<Sid, f64> {
+    let mut tables: Vec<&[ClassStatEntry]> = stats.per_graph_classes().map(|(_, c)| c).collect();
+    if tables.is_empty() {
+        tables.extend(stats.classes.as_deref());
+    }
+    let mut typed_flakes: HashMap<&Sid, u64> = HashMap::new();
+    for usage in tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .flat_map(|c| &c.properties)
+    {
+        *typed_flakes.entry(&usage.property_sid).or_insert(0) +=
+            usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+    }
+    typed_flakes
+        .into_iter()
+        .filter_map(|(sid, typed)| {
+            let count = properties.get(sid)?.count;
+            (count > 0).then(|| (sid.clone(), typed as f64 / count as f64))
+        })
+        .collect()
 }
 
 impl StatsView {
@@ -235,9 +271,20 @@ impl StatsView {
             })
             .sum::<usize>();
 
+        let types_per_subject_edge = self
+            .types_per_subject_edge
+            .keys()
+            .map(|sid| size_of::<u16>() + sid.name.len() + size_of::<f64>())
+            .sum::<usize>();
+
         // `source` is not counted: the planner's builder keeps it only when it
         // is the snapshot's own stats, which evicting the view would not free.
-        size_of::<Self>() + properties + classes + properties_by_iri + graph_properties
+        size_of::<Self>()
+            + properties
+            + classes
+            + properties_by_iri
+            + graph_properties
+            + types_per_subject_edge
     }
 
     /// Build from IndexStats.
@@ -280,6 +327,8 @@ impl StatsView {
                 view.classes.insert(entry.class_sid.clone(), entry.count);
             }
         }
+
+        view.types_per_subject_edge = types_per_subject_edge(stats, &view.properties);
 
         view.links = stats.links.as_ref().map(|links| {
             links
@@ -528,6 +577,72 @@ mod tests {
             historical_since_t: None,
             links: None,
         }
+    }
+
+    /// A property's flakes count once per class of their subject, pooled over
+    /// every graph's class table against the ledger-wide count; an untyped
+    /// subject's facts, and a graph's without a class table, count in the
+    /// denominator only. Without any class table the ratio is unknown.
+    #[test]
+    fn types_per_subject_edge_pools_every_graphs_class_table() {
+        use crate::index_stats::{ClassPropertyUsage, GraphPropertyStatEntry, GraphStatsEntry};
+        let p = Sid::new(1, "p");
+        let usage = |flakes: u64| ClassPropertyUsage {
+            property_sid: p.clone(),
+            datatypes: vec![(ValueTypeTag::JSON_LD_ID.as_u8(), flakes)],
+            langs: vec![],
+            ref_classes: vec![],
+        };
+        let class = |name: &str, flakes: u64| ClassStatEntry {
+            class_sid: Sid::new(1, name),
+            count: 1,
+            properties: vec![usage(flakes)],
+        };
+        let graph = |g_id, classes: Option<Vec<ClassStatEntry>>| GraphStatsEntry {
+            g_id,
+            flakes: 1,
+            size: 0,
+            properties: vec![GraphPropertyStatEntry {
+                p_id: 0,
+                count: 1,
+                ndv_values: 1,
+                ndv_subjects: 1,
+                last_modified_t: 1,
+                datatypes: vec![],
+                observed_datatypes: vec![],
+                historical_datatypes: vec![],
+                integers: None,
+                values: None,
+            }]
+            .into(),
+            classes: classes.map(Into::into),
+        };
+        let mut stats = entry_with(vec![], vec![]);
+        stats.properties.as_mut().unwrap()[0].count = 5;
+        // Graph 0: three facts on a subject of A and B, one untyped; graph 1: one on an A.
+        stats.graphs = Some(vec![
+            graph(0, Some(vec![class("A", 3), class("B", 3)])),
+            graph(1, Some(vec![class("A", 1)])),
+        ]);
+        assert_eq!(
+            StatsView::from_db_stats(&stats)
+                .types_per_subject_edge
+                .get(&p),
+            Some(&((3.0 + 3.0 + 1.0) / 5.0))
+        );
+        // Graph 2 types nothing: its one fact joins the denominator.
+        stats.graphs.as_mut().unwrap().push(graph(2, None));
+        stats.properties.as_mut().unwrap()[0].count = 6;
+        assert_eq!(
+            StatsView::from_db_stats(&stats)
+                .types_per_subject_edge
+                .get(&p),
+            Some(&((3.0 + 3.0 + 1.0) / 6.0))
+        );
+        stats.graphs = Some(vec![graph(0, None)]);
+        assert!(StatsView::from_db_stats(&stats)
+            .types_per_subject_edge
+            .is_empty());
     }
 
     /// The ref-only flag is a soundness licence for the equijoin-filter fold, so

@@ -474,3 +474,72 @@ async fn explain_orders_a_small_limit_as_execution_does() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn indexed_class_stats_give_each_edge_its_subjects_types() {
+    // Ten products of three types each and five untyped subjects carry
+    // `ex:producer`: 30 typed facts over 15, two types per producer edge. Ten
+    // people of one type carry three tags each: one type per tag edge, though
+    // the property has three facts per subject. The seed look-ahead's
+    // corrected estimates read these ratios and the distinct-subject count.
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(IndexingMode::Background(handle.clone()));
+
+    local
+        .run_until(async move {
+            let ledger0 = fluree
+                .create_ledger("test/types-per-edge:main")
+                .await
+                .expect("create ledger");
+            let index_cfg = IndexConfig {
+                reindex_min_bytes: 0,
+                reindex_max_bytes: 10_000_000,
+            };
+            let mut nodes = Vec::new();
+            for i in 0..10 {
+                nodes.push(json!({
+                    "@id": format!("ex:product{i}"),
+                    "@type": ["ex:Product", "ex:Gadget", "ex:Thing"],
+                    "ex:producer": {"@id": format!("ex:maker{}", i % 3)}
+                }));
+                nodes.push(json!({
+                    "@id": format!("ex:person{i}"),
+                    "@type": "ex:Person",
+                    "ex:tag": [{"@id": "ex:red"}, {"@id": format!("ex:t{i}")}, {"@id": format!("ex:u{i}")}]
+                }));
+            }
+            for i in 0..5 {
+                nodes.push(json!({"@id": format!("ex:loose{i}"), "ex:producer": {"@id": "ex:maker0"}}));
+            }
+            let txn = json!({"@context": {"ex": "http://example.org/"}, "@graph": nodes});
+            let r = fluree
+                .insert_with_opts(ledger0, &txn, TxnOpts::default(), CommitOpts::default(), &index_cfg)
+                .await
+                .expect("insert");
+            let ledger = index_and_load_db(&fluree, &handle, r.ledger, r.receipt.t).await;
+
+            let stats = ledger.snapshot.stats.as_ref().expect("indexed stats");
+            let view = fluree_db_core::StatsView::from_db_stats_with_namespaces(stats, &ledger.snapshot);
+            let encoder = view.iri_encoder.as_ref().expect("namespace table");
+            let ratio = |p: &str| {
+                view.types_per_subject_edge
+                    .get(&encoder.encode(&format!("http://example.org/{p}")))
+                    .copied()
+            };
+            assert_eq!(ratio("producer"), Some(2.0));
+            assert_eq!(ratio("tag"), Some(1.0));
+            let tag = view
+                .get_property_by_iri("http://example.org/tag")
+                .expect("tag stats");
+            assert_eq!((tag.count, tag.ndv_subjects), (30, 10));
+        })
+        .await;
+}
