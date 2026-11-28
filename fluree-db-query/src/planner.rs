@@ -226,6 +226,60 @@ pub(crate) fn estimate_projected_distinct_rows(
     Some(rows)
 }
 
+/// [`estimate_triple_row_count`] for a triple whose object variable a
+/// FILTER bounds: an equality bound as that constant object; a range over
+/// numbers or temporals as the rows of the predicate's tabled values inside
+/// it; any other bound (strings, no tables) as the bare triple.
+pub(crate) fn estimate_bounded_triple_row_count(
+    pattern: &TriplePattern,
+    bounds: &fluree_db_core::ObjectBounds,
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> f64 {
+    if let (Some((lo, true)), Some((hi, true))) = (&bounds.lower, &bounds.upper) {
+        if lo == hi {
+            let constant = TriplePattern {
+                o: Term::Value(lo.clone()),
+                ..pattern.clone()
+            };
+            return estimate_triple_row_count(&constant, bound_vars, stats);
+        }
+    }
+    let bare = estimate_triple_row_count(pattern, bound_vars, stats);
+    let unbound_object = pattern.o.as_var().is_some_and(|v| !bound_vars.contains(&v));
+    let orderable = [&bounds.lower, &bounds.upper]
+        .into_iter()
+        .flatten()
+        .all(|(v, _)| !matches!(v, fluree_db_core::FlakeValue::String(_)));
+    if !unbound_object
+        || !orderable
+        || !bounds.has_value_bounds()
+        || bounds.string_datatype.is_some()
+    {
+        return bare;
+    }
+    let Some(stats) = stats else {
+        return bare;
+    };
+    let pred = match &pattern.p {
+        Ref::Sid(sid) => sid.clone(),
+        Ref::Iri(iri) => match stats.iri_encoder.as_ref() {
+            Some(e) => e.encode(iri),
+            None => return bare,
+        },
+        Ref::Var(_) => return bare,
+    };
+    let Some(counts) = stats.value_counts.as_deref().and_then(|c| c.get(&pred)) else {
+        return bare;
+    };
+    let rows: u64 = counts
+        .iter()
+        .filter(|(value, _)| bounds.matches_number(value))
+        .map(|(_, &n)| n)
+        .sum();
+    (rows as f64).max(HIGHLY_SELECTIVE).min(bare)
+}
+
 /// The live rows of a pattern whose object is a constant, from the
 /// predicate's value tables: the published index's, so an estimate.
 fn constant_object_rows(stats: &StatsView, pattern: &TriplePattern) -> Option<u64> {
@@ -3646,6 +3700,55 @@ mod tests {
             estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
             100.0,
             "a runtime-bound object keeps the mean"
+        );
+    }
+
+    /// A FILTER-bounded object estimates from the tabled values the bounds
+    /// admit; a string range keeps the bare triple's estimate.
+    #[test]
+    fn a_bounded_object_reads_the_tabled_values_in_range() {
+        use fluree_db_core::ObjectBounds;
+        let age = Sid::new(100, "age");
+        let mut stats = StatsView::default();
+        stats.properties.insert(
+            age.clone(),
+            PropertyStatData {
+                count: 100,
+                ndv_values: 3,
+                ndv_subjects: 100,
+            },
+        );
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            age.clone(),
+            HashMap::from([
+                (FlakeValue::Long(10), 70),
+                (FlakeValue::Long(20), 20),
+                (FlakeValue::Double(30.5), 10),
+            ]),
+        )])));
+        let tp = TriplePattern::new(Ref::Var(VarId(0)), Ref::Sid(age), Term::Var(VarId(1)));
+        let est = |b: ObjectBounds| {
+            estimate_bounded_triple_row_count(&tp, &b, &HashSet::new(), Some(&stats))
+        };
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::Long(18), true)),
+            30.0
+        );
+        assert_eq!(
+            est(ObjectBounds::new()
+                .with_lower(FlakeValue::Long(20), true)
+                .with_upper(FlakeValue::Long(20), true)),
+            20.0,
+            "an equality bound"
+        );
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::Long(99), true)),
+            HIGHLY_SELECTIVE
+        );
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::String("a".into()), true)),
+            100.0,
+            "a string range keeps the bare estimate"
         );
     }
 
