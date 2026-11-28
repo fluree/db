@@ -8,8 +8,8 @@ use crate::format::iri::IriCompactor;
 use crate::query::helpers::{parse_jsonld_query, parse_sparql_to_ir};
 use fluree_db_core::{is_rdf_type, StatsView};
 use fluree_db_query::{
-    expand_edge_annotation_patterns_for, explain_execution_hints, parse_query, ExplainPlan,
-    OptimizationStatus, Pattern, Query, Ref, Term, TriplePattern, VarId, VarRegistry,
+    expand_edge_annotation_patterns_for, explain_execution_hints_for_goal, parse_query,
+    ExplainPlan, OptimizationStatus, Pattern, Query, Ref, Term, TriplePattern, VarId, VarRegistry,
 };
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::HashSet;
@@ -512,7 +512,7 @@ fn explain_from_parsed(
     // order that runs (a small LIMIT keeps the greedy start).
     let row_goal = fluree_db_query::root_row_goal(parsed, stats_view.as_ref());
     let execution_hints =
-        explain_execution_hints(&expanded_patterns, stats_view.as_ref(), row_goal);
+        explain_execution_hints_for_goal(&expanded_patterns, stats_view.as_ref(), row_goal);
 
     // Compound-aware logical plan: the join order `planner::reorder_patterns`
     // produces (the same routine execution uses), rendered with user-facing
@@ -582,8 +582,11 @@ fn explain_from_parsed(
         }));
     }
 
-    let explain =
-        fluree_db_query::explain_patterns(&triples_in_order, stats_view.as_ref(), row_goal);
+    let explain = fluree_db_query::explain_patterns_for_goal(
+        &triples_in_order,
+        stats_view.as_ref(),
+        row_goal,
+    );
     let (original, optimized) =
         plan_patterns_to_json(&explain, &triples_in_order, vars, &compactor);
 

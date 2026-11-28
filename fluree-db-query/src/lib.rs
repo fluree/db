@@ -149,7 +149,8 @@ pub use execute::{
 };
 pub use exists::ExistsOperator;
 pub use explain::{
-    explain_execution_hints, explain_patterns, ExecutionStrategyHint, ExplainPlan, FallbackReason,
+    explain_execution_hints, explain_execution_hints_for_goal, explain_patterns,
+    explain_patterns_for_goal, ExecutionStrategyHint, ExplainPlan, FallbackReason,
     OptimizationStatus, PatternDisplay, SelectivityInputs,
 };
 pub use filter::FilterOperator;

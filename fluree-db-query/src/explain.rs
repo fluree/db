@@ -112,9 +112,14 @@ pub struct ExecutionStrategyHint {
 /// Generate an explanation of pattern optimization
 ///
 /// Analyzes the input patterns and shows how they would be reordered
-/// based on selectivity scores, for a plan that needs `row_goal` rows
-/// ([`crate::root_row_goal`]; `None` for every row).
-pub fn explain_patterns(
+/// based on selectivity scores, for a plan that reads every row.
+pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -> ExplainPlan {
+    explain_patterns_for_goal(patterns, stats, None)
+}
+
+/// [`explain_patterns`] for a plan that needs `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_patterns_for_goal(
     patterns: &[TriplePattern],
     stats: Option<&StatsView>,
     row_goal: Option<usize>,
@@ -171,9 +176,17 @@ pub fn explain_patterns(
     }
 }
 
-/// Execution-strategy hints over the order planned for `row_goal` rows
-/// ([`crate::root_row_goal`]; `None` for every row).
+/// Execution-strategy hints over the order planned for every row.
 pub fn explain_execution_hints(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+) -> Vec<ExecutionStrategyHint> {
+    explain_execution_hints_for_goal(patterns, stats, None)
+}
+
+/// [`explain_execution_hints`] over the order planned for `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_execution_hints_for_goal(
     patterns: &[Pattern],
     stats: Option<&StatsView>,
     row_goal: Option<usize>,
@@ -735,7 +748,7 @@ mod tests {
     #[test]
     fn test_explain_single_pattern() {
         let patterns = vec![make_pattern(VarId(0), "name", VarId(1))];
-        let explain = explain_patterns(&patterns, None, None);
+        let explain = explain_patterns(&patterns, None);
 
         assert_eq!(explain.optimization, OptimizationStatus::Unchanged);
         assert!(!explain.statistics_available);
@@ -752,7 +765,7 @@ mod tests {
         let p2 = make_bound_subject_pattern(Sid::new(50, "person1"), "age", VarId(2));
 
         let patterns = vec![p1, p2];
-        let explain = explain_patterns(&patterns, None, None);
+        let explain = explain_patterns(&patterns, None);
 
         // Explain now delegates to the real planner (`planner::reorder_patterns`),
         // which orders by estimated cardinality even without stats — the cheaper
@@ -796,7 +809,7 @@ mod tests {
         let p2 = make_pattern(VarId(0), "age", VarId(2));
 
         let patterns = vec![p1, p2];
-        let explain = explain_patterns(&patterns, Some(&stats), None);
+        let explain = explain_patterns(&patterns, Some(&stats));
 
         assert!(explain.statistics_available);
 
@@ -822,7 +835,7 @@ mod tests {
         };
 
         let patterns = vec![make_pattern(VarId(0), "name", VarId(1))];
-        let explain = explain_patterns(&patterns, Some(&stats), None);
+        let explain = explain_patterns(&patterns, Some(&stats));
 
         // Should report statistics_available=true because class stats exist
         assert!(explain.statistics_available);
@@ -834,7 +847,7 @@ mod tests {
             make_pattern(VarId(0), "name", VarId(1)),
             make_pattern(VarId(0), "age", VarId(2)),
         ];
-        let explain = explain_patterns(&patterns, None, None);
+        let explain = explain_patterns(&patterns, None);
 
         let output = format!("{explain}");
         assert!(output.contains("Query Optimization Explain"));
@@ -962,7 +975,7 @@ mod tests {
             })),
         ];
 
-        let hints = explain_execution_hints(&patterns, None, None);
+        let hints = explain_execution_hints(&patterns, None);
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].strategy, "property_join_fused_star");
         assert_eq!(hints[0].fused_optional_triples, 2);
