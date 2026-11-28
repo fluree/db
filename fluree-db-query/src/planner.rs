@@ -2258,7 +2258,7 @@ pub fn reorder_patterns_with_seed(
     let greedy = reorder_greedy(patterns, stats, seed);
     match stats {
         Some(stats) if seed.schema.is_empty() && seed_lookahead_enabled() => {
-            look_ahead_seed(greedy, stats)
+            look_ahead_seed(patterns, greedy, stats)
         }
         _ => greedy,
     }
@@ -2291,8 +2291,14 @@ fn seed_lookahead_enabled() -> bool {
 /// among them, and keep the order whose steps are estimated to produce the
 /// fewest rows in all ([`chain_rows`]), when that is at most half of
 /// today's ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
-fn look_ahead_seed(greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
-    let triples: Option<Vec<&TriplePattern>> = greedy
+///
+/// Each candidate completes from the query's own order without it, so the
+/// greedy tie-breaks read the written positions, as they do for today's.
+fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
+    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&patterns.len()) {
+        return greedy;
+    }
+    let triples: Option<Vec<&TriplePattern>> = patterns
         .iter()
         .map(|p| match p {
             Pattern::Triple(tp) => Some(tp),
@@ -2302,42 +2308,48 @@ fn look_ahead_seed(greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
     let Some(triples) = triples else {
         return greedy;
     };
-    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len())
-        || !connected(&triples)
-        || !triples.iter().all(|tp| has_stats(tp, stats))
-    {
+    if !connected(&triples) || !triples.iter().all(|tp| has_stats(tp, stats)) {
         return greedy;
     }
+    let today = chain_rows(&greedy, stats);
+    let today_start = match greedy.first() {
+        Some(Pattern::Triple(tp)) => Some(tp),
+        _ => None,
+    };
     let none = HashSet::new();
     let mut starts: Vec<(f64, usize)> = triples
         .iter()
         .enumerate()
-        .skip(1)
+        .filter(|&(_, tp)| Some(*tp) != today_start)
         .map(|(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
         .collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut best_rows = chain_rows(&greedy, stats) / SEED_LOOKAHEAD_MIN_GAIN;
-    let mut best = None;
+    let mut best: Option<(f64, Vec<Pattern>)> = None;
     for &(_, start) in starts.iter().take(SEED_LOOKAHEAD_CANDIDATES - 1) {
-        let rest: Vec<Pattern> = greedy
+        let rest: Vec<Pattern> = patterns
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != start)
             .map(|(_, p)| p.clone())
             .collect();
-        let mut order = vec![greedy[start].clone()];
+        let mut order = vec![patterns[start].clone()];
         order.extend(reorder_greedy(
             &rest,
             Some(stats),
-            &SeedVars::all_bound(greedy[start].produced_vars().into_iter().collect()),
+            &SeedVars::all_bound(patterns[start].produced_vars().into_iter().collect()),
         ));
         let rows = chain_rows(&order, stats);
-        if rows < best_rows {
-            best_rows = rows;
-            best = Some(order);
+        if beats_today(rows, today) && best.as_ref().is_none_or(|(b, _)| rows < *b) {
+            best = Some((rows, order));
         }
     }
-    best.unwrap_or(greedy)
+    best.map_or(greedy, |(_, order)| order)
+}
+
+/// Whether a start estimated to produce `rows` in all replaces today's,
+/// estimated at `today`: at most `1 / SEED_LOOKAHEAD_MIN_GAIN` of it.
+fn beats_today(rows: f64, today: f64) -> bool {
+    rows <= today / SEED_LOOKAHEAD_MIN_GAIN
 }
 
 /// The estimated rows each step of `order` produces, summed: the running
@@ -2360,15 +2372,8 @@ fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
 /// predicate is a property with statistics, or it checks membership of a
 /// class that has them.
 fn has_stats(tp: &TriplePattern, stats: &StatsView) -> bool {
-    let class = || match &tp.o {
-        Term::Sid(class) => stats.classes.contains_key(class),
-        _ => false,
-    };
-    match &tp.p {
-        Ref::Sid(p) => stats.get_property(p).is_some() || (tp.p.is_rdf_type() && class()),
-        Ref::Iri(iri) => stats.get_property_by_iri(iri).is_some(),
-        _ => false,
-    }
+    property_stats(stats, &tp.p).is_some()
+        || (tp.p.is_rdf_type() && class_count(stats, &tp.o).is_some())
 }
 
 /// Whether the triples form one group joined through shared variables.
@@ -3914,6 +3919,74 @@ mod tests {
             matches!(&greedy[0], Pattern::Triple(tp) if tp.p == Ref::Sid(sid("kind"))),
             "without the look-ahead the smallest triple seeds"
         );
+    }
+
+    /// A class named by IRI is as eligible for the look-ahead as one named by
+    /// SID: both read the class count, with no `rdf:type` property entry.
+    #[test]
+    fn the_seed_look_ahead_reads_a_class_named_by_iri() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        stats.classes.insert(sid("Big"), 10);
+        for (p, count, ndv_values) in [
+            ("ptype", 10_000, 10),
+            ("maker", 10_000, 1_000),
+            ("country", 5_000, 10),
+        ] {
+            stats.properties.insert(
+                sid(p),
+                PropertyStatData {
+                    count,
+                    ndv_values,
+                    ndv_subjects: count,
+                },
+            );
+        }
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            sid("country"),
+            HashMap::from([(FlakeValue::Ref(sid("JP")), 50)]),
+        )])));
+        let prefixes = HashMap::from([(100u16, "http://ex.org/".to_string())]);
+        stats.iri_encoder = Some(
+            fluree_db_core::stats_view::StatsIriEncoder::from_namespace_codes(
+                &prefixes,
+                fluree_db_core::ns_encoding::NsSplitMode::default(),
+            ),
+        );
+        let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
+        let triple = |s: VarId, pred: &str, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(sid(pred)), o))
+        };
+        let rest = [
+            triple(p, "ptype", Term::Var(pt)),
+            triple(p, "maker", Term::Var(m)),
+            triple(m, "country", Term::Sid(sid("JP"))),
+        ];
+        let by_iri = Pattern::Triple(TriplePattern::new(
+            Ref::Var(pt),
+            Ref::Sid(Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::predicates::RDF_TYPE,
+            )),
+            Term::Iri("http://ex.org/Big".into()),
+        ));
+        for (form, class) in [("SID", type_anchor(pt, "Big")), ("IRI", by_iri)] {
+            let mut patterns = vec![class];
+            patterns.extend(rest.iter().cloned());
+            let ordered = reorder_patterns(&patterns, Some(&stats), &HashSet::new());
+            assert!(
+                matches!(&ordered[0], Pattern::Triple(tp) if tp.p == Ref::Sid(sid("country"))),
+                "{form}: {ordered:?}"
+            );
+        }
+    }
+
+    /// An alternative start replaces today's at exactly half its rows, and
+    /// not above.
+    #[test]
+    fn the_seed_look_ahead_takes_a_start_at_half_of_todays_rows() {
+        assert!(beats_today(50.0, 100.0));
+        assert!(!beats_today(50.001, 100.0));
     }
 
     /// A FILTER-bounded object estimates from the tabled values the bounds
