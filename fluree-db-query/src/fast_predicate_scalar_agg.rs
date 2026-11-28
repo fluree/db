@@ -371,6 +371,58 @@ impl AggState {
     /// Returns `Ok(false)` when the value is unsupported for this aggregate (a
     /// non-numeric/heterogeneous `o_type`, or a non-IRI object for
     /// COUNT(DISTINCT)) and the caller must fall back to the planned pipeline.
+    /// [`Self::fold_row`] over `rows` rows. SUM and AVG total the batch
+    /// locally and add it to the accumulator once: a batch's widened values
+    /// cannot overflow an i128, and the per-row accumulator bookkeeping is
+    /// what the scan would otherwise pay on every row.
+    #[inline]
+    fn fold_batch(&mut self, rows: usize, row: impl Fn(usize) -> (u16, u64)) -> Result<bool> {
+        match self {
+            AggState::Sum { scalar, acc } => {
+                let mut total: i128 = 0;
+                for r in 0..rows {
+                    let (o_type, o_key) = row(r);
+                    let Some(v) = scalar.eval(o_type, o_key) else {
+                        return Ok(false);
+                    };
+                    total += v;
+                }
+                acc.add_integer(total, rows as u64);
+                return Ok(true);
+            }
+            AggState::Avg {
+                required_otype,
+                acc,
+            } => {
+                let mut total: i128 = 0;
+                for r in 0..rows {
+                    let (o_type, o_key) = row(r);
+                    let ot = OType::from_u16(o_type);
+                    // As `fold_row`: one integer datatype throughout.
+                    if !ot.is_numeric() || ot.decode_kind() != DecodeKind::I64 {
+                        return Ok(false);
+                    }
+                    match *required_otype {
+                        None => *required_otype = Some(o_type),
+                        Some(existing) if existing != o_type => return Ok(false),
+                        Some(_) => {}
+                    }
+                    total += i128::from(ObjKey::from_u64(o_key).decode_i64());
+                }
+                acc.add_integer(total, rows as u64);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        for r in 0..rows {
+            let (o_type, o_key) = row(r);
+            if !self.fold_row(o_type, o_key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn fold_row(&mut self, o_type: u16, o_key: u64) -> Result<bool> {
         match self {
             AggState::Sum { scalar, acc } => {
@@ -510,12 +562,12 @@ pub(crate) fn scan_predicate_scalar_agg(
                 RunSortOrder::Post,
                 tracker,
             )?;
-            for row in 0..batch.row_count {
-                let o_key = batch.o_key.get(row);
+            let folded = state.fold_batch(batch.row_count, |row| {
                 let o_type = const_otype.unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                if !state.fold_row(o_type, o_key)? {
-                    return Ok(None);
-                }
+                (o_type, batch.o_key.get(row))
+            })?;
+            if !folded {
+                return Ok(None);
             }
         }
     }
@@ -606,12 +658,11 @@ pub(crate) fn scan_predicate_scalar_agg_overlay(
         .next_batch()
         .map_err(|e| QueryError::from_io("scalar-agg cursor", e))?
     {
-        for row in 0..batch.row_count {
-            let o_type = batch.o_type.get_or(row, 0);
-            let o_key = batch.o_key.get(row);
-            if !state.fold_row(o_type, o_key)? {
-                return Ok(None);
-            }
+        let folded = state.fold_batch(batch.row_count, |row| {
+            (batch.o_type.get_or(row, 0), batch.o_key.get(row))
+        })?;
+        if !folded {
+            return Ok(None);
         }
     }
 
