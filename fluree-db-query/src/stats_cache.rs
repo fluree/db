@@ -357,6 +357,13 @@ pub fn value_counts_for_root(
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
     static DECODED: DecodedValueCounts = DecodedValueCounts::new();
+    // For measurement: `FLUREE_PLANNER_VALUE_COUNTS=0` plans without them.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED
+        .get_or_init(|| std::env::var("FLUREE_PLANNER_VALUE_COUNTS").map_or(true, |v| v != "0"))
+    {
+        return None;
+    }
     let stats = snapshot.stats.as_deref()?;
     let graphs = stats.graphs.as_deref()?;
     if !graphs
