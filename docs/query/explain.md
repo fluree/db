@@ -392,6 +392,59 @@ FILTER (!STRSTARTS(STR(?stage), "Closed"))
 is using the fused two-pass star path rather than falling back to separate
 OPTIONAL and FILTER operators.
 
+## Explain Analyze
+
+`EXPLAIN ANALYZE` runs the query and reports the operator tree that
+executed, so an estimate can be compared with what actually happened. Request
+it with `analyze=true` on the ledger-scoped explain endpoint, for a SPARQL
+query without `FROM` clauses:
+
+```bash
+curl -X POST 'http://localhost:8090/v1/fluree/explain/mydb?analyze=true' \
+  -H "Content-Type: application/sparql-query" \
+  --data 'SELECT ?s WHERE { ?s a ex:Person ; ex:age ?a FILTER(?a > 30) }'
+```
+
+From Rust, `Fluree::explain_analyze(&db, query, options)` takes SPARQL or
+JSON-LD.
+
+The response is an `analyze` object:
+
+- `query-ms`: the whole query call, results counted but not formatted.
+- `prepare-ms` and `prepares`: the time spent preparing the query
+  (reasoning preparation, rewrites and planning), and how many prepares ran.
+- `rows`: the rows the query returned.
+- `prepare-fast-paths`: fast-path decisions the planner made.
+- `roots`: the measured operator tree.
+
+Each node has:
+
+- `id`, `op`, `est-rows` and `details`, as in the physical plan.
+- `edge`: how the node relates to its parent. `child` and `fallback` are as in
+  the physical plan; `runtime` is a tree the parent built while it ran, such
+  as a subquery's body or a correlated branch.
+- `instances`: how many times that tree was built. A tree rebuilt per input
+  row or batch accumulates into one node.
+- `executed`: whether the node was opened. An unexecuted `fallback` is a fast
+  path that answered.
+- `actual`: `rows`, `batches`, `opens`, `next-calls`, the count drains it
+  answered (`count-drains`, `grouped-count-drains`) and `inclusive-ms`
+  (`open`, `next`, `drain`, `total`). Times are **inclusive**: a parent's
+  time includes the time it waits on its children.
+- `runtime-details`: what the operator reported once it opened, when that
+  differs from its planned `details`.
+- `fast-paths`: the fast-path decisions (`site`, `outcome`, `count`) made by
+  this node's calls.
+
+Analyze is not available under a policy, since the measured rows would reveal
+what the policy hides from estimates. The other explain lanes (JSON-LD and
+Cypher over HTTP, `FROM` clauses, the connection-scoped endpoint) return `400`
+for `analyze=true`. Work a search or vector operator builds while it runs is
+measured as part of that operator.
+
+A query that is not analyzed runs its own operators: the instrumentation is
+chosen once, when the query is prepared.
+
 ## Indexes
 
 Scan operations use one of four index permutations depending on which

@@ -782,6 +782,9 @@ impl Operator for HashJoinOperator {
         }
         v
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.build.iter_mut().chain(self.probe.iter_mut()).collect()
+    }
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert(

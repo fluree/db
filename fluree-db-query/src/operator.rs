@@ -230,6 +230,20 @@ pub trait Operator: Send + Sync {
         Vec::new()
     }
 
+    /// The children [`Self::plan_children`] lists, in its order, for
+    /// `EXPLAIN ANALYZE` to wrap before the tree runs
+    /// ([`crate::analyze`]). An operator that lists a child it cannot hand
+    /// out here leaves it measured as part of itself. Default: none.
+    fn children_mut(&mut self) -> Vec<&mut BoxedOperator> {
+        Vec::new()
+    }
+
+    /// Whether this is an `EXPLAIN ANALYZE` wrapper, measured already.
+    #[doc(hidden)]
+    fn is_profiled(&self) -> bool {
+        false
+    }
+
     /// Render this operator (and, recursively, its children) as a [`PlanNode`].
     /// Provided — operators customize via `op_name`/`plan_details`/`plan_children`.
     fn describe(&self) -> crate::plan_node::PlanNode {

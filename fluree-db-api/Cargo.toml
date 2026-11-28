@@ -976,6 +976,12 @@ name = "it_batched_pair_join"
 path = "tests/it_batched_pair_join.rs"
 required-features = ["native"]
 
+# Standalone: captures fast-path stamps through a test tracing subscriber.
+[[test]]
+name = "it_explain_analyze"
+path = "tests/it_explain_analyze.rs"
+required-features = ["native"]
+
 # Standalone: directory-only aggregates over leaflets whose routing keys
 # history widened; toggles the process-global fast-path switch and the
 # parallel-walk threshold, and asserts routing via span capture.

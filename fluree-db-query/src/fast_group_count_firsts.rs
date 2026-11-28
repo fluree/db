@@ -202,6 +202,9 @@ impl Operator for PredicateGroupCountFirstsOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -537,6 +540,9 @@ impl Operator for PredicateObjectCountFirstsOperator {
             .as_deref()
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
     }
     fn schema(&self) -> &[VarId] {
         &self.schema
@@ -1351,6 +1357,9 @@ impl Operator for GroupByObjectStarTopKOperator {
             .as_deref()
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

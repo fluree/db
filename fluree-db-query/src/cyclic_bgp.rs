@@ -3071,6 +3071,10 @@ impl Operator for CyclicBgpOperator {
             .collect()
     }
 
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
+
     fn schema(&self) -> &[VarId] {
         &self.schema
     }

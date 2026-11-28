@@ -1103,7 +1103,7 @@ enum ObjectProbeStep {
 /// propagates through the join.
 pub struct NestedLoopJoinOperator {
     /// Left (driving) operator
-    left: Box<dyn Operator>,
+    left: BoxedOperator,
     /// Right pattern template (will be instantiated per left row)
     right_pattern: TriplePattern,
     /// Schema from left operator
@@ -1301,7 +1301,7 @@ impl NestedLoopJoinOperator {
     /// * `inline_ops` - Inline operators evaluated on combined rows
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left: Box<dyn Operator>,
+        left: BoxedOperator,
         left_schema: Arc<[VarId]>,
         right_pattern: TriplePattern,
         object_bounds: Option<ObjectBounds>,
@@ -1706,6 +1706,9 @@ impl NestedLoopJoinOperator {
 impl Operator for NestedLoopJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.left.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.left]
     }
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
