@@ -159,6 +159,9 @@ pub fn predicate_scalar_agg_operator(
             if let Some(output) = integer_summary_answer(ctx, &predicate, kind)? {
                 return Ok(Some(output.into_batch(out_var)?));
             }
+            if let Some(output) = value_table_answer(ctx, &predicate, kind) {
+                return Ok(Some(output.into_batch(out_var)?));
+            }
             // No-overlay HEAD reads take the leaflet-metadata scan (with its
             // constant-folding / directory shortcuts). An uncommitted overlay or
             // `to_t < max_t` would make that scan stale, so fold the same
@@ -270,6 +273,41 @@ fn integer_summary_answer(
         false,
     );
     Ok(Some(AggOutput::Binding(finalize(acc))))
+}
+
+/// `fast-path outcome` site of `COUNT(DISTINCT ?o)` read from an entry's
+/// exact value table.
+pub const VALUE_TABLE_DISTINCT_SITE: &str = "value table distinct";
+
+/// `COUNT(DISTINCT ?o)` as the length of the exact value table the index
+/// keeps for the predicate's entry in this graph, when the index alone
+/// answers for the read (see [`crate::fast_path_common::exact_value_table`]).
+/// A table counts each `(o_type, o_key)`, as the lead-group walk it replaces
+/// does. `None` defers to the walk.
+fn value_table_answer(
+    ctx: &crate::context::ExecutionContext<'_>,
+    predicate: &Ref,
+    kind: ScalarAggKind,
+) -> Option<AggOutput> {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+    if !matches!(kind, ScalarAggKind::CountDistinctObject) {
+        return None;
+    }
+    let table = match ctx.index_scope() {
+        Some(crate::index_scope::IndexScope::One(member)) => {
+            crate::fast_path_common::exact_value_table(ctx, &member, predicate)
+        }
+        _ => None,
+    };
+    let Some((_, table)) = table else {
+        stamp_fast_path(
+            VALUE_TABLE_DISTINCT_SITE,
+            FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+        );
+        return None;
+    };
+    stamp_fast_path(VALUE_TABLE_DISTINCT_SITE, FastPathOutcome::Proceed);
+    Some(AggOutput::Integer(table.len() as i64))
 }
 
 /// The folded result of a scalar aggregate, before batch construction.

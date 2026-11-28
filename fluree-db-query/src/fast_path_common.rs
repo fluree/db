@@ -4863,6 +4863,33 @@ impl UnionMergeHeads {
     }
 }
 
+/// The exact value table of `predicate` in `member`'s graph, when the index
+/// alone answers for it: no novelty, read at the index `t`, in a tree of its
+/// own, and the snapshot's stats this root's. With its `p_id`.
+pub(crate) fn exact_value_table(
+    ctx: &ExecutionContext<'_>,
+    member: &crate::index_scope::IndexMember<'_>,
+    predicate: &Ref,
+) -> Option<(u32, Arc<fluree_db_core::value_counts::ValueCounts>)> {
+    let store = member.store();
+    if !member.index_is_current()
+        || store.is_pooled(member.g_id())
+        || ctx.active_snapshot.t != store.max_t()
+    {
+        return None;
+    }
+    let p_id = store.sid_to_p_id(&normalize_pred_sid(store, predicate).ok()?)?;
+    let table = ctx
+        .active_snapshot
+        .stats
+        .as_ref()?
+        .graph_property(member.g_id(), p_id)?
+        .values
+        .as_ref()
+        .filter(|t| t.exact)?;
+    Some((p_id, Arc::clone(&table.counts)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
