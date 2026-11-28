@@ -195,7 +195,8 @@ pub const INTEGER_SUMMARY_SITE: &str = "integer summary";
 /// corrected for novelty on its predicate.
 pub const INTEGER_SUMMARY_NOVELTY_SITE: &str = "integer summary + novelty";
 
-/// `SUM(?o)` or `AVG(?o)` from the exact integer summary the index keeps for
+/// `SUM(?o)`, `SUM(?o + ?o)`, a SUM of a rounding of `?o`, or `AVG(?o)`
+/// from the exact integer summary the index keeps for
 /// the predicate's entry in this graph, with no scan: as indexed, or
 /// corrected for novelty on the predicate
 /// ([`crate::fast_path_common::integer_summary_overlay_delta`]). `None`
@@ -210,9 +211,16 @@ fn integer_summary_answer(
     kind: ScalarAggKind,
 ) -> Result<Option<AggOutput>> {
     use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
-    let finalize: fn(NumericAcc) -> Binding = match kind {
-        ScalarAggKind::Sum(SumExprI64::Identity) => NumericAcc::finalize_sum,
-        ScalarAggKind::AvgNumeric => NumericAcc::finalize_avg,
+    // Over integers alone a rounding is the value itself.
+    let (finalize, factor): (fn(NumericAcc) -> Binding, i32) = match kind {
+        ScalarAggKind::Sum(
+            SumExprI64::Identity
+            | SumExprI64::NumericUnary(
+                NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round,
+            ),
+        ) => (NumericAcc::finalize_sum, 1),
+        ScalarAggKind::Sum(SumExprI64::AddSelf) => (NumericAcc::finalize_sum, 2),
+        ScalarAggKind::AvgNumeric => (NumericAcc::finalize_avg, 1),
         _ => return Ok(None),
     };
     let declined = || {
@@ -268,7 +276,7 @@ fn integer_summary_answer(
     };
     stamp_fast_path(site, FastPathOutcome::Proceed);
     let acc = NumericAcc::from_exact_total(
-        bigdecimal::BigDecimal::from(summary.sum),
+        bigdecimal::BigDecimal::from(summary.sum) * bigdecimal::BigDecimal::from(factor),
         summary.integers,
         false,
     );
@@ -278,36 +286,67 @@ fn integer_summary_answer(
 /// `fast-path outcome` site of `COUNT(DISTINCT ?o)` read from an entry's
 /// exact value table.
 pub const VALUE_TABLE_DISTINCT_SITE: &str = "value table distinct";
+/// `fast-path outcome` site of `SUM(ABS(?o))` read from an entry's exact
+/// value table.
+pub const VALUE_TABLE_ABS_SUM_SITE: &str = "value table abs sum";
 
-/// `COUNT(DISTINCT ?o)` as the length of the exact value table the index
-/// keeps for the predicate's entry in this graph, when the index alone
-/// answers for the read (see [`crate::fast_path_common::exact_value_table`]).
-/// A table counts each `(o_type, o_key)`, as the lead-group walk it replaces
-/// does. `None` defers to the walk.
+/// An aggregate the exact value table the index keeps for the predicate's
+/// entry in this graph answers, when the index alone answers for the read
+/// (see [`crate::fast_path_common::exact_value_table`]):
+/// - `COUNT(DISTINCT ?o)` as the table's length. A table counts each
+///   `(o_type, o_key)`, as the lead-group walk it replaces does.
+/// - `SUM(ABS(?o))` as each value's magnitude times its count, when every
+///   value is an integer.
+///
+/// `None` defers to the scan.
 fn value_table_answer(
     ctx: &crate::context::ExecutionContext<'_>,
     predicate: &Ref,
     kind: ScalarAggKind,
 ) -> Option<AggOutput> {
     use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
-    if !matches!(kind, ScalarAggKind::CountDistinctObject) {
-        return None;
-    }
+    let site = match kind {
+        ScalarAggKind::CountDistinctObject => VALUE_TABLE_DISTINCT_SITE,
+        ScalarAggKind::Sum(SumExprI64::NumericUnary(NumericUnaryFn::Abs)) => {
+            VALUE_TABLE_ABS_SUM_SITE
+        }
+        _ => return None,
+    };
     let table = match ctx.index_scope() {
         Some(crate::index_scope::IndexScope::One(member)) => {
             crate::fast_path_common::exact_value_table(ctx, &member, predicate)
         }
         _ => None,
     };
-    let Some((_, table)) = table else {
+    let output = table.and_then(|(_, table)| match kind {
+        ScalarAggKind::CountDistinctObject => Some(AggOutput::Integer(table.len() as i64)),
+        _ => abs_sum_of(&table),
+    });
+    let Some(output) = output else {
         stamp_fast_path(
-            VALUE_TABLE_DISTINCT_SITE,
+            site,
             FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
         );
         return None;
     };
-    stamp_fast_path(VALUE_TABLE_DISTINCT_SITE, FastPathOutcome::Proceed);
-    Some(AggOutput::Integer(table.len() as i64))
+    stamp_fast_path(site, FastPathOutcome::Proceed);
+    Some(output)
+}
+
+/// `SUM(ABS(?o))` over the rows a value table counts, finalized as the
+/// generic SUM is. `None` when a value is not an integer, or past the i128
+/// range.
+fn abs_sum_of(table: &fluree_db_core::value_counts::ValueCounts) -> Option<AggOutput> {
+    let mut total: i128 = 0;
+    for value in table.values() {
+        let v =
+            fluree_db_core::integer_summary::IntegerSummary::integer_of(value.o_type, value.o_key)?;
+        let weighted = i128::from(v.unsigned_abs()).checked_mul(i128::from(value.count))?;
+        total = total.checked_add(weighted)?;
+    }
+    let acc =
+        NumericAcc::from_exact_total(bigdecimal::BigDecimal::from(total), table.rows()?, false);
+    Some(AggOutput::Binding(acc.finalize_sum()))
 }
 
 /// The folded result of a scalar aggregate, before batch construction.
@@ -412,7 +451,8 @@ impl AggState {
     /// COUNT(DISTINCT)) and the caller must fall back to the planned pipeline.
     /// Fold a batch whose rows all have the integer datatype `o_type`, from
     /// their keys alone, when this state's fold of such rows is the plain
-    /// integer total (`SUM(?o)`, `SUM(?o + ?o)`, `AVG(?o)`). `false` leaves
+    /// integer total, doubled or of magnitudes (`SUM(?o)`, `SUM(?o + ?o)`,
+    /// `SUM(ABS(?o))`, the roundings, `AVG(?o)`). `false` leaves
     /// the batch to [`Self::fold_batch`].
     #[inline]
     fn fold_integer_keys(&mut self, o_type: u16, keys: &[u64]) -> bool {
@@ -425,6 +465,20 @@ impl AggState {
                 scalar: SumExprI64::AddSelf,
                 acc,
             } => (2, acc),
+            AggState::Sum {
+                scalar: SumExprI64::NumericUnary(NumericUnaryFn::Abs),
+                acc,
+            } => {
+                acc.add_integer(sum_abs_integer_keys(keys), keys.len() as u64);
+                return true;
+            }
+            AggState::Sum {
+                scalar:
+                    SumExprI64::NumericUnary(
+                        NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round,
+                    ),
+                acc,
+            } => (1, acc),
             AggState::Avg {
                 required_otype,
                 acc,
@@ -773,6 +827,21 @@ fn sum_integer_keys(keys: &[u64]) -> i128 {
         .sum()
 }
 
+/// [`sum_integer_keys`] of the values' magnitudes.
+fn sum_abs_integer_keys(keys: &[u64]) -> i128 {
+    keys.chunks(1 << 30)
+        .map(|chunk| {
+            let (mut high, mut low) = (0u64, 0u64);
+            for &key in chunk {
+                let v = ObjKey::from_u64(key).decode_i64().unsigned_abs();
+                high += v >> 32;
+                low += v & 0xffff_ffff;
+            }
+            (i128::from(high) << 32) + i128::from(low)
+        })
+        .sum()
+}
+
 // ---------------------------------------------------------------------------
 // Decode helpers
 // ---------------------------------------------------------------------------
@@ -887,7 +956,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sum_integer_keys_is_exact_at_the_i64_extremes() {
+    fn integer_key_sums_are_exact_at_the_i64_extremes() {
         let values = [i64::MAX, i64::MAX, i64::MIN, -1, 0, 1, i64::MIN, 42];
         let keys: Vec<u64> = values
             .iter()
@@ -896,5 +965,8 @@ mod tests {
         let expected: i128 = values.iter().map(|&v| i128::from(v)).sum();
         assert_eq!(sum_integer_keys(&keys), expected);
         assert_eq!(sum_integer_keys(&[]), 0);
+        let magnitudes: i128 = values.iter().map(|&v| i128::from(v).abs()).sum();
+        assert_eq!(sum_abs_integer_keys(&keys), magnitudes);
+        assert_eq!(sum_abs_integer_keys(&[]), 0);
     }
 }

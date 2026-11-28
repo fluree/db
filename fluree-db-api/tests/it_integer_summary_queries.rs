@@ -46,6 +46,8 @@ enum Lane {
 struct Case {
     name: &'static str,
     func: &'static str,
+    /// The aggregate's argument when not `?o`: SPARQL, then JSON-LD.
+    arg: Option<(&'static str, &'static str)>,
     predicate: &'static str,
     expected: &'static str,
 }
@@ -55,26 +57,65 @@ fn cases() -> Vec<Case> {
         Case {
             name: "SUM",
             func: "SUM",
+            arg: None,
             predicate: "n",
             expected: "[[60]]",
         },
         Case {
             name: "AVG",
             func: "AVG",
+            arg: None,
             predicate: "n",
             expected: "[[\"20\"]]",
         },
         Case {
             name: "SUM past i64",
             func: "SUM",
+            arg: None,
             predicate: "big",
             expected: "[[\"18446744073709551614\"]]",
         },
         Case {
             name: "AVG past i64",
             func: "AVG",
+            arg: None,
             predicate: "big",
             expected: "[[\"9223372036854775807\"]]",
+        },
+        Case {
+            name: "SUM of a rounding",
+            func: "SUM",
+            arg: Some(("ROUND(?o)", "(round ?o)")),
+            predicate: "n",
+            expected: "[[60]]",
+        },
+        Case {
+            name: "SUM of a floor",
+            func: "SUM",
+            arg: Some(("FLOOR(?o)", "(floor ?o)")),
+            predicate: "n",
+            expected: "[[60]]",
+        },
+        Case {
+            name: "SUM of a ceiling",
+            func: "SUM",
+            arg: Some(("CEIL(?o)", "(ceil ?o)")),
+            predicate: "n",
+            expected: "[[60]]",
+        },
+        Case {
+            name: "SUM of a doubling",
+            func: "SUM",
+            arg: Some(("?o + ?o", "(+ ?o ?o)")),
+            predicate: "n",
+            expected: "[[120]]",
+        },
+        Case {
+            name: "SUM of a doubling past i64",
+            func: "SUM",
+            arg: Some(("?o + ?o", "(+ ?o ?o)")),
+            predicate: "big",
+            expected: "[[\"36893488147419103228\"]]",
         },
     ]
 }
@@ -87,6 +128,7 @@ fn mixed_cases() -> Vec<Case> {
         .map(|func| Case {
             name: "mixed",
             func,
+            arg: None,
             predicate: "mix",
             expected: "[[null]]",
         })
@@ -166,7 +208,15 @@ async fn run_in(
     sparql: bool,
 ) -> String {
     let pattern = json!({"@id": "?s", format!("ex:{}", case.predicate): "?o"});
-    let select = json!([format!("(as ({} ?o) ?v)", case.func.to_lowercase())]);
+    let (arg, input, bind) = match case.arg {
+        Some((sparql, jsonld)) => (sparql, "?x", Some(json!(["bind", "?x", jsonld]))),
+        None => ("?o", "?o", None),
+    };
+    let select = json!([format!("(as ({} {input}) ?v)", case.func.to_lowercase())]);
+    let with_bind = |mut where_: Vec<Value>| {
+        where_.extend(bind.clone());
+        json!(where_)
+    };
     if scope != Scope::Default {
         assert!(at.is_none(), "named-graph scopes read the head");
         let out = if sparql {
@@ -176,7 +226,7 @@ async fn run_in(
                 _ => (String::new(), format!("GRAPH <{G2}> {{ {body} }}")),
             };
             let text = format!(
-                "{PREFIX}SELECT ({}(?o) AS ?v) {from} WHERE {{ {body} }}",
+                "{PREFIX}SELECT ({}({arg}) AS ?v) {from} WHERE {{ {body} }}",
                 case.func
             );
             fluree
@@ -192,8 +242,8 @@ async fn run_in(
                 .map_err(|e| e.to_string())
         } else {
             let (from, where_) = match scope {
-                Scope::FromG1 => (json!(format!("{id}#{G1}")), json!([pattern])),
-                _ => (json!(id), json!([["graph", G2, pattern]])),
+                Scope::FromG1 => (json!(format!("{id}#{G1}")), with_bind(vec![pattern])),
+                _ => (json!(id), with_bind(vec![json!(["graph", G2, pattern])])),
             };
             let query = json!({
                 "@context": {"ex": "http://example.org/ns/"},
@@ -223,10 +273,10 @@ async fn run_in(
     let jsonld = json!({
         "@context": {"ex": "http://example.org/ns/"},
         "select": select,
-        "where": pattern
+        "where": with_bind(vec![pattern])
     });
     let sparql_text = format!(
-        "{PREFIX}SELECT ({}(?o) AS ?v) WHERE {{ ?s ex:{} ?o }}",
+        "{PREFIX}SELECT ({}({arg}) AS ?v) WHERE {{ ?s ex:{} ?o }}",
         case.func, case.predicate
     );
     let query = if sparql {
@@ -291,10 +341,11 @@ async fn check_in(
     for &(scope, case, lane) in cases {
         for sparql in [true, false] {
             let label = format!(
-                "[{condition}/{}/{scope:?}] {} {}(ex:{})",
+                "[{condition}/{}/{scope:?}] {} {}({}, ex:{})",
                 if sparql { "sparql" } else { "jsonld" },
                 case.name,
                 case.func,
+                case.arg.map_or("?o", |a| a.0),
                 case.predicate
             );
             set_fast_paths_disabled(false);
@@ -376,6 +427,7 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
             Case {
                 name: "with novelty",
                 func: "SUM",
+                arg: None,
                 predicate: "n",
                 expected: "[[100]]",
             },
@@ -385,6 +437,7 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
             Case {
                 name: "with novelty",
                 func: "AVG",
+                arg: None,
                 predicate: "n",
                 expected: "[[\"25\"]]",
             },
@@ -416,6 +469,7 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
             Case {
                 name: "after the new value is indexed",
                 func: "SUM",
+                arg: None,
                 predicate: "n",
                 expected: "[[100]]",
             },
@@ -475,6 +529,7 @@ fn case(name: &'static str, func: &'static str, expected: &'static str) -> Case 
     Case {
         name,
         func,
+        arg: None,
         predicate: "p",
         expected,
     }
@@ -798,6 +853,7 @@ GRAPH <{G2}> {{ ex:a ex:n 100 . ex:b ex:n 200 . }}
     let n = |name, func, expected| Case {
         name,
         func,
+        arg: None,
         predicate: "n",
         expected,
     };

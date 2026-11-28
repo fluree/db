@@ -1,8 +1,8 @@
-//! Counts over one predicate answer from the index's exact value table, and
+//! Counts and magnitude sums over one predicate answer from the index's exact value table, and
 //! only where the index alone answers for the query.
 //!
-//! `GROUP BY ?o` with `COUNT` and a top-k, `COUNT` of a constant object, and
-//! `COUNT(DISTINCT ?o)` each run fast and generic (the kill switch), over
+//! `GROUP BY ?o` with `COUNT` and a top-k, `COUNT` of a constant object,
+//! `COUNT(DISTINCT ?o)` and `SUM(ABS(?o))` each run fast and generic (the kill switch), over
 //! SPARQL and JSON-LD, and state whether the table must answer. Where it must
 //! not (novelty, time travel), another lane must give the same result.
 //!
@@ -28,6 +28,7 @@ const DATA: &str = "@prefix ex: <http://example.org/ns/> .
 ex:a ex:country ex:US ; ex:size 3 . ex:b ex:country ex:US ; ex:size 3 .
 ex:c ex:country ex:US ; ex:size 1 . ex:d ex:country ex:DE ; ex:size 2 .
 ex:e ex:country ex:FR ; ex:size 2 . ex:f ex:country ex:DE ; ex:size 2 .
+ex:a ex:delta -3 . ex:b ex:delta 5 . ex:c ex:delta -3 .
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +109,18 @@ fn cases() -> Vec<Case> {
                 "where": {"@id": "?s", "ex:country": "?o"}
             }),
             expected: "[[3]]",
+        },
+        Case {
+            name: "sum of magnitudes",
+            site: "value table abs sum",
+            sparql: format!(
+                "PREFIX ex: <{EX}> SELECT (SUM(ABS(?o)) AS ?n) WHERE {{ ?s ex:delta ?o }}"
+            ),
+            jsonld: json!({
+                "@context": ctx, "select": ["(as (sum ?x) ?n)"],
+                "where": [{"@id": "?s", "ex:delta": "?o"}, ["bind", "?x", "(abs ?o)"]]
+            }),
+            expected: "[[11]]",
         },
     ]
 }
@@ -247,7 +260,7 @@ async fn counts_answer_from_the_value_table_only_when_the_index_alone_answers() 
         &fluree,
         id,
         "@prefix ex: <http://example.org/ns/> .\n\
-         ex:g ex:country ex:DE ; ex:size 2 . ex:h ex:country ex:DE ; ex:size 2 .",
+         ex:g ex:country ex:DE ; ex:size 2 ; ex:delta -4 . ex:h ex:country ex:DE ; ex:size 2 .",
     )
     .await;
     let with_g = |c: &Case| {
@@ -255,6 +268,7 @@ async fn counts_answer_from_the_value_table_only_when_the_index_alone_answers() 
             "group count top-2" => r#"[["ex:DE",4],["ex:US",3]]"#,
             "count of a constant IRI" => "[[4]]",
             "count of a constant number" => "[[5]]",
+            "sum of magnitudes" => "[[15]]",
             other => {
                 cases()
                     .into_iter()
