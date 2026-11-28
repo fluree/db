@@ -7,6 +7,7 @@
 use crate::ids::GraphId;
 use crate::integer_summary::IntegerSummary;
 use crate::sid::Sid;
+use crate::value_counts::ValueTable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -617,6 +618,9 @@ pub struct GraphPropertyStatEntry {
     /// complete one for this entry; `None` is unknown. Boxed: most entries
     /// carry none.
     pub integers: Option<Box<IntegerSummary>>,
+    /// Exact live value frequencies, when the index snapshot holds a
+    /// complete table for this entry; `None` is unknown or past the cap.
+    pub values: Option<ValueTable>,
 }
 
 /// Stats for a single named graph within a ledger.

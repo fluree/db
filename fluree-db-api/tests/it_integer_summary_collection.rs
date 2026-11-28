@@ -1,4 +1,5 @@
-//! Each stats entry's integer summary is exact after every kind of build.
+//! Each stats entry's integer summary and value frequencies are exact after
+//! every kind of build.
 //!
 //! An incremental build moves a summary by the live-state change each record
 //! makes, a full rebuild counts the deduplicated live facts, and an import
@@ -140,6 +141,62 @@ fn summaries(root: &IndexRoot) -> Summaries {
         .collect()
 }
 
+/// An entry's frequency table, comparable across rebuilds: an inline value
+/// keeps its key, a dictionary handle (which a full rebuild assigns afresh)
+/// only its type and count. `None` is unknown or declined.
+type Table = Option<Vec<(u16, Option<u64>, u64)>>;
+
+fn table_of(p: &fluree_db_core::GraphPropertyStatEntry) -> Table {
+    use fluree_db_core::o_type::{DecodeKind, OType};
+    let t = p.values.as_ref()?;
+    assert!(t.exact, "a root's table is exact");
+    let mut out: Vec<_> = t
+        .counts
+        .values()
+        .iter()
+        .map(|v| {
+            let handle = matches!(
+                OType::from_u16(v.o_type).decode_kind(),
+                DecodeKind::IriRef | DecodeKind::StringDict | DecodeKind::TripleTermDict
+            );
+            (v.o_type, (!handle).then_some(v.o_key), v.count)
+        })
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
+
+fn tables(root: &IndexRoot) -> BTreeMap<(GraphId, u32), Table> {
+    root.stats
+        .as_ref()
+        .and_then(|s| s.graphs.as_ref())
+        .expect("per-graph stats")
+        .iter()
+        .flat_map(|g| {
+            g.properties
+                .iter()
+                .map(move |p| ((g.g_id, p.p_id), table_of(p)))
+        })
+        .collect()
+}
+
+/// The table of inline integers `(value, count)`.
+fn ints(values: &[(i64, u64)]) -> Table {
+    let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
+    let mut out: Vec<_> = values
+        .iter()
+        .map(|&(v, n)| {
+            (
+                int,
+                Some(fluree_db_core::value_id::ObjKey::encode_i64(v).as_u64()),
+                n,
+            )
+        })
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
+
 /// [`summaries`] of the user graphs, keyed by graph IRI and predicate local
 /// name: a full rebuild assigns its own ids and namespace splits.
 ///
@@ -147,7 +204,7 @@ fn summaries(root: &IndexRoot) -> Summaries {
 /// `db:asserts` from the default graph's ops alone, so its commit metadata can
 /// differ from what the commits recorded (a divergence in the data, which the
 /// summaries faithfully describe on both sides).
-fn user_summaries(root: &IndexRoot) -> BTreeMap<(String, String), Option<IntegerSummary>> {
+fn user_summaries(root: &IndexRoot) -> BTreeMap<(String, String), (Option<IntegerSummary>, Table)> {
     let graph = |g_id: GraphId| match g_id {
         0 => Some("default".to_string()),
         g => {
@@ -158,9 +215,12 @@ fn user_summaries(root: &IndexRoot) -> BTreeMap<(String, String), Option<Integer
         let name = &root.predicate_sids[p_id as usize].1;
         name.rsplit(['/', '#']).next().unwrap_or(name).to_string()
     };
+    let tables = tables(root);
     summaries(root)
         .into_iter()
-        .filter_map(|((g_id, p_id), s)| Some(((graph(g_id)?, local(p_id)), s)))
+        .filter_map(|(key @ (g_id, p_id), s)| {
+            Some(((graph(g_id)?, local(p_id)), (s, tables[&key].clone())))
+        })
         .collect()
 }
 
@@ -212,6 +272,14 @@ async fn assert_matches_rebuild(fluree: &Fluree, incremental: &IndexRoot, step: 
         unknown.is_empty(),
         "{step}: entries without a summary: {unknown:?}"
     );
+    let unknown: Vec<_> = tables(incremental)
+        .into_iter()
+        .filter(|(_, t)| t.is_none())
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "{step}: entries without a table: {unknown:?}"
+    );
     let rebuilt = reindex(fluree, REFERENCE).await;
     assert_eq!(
         user_summaries(incremental),
@@ -257,6 +325,9 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             // MAX + MAX + MIN.
             assert_eq!(s[&(0, big)], summary(3, 0, i128::from(i64::MAX) - 1));
             assert_eq!(s[&(g1, n)], summary(2, 0, 300));
+            let t = tables(&root);
+            assert_eq!(t[&(0, n)], ints(&[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]));
+            assert_eq!(t[&(0, big)], ints(&[(i64::MAX, 2), (i64::MIN, 1)]));
             assert_matches_rebuild(&fluree, &root, "first build").await;
 
             // Reassert a present fact and retract an absent one: no change.
@@ -281,6 +352,13 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             assert_eq!(s[&(0, n)], summary(3, 1, 5), "0, 1, 4 and \"three\"");
             assert_eq!(s[&(0, mix)], summary(2, 0, 3), "eligible again");
             assert_eq!(s[&(g1, n)], summary(1, 0, 7), "the recreated graph only");
+            let t = tables(&root);
+            assert_eq!(
+                t[&(0, mix)],
+                ints(&[(1, 1), (2, 1)]),
+                "a deleted string leaves the table"
+            );
+            assert_eq!(t[&(g1, n)], ints(&[(7, 1)]), "the recreated graph only");
             assert_matches_rebuild(&fluree, &root, "changes").await;
 
             // Many entries across graphs, so the store compacts and splits.
@@ -307,6 +385,10 @@ async fn incremental_summaries_match_a_full_rebuild_through_every_kind_of_change
             .await;
             let root = index(&fluree, id).await;
             assert_eq!(summaries(&root)[&(0, big)], summary(2, 0, -1));
+            assert_eq!(
+                tables(&root)[&(0, big)],
+                ints(&[(i64::MAX, 1), (i64::MIN, 1)])
+            );
             assert_matches_rebuild(&fluree, &root, "restart").await;
         })
         .await;
@@ -367,6 +449,20 @@ async fn an_import_counts_each_duplicated_statement_once() {
         "each copy of a duplicated statement counts once"
     );
     assert_eq!(imported[&(0, p_id(&root, "desc"))], summary(0, 12_000, 0));
+    let t = tables(&root);
+    let n = t[&(0, p_id(&root, "n"))]
+        .as_ref()
+        .expect("a table for ex:n");
+    assert_eq!(
+        n.iter().map(|&(_, _, c)| c).sum::<u64>(),
+        3,
+        "each copy of a duplicated statement counts once"
+    );
+    assert_eq!(
+        t[&(0, p_id(&root, "desc"))].as_ref().map(Vec::len),
+        Some(1),
+        "one repeated string"
+    );
 
     let rebuilt = fluree
         .reindex(id, ReindexOptions::default())

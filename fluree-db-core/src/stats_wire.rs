@@ -12,6 +12,7 @@ use crate::index_stats::{
 };
 use crate::integer_summary::IntegerSummary;
 use crate::sid::Sid;
+use crate::value_counts::{ValueCounts, ValueTable};
 use crate::GraphId;
 use std::io;
 
@@ -164,6 +165,7 @@ fn decode_graph_property(data: &[u8], pos: &mut usize) -> io::Result<GraphProper
         observed_datatypes,
         historical_datatypes: Vec::new(),
         integers: None,
+        values: None,
     })
 }
 
@@ -469,6 +471,88 @@ pub fn encode_integer_tail(buf: &mut Vec<u8>, graphs: &[GraphStatsEntry]) {
     }
 }
 
+/// Wire tag identifying the value-frequency tail.
+const VALUE_TAIL_TAG: u8 = 5;
+
+/// Append each graph property's exact value table, for the entries that
+/// have one, after the integer tail; a reader that predates it stops at this
+/// tag and sees every table as unknown. Nothing is written when no entry has
+/// a table. Only exact tables are written: the root's stats are the index
+/// snapshot's.
+///
+/// ```text
+/// [tag: u8 = 5]
+/// [entry_count: varint]
+///   per entry, by (g_id, p_id): [g_id: varint][p_id: varint][ValueCounts]
+/// ```
+pub fn encode_value_tail(buf: &mut Vec<u8>, graphs: &[GraphStatsEntry]) {
+    use crate::commit::codec::varint::encode_varint;
+    let mut entries: Vec<(GraphId, u32, &ValueCounts)> = graphs
+        .iter()
+        .flat_map(|g| {
+            g.properties.iter().filter_map(move |p| {
+                p.values
+                    .as_ref()
+                    .filter(|t| t.exact)
+                    .map(|t| (g.g_id, p.p_id, &*t.counts))
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|&(g_id, p_id, _)| (g_id, p_id));
+    buf.push(VALUE_TAIL_TAG);
+    encode_varint(entries.len() as u64, buf);
+    for (g_id, p_id, counts) in entries {
+        encode_varint(u64::from(g_id), buf);
+        encode_varint(u64::from(p_id), buf);
+        counts.encode(buf);
+    }
+}
+
+/// The graph property `key` names, for a tail decoder.
+fn tail_entry(
+    graphs: &mut [GraphStatsEntry],
+    key: (u64, u64),
+) -> Option<&mut GraphPropertyStatEntry> {
+    let gi = u32::try_from(key.0)
+        .ok()
+        .and_then(|g_id| graphs.binary_search_by_key(&g_id, |g| g.g_id).ok())?;
+    let props = graphs[gi].properties.make_mut();
+    let p_id = u32::try_from(key.1).ok()?;
+    let pi = props.binary_search_by_key(&p_id, |p| p.p_id).ok()?;
+    Some(&mut props[pi])
+}
+
+/// Decode the value tail written by [`encode_value_tail`] (tag already
+/// consumed) onto `graphs`, each of whose entries it must name.
+fn decode_value_tail(
+    data: &[u8],
+    pos: &mut usize,
+    graphs: &mut [GraphStatsEntry],
+) -> io::Result<()> {
+    let invalid =
+        |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("value tail: {what}"));
+    let (n, _) = read_count(data, pos)?;
+    let mut prev: Option<(u64, u64)> = None;
+    for _ in 0..n {
+        let key = (read_varint(data, pos)?, read_varint(data, pos)?);
+        if prev.is_some_and(|p| p >= key) {
+            return Err(invalid(format!("{key:?} out of order")));
+        }
+        prev = Some(key);
+        let counts = ValueCounts::decode(data, pos).map_err(|e| invalid(e.to_string()))?;
+        let entry = tail_entry(graphs, key)
+            .ok_or_else(|| invalid(format!("{key:?} names no entry the stats hold")))?;
+        entry.values = Some(ValueTable {
+            counts: std::sync::Arc::new(counts),
+            exact: true,
+        });
+    }
+    Ok(())
+}
+
 /// Decode the integer tail written by [`encode_integer_tail`] (tag already
 /// consumed) onto `graphs`, each of whose entries it must name.
 fn decode_integer_tail(
@@ -487,15 +571,7 @@ fn decode_integer_tail(
         }
         prev = Some(key);
         let summary = IntegerSummary::decode(data, pos).map_err(|e| invalid(e.to_string()))?;
-        let entry = u32::try_from(key.0)
-            .ok()
-            .and_then(|g_id| graphs.binary_search_by_key(&g_id, |g| g.g_id).ok())
-            .and_then(|gi| {
-                let props = graphs[gi].properties.make_mut();
-                let p_id = u32::try_from(key.1).ok()?;
-                let pi = props.binary_search_by_key(&p_id, |p| p.p_id).ok()?;
-                Some(&mut props[pi])
-            })
+        let entry = tail_entry(graphs, key)
             .ok_or_else(|| invalid(format!("{key:?} names no entry the stats hold")))?;
         entry.integers = Some(Box::new(summary));
     }
@@ -810,6 +886,10 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             INTEGER_TAIL_TAG => {
                 pos += 1;
                 decode_integer_tail(data, &mut pos, &mut graphs)?;
+            }
+            VALUE_TAIL_TAG => {
+                pos += 1;
+                decode_value_tail(data, &mut pos, &mut graphs)?;
             }
             _ => pos = data.len(),
         }

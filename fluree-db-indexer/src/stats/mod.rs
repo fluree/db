@@ -18,7 +18,9 @@ pub mod integer_collector;
 pub mod integer_init;
 pub mod schema_extractor;
 pub(crate) mod store_io;
+pub mod value_collector;
 pub use integer_collector::IntegerSummaryCollector;
+pub use value_collector::PostValueCounter;
 
 /// The fewest live values an entry needs before a build keeps its integer
 /// summary (see `IdPropertyHll::kept_integers`). Below it the predicate scan
@@ -33,6 +35,20 @@ pub fn integer_summary_min_values() -> u64 {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT)
+    })
+}
+/// The most distinct values an entry's frequency table holds; one more
+/// declines it. Provisional: the `FLUREE_STATS_VALUE_CAP` environment
+/// variable overrides it for measurement.
+pub fn value_counts_cap() -> usize {
+    const DEFAULT: usize = 128;
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("FLUREE_STATS_VALUE_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT)
+            .min(fluree_db_core::value_counts::MAX_DECODED_VALUES)
     })
 }
 pub use store_io::{
@@ -420,6 +436,7 @@ mod tests {
                 observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                 historical_datatypes: historical,
                 integers: None,
+                values: None,
                 datatypes,
             }]
             .into(),

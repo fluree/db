@@ -2611,6 +2611,7 @@ mod tests {
             observed_datatypes: fluree_db_core::PropertyStatEntry::tags_of(&datatypes),
             historical_datatypes: vec![],
             integers: None,
+            values: None,
             datatypes,
         }
     }

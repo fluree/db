@@ -31,11 +31,14 @@
 //! **Summary**, one record per entry in key order:
 //! `g_id u32, p_id u32, count u64, ndv_values u64, ndv_subjects u64,
 //! last_modified_t i64, n u16, n × (datatype tag u8, count u64), m u16,
-//! m × historical tag u8, integers state u8, [integer summary],
-//! payload length u16`, then the markers in `(g_id, floor)` order:
-//! `g_id u32, floor i64`. The integers state is 0 when the entry has no
-//! integer summary and 1 when one follows, in
-//! [`IntegerSummary::encode`]'s varints.
+//! m × historical tag u8, integers state u8, [integer summary], values
+//! state u8, [value counts], payload length u16`, then the markers in
+//! `(g_id, floor)` order: `g_id u32, floor i64`. The integers state is 0
+//! when the entry has no integer summary and 1 when one follows, in
+//! [`IntegerSummary::encode`]'s varints. The values state is 0 when the
+//! entry's frequencies are unknown, 1 when a table follows, in
+//! [`ValueCounts::encode`]'s varints, and 2 when they are declined (see
+//! [`ValueState`]).
 //!
 //! **Payload**, per entry in the same order: the values HLL then the subjects
 //! HLL, each a representation tag and either 256 register bytes (dense) or a
@@ -45,6 +48,7 @@
 use std::io::Read;
 
 use fluree_db_core::integer_summary::IntegerSummary;
+use fluree_db_core::value_counts::{ValueCounts, ValueState};
 use fluree_db_core::GraphId;
 
 /// An entry's key: graph, then property, the order of every store object.
@@ -60,6 +64,9 @@ pub type Registers = [u8; REGISTERS];
 const MAGIC: [u8; 4] = *b"FSS2";
 const INTEGERS_ABSENT: u8 = 0;
 const INTEGERS_PRESENT: u8 = 1;
+const VALUES_UNKNOWN: u8 = 0;
+const VALUES_EXACT: u8 = 1;
+const VALUES_DECLINED: u8 = 2;
 const HEADER_LEN: usize = 32;
 /// Bounds what a corrupt or hostile header can make a decoder allocate, per
 /// section. Far above any segment the compactor writes.
@@ -95,6 +102,8 @@ pub struct EntrySummary {
     /// The entry's exact live integer summary; `None` is unknown or not
     /// collected.
     pub integers: Option<Box<IntegerSummary>>,
+    /// The entry's live value frequencies.
+    pub values: ValueState,
 }
 
 /// One (graph, property) entry's complete statistics state.
@@ -277,6 +286,7 @@ pub fn encode_entries(
             || e.datatypes.iter().any(|&(_, n)| n == 0)
             || !e.historical_datatypes.windows(2).all(|w| w[0] < w[1])
             || e.integers.as_ref().is_some_and(|i| !i.is_valid())
+            || e.values.exact().is_some_and(|t| !t.is_valid())
         {
             return Err(invalid(&format!(
                 "{:?}: datatypes out of order or zero, historical tags out of order, \
@@ -314,6 +324,14 @@ pub fn encode_entries(
                 summary.push(INTEGERS_PRESENT);
                 integers.encode(&mut summary);
             }
+        }
+        match &e.values {
+            ValueState::Unknown => summary.push(VALUES_UNKNOWN),
+            ValueState::Exact(counts) => {
+                summary.push(VALUES_EXACT);
+                counts.encode(&mut summary);
+            }
+            ValueState::Declined => summary.push(VALUES_DECLINED),
         }
         summary.extend_from_slice(&payload_len.to_le_bytes());
     }
@@ -416,7 +434,7 @@ type SummarySection = (Vec<(EntrySummary, usize)>, Vec<DropMarker>);
 fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, StoreDecodeError> {
     // The smallest record has no datatypes, historical tags or integer
     // summary.
-    const MIN_RECORD: usize = 4 + 4 + 8 * 4 + 2 + 2 + 1 + 2;
+    const MIN_RECORD: usize = 4 + 4 + 8 * 4 + 2 + 2 + 1 + 1 + 2;
     if header.entries > summary.len() / MIN_RECORD {
         return Err(malformed(format!(
             "{} entries cannot fit a {}-byte summary",
@@ -468,6 +486,15 @@ fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, Store
                 )))
             }
         };
+        let values = match r.u8()? {
+            VALUES_UNKNOWN => ValueState::Unknown,
+            VALUES_EXACT => ValueState::Exact(std::sync::Arc::new(
+                r.value_counts()
+                    .map_err(|e| malformed(format!("{key:?}: {e}")))?,
+            )),
+            VALUES_DECLINED => ValueState::Declined,
+            state => return Err(malformed(format!("{key:?}: unknown values state {state}"))),
+        };
         let payload_len = r.u16()? as usize;
         records.push((
             EntrySummary {
@@ -479,6 +506,7 @@ fn read_summary(header: &Header, summary: &[u8]) -> Result<SummarySection, Store
                 datatypes,
                 historical_datatypes,
                 integers,
+                values,
             },
             payload_len,
         ));
@@ -647,6 +675,15 @@ impl<'a> Cursor<'a> {
         Ok(summary)
     }
 
+    fn value_counts(
+        &mut self,
+    ) -> Result<ValueCounts, fluree_db_core::value_counts::ValueCountsDecodeError> {
+        let mut pos = 0;
+        let counts = ValueCounts::decode(self.bytes, &mut pos)?;
+        self.bytes = &self.bytes[pos..];
+        Ok(counts)
+    }
+
     fn remaining(&self) -> usize {
         self.bytes.len()
     }
@@ -696,6 +733,29 @@ mod tests {
                         others: 1,
                         sum: -7 * i128::from(n),
                     })),
+                },
+                // Exact, declined and unknown, by size.
+                values: match n % 3 {
+                    0 => ValueState::Exact(std::sync::Arc::new(
+                        ValueCounts::from_values(
+                            [
+                                fluree_db_core::value_counts::ValueCount {
+                                    o_type: 3,
+                                    o_key: n,
+                                    count: n + 1,
+                                },
+                                fluree_db_core::value_counts::ValueCount {
+                                    o_type: 0x8007,
+                                    o_key: 9,
+                                    count: 2,
+                                },
+                            ],
+                            8,
+                        )
+                        .unwrap(),
+                    )),
+                    1 => ValueState::Declined,
+                    _ => ValueState::Unknown,
                 },
             },
             values: hll(n, 1),
@@ -820,6 +880,12 @@ mod tests {
     /// fields, the two lengths and the tags.
     const FIRST_INTEGERS_STATE: usize = 40 + 2 + 2 + 3;
 
+    /// The summary section's byte at `i`.
+    fn bytes_at(bytes: &[u8], i: usize) -> u8 {
+        let header = Header::read(bytes).unwrap();
+        decompress(header.summary_frame(bytes), header.summary_len).unwrap()[i]
+    }
+
     #[test]
     fn rejects_a_corrupt_integer_summary() {
         let bytes = hot().encode(1).unwrap();
@@ -846,6 +912,12 @@ mod tests {
             &|s| s[FIRST_INTEGERS_STATE + 1] = 0x80,
             "a varint running into the next field",
         );
+        // The known-empty summary is three zero bytes; the values state of
+        // the first entry, an exact table, follows.
+        assert_eq!(bytes_at(&bytes, FIRST_INTEGERS_STATE + 4), 1);
+        reject(&|s| s[FIRST_INTEGERS_STATE + 4] = 3, "unknown values state");
+        // Its table's first count, 1: zero is not a count.
+        reject(&|s| s[FIRST_INTEGERS_STATE + 8] = 0, "a zero value count");
     }
 
     #[test]

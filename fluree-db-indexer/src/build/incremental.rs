@@ -7543,11 +7543,14 @@ mod prefetched_tests {
     }
 }
 
-/// Initialize the integer summary of each entry the store holds without one
-/// that this window can bring to the keeping threshold, from the base index
-/// (see [`crate::stats::integer_init`]), smallest first within the build's
-/// budget. Returns how many were initialized and how many did not fit. A read
-/// that fails leaves its entry unknown; it costs the build nothing else.
+/// Initialize the integer summary and value frequencies of each entry the
+/// store holds without them that this window can bring to the keeping
+/// threshold, from the base index (see [`crate::stats::integer_init`]),
+/// smallest first within the build's budget. An entry whose distinct-value
+/// estimate is already past twice the cap has its frequencies declined
+/// without a read. Returns how many entries were initialized and how many
+/// did not fit. A read that fails leaves its entry unknown; it costs the
+/// build nothing else.
 async fn initialize_integer_summaries(
     content_store: &Arc<dyn ContentStore>,
     base_root: &fluree_db_binary_index::format::index_root::IndexRoot,
@@ -7558,7 +7561,9 @@ async fn initialize_integer_summaries(
     >,
 ) -> (usize, usize) {
     use crate::stats::integer_init::{BaseIntegerScan, IntegerInitBudget};
+    use fluree_db_core::value_counts::ValueState;
     let min_values = crate::stats::integer_summary_min_values();
+    let hopeless = 2 * crate::stats::value_counts_cap() as u64;
     let mut scan = BaseIntegerScan::new(
         content_store.as_ref(),
         base_root,
@@ -7578,14 +7583,22 @@ async fn initialize_integer_summaries(
     }
     // A pooled graph's entries are left out before any read: there is no
     // tree of their own to read them from.
-    let mut candidates: Vec<(u64, crate::stats::GraphPropertyKey)> = prior
-        .iter()
-        .filter(|(key, hll)| hll.integers_unknown() && scan.readable(key.g_id))
-        .filter_map(|(key, hll)| {
-            let reach = (hll.count.max(0) as u64).saturating_add(*asserts.get(key).unwrap_or(&0));
-            (reach >= min_values).then(|| (hll.count.max(0) as u64, key.clone()))
-        })
-        .collect();
+    let mut candidates: Vec<(u64, crate::stats::GraphPropertyKey)> = Vec::new();
+    for (key, hll) in prior.iter_mut() {
+        if !scan.readable(key.g_id) {
+            continue;
+        }
+        let reach = (hll.count.max(0) as u64).saturating_add(*asserts.get(key).unwrap_or(&0));
+        if reach < min_values {
+            continue;
+        }
+        if hll.values_unknown() && hll.values_hll.estimate() > hopeless {
+            hll.initialize_values(ValueState::Declined);
+        }
+        if hll.integers_unknown() || hll.values_unknown() {
+            candidates.push((hll.count.max(0) as u64, key.clone()));
+        }
+    }
     if candidates.is_empty() {
         return (0, 0);
     }
@@ -7593,15 +7606,22 @@ async fn initialize_integer_summaries(
     let mut initialized = 0;
     for (_, key) in &candidates {
         match scan.scan(key).await {
-            Ok(Some(summary)) => {
+            Ok(Some(base)) => {
                 if let Some(hll) = prior.get_mut(key) {
-                    hll.initialize_integers(summary);
+                    if hll.integers_unknown() {
+                        if let Some(summary) = base.integers {
+                            hll.initialize_integers(summary);
+                        }
+                    }
+                    if hll.values_unknown() {
+                        hll.initialize_values(base.values);
+                    }
                     initialized += 1;
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!(?key, error = %e, "integer summary initialization read failed");
+                tracing::warn!(?key, error = %e, "base summary initialization read failed");
             }
         }
     }

@@ -12,6 +12,7 @@ use fluree_db_binary_index::format::stats_store::{
 };
 use fluree_db_binary_index::{StatsSegmentRef, StatsStoreRefs};
 use fluree_db_core::index_stats::GraphPropertyStatEntry;
+use fluree_db_core::value_counts::ValueState;
 use fluree_db_core::{ContentId, ContentKind, ContentStore, GraphId};
 
 use crate::config::StatsCompactionPolicy;
@@ -189,6 +190,7 @@ pub(crate) fn to_hll(e: &StatsEntry) -> IdPropertyHll {
     );
     hll.seed_historical_tags(s.historical_datatypes.iter().copied());
     hll.seed_integers(s.integers.as_deref().copied());
+    hll.seed_values(s.values.clone());
     hll
 }
 
@@ -258,8 +260,10 @@ pub(crate) async fn graph_summaries(
     Ok(by_graph)
 }
 
-/// An entry's summary from its finalized statistics.
-fn summary_of(key: StatsKey, stat: &GraphPropertyStatEntry) -> EntrySummary {
+/// An entry's summary from its finalized statistics; `declined` is whether
+/// the build declined its value frequencies, which the finalized statistics
+/// do not record.
+fn summary_of(key: StatsKey, stat: &GraphPropertyStatEntry, declined: bool) -> EntrySummary {
     let mut datatypes: Vec<(u8, u64)> = stat
         .datatypes
         .iter()
@@ -279,6 +283,11 @@ fn summary_of(key: StatsKey, stat: &GraphPropertyStatEntry) -> EntrySummary {
         datatypes,
         historical_datatypes,
         integers: stat.integers.clone(),
+        values: match &stat.values {
+            Some(t) if t.exact => ValueState::Exact(t.counts.clone()),
+            _ if declined => ValueState::Declined,
+            _ => ValueState::Unknown,
+        },
     }
 }
 
@@ -290,7 +299,7 @@ pub(crate) fn to_entry(
     registers: &IdPropertyHll,
 ) -> StatsEntry {
     StatsEntry {
-        summary: summary_of(key, stat),
+        summary: summary_of(key, stat, registers.values_declined()),
         values: *registers.values_hll.registers(),
         subjects: *registers.subjects_hll.registers(),
     }
@@ -357,7 +366,10 @@ pub fn encode_stats_segments(
                         g_id,
                         p_id: stat.p_id,
                     };
-                    (key.clone(), summary_of(key, stat))
+                    let declined = registers
+                        .get(&key)
+                        .is_some_and(IdPropertyHll::values_declined);
+                    (key.clone(), summary_of(key, stat, declined))
                 })
                 .collect();
             let refs: Vec<EntryRef<'_>> = keyed
@@ -522,6 +534,7 @@ pub fn finalized_graph_stats(
                         p_id: p.p_id,
                     },
                     p,
+                    false,
                 )
             })
         })
@@ -857,6 +870,7 @@ mod tests {
                 datatypes: vec![(3, count)],
                 historical_datatypes: vec![3],
                 integers: None,
+                values: fluree_db_core::value_counts::ValueState::Unknown,
             },
             values: [0; 256],
             subjects: [0; 256],

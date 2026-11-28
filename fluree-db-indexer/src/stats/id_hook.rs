@@ -8,8 +8,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::hll::HllSketch256;
 use fluree_db_core::integer_summary::IntegerSummary;
+use fluree_db_core::value_counts::{ValueCountsEnd, ValueState, ValueTable};
 use fluree_db_core::value_id::ValueTypeTag;
 use fluree_db_core::{GraphId, GraphPropertyStatEntry, GraphStatsEntry, PropertyStatEntry};
+use std::sync::Arc;
 
 use super::hashing::subject_hash;
 
@@ -46,6 +48,11 @@ pub struct IdPropertyHll {
     /// Whether the store held a summary for this entry before this build,
     /// which lowers the bar for keeping it.
     integers_were_kept: bool,
+    /// The exact live value frequencies, moved by the same deltas as
+    /// `count`.
+    values: ValueState,
+    /// As `integers_were_kept`, for `values`.
+    values_were_kept: bool,
 }
 
 impl IdPropertyHll {
@@ -59,6 +66,8 @@ impl IdPropertyHll {
             historical_tag_bits: [0; 4],
             integers: None,
             integers_were_kept: false,
+            values: ValueState::Unknown,
+            values_were_kept: false,
         }
     }
 
@@ -67,6 +76,7 @@ impl IdPropertyHll {
     fn new_counted_from_empty() -> Self {
         Self {
             integers: Some(IntegerSummary::EMPTY),
+            values: ValueState::Exact(Default::default()),
             ..Self::new()
         }
     }
@@ -90,6 +100,30 @@ impl IdPropertyHll {
         self.integers_were_kept = integers.is_some();
     }
 
+    /// Whether the entry's value frequencies are unknown.
+    pub(crate) fn values_unknown(&self) -> bool {
+        self.values == ValueState::Unknown
+    }
+
+    /// Whether a build declined the entry's value frequencies.
+    pub(crate) fn values_declined(&self) -> bool {
+        self.values == ValueState::Declined
+    }
+
+    /// Seed a table just read from the base index for an entry the store
+    /// held without one, or decline it: kept, like any new table, from the
+    /// full threshold.
+    pub(crate) fn initialize_values(&mut self, values: ValueState) {
+        self.values = values;
+        self.values_were_kept = false;
+    }
+
+    /// Seed the frequency state the store held for this entry.
+    pub(crate) fn seed_values(&mut self, values: ValueState) {
+        self.values_were_kept = matches!(values, ValueState::Exact(_));
+        self.values = values;
+    }
+
     /// Create from loaded sketches (for incremental refresh)
     pub fn from_sketches(
         count: i64,
@@ -107,6 +141,8 @@ impl IdPropertyHll {
             historical_tag_bits: [0; 4],
             integers: None,
             integers_were_kept: false,
+            values: ValueState::Unknown,
+            values_were_kept: false,
         }
     }
 
@@ -119,6 +155,13 @@ impl IdPropertyHll {
             .integers
             .zip(other.integers)
             .and_then(|(a, b)| a.combine(b));
+        self.values = match (&self.values, &other.values) {
+            (ValueState::Declined, _) | (_, ValueState::Declined) => ValueState::Declined,
+            (ValueState::Exact(a), ValueState::Exact(b)) => a
+                .combine(b, super::value_counts_cap())
+                .map_or_else(ValueState::ended, |t| ValueState::Exact(Arc::new(t))),
+            _ => ValueState::Unknown,
+        };
         self.values_hll.merge(&other.values_hll);
         self.subjects_hll.merge(&other.subjects_hll);
         self.last_modified_t = self.last_modified_t.max(other.last_modified_t);
@@ -162,6 +205,48 @@ impl IdPropertyHll {
         self.count += delta;
         *self.datatypes.entry(rec.dt.as_u8()).or_insert(0) += delta;
         self.integers = self.integers.and_then(|s| s.apply(delta, rec.integer));
+        if delta != 0 {
+            if let ValueState::Exact(table) = &mut self.values {
+                let applied = match rec.o_type {
+                    Some(o_type) => Arc::make_mut(table).apply(
+                        o_type,
+                        rec.o_key,
+                        delta,
+                        super::value_counts_cap(),
+                    ),
+                    None => Err(ValueCountsEnd::Inconsistent),
+                };
+                if let Err(end) = applied {
+                    self.values = ValueState::ended(end);
+                }
+            }
+        }
+    }
+
+    /// The table to publish, if it agrees with `count` and the entry is
+    /// large enough to keep one, as for [`Self::kept_integers`].
+    fn kept_values(&self, count: u64, min_rows: u64) -> Option<ValueTable> {
+        let ValueState::Exact(table) = &self.values else {
+            return None;
+        };
+        let rows = table.rows()?;
+        if rows != count {
+            tracing::error!(
+                rows,
+                count,
+                "value counts disagree with their entry's count; dropped"
+            );
+            return None;
+        }
+        let bar = if self.values_were_kept {
+            min_rows.div_ceil(2)
+        } else {
+            min_rows
+        };
+        (rows >= bar).then(|| ValueTable {
+            counts: table.clone(),
+            exact: true,
+        })
     }
 
     /// The summary to publish, if it is consistent with `count` and the entry
@@ -247,6 +332,9 @@ pub struct StatsRecord {
     /// source carries no `o_type`, whose hooks do not collect integer
     /// summaries.
     pub integer: Option<i64>,
+    /// The object's `o_type`, for value frequencies; `None` for records
+    /// whose source carries none, which end any table they would move.
+    pub o_type: Option<u16>,
 }
 
 /// Construct a `StatsRecord` from a V2 `RunRecordV2` + op byte.
@@ -297,6 +385,7 @@ pub fn stats_record_from_v2(
         op: op != 0,
         lang_id,
         integer: integer_value(rec.o_type, rec.o_key),
+        o_type: Some(rec.o_type),
     }
 }
 
@@ -521,6 +610,21 @@ impl IdStatsHook {
         for (key, integers) in summaries {
             if let Some(hll) = self.properties.get_mut(&key) {
                 hll.integers = integers;
+            }
+        }
+    }
+
+    /// Replace the value frequencies of `g_id`'s entries `states` names:
+    /// those of an import, counted from its deduplicated live rows.
+    pub fn set_value_states(
+        &mut self,
+        g_id: GraphId,
+        states: impl IntoIterator<Item = (u32, ValueState)>,
+    ) {
+        self.integer_min_values = super::integer_summary_min_values();
+        for (p_id, state) in states {
+            if let Some(hll) = self.properties.get_mut(&GraphPropertyKey { g_id, p_id }) {
+                hll.values = state;
             }
         }
     }
@@ -957,6 +1061,7 @@ impl IdStatsHook {
                     integers: hll
                         .kept_integers(count, self.integer_min_values)
                         .map(Box::new),
+                    values: hll.kept_values(count, self.integer_min_values),
                     datatypes,
                 });
             }
@@ -1088,6 +1193,7 @@ impl IdStatsHook {
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
                     integers: None,
+                    values: None,
                     datatypes,
                 }
             })
@@ -1178,6 +1284,7 @@ impl IdStatsHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_core::value_counts::{ValueCount, ValueCounts};
     use std::collections::HashMap;
 
     /// An arena-stored number counts as its declared datatype, the tag the
@@ -1342,6 +1449,7 @@ mod tests {
             op,
             lang_id: 0,
             integer: Some(7),
+            o_type: Some(fluree_db_core::o_type::OType::XSD_INTEGER.as_u16()),
         }
     }
 
@@ -1402,6 +1510,110 @@ mod tests {
         );
         incr.on_record_with_base_presence(&record(false, 3), true);
         assert_eq!(incr.properties[&key].integers, Some(IntegerSummary::EMPTY));
+    }
+
+    fn valued(o_type: u16, o_key: u64) -> StatsRecord {
+        StatsRecord {
+            o_type: Some(o_type),
+            o_key,
+            ..record(true, 1)
+        }
+    }
+
+    fn table_of(hook: &IdStatsHook) -> Vec<(u64, u64)> {
+        match &hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values {
+            ValueState::Exact(t) => t.values().iter().map(|v| (v.o_key, v.count)).collect(),
+            other => panic!("not exact: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_build_counts_each_value_until_the_cap_declines_it() {
+        let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
+        let mut hook = IdStatsHook::new_hll_only();
+        for key in [3, 1, 3, 3] {
+            hook.count_present(&valued(int, key));
+        }
+        assert_eq!(table_of(&hook), vec![(1, 1), (3, 3)]);
+        let entry = &hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }];
+        assert_eq!(
+            entry.kept_values(4, 4).map(|t| t.counts.len()),
+            Some(2),
+            "kept from the threshold"
+        );
+        assert!(entry.kept_values(4, 5).is_none(), "below it");
+        assert!(
+            entry.kept_values(5, 0).is_none(),
+            "disagreeing with the count"
+        );
+
+        for key in 100..100 + super::super::value_counts_cap() as u64 {
+            hook.count_present(&valued(int, key));
+        }
+        assert!(hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values_declined());
+        let arena = fluree_db_core::o_type::OType::NUM_BIG_INTEGER.as_u16();
+        let mut hook = IdStatsHook::new_hll_only();
+        hook.count_present(&valued(arena, 1));
+        assert!(
+            hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values_declined(),
+            "an arena handle"
+        );
+    }
+
+    #[test]
+    fn incremental_deltas_move_a_seeded_table_and_unknown_stays_unknown() {
+        let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
+        let key = GraphPropertyKey { g_id: 0, p_id: 1 };
+        let mut seeded = IdPropertyHll::new();
+        seeded.count = 2;
+        seeded.seed_values(ValueState::Exact(Arc::new(
+            ValueCounts::from_values(
+                [ValueCount {
+                    o_type: int,
+                    o_key: 7,
+                    count: 2,
+                }],
+                4,
+            )
+            .unwrap(),
+        )));
+        let mut hook = IdStatsHook::with_prior_properties(HashMap::from([(key.clone(), seeded)]));
+        // A reassertion and an absent retraction move nothing.
+        hook.on_record_with_base_presence(&valued(int, 7), true);
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                op: false,
+                ..valued(int, 8)
+            },
+            false,
+        );
+        hook.on_record_with_base_presence(&valued(int, 8), false);
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                op: false,
+                ..valued(int, 7)
+            },
+            true,
+        );
+        assert_eq!(table_of(&hook), vec![(7, 1), (8, 1)]);
+        let entry = &hook.properties[&key];
+        assert!(entry.kept_values(2, 2).is_some(), "a held table");
+        // A record without an o_type ends it.
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                o_type: None,
+                ..valued(int, 9)
+            },
+            false,
+        );
+        assert!(hook.properties[&key].values_unknown());
+
+        let mut hook = seeded_hook(0);
+        hook.on_record_with_base_presence(&valued(int, 1), false);
+        assert!(
+            hook.properties[&key].values_unknown(),
+            "an unknown entry stays unknown"
+        );
     }
 
     fn seeded_hook(count: i64) -> IdStatsHook {

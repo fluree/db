@@ -678,9 +678,13 @@ fn assemble_fast_stats_inner(
             if let Some(p_id) = stats_lookup.runtime_predicate_id_for_sid(&flake.p) {
                 let graph_entry = get_or_insert_graph_entry(&mut graphs, &mut graph_index, g_id);
                 let prop_entry = get_or_insert_graph_property(graph_entry, p_id);
-                // The summary describes the index snapshot; novelty's flakes
-                // are not netted against it, so it no longer holds.
+                // The summary and table describe the index snapshot;
+                // novelty's flakes are not netted against them, so the
+                // summary no longer holds and the table is only an estimate.
                 prop_entry.integers = None;
+                if let Some(values) = prop_entry.values.as_mut() {
+                    values.exact = false;
+                }
                 prop_entry.count = ((prop_entry.count as i64) + delta).max(0) as u64;
                 prop_entry.last_modified_t = prop_entry.last_modified_t.max(flake.t);
                 update_graph_property_datatypes(prop_entry, flake, delta);
@@ -1319,6 +1323,7 @@ fn get_or_insert_graph_property(
         observed_datatypes: Vec::new(),
         historical_datatypes: Vec::new(),
         integers: None,
+        values: None,
     });
     properties.last_mut().expect("just inserted")
 }
@@ -3115,6 +3120,7 @@ mod tests {
                     observed_datatypes: vec![ValueTypeTag::INTEGER.as_u8()],
                     historical_datatypes: vec![],
                     integers: None,
+                    values: None,
                 }]
                 .into(),
                 classes: None,
@@ -3260,6 +3266,7 @@ mod tests {
                     observed_datatypes: vec![ValueTypeTag::INTEGER.as_u8()],
                     historical_datatypes: vec![],
                     integers: None,
+                    values: None,
                 }]
                 .into(),
                 classes: Some(base_classes.into()),

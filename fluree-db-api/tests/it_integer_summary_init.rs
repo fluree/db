@@ -1,5 +1,6 @@
-//! An incremental build initializes the integer summary of an entry that
-//! reaches the keeping threshold, within its budget, from the base index.
+//! An incremental build initializes the integer summary and value
+//! frequencies of an entry that reaches the keeping threshold, within its
+//! budget, from the base index.
 //!
 //! Without it an entry the store holds without a summary stays unknown under
 //! ordinary deltas, so any property that grows past the threshold one window
@@ -7,8 +8,8 @@
 //! entry's live values from the base and then applies the window, so the
 //! window that crossed the threshold counts once.
 //!
-//! Own test binary: the threshold (50) and the budget (one leaf a build) are
-//! read once per process from the environment.
+//! Own test binary: the threshold (50), the budget (one leaf a build) and the
+//! frequency cap (60 values) are read once per process from the environment.
 
 #![cfg(feature = "native")]
 
@@ -31,6 +32,7 @@ const EX: &str = "http://example.org/ns/";
 fn configure() {
     std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "50");
     std::env::set_var("FLUREE_STATS_INTEGER_INIT_REQUESTS", "1");
+    std::env::set_var("FLUREE_STATS_VALUE_CAP", "60");
 }
 
 fn indexer_config() -> IndexerConfig {
@@ -99,8 +101,11 @@ async fn index(fluree: &Fluree, id: &str) -> IndexRoot {
     load_root(fluree, id, &res.root_id.expect("root")).await
 }
 
-/// The default graph's summary for `ex:{local}`.
-fn summary(root: &IndexRoot, local: &str) -> Option<IntegerSummary> {
+/// The default graph's entry for `ex:{local}`.
+fn entry<'a>(
+    root: &'a IndexRoot,
+    local: &str,
+) -> Option<&'a fluree_db_core::GraphPropertyStatEntry> {
     let (&ns, _) = root
         .namespace_codes
         .iter()
@@ -113,11 +118,30 @@ fn summary(root: &IndexRoot, local: &str) -> Option<IntegerSummary> {
         .expect("predicate") as u32;
     let graphs = root.stats.as_ref().unwrap().graphs.as_ref().unwrap();
     let graph = graphs.iter().find(|g| g.g_id == 0).unwrap();
-    graph
-        .properties
-        .iter()
-        .find(|p| p.p_id == p_id)
-        .and_then(|p| p.integers.as_deref().copied())
+    graph.properties.iter().find(|p| p.p_id == p_id)
+}
+
+/// The default graph's summary for `ex:{local}`.
+fn summary(root: &IndexRoot, local: &str) -> Option<IntegerSummary> {
+    entry(root, local).and_then(|p| p.integers.as_deref().copied())
+}
+
+/// The integer values of the default graph's table for `ex:{local}`, each
+/// on one subject.
+fn table(root: &IndexRoot, local: &str) -> Option<Vec<i64>> {
+    let t = entry(root, local)?.values.as_ref()?;
+    assert!(t.counts.values().iter().all(|v| v.count == 1));
+    Some(
+        t.counts
+            .values()
+            .iter()
+            .map(|v| fluree_db_core::value_id::ObjKey::from_u64(v.o_key).decode_i64())
+            .collect(),
+    )
+}
+
+fn values(range: std::ops::RangeInclusive<i64>) -> Option<Vec<i64>> {
+    Some(range.collect())
 }
 
 fn integers(values: std::ops::RangeInclusive<i64>) -> Option<IntegerSummary> {
@@ -170,6 +194,8 @@ async fn a_crossing_entry_is_initialized_within_the_budget_and_counted_once() {
             let root = index(&fluree, id).await;
             assert_eq!(summary(&root, "n"), integers(1..=51));
             assert_eq!(summary(&root, "m"), integers(101..=151));
+            assert_eq!(table(&root, "n"), values(1..=51));
+            assert_eq!(table(&root, "m"), values(101..=151));
             let rebuilt = fluree
                 .reindex(
                     id,
@@ -180,6 +206,7 @@ async fn a_crossing_entry_is_initialized_within_the_budget_and_counted_once() {
             let rebuilt = load_root(&fluree, id, &rebuilt.root_id).await;
             assert_eq!(summary(&rebuilt, "n"), integers(1..=51));
             assert_eq!(summary(&rebuilt, "m"), integers(101..=151));
+            assert_eq!(table(&rebuilt, "n"), values(1..=51));
 
             // Kept down to half the threshold, then dropped.
             update(&fluree, id, &delete("n", 1..=26)).await;
@@ -188,6 +215,52 @@ async fn a_crossing_entry_is_initialized_within_the_budget_and_counted_once() {
             update(&fluree, id, &delete("n", 27..=27)).await;
             let root = index(&fluree, id).await;
             assert_eq!(summary(&root, "n"), None, "24 values: dropped");
+            assert_eq!(table(&root, "n"), None, "24 values: dropped");
+        })
+        .await;
+}
+
+/// An entry past the cap is declined, and stays declined as it shrinks
+/// below it again: only a full rebuild, which sees the whole population,
+/// counts it afresh. Its integer summary is independent of the cap.
+#[tokio::test(flavor = "current_thread")]
+async fn an_entry_past_the_cap_stays_declined_until_a_rebuild() {
+    configure();
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let storage = MemoryStorage::new();
+            let nameservice = MemoryNameService::new();
+            let fluree = start(&storage, &nameservice);
+            let id = "values-cap:main";
+            fluree.create_ledger(id).await.unwrap();
+            update(&fluree, id, &insert("n", 1..=60)).await;
+            let root = index(&fluree, id).await;
+            assert_eq!(table(&root, "n"), values(1..=60), "at the cap");
+
+            update(&fluree, id, &insert("n", 61..=61)).await;
+            let root = index(&fluree, id).await;
+            assert_eq!(table(&root, "n"), None, "one past it");
+            assert_eq!(summary(&root, "n"), integers(1..=61));
+
+            update(&fluree, id, &delete("n", 1..=5)).await;
+            let root = index(&fluree, id).await;
+            assert_eq!(table(&root, "n"), None, "below the cap, still declined");
+            assert_eq!(summary(&root, "n"), integers(6..=61));
+            // A base below the cap now: still declined, not read again.
+            update(&fluree, id, &insert("n", 62..=62)).await;
+            let root = index(&fluree, id).await;
+            assert_eq!(table(&root, "n"), None, "a later window, still declined");
+
+            let rebuilt = fluree
+                .reindex(
+                    id,
+                    ReindexOptions::default().with_indexer_config(indexer_config()),
+                )
+                .await
+                .unwrap();
+            let rebuilt = load_root(&fluree, id, &rebuilt.root_id).await;
+            assert_eq!(table(&rebuilt, "n"), values(6..=62), "counted afresh");
         })
         .await;
 }

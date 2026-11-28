@@ -1320,6 +1320,7 @@ mod tests {
                 observed_datatypes: vec![1],
                 historical_datatypes: vec![],
                 integers: None,
+                values: None,
             }]
             .into(),
             classes: Some(

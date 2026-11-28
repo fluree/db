@@ -97,6 +97,7 @@ pub mod topk;
 pub mod tracking;
 pub mod triple_term;
 pub mod value;
+pub mod value_counts;
 pub mod value_id;
 pub mod vec_bi_dict;
 pub mod vector;

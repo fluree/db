@@ -212,6 +212,7 @@ impl CommitResolver {
                     op: record.op != 0,
                     lang_id: record.lang_id,
                     integer: None,
+                    o_type: None,
                 });
             }
 

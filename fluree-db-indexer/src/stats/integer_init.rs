@@ -1,11 +1,12 @@
-//! Initializing an entry's integer summary from the base index.
+//! Initializing an entry's integer summary and value frequencies from the
+//! base index.
 //!
-//! An incremental build can only move a summary it already has: an entry the
-//! store holds without one stays unknown under ordinary deltas. When such an
-//! entry grows to the keeping threshold, the build reads its live values from
-//! the base index's POST leaves, seeds the summary from them, and lets this
-//! window's records move it as they move every other summary, so each window
-//! change counts once.
+//! An incremental build can only move a summary or table it already has: an
+//! entry the store holds without one stays unknown under ordinary deltas.
+//! When such an entry grows to the keeping threshold, the build reads its
+//! live values from the base index's POST leaves, seeds both from them, and
+//! lets this window's records move them as they move every other entry, so
+//! each window change counts once.
 //!
 //! The read touches only the root (already in hand), the graph's POST branch
 //! manifest and the leaves that hold the property: no dictionary, arena or
@@ -26,6 +27,7 @@ use fluree_db_binary_index::read::leaf_access::{FullBlobLeafHandle, LeafHandle};
 use fluree_db_binary_index::{ColumnProjection, ColumnSet};
 use fluree_db_core::integer_summary::IntegerSummary;
 use fluree_db_core::subject_id::SubjectId;
+use fluree_db_core::value_counts::{ValueCounts, ValueCountsEnd, ValueState};
 use fluree_db_core::{ContentStore, GraphId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -127,10 +129,11 @@ impl<'a> BaseIntegerScan<'a> {
         Ok(branch)
     }
 
-    /// The live integer summary of `key`, when its graph has a tree of its
-    /// own and its POST leaves fit what is left of the budget, which the read
-    /// then spends. `None` leaves the entry unknown.
-    pub async fn scan(&mut self, key: &StatsKey) -> std::io::Result<Option<IntegerSummary>> {
+    /// The live integer summary and value frequencies of `key`, when its
+    /// graph has a tree of its own and its POST leaves fit what is left of
+    /// the budget, which the read then spends. `None` leaves the entry
+    /// unknown.
+    pub async fn scan(&mut self, key: &StatsKey) -> std::io::Result<Option<BaseEntry>> {
         if !self.readable(key.g_id) {
             return Ok(None);
         }
@@ -167,7 +170,9 @@ impl<'a> BaseIntegerScan<'a> {
             output: ColumnSet::EMPTY,
             internal: columns,
         };
-        let mut summary = IntegerSummary::EMPTY;
+        let mut summary = Some(IntegerSummary::EMPTY);
+        let cap = super::value_counts_cap();
+        let mut values: Result<ValueCounts, ValueCountsEnd> = Ok(ValueCounts::default());
         for leaf in leaves {
             let bytes = self
                 .cs
@@ -184,14 +189,28 @@ impl<'a> BaseIntegerScan<'a> {
                     let o_type = entry
                         .o_type_const
                         .unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                    let integer = super::id_hook::integer_value(o_type, batch.o_key.get(row));
-                    let Some(next) = summary.apply(1, integer) else {
-                        return Ok(None);
-                    };
-                    summary = next;
+                    let o_key = batch.o_key.get(row);
+                    let integer = super::id_hook::integer_value(o_type, o_key);
+                    summary = summary.and_then(|s| s.apply(1, integer));
+                    if let Ok(table) = &mut values {
+                        if let Err(end) = table.apply(o_type, o_key, 1, cap) {
+                            values = Err(end);
+                        }
+                    }
                 }
             }
         }
-        Ok(Some(summary))
+        Ok(Some(BaseEntry {
+            integers: summary,
+            values: values.map_or_else(ValueState::ended, |t| ValueState::Exact(Arc::new(t))),
+        }))
     }
+}
+
+/// An entry's live state read from the base index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseEntry {
+    /// `None` past the summary's bounds.
+    pub integers: Option<IntegerSummary>,
+    pub values: ValueState,
 }

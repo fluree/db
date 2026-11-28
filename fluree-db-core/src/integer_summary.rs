@@ -159,7 +159,7 @@ fn unzigzag(v: u128) -> i128 {
     ((v >> 1) as i128) ^ -((v & 1) as i128)
 }
 
-fn write_uvarint(buf: &mut Vec<u8>, mut v: u128) {
+pub(crate) fn write_uvarint(buf: &mut Vec<u8>, mut v: u128) {
     while v >= 0x80 {
         buf.push((v as u8) | 0x80);
         v >>= 7;
@@ -170,7 +170,10 @@ fn write_uvarint(buf: &mut Vec<u8>, mut v: u128) {
 /// The most bytes a u128 takes: 19 × 7 = 133 bits.
 const MAX_VARINT_BYTES: usize = 19;
 
-fn read_uvarint(data: &[u8], pos: &mut usize) -> Result<u128, IntegerSummaryDecodeError> {
+pub(crate) fn read_uvarint(
+    data: &[u8],
+    pos: &mut usize,
+) -> Result<u128, IntegerSummaryDecodeError> {
     let mut value: u128 = 0;
     for i in 0..MAX_VARINT_BYTES {
         let byte = *data

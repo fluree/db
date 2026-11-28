@@ -1361,6 +1361,16 @@ pub fn build_indexes_from_commits(
 
     let mut order_results = build_all_indexes(&build_config).map_err(index_build_err_to_io)?;
     log_index_memory("secondary_index_merge:complete");
+    // The POST build counted the graph's deduplicated live rows; the worker
+    // hooks saw duplicates.
+    if let Some(target_hook) = stats_hook.as_mut() {
+        for (_, result) in order_results
+            .iter_mut()
+            .filter(|(order, _)| *order == RunSortOrder::Post)
+        {
+            target_hook.set_value_states(config.g_id, std::mem::take(&mut result.value_counts));
+        }
+    }
     order_results.push((config.scope().spot_order(), spot_result));
 
     let _ = build_start;
@@ -1442,6 +1452,7 @@ fn build_spot_index_from_commits(
                 total_rows: 0,
                 index_dir: index_dir.to_path_buf(),
                 elapsed: t0.elapsed(),
+                value_counts: Vec::new(),
             },
             class_stats: None,
             merge_duplicates: FxHashMap::default(),
@@ -1578,6 +1589,7 @@ fn build_spot_index_from_commits(
             total_rows,
             index_dir: index_dir.to_path_buf(),
             elapsed: t0.elapsed(),
+            value_counts: Vec::new(),
         },
         class_stats: class_stats_collector.map(SpotClassStatsCollector::finish),
         merge_duplicates,

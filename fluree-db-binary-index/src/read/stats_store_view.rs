@@ -10,6 +10,7 @@ use std::io;
 use std::sync::Arc;
 
 use fluree_db_core::index_stats::{GraphPropertyStatEntry, GraphStatsEntry, PropertyStatEntry};
+use fluree_db_core::value_counts::ValueTable;
 use fluree_db_core::{ContentId, ContentStore, GraphId};
 
 use crate::format::stats_store::{
@@ -220,6 +221,10 @@ impl StatsStoreView {
                 observed_datatypes: PropertyStatEntry::tags_of(&e.datatypes),
                 historical_datatypes: e.historical_datatypes.clone(),
                 integers: e.integers.clone(),
+                values: e.values.exact().map(|counts| ValueTable {
+                    counts: counts.clone(),
+                    exact: true,
+                }),
                 datatypes: e.datatypes.clone(),
             });
         }
@@ -262,6 +267,7 @@ mod tests {
                 datatypes: vec![(1, count)],
                 historical_datatypes: vec![1],
                 integers: None,
+                values: fluree_db_core::value_counts::ValueState::Unknown,
             },
             values: [0; 256],
             subjects: [0; 256],

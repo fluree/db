@@ -207,6 +207,7 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
         &mut buf,
         stats.graphs.as_deref().unwrap_or(&[]),
     );
+    fluree_db_core::stats_wire::encode_value_tail(&mut buf, stats.graphs.as_deref().unwrap_or(&[]));
 
     buf
 }
@@ -632,6 +633,7 @@ mod tests {
                             observed_datatypes: vec![3, 7],
                             historical_datatypes: vec![],
                             integers: None,
+                            values: None,
                         },
                         GraphPropertyStatEntry {
                             p_id: 5,
@@ -643,6 +645,7 @@ mod tests {
                             observed_datatypes: vec![1],
                             historical_datatypes: vec![],
                             integers: None,
+                            values: None,
                         },
                     ]
                     .into(),
@@ -920,6 +923,7 @@ mod tests {
             observed_datatypes: vec![3],
             historical_datatypes: Vec::new(),
             integers: integers.map(Box::new),
+            values: None,
         };
         let graph = |g_id, properties: Vec<GraphPropertyStatEntry>| GraphStatsEntry {
             g_id,
@@ -980,6 +984,67 @@ mod tests {
         for decoded in [decode_stats(&bytes, GraphWidth::Wide).unwrap(), via_core] {
             assert_eq!(summaries_of(&decoded), summaries_of(&stats));
         }
+    }
+
+    /// Exact tables round-trip through both decoders after the integer
+    /// tail; a table novelty made inexact is not written, and a reader that
+    /// predates the tail sees every table unknown.
+    #[test]
+    fn exact_value_tables_round_trip_through_every_decoder() {
+        use fluree_db_core::value_counts::{ValueCount, ValueCounts, ValueTable};
+        let table = |exact| ValueTable {
+            counts: std::sync::Arc::new(
+                ValueCounts::from_values(
+                    [
+                        ValueCount {
+                            o_type: 3,
+                            o_key: 7,
+                            count: 6,
+                        },
+                        ValueCount {
+                            o_type: 0x8007,
+                            o_key: 1 << 40,
+                            count: 4,
+                        },
+                    ],
+                    8,
+                )
+                .unwrap(),
+            ),
+            exact,
+        };
+        let plain = integer_stats();
+        let mut stats = plain.clone();
+        let graphs = stats.graphs.as_mut().unwrap();
+        graphs[0].properties.make_mut()[1].values = Some(table(true));
+        graphs[1].properties.make_mut()[0].values = Some(table(false));
+        graphs[1].properties.make_mut()[1].values = Some(table(true));
+        let tables = |stats: &IndexStats| -> Vec<(u32, u32, Option<ValueTable>)> {
+            stats
+                .graphs
+                .iter()
+                .flatten()
+                .flat_map(|g| {
+                    g.properties
+                        .iter()
+                        .map(move |p| (g.g_id, p.p_id, p.values.clone()))
+                })
+                .collect()
+        };
+        let mut want = tables(&stats);
+        want[2].2 = None;
+
+        let bytes = encode_stats(&stats);
+        let (via_core, consumed) =
+            fluree_db_core::stats_wire::decode_stats(&bytes, GraphWidth::Wide).unwrap();
+        assert_eq!(consumed, bytes.len());
+        for decoded in [decode_stats(&bytes, GraphWidth::Wide).unwrap(), via_core] {
+            assert_eq!(tables(&decoded), want);
+            assert_eq!(summaries_of(&decoded), summaries_of(&stats));
+        }
+        let without = encode_stats(&plain);
+        assert_eq!(&bytes[..without.len()], &without[..]);
+        assert_eq!(bytes[without.len()], 5, "the value tail follows");
     }
 
     /// A reader that predates the integer tail stops at it, so every summary
@@ -1335,6 +1400,7 @@ mod tests {
                     observed_datatypes: vec![1, 7],
                     historical_datatypes: vec![1, 7, 9],
                     integers: None,
+                    values: None,
                 }]
                 .into(),
                 classes: None,
