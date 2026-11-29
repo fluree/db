@@ -32,10 +32,8 @@ use fluree_db_core::{ContentStore, GraphId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// What one build may read to initialize summaries. Provisional: the
-/// `FLUREE_STATS_INTEGER_INIT_REQUESTS` and `FLUREE_STATS_INTEGER_INIT_ROWS`
-/// environment variables override it for measurement.
-#[derive(Debug, Clone, Copy)]
+/// What one build may read to initialize summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegerInitBudget {
     /// Storage requests: a branch manifest or a leaf each.
     pub requests: usize,
@@ -44,14 +42,7 @@ pub struct IntegerInitBudget {
 
 impl Default for IntegerInitBudget {
     fn default() -> Self {
-        static BUDGET: std::sync::OnceLock<IntegerInitBudget> = std::sync::OnceLock::new();
-        *BUDGET.get_or_init(|| {
-            let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-            Self {
-                requests: var("FLUREE_STATS_INTEGER_INIT_REQUESTS").map_or(256, |v| v as usize),
-                rows: var("FLUREE_STATS_INTEGER_INIT_ROWS").unwrap_or(4_000_000),
-            }
-        })
+        super::thresholds().integer_init
     }
 }
 

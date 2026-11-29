@@ -9,7 +9,8 @@
 //! window that crossed the threshold counts once.
 //!
 //! Own test binary: the threshold (50), the budget (one leaf a build) and the
-//! frequency cap (60 values) are read once per process from the environment.
+//! frequency cap (60 values) are set once per process with
+//! `override_thresholds`.
 
 #![cfg(feature = "native")]
 
@@ -30,9 +31,15 @@ mod support;
 const EX: &str = "http://example.org/ns/";
 
 fn configure() {
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "50");
-    std::env::set_var("FLUREE_STATS_INTEGER_INIT_REQUESTS", "1");
-    std::env::set_var("FLUREE_STATS_VALUE_CAP", "60");
+    use fluree_db_indexer::stats::{integer_init::IntegerInitBudget, StatsThresholds};
+    fluree_db_indexer::stats::override_thresholds(StatsThresholds {
+        integer_min_values: 50,
+        value_counts_cap: 60,
+        integer_init: IntegerInitBudget {
+            requests: 1,
+            ..StatsThresholds::RELEASE.integer_init
+        },
+    });
 }
 
 fn indexer_config() -> IndexerConfig {
