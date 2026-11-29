@@ -193,6 +193,17 @@ fn stats_view_for_db_in(
         let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
         view.value_counts =
             binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
+        // Only the corrected seed look-ahead reads these; the current one
+        // leaves the class tables untouched.
+        if crate::planner::seed_estimates() == crate::planner::SeedEstimates::Corrected {
+            if let Some(store) = binary_store {
+                view.types_per_subject_edge =
+                    fluree_db_core::stats_view::TypesPerSubjectEdge::from_stats(
+                        Arc::clone(&stats),
+                        Arc::clone(store.p_sid_table()),
+                    );
+            }
+        }
         // Per-(class, predicate) coverage counts may be consulted for semantic
         // elision of redundant `rdf:type` filters — but only when they are
         // exact for the current state. The query stats cache cannot resolve the

@@ -2300,7 +2300,7 @@ fn seed_lookahead_enabled() -> bool {
 
 /// Which per-step estimates [`look_ahead_seed`] scores candidate orders with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SeedEstimates {
+pub(crate) enum SeedEstimates {
     /// The running estimate the physical join choice reads.
     Current,
     /// [`corrected_step_rows`] where it applies, the current one elsewhere.
@@ -2309,7 +2309,7 @@ enum SeedEstimates {
 
 /// `FLUREE_PLANNER_SEED_ESTIMATES=corrected` scores the seed look-ahead's
 /// candidates with [`SeedEstimates::Corrected`], to measure what it changes.
-fn seed_estimates() -> SeedEstimates {
+pub(crate) fn seed_estimates() -> SeedEstimates {
     static MODE: std::sync::OnceLock<SeedEstimates> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("FLUREE_PLANNER_SEED_ESTIMATES").as_deref() {
@@ -2404,11 +2404,14 @@ fn chain_rows(order: &[Pattern], stats: &StatsView, estimates: SeedEstimates) ->
         if let Pattern::Triple(tp) = p {
             let corrected = match estimates {
                 SeedEstimates::Current => None,
-                SeedEstimates::Corrected => corrected_step_rows(tp, &bound, &reached, stats),
+                SeedEstimates::Corrected => {
+                    let step = corrected_step_rows(tp, &bound, &reached, stats);
+                    reached.record(tp, &bound, stats);
+                    step
+                }
             };
             rows *= corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
             total += rows;
-            reached.record(tp, &bound, stats);
         }
         bound.extend(p.produced_vars());
     }
@@ -2494,8 +2497,7 @@ fn corrected_step_rows(
         }
         return stats
             .types_per_subject_edge
-            .get(reached.subject_of.get(&s)?)
-            .copied();
+            .get(reached.subject_of.get(&s)?);
     }
     let prop = property_stats(stats, &tp.p)?;
     let share = |part: f64, whole: f64| (part / whole).min(1.0);
@@ -4206,12 +4208,13 @@ mod tests {
                 .map(|&(c, n)| (FlakeValue::Ref(sid(c)), n))
                 .collect(),
         )])));
-        stats.types_per_subject_edge = HashMap::from([
-            (sid("producer"), 6.0),
-            (sid("reviewFor"), 1.0),
-            (sid("reviewer"), 1.0),
-            (sid("country"), 1.0),
-        ]);
+        stats.types_per_subject_edge =
+            fluree_db_core::stats_view::TypesPerSubjectEdge::from_ratios(HashMap::from([
+                (sid("producer"), 6.0),
+                (sid("reviewFor"), 1.0),
+                (sid("reviewer"), 1.0),
+                (sid("country"), 1.0),
+            ]));
         stats
     }
 
@@ -4348,7 +4351,11 @@ mod tests {
             stats.properties.insert(sid(p), stat(100, 10, 100));
         }
         stats.properties.insert(rdf_type(), stat(1_000, 20, 500));
-        stats.types_per_subject_edge = HashMap::from([(sid("producer"), 6.0), (sid("label"), 1.5)]);
+        stats.types_per_subject_edge =
+            fluree_db_core::stats_view::TypesPerSubjectEdge::from_ratios(HashMap::from([
+                (sid("producer"), 6.0),
+                (sid("label"), 1.5),
+            ]));
         let (s, o, t, r) = (VarId(0), VarId(1), VarId(2), VarId(3));
         let edge = |p: &str| TriplePattern::new(Ref::Var(s), Ref::Sid(sid(p)), Term::Var(o));
         let types = TriplePattern::new(Ref::Var(s), Ref::Sid(rdf_type()), Term::Var(t));

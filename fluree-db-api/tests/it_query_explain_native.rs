@@ -528,12 +528,20 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
 
             let stats = ledger.snapshot.stats.as_ref().expect("indexed stats");
             let view = fluree_db_core::StatsView::from_db_stats_with_namespaces(stats, &ledger.snapshot);
+            let store = ledger
+                .binary_store
+                .as_ref()
+                .expect("indexed")
+                .0
+                .clone()
+                .downcast::<fluree_db_binary_index::BinaryIndexStore>()
+                .expect("binary index store");
+            let ratios = fluree_db_core::stats_view::TypesPerSubjectEdge::from_stats(
+                std::sync::Arc::clone(stats),
+                std::sync::Arc::clone(store.p_sid_table()),
+            );
             let encoder = view.iri_encoder.as_ref().expect("namespace table");
-            let ratio = |p: &str| {
-                view.types_per_subject_edge
-                    .get(&encoder.encode(&format!("http://example.org/{p}")))
-                    .copied()
-            };
+            let ratio = |p: &str| ratios.get(&encoder.encode(&format!("http://example.org/{p}")));
             assert_eq!(ratio("producer"), Some(2.0));
             assert_eq!(ratio("tag"), Some(1.0));
             let tag = view
