@@ -402,14 +402,33 @@ fn plan_patterns_to_json(
 }
 
 /// What an explain knows of the view it plans for, beyond its snapshot.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct ExplainScope {
-    /// The executor's semantic-elision gate for the view (root policy).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ExplainScope<'a> {
+    /// The executor's semantic-elision gate for the view (root policy), before
+    /// the query's own union default graph closes it.
     pub allow_semantic_elision: bool,
-    /// The planner stats execution reads for the view
+    /// The view, for the planner stats execution reads
     /// ([`fluree_db_query::query_planner_stats_view`]). `None` plans from the
-    /// snapshot's own indexed stats, as the snapshot-only entry points do.
-    pub stats: Option<std::sync::Arc<StatsView>>,
+    /// snapshot's own indexed stats, as the snapshot-only entry points and a
+    /// governed view (whose snapshot carries none) do.
+    pub db: Option<fluree_db_core::GraphDbRef<'a>>,
+    /// Whether a query on the view can read a union default graph at all.
+    pub union_eligible: bool,
+    /// Whether it does when the query does not say (the view's or the
+    /// ledger's setting).
+    pub union_by_default: bool,
+}
+
+impl ExplainScope<'_> {
+    /// Execution's semantic-elision gate for a query that asks for
+    /// `requested_union` (its own union-default-graph switch): root policy, and
+    /// no union default graph, which reads past the default graph's stats. The
+    /// query's switch decides, then the view's or ledger's default, and only
+    /// where a union is possible at all.
+    fn allows_semantic_elision(&self, requested_union: Option<bool>) -> bool {
+        let union = self.union_eligible && requested_union.unwrap_or(self.union_by_default);
+        self.allow_semantic_elision && !union
+    }
 }
 
 /// Shared explain logic operating on an already-parsed query.
@@ -427,7 +446,7 @@ fn explain_from_parsed(
     parsed: &Query,
     query_echo: JsonValue,
     where_clause: Option<JsonValue>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let compactor = IriCompactor::new(snapshot.shared_namespaces(), &parsed.context);
 
@@ -501,7 +520,11 @@ fn explain_from_parsed(
         &normalize_term,
     );
 
-    let stats_view: Option<std::sync::Arc<StatsView>> = scope.stats.clone().or_else(|| {
+    let allow_semantic_elision = scope.allows_semantic_elision(parsed.union_default_graph);
+    let execution_stats = scope
+        .db
+        .and_then(|db| fluree_db_query::query_planner_stats_view(db, allow_semantic_elision));
+    let stats_view: Option<std::sync::Arc<StatsView>> = execution_stats.or_else(|| {
         snapshot.stats.as_ref().map(|stats| {
             std::sync::Arc::new(StatsView::from_db_stats_with_namespaces(stats, snapshot))
         })
@@ -560,7 +583,7 @@ fn explain_from_parsed(
         // One ledger's own default graph, as the query runs over it.
         let planning = fluree_db_query::PlanningContext::current()
             .with_dataset_scope(None)
-            .with_semantic_elision(scope.allow_semantic_elision);
+            .with_semantic_elision(allow_semantic_elision);
         let stats_arc = stats_view.clone();
         match fluree_db_query::build_operator_tree(parsed, stats_arc, &planning) {
             Ok(op) => serde_json::to_value(op.describe()).unwrap_or(JsonValue::Null),
@@ -661,7 +684,7 @@ pub(crate) fn explain_jsonld_for_view(
     snapshot: &fluree_db_core::LedgerSnapshot,
     query_json: &JsonValue,
     default_context: Option<&JsonValue>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) = parse_jsonld_query(query_json, snapshot, default_context, None)?;
 
@@ -717,7 +740,7 @@ pub(crate) fn explain_cypher_for_view(
     cypher: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_cypher::ParamMap>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) = crate::query::helpers::parse_cypher_to_ir(
         cypher,
@@ -754,10 +777,43 @@ pub(crate) fn explain_sparql_for_view(
     sparql: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_sparql::ParamMap>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) =
         parse_sparql_to_ir(None, sparql, snapshot, default_context, params, false)?;
 
     explain_from_parsed(snapshot, &vars, &parsed, json!(sparql), None, scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExplainScope;
+
+    /// The gate execution applies (`execute_view_read`): root policy and no
+    /// union default graph, the query's own switch first, then the view's or
+    /// ledger's default, and a union only where one is possible.
+    #[test]
+    fn explain_elides_only_where_execution_does() {
+        let scope = |root, union_eligible, union_by_default| ExplainScope {
+            allow_semantic_elision: root,
+            db: None,
+            union_eligible,
+            union_by_default,
+        };
+        for (root, eligible, by_default, requested, allows) in [
+            (true, false, false, None, true),
+            (true, true, false, None, true),
+            (true, true, false, Some(true), false),
+            (true, true, true, None, false),
+            (true, true, true, Some(false), true),
+            (true, false, true, Some(true), true),
+            (false, false, false, None, false),
+        ] {
+            assert_eq!(
+                scope(root, eligible, by_default).allows_semantic_elision(requested),
+                allows,
+                "root {root}, union possible {eligible}, by default {by_default}, requested {requested:?}"
+            );
+        }
+    }
 }
