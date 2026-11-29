@@ -193,15 +193,11 @@ fn stats_view_for_db_in(
         let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
         view.value_counts =
             binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
-        // Only the seed look-ahead reads these: without it, the class tables
-        // stay untouched.
-        if crate::planner::seed_lookahead_enabled() {
-            if let Some(source) =
-                binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
-            {
-                view.types_per_subject_edge =
-                    fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
-            }
+        if let Some(source) =
+            binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
+        {
+            view.types_per_subject_edge =
+                fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
         }
         // Per-(class, predicate) coverage counts may be consulted for semantic
         // elision of redundant `rdf:type` filters — but only when they are
