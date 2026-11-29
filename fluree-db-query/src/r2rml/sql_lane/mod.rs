@@ -463,6 +463,13 @@ impl Operator for SqlBlockOperator {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match (&mut self.chain, &mut self.child) {
+            (Some(c), _) | (None, Some(c)) => vec![c],
+            _ => Vec::new(),
+        }
+    }
+
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("graph".into(), self.graph_iri.to_string().into());
@@ -1437,6 +1444,10 @@ impl Operator for SqlBlockSource {
 
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {

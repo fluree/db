@@ -1715,7 +1715,7 @@ Content-Type: application/json
 
 ### GET/POST /explain
 
-Return a query plan without executing the query. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
+Return a query plan without executing the query, or with `analyze=true` run it and report what executed. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
 
 **URL:**
 ```
@@ -1728,6 +1728,7 @@ POST /explain[/{ledger...}]
 - SPARQL body: returns the plan for the parsed SPARQL query. On the ledger-scoped endpoint (`/explain/{ledger}`) a `FROM` must name the path's ledger, optionally with a time pin (`FROM <mydb:main@t:5>`), and the plan is for that snapshot.
 - A time pin in the path (`/explain/{ledger}@t:5`) plans against that snapshot, with the same forms and rules as [`/query/{ledger}`](#post-queryledger). On a pinned path a SPARQL `FROM` must repeat the pin.
 - Cypher body (`Content-Type: application/cypher`): returns the plan for the lowered Cypher query. Accepts raw Cypher or the `{"cypher": "...", "params": {...}}` envelope — `$param` references are substituted before lowering, exactly like `/query`. Ledger-scoped endpoint only (the connection-scoped `/explain` returns 400 for Cypher).
+- `analyze=true` (ledger-scoped endpoint, SPARQL without `FROM`): runs the query and returns the operator tree that executed, with actual rows and inclusive time per node. See [Explain Analyze](../query/explain.md#explain-analyze). Other lanes return 400 for it, as does a policy-scoped request.
 - SPARQL UPDATE is rejected (HTTP 400) — use `/update` for updates.
 - Same ledger-scope enforcement for Bearer tokens as `/query`.
 

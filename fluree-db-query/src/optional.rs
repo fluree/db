@@ -1617,13 +1617,16 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
 
         // Build the operator tree using build_where_operators_seeded
         // Propagate errors - planning failures should not be silently swallowed
-        let op = crate::execute::build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &self.inner_patterns,
-            self.stats.clone(),
-            None,
-            &self.planning,
-        )?;
+        let op = crate::analyze::adopt(
+            crate::execute::build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &self.inner_patterns,
+                self.stats.clone(),
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
 
         Ok(Some(op))
     }
@@ -1845,13 +1848,16 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
         // produces them subject-first.
         let seed_schema: Arc<[VarId]> = Arc::from(seed_vars.clone().into_boxed_slice());
         let seed = MaterializedSeedOperator::new(seed_schema, seed_rows, ctx.batch_size)?;
-        let mut inner = crate::execute::build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &self.inner_patterns,
-            self.stats.clone(),
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            crate::execute::build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &self.inner_patterns,
+                self.stats.clone(),
+                None,
+                &self.planning,
+            )?,
+            1,
+        );
 
         // The inner output must expose every correlation var (for partitioning)
         // and every optional-only var (for combine). If emission pruning dropped
@@ -2624,6 +2630,9 @@ impl OptionalOperator {
 impl Operator for OptionalOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.required.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.required]
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.combined_schema)

@@ -313,6 +313,9 @@ impl Operator for ListEntriesOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
+    }
 
     fn schema(&self) -> &[VarId] {
         &self.schema

@@ -395,8 +395,10 @@ async fn eval_pattern_comprehension_for_row(
     planning: &crate::temporal_mode::PlanningContext,
 ) -> Result<Binding> {
     let seed = correlation_seed(batch, row_idx);
-    let mut op =
-        build_where_operators_seeded(Some(Box::new(seed)), patterns, None, None, planning)?;
+    let mut op = crate::analyze::adopt(
+        build_where_operators_seeded(Some(Box::new(seed)), patterns, None, None, planning)?,
+        0,
+    );
     op.open(ctx).await?;
 
     // The projection may itself hold an async subquery (a nested EXISTS or
@@ -829,6 +831,10 @@ impl Operator for FilterOperator {
 
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

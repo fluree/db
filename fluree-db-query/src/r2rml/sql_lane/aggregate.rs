@@ -789,6 +789,14 @@ impl Operator for SqlAggregateOperator {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match (&mut self.chain, &mut self.fallback) {
+            (Some(c), _) => vec![c],
+            (None, Some(f)) => vec![f],
+            _ => Vec::new(),
+        }
+    }
+
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("graph".into(), self.plan.graph_iri.to_string().into());

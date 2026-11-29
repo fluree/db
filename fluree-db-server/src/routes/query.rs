@@ -220,6 +220,9 @@ pub struct SparqlParams {
     /// `QueryExecutionOptions::with_params` binds them. The SPARQL Protocol
     /// itself has no binding.
     pub params: Option<fluree_db_sparql::ParamMap>,
+    /// `analyze=true` on the explain endpoint: run the query and report the
+    /// operator tree that executed (`EXPLAIN ANALYZE`).
+    pub analyze: bool,
     /// Whether a default-context flag has been read, so a second is refused.
     default_context_seen: bool,
 }
@@ -259,6 +262,17 @@ impl SparqlParams {
                         other => {
                             return Err(ServerError::bad_request(format!(
                                 "`{key}` must be true or false; got {other:?}"
+                            )))
+                        }
+                    };
+                }
+                "analyze" => {
+                    self.analyze = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(ServerError::bad_request(format!(
+                                "`analyze` must be true or false; got {other:?}"
                             )))
                         }
                     };
@@ -1591,6 +1605,15 @@ pub async fn explain_ledger(
             set_span_error_code(&span, "error:BadRequest");
         })?;
         let ledger = path.ledger.clone();
+        let refuse_analyze = |span: &tracing::Span| -> Result<()> {
+            if params.analyze {
+                set_span_error_code(span, "error:BadRequest");
+                return Err(ServerError::bad_request(
+                    "`analyze=true` supports a SPARQL query over this ledger without FROM clauses",
+                ));
+            }
+            Ok(())
+        };
 
         // Handle SPARQL explain
         if is_sparql_request(&headers, &credential, &params) {
@@ -1618,6 +1641,7 @@ pub async fn explain_ledger(
                 .unwrap_or_default();
             let has_dataset_clauses = !from_ids.is_empty();
             if has_dataset_clauses {
+                refuse_analyze(&span)?;
                 let base_path = crate::error::scope_id(&ledger)?;
                 for from in &from_ids {
                     let base = crate::error::scope_id(from)?;
@@ -1673,11 +1697,18 @@ pub async fn explain_ledger(
                     .map_err(ServerError::Api)?,
             };
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
-            let result = state
-                .fluree
-                .explain_sparql_with_params(&db, &sparql, params.params.as_ref())
-                .await
-                .map_err(ServerError::Api)?;
+            let result = if params.analyze {
+                state
+                    .fluree
+                    .explain_analyze(&db, sparql.as_str(), params.execution_options(&state))
+                    .await
+            } else {
+                state
+                    .fluree
+                    .explain_sparql_with_params(&db, &sparql, params.params.as_ref())
+                    .await
+            }
+            .map_err(ServerError::Api)?;
 
             tracing::info!(status = "success", query_kind = "sparql", "explain completed");
             return Ok(Json(result));
@@ -1687,6 +1718,7 @@ pub async fn explain_ledger(
         // ledger resolution and `$param` envelope handling as the Cypher
         // query path, so the reported plan matches what /query would run.
         if headers.is_cypher_query() {
+            refuse_analyze(&span)?;
             if let Some(p) = bearer.0.as_ref() {
                 if !credential.is_signed() && !p.can_read(&crate::error::scope_id(&ledger)?) {
                     set_span_error_code(&span, "error:Forbidden");
@@ -1726,6 +1758,7 @@ pub async fn explain_ledger(
         }
 
         // Handle JSON-LD explain (JSON body)
+        refuse_analyze(&span)?;
         let mut query_json: JsonValue = credential.body_json()?;
         if should_log_query_text(&state.telemetry_config) {
             if let Ok(query_text) = serde_json::to_string(&query_json) {

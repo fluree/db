@@ -413,6 +413,47 @@ async fn explain_plans_the_bound_query() {
     assert!(plan.to_string().contains("s1"), "{plan}");
 }
 
+/// `analyze=true` runs the bound query and measures it: one row for `ex:s1`,
+/// three unbound. A route that dropped the binding would measure three.
+#[tokio::test]
+async fn explain_analyze_runs_the_bound_query() {
+    let (_tmp, app) = seeded_app().await;
+    let path = format!("/v1/fluree/explain/{LEDGER}?analyze=true");
+
+    let bound = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "{path}&{}",
+            bindings(&[("s", "<http://ex.org/s1>")])
+        ))
+        .header("content-type", "application/sparql-query")
+        .body(Body::from(BY_SUBJECT))
+        .unwrap();
+    let (status, report) = send(&app, bound).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["analyze"]["rows"], 1, "{report}");
+    assert_eq!(
+        report["analyze"]["roots"][0]["actual"]["rows"], 1,
+        "{report}"
+    );
+
+    let unbound = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/sparql-query")
+        .body(Body::from(BY_SUBJECT))
+        .unwrap();
+    let (status, report) = send(&app, unbound).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["analyze"]["rows"], 3, "{report}");
+
+    // Lanes analyze does not cover refuse it rather than plan only.
+    let from_ledger =
+        format!("PREFIX ex: <http://ex.org/> SELECT ?n FROM <{LEDGER}> WHERE {{ ?s ex:name ?n }}");
+    let (status, body) = send(&app, direct_post(&path, &from_ledger, &[])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 /// Each explain lane a `FROM` selects plans the bound query: the connection
 /// route at the head, the connection route's dataset lane (a time-travel
 /// `fluree-ledger` header), and the ledger route's connection lane.

@@ -154,13 +154,16 @@ impl DefaultGraphSourceOperator {
         row_idx: usize,
     ) -> Result<()> {
         let seed = SeedOperator::from_batch_row(parent_batch, row_idx);
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &self.inner_patterns,
-            self.stats.clone(),
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &self.inner_patterns,
+                self.stats.clone(),
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
 
         inner.open(ctx).await?;
 
@@ -253,13 +256,16 @@ impl Operator for DefaultGraphSourceOperator {
             );
         if builds_once {
             let child = std::mem::replace(&mut self.child, Box::new(EmptyOperator::new()));
-            let mut delegate = build_where_operators_seeded(
-                Some(child),
-                &self.inner_patterns,
-                self.stats.clone(),
-                None,
-                &self.planning,
-            )?;
+            let mut delegate = crate::analyze::adopt(
+                build_where_operators_seeded(
+                    Some(child),
+                    &self.inner_patterns,
+                    self.stats.clone(),
+                    None,
+                    &self.planning,
+                )?,
+                1,
+            );
             delegate.open(ctx).await?;
             self.delegate = Some(delegate);
         } else {
@@ -368,6 +374,9 @@ impl Operator for DefaultGraphSourceOperator {
     /// operator.
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
