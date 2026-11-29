@@ -200,8 +200,8 @@ fn stats_view_for_db_in(
                 view.types_per_subject_edge =
                     fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(Arc::new(
                         RootTypesPerSubjectEdge {
-                            store: Arc::clone(store),
-                            stats: Arc::clone(stats),
+                            store: Arc::downgrade(store),
+                            stats: Arc::downgrade(stats),
                         },
                     ));
             }
@@ -398,18 +398,17 @@ pub fn value_counts_for_root(
 /// Types per subject edge read from the live index root: derived once, on
 /// the store, from the root's published class tables, since a novelty merge
 /// keeps class counts only (an estimate as of the publish, like the value
-/// tables).
+/// tables). Held weakly: a cached view must not keep its root's store alive,
+/// and a root that is gone has no ratios.
 struct RootTypesPerSubjectEdge {
-    store: Arc<BinaryIndexStore>,
-    stats: Arc<IndexStats>,
+    store: std::sync::Weak<BinaryIndexStore>,
+    stats: std::sync::Weak<IndexStats>,
 }
 
 impl fluree_db_core::stats_view::TypesPerSubjectEdgeSource for RootTypesPerSubjectEdge {
     fn ratio(&self, property: &fluree_db_core::Sid) -> Option<f64> {
-        self.store
-            .types_per_subject_edge(&self.stats)
-            .get(property)
-            .copied()
+        let (store, stats) = (self.store.upgrade()?, self.stats.upgrade()?);
+        store.types_per_subject_edge(&stats).get(property).copied()
     }
 }
 

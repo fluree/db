@@ -230,37 +230,82 @@ impl std::fmt::Debug for TypesPerSubjectEdge {
     }
 }
 
-/// [`TypesPerSubjectEdge`]'s ratios from `stats`' per-graph property and class
-/// tables, with `predicate_sids` naming each predicate id. Graph by graph
-/// against that graph's own count of the property, then pooled. A property
-/// with facts in a graph without a class table (class tracking off there, or
-/// a system graph whose classes a build leaves out) has no ratio: its
-/// subjects' types there are unknown. A graph without facts of the property
-/// changes nothing.
+/// [`TypesPerSubjectEdge`]'s ratios for `stats`, with `predicate_sids` naming
+/// each predicate id. A property with facts in a graph without a class table
+/// (class tracking off there, or a system graph whose classes a build leaves
+/// out) has no ratio: its subjects' types there are unknown. A graph without
+/// facts of the property changes nothing.
+///
+/// Read from the published ledger-wide tables, the union of every graph's
+/// class table over the property totals, so only graphs without a class table
+/// are visited; [`derive_types_per_subject_edge_by_graph`] when those tables
+/// are missing.
 pub fn derive_types_per_subject_edge(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    let (Some(classes), Some(properties), Some(graphs)) = (
+        stats.classes.as_deref(),
+        stats.properties.as_deref(),
+        stats.graphs.as_deref(),
+    ) else {
+        return derive_types_per_subject_edge_by_graph(stats, predicate_sids);
+    };
+    let untabled = untabled_properties(graphs, predicate_sids);
+    let mut typed: HashMap<&Sid, u64> = HashMap::new();
+    for usage in classes.iter().flat_map(|c| &c.properties) {
+        *typed.entry(&usage.property_sid).or_insert(0) +=
+            usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+    }
+    properties
+        .iter()
+        .filter(|p| p.count > 0)
+        .map(|p| (Sid::new(p.sid.0, &p.sid.1), p.count))
+        .filter(|(sid, _)| !untabled.contains(sid))
+        .map(|(sid, count)| {
+            let typed = typed.get(&sid).copied().unwrap_or(0);
+            (sid, typed as f64 / count as f64)
+        })
+        .collect()
+}
+
+/// [`derive_types_per_subject_edge`] graph by graph: each graph's class table
+/// against that graph's own count of the property, then pooled.
+pub fn derive_types_per_subject_edge_by_graph(
     stats: &IndexStats,
     predicate_sids: &[Sid],
 ) -> HashMap<Sid, f64> {
     types_per_subject_edge(stats, predicate_sids)
 }
 
-/// See [`TypesPerSubjectEdge`].
+/// The properties with facts in a graph that has no class table.
+fn untabled_properties<'a>(
+    graphs: &[crate::index_stats::GraphStatsEntry],
+    predicate_sids: &'a [Sid],
+) -> std::collections::HashSet<&'a Sid> {
+    graphs
+        .iter()
+        .filter(|g| g.classes.is_none())
+        .flat_map(|g| g.properties.iter())
+        .filter(|p| p.count > 0)
+        .filter_map(|p| predicate_sids.get(p.p_id as usize))
+        .collect()
+}
+
+/// See [`derive_types_per_subject_edge_by_graph`].
 fn types_per_subject_edge(stats: &IndexStats, predicate_sids: &[Sid]) -> HashMap<Sid, f64> {
     let mut typed: HashMap<&Sid, u64> = HashMap::new();
     let mut facts: HashMap<&Sid, u64> = HashMap::new();
-    let mut untabled: std::collections::HashSet<&Sid> = std::collections::HashSet::new();
-    for graph in stats.graphs.iter().flatten() {
-        let held = graph
-            .properties
-            .iter()
-            .filter(|p| p.count > 0)
-            .filter_map(|p| Some((predicate_sids.get(p.p_id as usize)?, p.count)));
+    let graphs = stats.graphs.as_deref().unwrap_or_default();
+    let untabled = untabled_properties(graphs, predicate_sids);
+    for graph in graphs {
         let Some(classes) = graph.classes.as_deref() else {
-            untabled.extend(held.map(|(sid, _)| sid));
             continue;
         };
-        for (sid, count) in held {
-            *facts.entry(sid).or_insert(0) += count;
+        for p in graph.properties.iter().filter(|p| p.count > 0) {
+            if let Some(sid) = predicate_sids.get(p.p_id as usize) {
+                *facts.entry(sid).or_insert(0) += p.count;
+            }
         }
         for usage in classes.iter().flat_map(|c| &c.properties) {
             *typed.entry(&usage.property_sid).or_insert(0) +=
@@ -669,11 +714,38 @@ mod tests {
                 }
             };
         let sids: Arc<[Sid]> = Arc::from(vec![p.clone(), q.clone(), Sid::new(1, "r")]);
+        // Both derivations, the ledger-wide tables built as an index build
+        // does: the union of the class tables, the property counts summed.
         let ratios = |graphs: Vec<GraphStatsEntry>| {
+            let mut totals: HashMap<u32, u64> = HashMap::new();
+            for prop in graphs.iter().flat_map(|g| g.properties.iter()) {
+                *totals.entry(prop.p_id).or_insert(0) += prop.count;
+            }
             let mut stats = entry_with(vec![], vec![]);
+            stats.properties = Some(
+                totals
+                    .into_iter()
+                    .map(|(p_id, count)| {
+                        let sid = &sids[p_id as usize];
+                        PropertyStatEntry {
+                            sid: (sid.namespace_code, sid.name.to_string()),
+                            count,
+                            ndv_values: 1,
+                            ndv_subjects: 1,
+                            last_modified_t: 1,
+                            datatypes: vec![],
+                            observed_datatypes: vec![],
+                            historical_datatypes: vec![],
+                        }
+                    })
+                    .collect(),
+            );
+            stats.classes = crate::index_stats::union_per_graph_classes(&graphs);
             stats.graphs = Some(graphs);
-            let ratios = derive_types_per_subject_edge(&stats, &sids);
-            (ratios.get(&p).copied(), ratios.get(&q).copied())
+            let wide = derive_types_per_subject_edge(&stats, &sids);
+            let by_graph = derive_types_per_subject_edge_by_graph(&stats, &sids);
+            assert_eq!(wide, by_graph, "the two derivations agree");
+            (wide.get(&p).copied(), wide.get(&q).copied())
         };
         // Graph 0: three `p` facts on a subject of A and B, one untyped, and
         // one `q` fact on a B; graph 1: one `p` fact on an A.
