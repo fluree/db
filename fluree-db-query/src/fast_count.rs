@@ -524,18 +524,19 @@ fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u6
 ///
 /// The NumBig o_types ([`OType::is_num_big`]) are numeric but equality-only,
 /// so they are excluded.
+///
+/// Not `xsd:float`: its key orders the double it was written as, while a
+/// FILTER compares it rounded to single precision, so `"16777217"^^xsd:float`
+/// keys above `16777216` but compares equal to it.
 pub(crate) fn otype_okey_order_comparable(ot: OType) -> bool {
-    ot.is_integer()
-        || ot == OType::XSD_DOUBLE
-        || ot == OType::XSD_FLOAT
-        || ot == OType::XSD_DECIMAL_INLINE
+    ot.is_integer() || ot == OType::XSD_DOUBLE || ot == OType::XSD_DECIMAL_INLINE
 }
 
 /// True if this o_type is numeric but NOT o_key-order-comparable, so rows of it
 /// force the numeric-COUNT lanes to defer. With all inline integer subtypes,
-/// `xsd:double`/`xsd:float`, and inline decimals now comparable
-/// ([`otype_okey_order_comparable`]), this is the NumBig arena lanes
-/// (equality-only) and the dormant lossy-f64 `XSD_DECIMAL` lane.
+/// `xsd:double` and inline decimals comparable
+/// ([`otype_okey_order_comparable`]), this is `xsd:float`, the NumBig arena
+/// lanes (equality-only) and the dormant lossy-f64 `XSD_DECIMAL` lane.
 fn otype_unsupported_numeric(raw: u16) -> bool {
     let ot = OType::from_u16(raw);
     (ot.is_numeric() || ot.is_num_big()) && !otype_okey_order_comparable(ot)
@@ -778,7 +779,7 @@ fn count_numeric_compare_in_leaf_slice(
 
 /// `threshold`'s key in `otype`'s order-preserving `o_key` space, or `None`
 /// when it has none there. All inline integer subtypes share `encode_i64`'s
-/// order, doubles and floats `encode_f64`'s, and inline decimals their own
+/// order, doubles `encode_f64`'s, and inline decimals their own
 /// codec, so an integer or decimal threshold and a numerically equal stored
 /// decimal encode identically. A threshold that doesn't fit inline, or a double
 /// threshold against decimal rows, has no key.
@@ -789,12 +790,8 @@ pub(crate) fn encode_numeric_threshold_for_otype(
     use bigdecimal::BigDecimal;
     match (otype, threshold) {
         (ot, FlakeValue::Long(n)) if ot.is_integer() => Some(ObjKey::encode_i64(*n).as_u64()),
-        (OType::XSD_DOUBLE | OType::XSD_FLOAT, FlakeValue::Long(n)) => {
-            Some(ObjKey::encode_f64(*n as f64).as_u64())
-        }
-        (OType::XSD_DOUBLE | OType::XSD_FLOAT, FlakeValue::Double(d)) => {
-            Some(ObjKey::encode_f64(*d).as_u64())
-        }
+        (OType::XSD_DOUBLE, FlakeValue::Long(n)) => Some(ObjKey::encode_f64(*n as f64).as_u64()),
+        (OType::XSD_DOUBLE, FlakeValue::Double(d)) => Some(ObjKey::encode_f64(*d).as_u64()),
         (OType::XSD_DECIMAL_INLINE, FlakeValue::Decimal(d)) => {
             ObjKey::encode_decimal(d).map(ObjKey::as_u64)
         }
@@ -826,7 +823,9 @@ pub(crate) fn threshold_key_interval(
     threshold: &FlakeValue,
 ) -> Option<KeyInterval> {
     let (compare, key, max) = match (otype, threshold) {
-        (OType::XSD_DOUBLE | OType::XSD_FLOAT, FlakeValue::Long(n)) => {
+        // A float has no comparable key ([`otype_okey_order_comparable`]).
+        (OType::XSD_FLOAT, _) => return None,
+        (OType::XSD_DOUBLE, FlakeValue::Long(n)) => {
             let (compare, d) = long_threshold_as_double(compare, *n);
             (
                 compare,
@@ -834,7 +833,7 @@ pub(crate) fn threshold_key_interval(
                 ObjKey::F64_COMPARABLE_MAX.as_u64(),
             )
         }
-        (OType::XSD_DOUBLE | OType::XSD_FLOAT, FlakeValue::Double(d)) => {
+        (OType::XSD_DOUBLE, FlakeValue::Double(d)) => {
             if d.is_nan() {
                 return Some(None);
             }
@@ -961,8 +960,9 @@ fn count_numeric_compare_overlay_parallel(
     threshold: &FlakeValue,
 ) -> Result<Option<u64>> {
     // One interval per order-preserving family: all integer subtypes share the
-    // integer order, doubles and floats the double order, inline decimals their
-    // own. `None` means the threshold has no key in that family.
+    // integer order, doubles the double order, inline decimals their own.
+    // `None` means the threshold has no key in that family. A float has none
+    // ([`otype_okey_order_comparable`]).
     let tk_int = threshold_key_interval(OType::XSD_INTEGER, compare, threshold);
     let tk_dbl = threshold_key_interval(OType::XSD_DOUBLE, compare, threshold);
     let tk_dec = threshold_key_interval(OType::XSD_DECIMAL_INLINE, compare, threshold);
@@ -973,7 +973,7 @@ fn count_numeric_compare_overlay_parallel(
     let tk_for = |ot: OType| -> Option<Option<KeyInterval>> {
         if ot.is_integer() {
             Some(tk_int)
-        } else if ot == OType::XSD_DOUBLE || ot == OType::XSD_FLOAT {
+        } else if ot == OType::XSD_DOUBLE {
             Some(tk_dbl)
         } else if ot == OType::XSD_DECIMAL_INLINE {
             Some(tk_dec)

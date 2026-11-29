@@ -352,14 +352,24 @@ impl ObjectBounds {
     /// To test many objects, [`Self::prepare`] the bounds once.
     #[inline]
     pub fn matches(&self, value: &FlakeValue, dt: &Sid) -> bool {
-        self.matches_object(value, || self.is_string_datatype(dt), None)
+        let float = stored_float(value, || crate::datatypes::is_xsd_float_datatype(dt));
+        self.matches_object(
+            float.as_ref().unwrap_or(value),
+            || self.is_string_datatype(dt),
+            None,
+        )
     }
 
     /// [`Self::matches`] for a binary-index row, whose datatype is its
     /// `o_type`.
     #[inline]
     pub fn matches_encoded(&self, value: &FlakeValue, o_type: OType) -> bool {
-        self.matches_object(value, || self.is_string_otype(o_type), None)
+        let float = stored_float(value, || o_type == OType::XSD_FLOAT);
+        self.matches_object(
+            float.as_ref().unwrap_or(value),
+            || self.is_string_otype(o_type),
+            None,
+        )
     }
 
     /// Whether a flake's datatype `dt` is the string bounds' datatype.
@@ -598,6 +608,19 @@ fn temporal_kind(value: &FlakeValue) -> Option<usize> {
     })
 }
 
+/// A stored `xsd:float` as a FILTER compares it: rounded to single precision,
+/// then compared as that double, against a bound kept at full precision. A
+/// float is stored as the double it was written as, so without this
+/// `"16777217"^^xsd:float` would pass `> 16777216`, which it equals as a
+/// float. `None` for any other value; `is_float` is the row's datatype test.
+#[inline]
+fn stored_float(value: &FlakeValue, is_float: impl FnOnce() -> bool) -> Option<FlakeValue> {
+    match value {
+        FlakeValue::Double(d) if is_float() => Some(FlakeValue::Double(f64::from(*d as f32))),
+        _ => None,
+    }
+}
+
 /// [`ObjectBounds`] ready to test many objects ([`ObjectBounds::prepare`]):
 /// it answers exactly as the bounds do, reading a string bound as each
 /// temporal kind once ([`temporal::lexical_as_kind_of`]) instead of once per
@@ -611,8 +634,9 @@ impl PreparedBounds<'_> {
     /// [`ObjectBounds::matches`].
     #[inline]
     pub fn matches(&self, value: &FlakeValue, dt: &Sid) -> bool {
+        let float = stored_float(value, || crate::datatypes::is_xsd_float_datatype(dt));
         self.bounds.matches_object(
-            value,
+            float.as_ref().unwrap_or(value),
             || self.bounds.is_string_datatype(dt),
             Some(&self.lexicals),
         )
@@ -621,8 +645,9 @@ impl PreparedBounds<'_> {
     /// [`ObjectBounds::matches_encoded`].
     #[inline]
     pub fn matches_encoded(&self, value: &FlakeValue, o_type: OType) -> bool {
+        let float = stored_float(value, || o_type == OType::XSD_FLOAT);
         self.bounds.matches_object(
-            value,
+            float.as_ref().unwrap_or(value),
             || self.bounds.is_string_otype(o_type),
             Some(&self.lexicals),
         )
