@@ -1,6 +1,7 @@
-//! The seed look-ahead's corrected estimates (`FLUREE_PLANNER_SEED_ESTIMATES=corrected`),
-//! in a process of their own: the planner reads the switch once per process,
-//! so every test here sets it before it plans anything.
+//! The seed look-ahead's corrected estimates, the default, in a process of
+//! their own: the planner reads `FLUREE_PLANNER_SEED_ESTIMATES` once per
+//! process, so every test here pins it before it plans anything, whatever the
+//! environment that runs the suite says.
 
 #![cfg(feature = "native")]
 
@@ -12,7 +13,7 @@ use fluree_db_transact::TxnOpts;
 use serde_json::json;
 use support::{graphdb_from_ledger, start_background_indexer_local};
 
-/// Turn the corrected estimates on for this process, before any planning.
+/// Pin the corrected estimates for this process, before any planning.
 fn corrected() {
     std::env::set_var("FLUREE_PLANNER_SEED_ESTIMATES", "corrected");
 }
