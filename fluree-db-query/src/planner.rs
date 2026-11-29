@@ -2307,16 +2307,16 @@ pub(crate) enum SeedEstimates {
     Corrected,
 }
 
-/// The seed look-ahead scores its candidates with
-/// [`SeedEstimates::Corrected`]; `FLUREE_PLANNER_SEED_ESTIMATES=current`
-/// scores them with [`SeedEstimates::Current`], to measure what that changes
-/// or to roll it back.
+/// The seed look-ahead scores its candidates with [`SeedEstimates::Current`];
+/// `FLUREE_PLANNER_SEED_ESTIMATES=corrected` scores them with
+/// [`SeedEstimates::Corrected`], which reads each index root's types per
+/// subject edge, derived on the first eligible query after the root installs.
 pub(crate) fn seed_estimates() -> SeedEstimates {
     static MODE: std::sync::OnceLock<SeedEstimates> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("FLUREE_PLANNER_SEED_ESTIMATES").as_deref() {
-            Ok("current") => SeedEstimates::Current,
-            _ => SeedEstimates::Corrected,
+            Ok("corrected") => SeedEstimates::Corrected,
+            _ => SeedEstimates::Current,
         },
     )
 }
