@@ -22,34 +22,64 @@ pub mod value_collector;
 pub use integer_collector::IntegerSummaryCollector;
 pub use value_collector::PostValueCounter;
 
-/// The fewest live values an entry needs before a build keeps its integer
-/// summary (see `IdPropertyHll::kept_integers`). Below it the predicate scan
-/// a summary would replace is already short. Provisional: the
-/// `FLUREE_STATS_INTEGER_MIN_VALUES` environment variable overrides it for
-/// measurement, and 0 keeps a summary for every entry.
-pub fn integer_summary_min_values() -> u64 {
-    const DEFAULT: u64 = 1_000;
-    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("FLUREE_STATS_INTEGER_MIN_VALUES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT)
-    })
+/// The thresholds that decide which statistics a build keeps and what it may
+/// read to start them. Fixed in a release; tests shrink them through
+/// [`override_thresholds`] to exercise small fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsThresholds {
+    /// The fewest live values an entry needs before a build keeps its integer
+    /// summary (see `IdPropertyHll::kept_integers`). Below it the predicate
+    /// scan a summary would replace is already short; 0 keeps every summary.
+    pub integer_min_values: u64,
+    /// The most distinct values an entry's frequency table holds; one more
+    /// declines it.
+    pub value_counts_cap: usize,
+    /// What one build may read to initialize summaries.
+    pub integer_init: integer_init::IntegerInitBudget,
 }
-/// The most distinct values an entry's frequency table holds; one more
-/// declines it. Provisional: the `FLUREE_STATS_VALUE_CAP` environment
-/// variable overrides it for measurement.
+
+impl StatsThresholds {
+    pub const RELEASE: Self = Self {
+        integer_min_values: 1_000,
+        value_counts_cap: 128,
+        integer_init: integer_init::IntegerInitBudget {
+            requests: 256,
+            rows: 4_000_000,
+        },
+    };
+}
+
+const _: () = assert!(
+    StatsThresholds::RELEASE.value_counts_cap <= fluree_db_core::value_counts::MAX_DECODED_VALUES
+);
+
+#[cfg(feature = "test-utils")]
+static OVERRIDE: std::sync::OnceLock<StatsThresholds> = std::sync::OnceLock::new();
+
+/// Replaces the release thresholds for the rest of the process. Call it before
+/// the first build; a second call with different thresholds panics, since
+/// builds already made used the first. Only with the `test-utils` feature.
+#[cfg(feature = "test-utils")]
+pub fn override_thresholds(thresholds: StatsThresholds) {
+    let set = *OVERRIDE.get_or_init(|| thresholds);
+    assert_eq!(set, thresholds, "stats thresholds were already overridden");
+    assert!(thresholds.value_counts_cap <= fluree_db_core::value_counts::MAX_DECODED_VALUES);
+}
+
+pub fn thresholds() -> StatsThresholds {
+    #[cfg(feature = "test-utils")]
+    if let Some(set) = OVERRIDE.get() {
+        return *set;
+    }
+    StatsThresholds::RELEASE
+}
+
+pub fn integer_summary_min_values() -> u64 {
+    thresholds().integer_min_values
+}
+
 pub fn value_counts_cap() -> usize {
-    const DEFAULT: usize = 128;
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("FLUREE_STATS_VALUE_CAP")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT)
-            .min(fluree_db_core::value_counts::MAX_DECODED_VALUES)
-    })
+    thresholds().value_counts_cap
 }
 pub use store_io::{
     add_segments_to_hot, encode_stats_segments, finalized_graph_stats, inline_graph_stats,

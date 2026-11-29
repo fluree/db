@@ -6,8 +6,8 @@
 //! SPARQL and JSON-LD, and state whether the table must answer. Where it must
 //! not (novelty, time travel), another lane must give the same result.
 //!
-//! Own test binary: it keeps a table for every entry (the threshold is read
-//! once per process from `FLUREE_STATS_INTEGER_MIN_VALUES`) and toggles the
+//! Own test binary: it keeps a table for every entry (the threshold is set
+//! once per process with `override_thresholds`) and toggles the
 //! process-global kill switch.
 
 #![cfg(feature = "native")]
@@ -228,7 +228,10 @@ async fn check(
 
 #[tokio::test(flavor = "current_thread")]
 async fn counts_answer_from_the_value_table_only_when_the_index_alone_answers() {
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
     let (store, _tracing) = support::span_capture::init_test_tracing();
     let dir = tempfile::tempdir().expect("tmpdir");
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
