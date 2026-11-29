@@ -48,14 +48,13 @@ impl Drop for HashJoinEnv {
 }
 
 #[tokio::test]
-async fn explain_no_stats_reports_none_and_reason() {
+async fn explain_unindexed_plans_from_novelty_stats() {
     let _env = HashJoinEnv::acquire();
-    // Scenario: explain-no-stats-test
+    // Never indexed: execution plans from the statistics of the unindexed
+    // writes, and so does EXPLAIN.
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "no-stats:main").await;
 
-    // Ensure the `ex` namespace is allocated (so query parsing can encode IRIs),
-    // but do NOT run indexing so stats remain unavailable.
     let ledger = fluree
         .insert(
             ledger0,
@@ -77,14 +76,13 @@ async fn explain_no_stats_reports_none_and_reason() {
 
     let db = graphdb_from_ledger(&ledger);
     let resp = fluree.explain(&db, &q).await.expect("explain");
-    assert_eq!(resp["plan"]["optimization"], "none");
-    assert_eq!(resp["plan"]["reason"], "No statistics available");
+    assert_eq!(resp["plan"]["statistics-available"], true);
+    assert_eq!(resp["plan"]["optimization"], "unchanged");
     assert!(resp.get("query").is_some());
-    assert!(resp["plan"].get("where-clause").is_some());
 }
 
 #[tokio::test]
-async fn explain_sparql_no_stats_reports_none_and_reason() {
+async fn explain_sparql_unindexed_plans_from_novelty_stats() {
     let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "no-stats-sparql:main").await;
@@ -109,8 +107,8 @@ async fn explain_sparql_no_stats_reports_none_and_reason() {
         .explain_sparql(&db, sparql)
         .await
         .expect("explain_sparql");
-    assert_eq!(resp["plan"]["optimization"], "none");
-    assert_eq!(resp["plan"]["reason"], "No statistics available");
+    assert_eq!(resp["plan"]["statistics-available"], true);
+    assert_eq!(resp["plan"]["optimization"], "unchanged");
     assert!(resp.get("query").is_some());
     // SPARQL explain does not include where-clause (that's a JSON-LD concept)
     assert!(resp["plan"].get("where-clause").is_none());
@@ -254,9 +252,9 @@ async fn explain_logical_estimates_are_bound_var_aware() {
     let _env = HashJoinEnv::acquire();
     // `?s ex:p ?o . ?o ex:q ?x`: the second triple's subject ?o is bound by the
     // first, so its logical estimate must be the (selective) bound-subject estimate,
-    // not a full predicate scan as if no earlier variable were bound. Even without
-    // stats the defaults differ (bound-subject vs property-scan), so this catches a
-    // node rendered with an empty bound set.
+    // not a full predicate scan as if no earlier variable were bound: three `ex:p`
+    // facts scanned first, then two `ex:q` facts per bound subject against six in
+    // all, so this catches a node rendered with an empty bound set.
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "logical-bound:main").await;
     let ledger = fluree
@@ -264,8 +262,11 @@ async fn explain_logical_estimates_are_bound_var_aware() {
             ledger0,
             &json!({
                 "@context": {"ex":"http://example.org/"},
-                "@id":"ex:a",
-                "ex:p": {"@id":"ex:b", "ex:q": {"@id":"ex:c"}}
+                "@graph": [
+                    {"@id":"ex:a", "ex:p": {"@id":"ex:b", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}},
+                    {"@id":"ex:d", "ex:p": {"@id":"ex:e", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}},
+                    {"@id":"ex:f", "ex:p": {"@id":"ex:g", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}}
+                ]
             }),
         )
         .await

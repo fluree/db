@@ -171,7 +171,8 @@ Explain returns a JSON object `{ "query": <echo>, "plan": { ... } }`. The
 The `original` and `optimized` arrays are a flattened, triple-level view. The
 `optimized` order is produced by the **same** `reorder_patterns` routine the
 executor uses, so the order shown is the order that runs — there is no separate
-explain-only ordering algorithm. That includes the start a small, unordered
+explain-only ordering algorithm. It plans from the statistics execution reads,
+unindexed writes included. That includes the start a small, unordered
 `LIMIT` keeps for first-row latency: `logical`, `optimized`, `execution-hints`
 and `physical` all plan for the query's own row goal. The exception is a non-root policy: EXPLAIN then
 plans without statistics, so a scoped caller cannot learn cardinalities it may not
@@ -222,10 +223,11 @@ Key things to look for:
   early can enable subsequent FILTERs or BINDs that depend on its target
   variable. If a FILTER appears late, check whether its variables could be
   bound sooner.
-- **`optimization: "none"`**: No statistics were available, so cost-based
-  reordering is skipped for the `original`/`optimized` arrays. The `logical`
-  view still shows the planner's heuristic order. Run at least one indexing
-  cycle to enable statistics-based optimization.
+- **`optimization: "none"`**: No statistics were available (a governed view,
+  or a ledger with nothing indexed or written), so cost-based reordering is
+  skipped for the `original`/`optimized` arrays. The `logical` view still shows
+  the planner's heuristic order. A ledger not yet indexed plans from the
+  statistics of its unindexed writes, as execution does.
 
 ### The `physical` plan
 
