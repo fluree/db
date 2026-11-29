@@ -124,7 +124,8 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
                 .clone()
                 .downcast::<fluree_db_binary_index::BinaryIndexStore>()
                 .expect("binary index store");
-            let ratios = store.types_per_subject_edge(stats);
+            let ratios =
+                fluree_db_core::stats_view::derive_types_per_subject_edge(stats, store.p_sid_table());
             let encoder = view.iri_encoder.as_ref().expect("namespace table");
             let ratio = |p: &str| {
                 ratios
@@ -318,4 +319,147 @@ async fn a_cached_view_does_not_keep_its_root_alive() {
         store.upgrade().is_none(),
         "the root's store outlived its ledger"
     );
+}
+
+/// `ex:producer`'s types per subject edge as the planner reads them on `db`.
+fn producer_ratio(db: &fluree_db_api::GraphDb) -> Option<f64> {
+    let planner = fluree_db_query::planner_stats_view(db.as_graph_db_ref()).expect("planner stats");
+    let encoder = planner.iri_encoder.as_ref().expect("namespace table");
+    let producer = encoder.encode("http://example.org/producer");
+    planner.types_per_subject_edge.get(&producer)
+}
+
+/// Each historical read loads a store of its own, while the planner view of
+/// the same root and `t` is cached across them: the ratios must not depend on
+/// the store the first read loaded.
+#[tokio::test]
+async fn repeated_historical_reads_keep_their_ratios() {
+    corrected();
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(IndexingMode::Background(handle.clone()));
+    local
+        .run_until(async move {
+            let ledger_id = "test/historical-ratio:main";
+            let ledger0 = fluree
+                .create_ledger(ledger_id)
+                .await
+                .expect("create ledger");
+            let index_cfg = IndexConfig {
+                reindex_min_bytes: 0,
+                reindex_max_bytes: 10_000_000,
+            };
+            let nodes: Vec<_> = (0..10)
+                .map(|i| {
+                    json!({
+                        "@id": format!("ex:product{i}"),
+                        "@type": ["ex:Product", "ex:Gadget"],
+                        "ex:producer": {"@id": format!("ex:maker{}", i % 3)}
+                    })
+                })
+                .collect();
+            let txn = json!({"@context": {"ex": "http://example.org/"}, "@graph": nodes});
+            let r = fluree
+                .insert_with_opts(
+                    ledger0,
+                    &txn,
+                    TxnOpts::default(),
+                    CommitOpts::default(),
+                    &index_cfg,
+                )
+                .await
+                .expect("insert");
+            let indexed_t = r.receipt.t;
+            let ledger = index_and_load_db(&fluree, &handle, r.ledger, indexed_t).await;
+            fluree
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"},
+                            "@id": "ex:later", "ex:producer": {"@id": "ex:maker0"}}),
+                )
+                .await
+                .expect("a later commit");
+
+            for read in 0..3 {
+                let db = fluree
+                    .db_at(ledger_id, fluree_db_api::TimeSpec::AtT(indexed_t))
+                    .await
+                    .expect("historical view");
+                assert_eq!(producer_ratio(&db), Some(2.0), "historical read {read}");
+            }
+        })
+        .await;
+}
+
+/// A drop after the index takes its graph's stats from the snapshot, but the
+/// ledger-wide tables the index published still count it: until the next
+/// build, the ratios come from the graphs that remain.
+#[tokio::test]
+async fn a_drop_before_reindex_leaves_the_remaining_graphs_ratio() {
+    corrected();
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(IndexingMode::Background(handle.clone()));
+    local
+        .run_until(async move {
+            // Ten producer edges whose subjects have three types in `g`, ten
+            // with one in `h`: two types per edge over both, one over `h`.
+            let ledger_id = "test/drop-ratio:main";
+            let mut trig = String::from("@prefix ex: <http://example.org/> .\n");
+            trig.push_str("GRAPH <http://example.org/g> {\n");
+            for i in 0..10 {
+                trig.push_str(&format!(
+                    "ex:p{i} a ex:A, ex:B, ex:C ; ex:producer ex:m{} .\n",
+                    i % 3
+                ));
+            }
+            trig.push_str("}\nGRAPH <http://example.org/h> {\n");
+            for i in 0..10 {
+                trig.push_str(&format!("ex:q{i} a ex:A ; ex:producer ex:m{} .\n", i % 3));
+            }
+            trig.push_str("}\n");
+            let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+            let seeded = fluree
+                .stage_owned(ledger0)
+                .upsert_turtle(&trig)
+                .execute()
+                .await
+                .expect("seed");
+            let t = seeded.receipt.t;
+            index_and_load_db(&fluree, &handle, seeded.ledger, t).await;
+            let head = fluree.db(ledger_id).await.expect("head");
+            assert_eq!(producer_ratio(&head), Some(2.0), "both graphs");
+
+            let cached = fluree
+                .ledger_cached(ledger_id)
+                .await
+                .expect("cached ledger");
+            fluree
+                .stage(&cached)
+                .sparql_update("DROP GRAPH <http://example.org/g>")
+                .index_config(IndexConfig {
+                    reindex_min_bytes: 5_000_000_000,
+                    reindex_max_bytes: 5_000_000_000,
+                })
+                .execute()
+                .await
+                .expect("drop");
+            let head = fluree.db(ledger_id).await.expect("head");
+            assert_eq!(producer_ratio(&head), Some(1.0), "after the drop");
+        })
+        .await;
 }

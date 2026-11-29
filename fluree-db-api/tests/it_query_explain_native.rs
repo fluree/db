@@ -536,7 +536,8 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
                 .clone()
                 .downcast::<fluree_db_binary_index::BinaryIndexStore>()
                 .expect("binary index store");
-            let ratios = store.types_per_subject_edge(stats);
+            let ratios =
+                fluree_db_core::stats_view::derive_types_per_subject_edge(stats, store.p_sid_table());
             let encoder = view.iri_encoder.as_ref().expect("namespace table");
             let ratio = |p: &str| {
                 ratios
@@ -551,7 +552,7 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
                 stats,
                 store.p_sid_table(),
             );
-            assert_eq!(ratios, &by_graph);
+            assert_eq!(ratios, by_graph);
             let tag = view
                 .get_property_by_iri("http://example.org/tag")
                 .expect("tag stats");
