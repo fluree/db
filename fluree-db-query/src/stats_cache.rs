@@ -193,9 +193,9 @@ fn stats_view_for_db_in(
         let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
         view.value_counts =
             binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
-        // Only the corrected seed look-ahead reads these; the current one
-        // leaves the class tables untouched.
-        if crate::planner::seed_estimates() == crate::planner::SeedEstimates::Corrected {
+        // Only the seed look-ahead reads these: without it, the class tables
+        // stay untouched.
+        if crate::planner::seed_lookahead_enabled() {
             if let Some(source) =
                 binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
             {

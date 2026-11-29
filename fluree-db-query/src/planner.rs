@@ -2273,7 +2273,7 @@ pub fn reorder_patterns_for_goal(
     let small_goal = row_goal.is_some_and(|goal| goal <= crate::hash_join::ROW_GOAL_MAX);
     match stats {
         Some(stats) if seed.schema.is_empty() && !small_goal && seed_lookahead_enabled() => {
-            look_ahead_seed(patterns, greedy, stats, seed_estimates())
+            look_ahead_seed(patterns, greedy, stats)
         }
         _ => greedy,
     }
@@ -2290,34 +2290,13 @@ const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
 const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
 const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 
-/// `FLUREE_PLANNER_SEED_LOOKAHEAD=0` plans without [`look_ahead_seed`], to
-/// measure what it changes.
-fn seed_lookahead_enabled() -> bool {
+/// `FLUREE_PLANNER_SEED_LOOKAHEAD=0` plans without [`look_ahead_seed`], and
+/// without the types per subject edge only it reads, to measure what it
+/// changes. Read once per process.
+pub(crate) fn seed_lookahead_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
         .get_or_init(|| std::env::var("FLUREE_PLANNER_SEED_LOOKAHEAD").map_or(true, |v| v != "0"))
-}
-
-/// Which per-step estimates [`look_ahead_seed`] scores candidate orders with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedEstimates {
-    /// The running estimate the physical join choice reads.
-    Current,
-    /// [`corrected_step_rows`] where it applies, the current one elsewhere.
-    Corrected,
-}
-
-/// The seed look-ahead scores candidates with [`SeedEstimates::Corrected`] by
-/// default. Set `FLUREE_PLANNER_SEED_ESTIMATES=current` to use the original
-/// estimates. The mode is read once per process.
-pub(crate) fn seed_estimates() -> SeedEstimates {
-    static MODE: std::sync::OnceLock<SeedEstimates> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("FLUREE_PLANNER_SEED_ESTIMATES").as_deref() {
-            Ok("current") => SeedEstimates::Current,
-            _ => SeedEstimates::Corrected,
-        },
-    )
 }
 
 /// The greedy order picks its first triple by the smallest estimate alone,
@@ -2331,12 +2310,7 @@ pub(crate) fn seed_estimates() -> SeedEstimates {
 ///
 /// Each candidate completes from the query's own order without it, so the
 /// greedy tie-breaks read the written positions, as they do for today's.
-fn look_ahead_seed(
-    patterns: &[Pattern],
-    greedy: Vec<Pattern>,
-    stats: &StatsView,
-    estimates: SeedEstimates,
-) -> Vec<Pattern> {
+fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
     if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&patterns.len()) {
         return greedy;
     }
@@ -2353,7 +2327,7 @@ fn look_ahead_seed(
     if !connected(&triples) || !triples.iter().all(|tp| has_stats(tp, stats)) {
         return greedy;
     }
-    let today = chain_rows(&greedy, stats, estimates);
+    let today = chain_rows(&greedy, stats);
     let today_start = match greedy.first() {
         Some(Pattern::Triple(tp)) => Some(tp),
         _ => None,
@@ -2380,7 +2354,7 @@ fn look_ahead_seed(
             Some(stats),
             &SeedVars::all_bound(patterns[start].produced_vars().into_iter().collect()),
         ));
-        let rows = chain_rows(&order, stats, estimates);
+        let rows = chain_rows(&order, stats);
         if beats_today(rows, today) && best.as_ref().is_none_or(|(b, _)| rows < *b) {
             best = Some((rows, order));
         }
@@ -2394,23 +2368,18 @@ fn beats_today(rows: f64, today: f64) -> bool {
     rows <= today / SEED_LOOKAHEAD_MIN_GAIN
 }
 
-/// The estimated rows each step of `order` produces, summed. With
-/// [`SeedEstimates::Current`], the running estimate the physical join choice
-/// weighs each step against ([`crate::hash_join::HashJoinPlanner`]).
-fn chain_rows(order: &[Pattern], stats: &StatsView, estimates: SeedEstimates) -> f64 {
+/// The estimated rows each step of `order` produces, summed: each step's
+/// [`corrected_step_rows`] where it applies, elsewhere the running estimate
+/// the physical join choice weighs it against
+/// ([`crate::hash_join::HashJoinPlanner`]).
+fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
     let mut bound = HashSet::new();
     let mut reached = Reached::default();
     let (mut rows, mut total) = (1.0, 0.0);
     for p in order {
         if let Pattern::Triple(tp) = p {
-            let corrected = match estimates {
-                SeedEstimates::Current => None,
-                SeedEstimates::Corrected => {
-                    let step = corrected_step_rows(tp, &bound, &reached, stats);
-                    reached.record(tp, &bound, stats);
-                    step
-                }
-            };
+            let corrected = corrected_step_rows(tp, &bound, &reached, stats);
+            reached.record(tp, &bound, stats);
             rows *= corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
             total += rows;
         }
@@ -4239,9 +4208,9 @@ mod tests {
         ]
     }
 
-    fn seed_start(patterns: &[Pattern], stats: &StatsView, estimates: SeedEstimates) -> String {
+    fn seed_start(patterns: &[Pattern], stats: &StatsView) -> String {
         let greedy = reorder_greedy(patterns, Some(stats), &SeedVars::default());
-        match &look_ahead_seed(patterns, greedy, stats, estimates)[0] {
+        match &look_ahead_seed(patterns, greedy, stats)[0] {
             Pattern::Triple(tp) => {
                 let o = match &tp.o {
                     Term::Sid(o) => format!(" {}", o.name),
@@ -4374,30 +4343,22 @@ mod tests {
 
     /// Measured on BSBM: products of a small producer country reviewed from
     /// the US run 2.4-2.6x faster from the producer side, every other pair
-    /// from the reviewer's country. Today's score starts every pair at the
-    /// reviewer's country; the corrected estimates find the producer start
-    /// where it wins and keep the reviewer start elsewhere.
+    /// from the reviewer's country. Scored by the running estimate alone,
+    /// every pair started at the reviewer's country; the corrected step
+    /// estimates find the producer start where it wins and keep the reviewer
+    /// start elsewhere.
     #[test]
-    fn corrected_seed_estimates_start_q1_where_bsbm_ran_fastest() {
+    fn seed_look_ahead_starts_q1_where_bsbm_ran_fastest() {
         let stats = bsbm_q1_stats();
-        for (pair, current, corrected) in [
-            (("AT", "US"), "country US", "country AT"),
-            (("KR", "US"), "country US", "country KR"),
-            (("US", "US"), "country US", "country US"),
-            (("JP", "GB"), "country GB", "country GB"),
-            (("JP", "JP"), "country JP", "country JP"),
+        for (pair, start) in [
+            (("AT", "US"), "country AT"),
+            (("KR", "US"), "country KR"),
+            (("US", "US"), "country US"),
+            (("JP", "GB"), "country GB"),
+            (("JP", "JP"), "country JP"),
         ] {
             let q = bsbm_q1(pair.0, pair.1);
-            assert_eq!(
-                seed_start(&q, &stats, SeedEstimates::Current),
-                current,
-                "{pair:?}"
-            );
-            assert_eq!(
-                seed_start(&q, &stats, SeedEstimates::Corrected),
-                corrected,
-                "{pair:?}"
-            );
+            assert_eq!(seed_start(&q, &stats), start, "{pair:?}");
         }
     }
 

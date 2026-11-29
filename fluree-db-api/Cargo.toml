@@ -380,10 +380,6 @@ name = "grp_query"
 path = "tests/grp_query.rs"
 
 [[test]]
-name = "it_seed_estimates_corrected"
-path = "tests/it_seed_estimates_corrected.rs"
-
-[[test]]
 name = "grp_query_history"
 path = "tests/grp_query_history.rs"
 

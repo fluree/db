@@ -1,22 +1,14 @@
-//! The seed look-ahead's corrected estimates, the default, in a process of
-//! their own: the planner reads `FLUREE_PLANNER_SEED_ESTIMATES` once per
-//! process, so every test here pins it before it plans anything, whatever the
-//! environment that runs the suite says.
+//! The seed look-ahead over indexed class and value statistics: the start
+//! EXPLAIN reports is the one that runs, and the types per subject edge it
+//! reads follow their index root across historical reads, graph drops and
+//! teardown.
 
 #![cfg(feature = "native")]
 
-#[path = "support/mod.rs"]
-mod support;
-
+use crate::support::{graphdb_from_ledger, start_background_indexer_local};
 use fluree_db_api::{tx::IndexingMode, CommitOpts, FlureeBuilder, IndexConfig, LedgerState};
 use fluree_db_transact::TxnOpts;
 use serde_json::json;
-use support::{graphdb_from_ledger, start_background_indexer_local};
-
-/// Pin the corrected estimates for this process, before any planning.
-fn corrected() {
-    std::env::set_var("FLUREE_PLANNER_SEED_ESTIMATES", "corrected");
-}
 
 async fn index_and_load_db(
     fluree: &fluree_db_api::Fluree,
@@ -68,9 +60,8 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
     // Ten products of three types each and five untyped subjects carry
     // `ex:producer`: 30 typed facts over 15, two types per producer edge. Ten
     // people of one type carry three tags each: one type per tag edge, though
-    // the property has three facts per subject. The seed look-ahead's
-    // corrected estimates read these ratios and the distinct-subject count.
-    corrected();
+    // the property has three facts per subject. The seed look-ahead's step
+    // estimates read these ratios and the distinct-subject count.
     let mut fluree = FlureeBuilder::memory().build_memory();
     let (local, handle) = start_background_indexer_local(
         fluree.backend().clone(),
@@ -136,6 +127,13 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
             assert_eq!(ratio("producer"), Some(2.0));
             assert_eq!(ratio("tag"), Some(1.0));
 
+            // The ledger-wide tables and the graph-by-graph walk agree.
+            let by_graph = fluree_db_core::stats_view::derive_types_per_subject_edge_by_graph(
+                stats,
+                store.p_sid_table(),
+            );
+            assert_eq!(ratios, by_graph);
+
             // With novelty the planner's merged stats keep class counts only;
             // its view still reads the ratios from the published index.
             let r = fluree
@@ -166,11 +164,10 @@ async fn explain_reports_the_start_execution_plans_for_q1() {
     // BSBM BI Q1's inner join at 1/200 scale: products of six product types
     // each, a few producers, many reviewers, and the countries' shares of
     // each; reviews and people have one type, so the average subject has few.
-    // The corrected estimates with the types per producer edge start JP:GB at
-    // the reviewers in GB (measured 0.665 s on BSBM 100M), as the current
-    // ones do; without the types, at the producers in JP (1.060 s). EXPLAIN
+    // The look-ahead's step estimates with the types per producer edge start
+    // JP:GB at the reviewers in GB (measured 0.665 s on BSBM 100M); without
+    // the types, at the producers in JP (1.060 s). EXPLAIN
     // reads the stats execution reads, so it reports the start that runs.
-    corrected();
     let mut fluree = FlureeBuilder::memory().build_memory();
     let (local, handle) = start_background_indexer_local(
         fluree.backend().clone(),
@@ -257,7 +254,6 @@ async fn explain_reports_the_start_execution_plans_for_q1() {
 /// either mode; that is the view cache's to weigh, not this pointer's.)
 #[tokio::test]
 async fn a_cached_view_does_not_keep_its_root_alive() {
-    corrected();
     let store = {
         let mut fluree = FlureeBuilder::memory().build_memory();
         let (local, handle) = start_background_indexer_local(
@@ -335,7 +331,6 @@ fn producer_ratio(db: &fluree_db_api::GraphDb) -> Option<f64> {
 /// the store the first read loaded.
 #[tokio::test]
 async fn repeated_historical_reads_keep_their_ratios() {
-    corrected();
     let mut fluree = FlureeBuilder::memory().build_memory();
     let (local, handle) = start_background_indexer_local(
         fluree.backend().clone(),
@@ -404,7 +399,6 @@ async fn repeated_historical_reads_keep_their_ratios() {
 /// build, the ratios come from the graphs that remain.
 #[tokio::test]
 async fn a_drop_before_reindex_leaves_the_remaining_graphs_ratio() {
-    corrected();
     let mut fluree = FlureeBuilder::memory().build_memory();
     let (local, handle) = start_background_indexer_local(
         fluree.backend().clone(),
@@ -433,7 +427,7 @@ async fn a_drop_before_reindex_leaves_the_remaining_graphs_ratio() {
                 trig.push_str(&format!("ex:q{i} a ex:A ; ex:producer ex:m{} .\n", i % 3));
             }
             trig.push_str("}\n");
-            let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+            let ledger0 = crate::support::genesis_ledger(&fluree, ledger_id).await;
             let seeded = fluree
                 .stage_owned(ledger0)
                 .upsert_turtle(&trig)
