@@ -13,6 +13,10 @@ Explain plans show:
 - The original vs. optimized pattern order
 - Execution strategy hints for special fast paths such as fused property-join stars
 
+Explain plans the query without running it. To run it and see what each
+operator actually did, rows and time next to the planner's estimates, use
+[Explain Analyze](#explain-analyze).
+
 ## Requesting Explain Plans
 
 ### JSON-LD Query
@@ -349,8 +353,9 @@ Example — a same-subject star collapses to a single fused operator:
 finalized only at execution `open()` and are **not** reflected here: the
 multi-graph hash-join → nested-loop downgrade, whether a fast path takes its
 fallback, and the exact index permutation (SPOT/POST/OPST/PSOT) a scan chooses.
-Surfacing those requires actually running the query (a future `EXPLAIN ANALYZE`
-mode), which `EXPLAIN` deliberately does not do.
+[Explain Analyze](#explain-analyze) runs the query and shows which nodes
+executed (a `fallback` that did not run means its fast path answered) and what
+each operator reported once it opened.
 
 ### Whole-graph distinct object counts
 
@@ -411,14 +416,20 @@ OPTIONAL and FILTER operators.
 ## Explain Analyze
 
 `EXPLAIN ANALYZE` runs the query and reports the operator tree that
-executed, so an estimate can be compared with what actually happened. Request
-it with `analyze=true` on the ledger-scoped explain endpoint, for a SPARQL
-query without `FROM` clauses:
+executed, so an estimate can be compared with what actually happened. It is
+the tool for a slow query whose plan looks reasonable: it shows where the
+planner's row estimates first part from the real rows, and how much time each
+part of the tree took.
+
+The query runs in full, so analyze takes as long as the query does; its
+results are counted and discarded. Request it with `analyze=true` on the
+ledger-scoped explain endpoint, for a SPARQL query without `FROM` clauses:
 
 ```bash
 curl -X POST 'http://localhost:8090/v1/fluree/explain/mydb?analyze=true' \
   -H "Content-Type: application/sparql-query" \
-  --data 'SELECT ?s WHERE { ?s a ex:Person ; ex:age ?a FILTER(?a > 30) }'
+  --data 'PREFIX ex: <http://example.org/ns/>
+SELECT ?s WHERE { ?s a ex:Person ; ex:age ?a FILTER(?a > 30) }'
 ```
 
 From Rust, `Fluree::explain_analyze(&db, query, options)` takes SPARQL or
@@ -455,6 +466,63 @@ Each node has:
   differs from its planned `details`.
 - `fast-paths`: the fast-path decisions (`site`, `outcome`, `count`) made by
   this node's calls.
+
+Example, for
+`SELECT ?s ?z WHERE { ?s ex:country ex:US . ?s ex:size ?z FILTER(?z > 2) }`
+over 60 subjects, half of them in the US (`actual.counts` and the per-phase
+times trimmed):
+
+```jsonc
+{
+  "analyze": {
+    "prepare-ms": 2.555,
+    "prepares": 1,
+    "query-ms": 5.817,
+    "rows": 17,
+    "prepare-fast-paths": [ { "site": "fused_chain", "outcome": "proceed", "count": 1 } ],
+    "roots": [ {
+      "id": 0, "op": "ProjectOperator", "edge": "child", "instances": 1, "executed": true,
+      "actual": { "rows": 17, "batches": 1, "opens": 1, "next-calls": 2,
+                  "inclusive-ms": { "total": 1.463 } },
+      "children": [ "…" ]
+    } ]
+  }
+}
+```
+
+The two nodes under the projection, flattened here:
+
+| `id` | `op` | step | `details.estimate.output-rows` | `actual.rows` | `inclusive-ms.total` |
+| ---- | ---- | ---- | ------------------------------: | ------------: | -------------------: |
+| 2 | `DatasetOperator` | `?s ex:country ex:US` | 20 | 30 | 0.841 |
+| 1 | `NestedLoopJoinOperator` | `?s ex:size ?z`, filter inside | 20 | 17 | 1.452 |
+
+### Finding a bad estimate
+
+Start at the deepest join step, where the chain starts, and work up the tree,
+comparing each step's `details.estimate.output-rows` with its `actual.rows`:
+
+1. The **first** step where they part by a large factor is where the plan's
+   picture went wrong. Steps above it inherit the error, so a later
+   divergence is often the same one carried forward. In the example, the
+   country check was estimated at 20 rows and produced 30.
+2. Check that step's `pattern-rows` against the data. Here the country check
+   is estimated at the property's average per distinct value (60 subjects
+   over 3 countries, so 20), and US holds half the subjects. An estimate
+   built from averages misses a skewed value. When the index keeps a value
+   table for the property (at least 1,000 values, at most 128 distinct), a
+   constant object is estimated from that value's own row count instead.
+3. Look at the time. `inclusive-ms.total` includes the node's children, so the
+   time a step itself spent is its total minus its children's. A wrong
+   estimate that costs little time is not worth chasing.
+4. If the estimate decided the plan, look for its trace in `physical`: a
+   `hash-join-reason` such as `probe-too-small` (see
+   [The `physical` plan](#the-physical-plan)) or a start order that put the
+   misestimated step early.
+
+`rows-per-open` matters for a node under a nested-loop join or a subquery:
+its `rows` add up over every open, so compare the estimate with the rows per
+open instead.
 
 Analyze is not available under a policy, since the measured rows would reveal
 what the policy hides from estimates. The other explain lanes (JSON-LD and
