@@ -196,8 +196,14 @@ fn stats_view_for_db_in(
         // Only the corrected seed look-ahead reads these; the current one
         // leaves the class tables untouched.
         if crate::planner::seed_estimates() == crate::planner::SeedEstimates::Corrected {
-            if let Some(store) = binary_store {
-                view.types_per_subject_edge = types_per_subject_edge_for_root(db.snapshot, store);
+            if let (Some(store), Some(stats)) = (binary_store, db.snapshot.stats.as_ref()) {
+                view.types_per_subject_edge =
+                    fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(Arc::new(
+                        RootTypesPerSubjectEdge {
+                            store: Arc::clone(store),
+                            stats: Arc::clone(stats),
+                        },
+                    ));
             }
         }
         // Per-(class, predicate) coverage counts may be consulted for semantic
@@ -389,27 +395,22 @@ pub fn value_counts_for_root(
     Some(DECODED.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
 }
 
-/// The index root's types per subject edge, derived once per root on first
-/// read and shared by every view built on it. They read the published
-/// index's class tables, since a novelty merge keeps class counts only: an
-/// estimate as of the publish, like the value tables.
-fn types_per_subject_edge_for_root(
-    snapshot: &fluree_db_core::LedgerSnapshot,
-    store: &Arc<BinaryIndexStore>,
-) -> fluree_db_core::stats_view::TypesPerSubjectEdge {
-    use fluree_db_core::stats_view::TypesPerSubjectEdge;
-    static DERIVED: RootCache<TypesPerSubjectEdge> = RootCache::new();
-    let (Some(stats), Some(root)) = (snapshot.stats.as_ref(), snapshot.index_root_id()) else {
-        return TypesPerSubjectEdge::default();
-    };
-    let mut key = Xxh3::new();
-    key.update(b"types-per-subject-edge\0");
-    key.update(snapshot.ledger_id.as_str().as_bytes());
-    key.update(&[0]);
-    key.update(root.as_cid().hash().digest());
-    DERIVED.get_or_build(key.digest128(), || {
-        TypesPerSubjectEdge::from_stats(Arc::clone(stats), Arc::clone(store.p_sid_table()))
-    })
+/// Types per subject edge read from the live index root: derived once, on
+/// the store, from the root's published class tables, since a novelty merge
+/// keeps class counts only (an estimate as of the publish, like the value
+/// tables).
+struct RootTypesPerSubjectEdge {
+    store: Arc<BinaryIndexStore>,
+    stats: Arc<IndexStats>,
+}
+
+impl fluree_db_core::stats_view::TypesPerSubjectEdgeSource for RootTypesPerSubjectEdge {
+    fn ratio(&self, property: &fluree_db_core::Sid) -> Option<f64> {
+        self.store
+            .types_per_subject_edge(&self.stats)
+            .get(property)
+            .copied()
+    }
 }
 
 /// Each predicate's tables, merged across its graphs, decoded to values. A

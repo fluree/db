@@ -187,73 +187,61 @@ pub struct PropertyStatData {
 /// A property's `rdf:type` facts per fact: its flakes counted once for each
 /// class their subject is an instance of, over its flakes. The average number
 /// of types of a subject reached through one of its edges, untyped subjects
-/// counting zero. Graph by graph against that graph's own count of the
-/// property, then pooled. A property with facts in a graph without a class
-/// table (class tracking off there, or a system graph whose classes a build
-/// leaves out) has no ratio: its subjects' types there are unknown. A graph
-/// without facts of the property changes nothing.
-///
-/// Derived on the first read, from the stats and predicate table attached
-/// with [`Self::from_stats`], which are released then. Cloning shares one
-/// derivation.
+/// counting zero ([`derive_types_per_subject_edge`]). Read through whatever
+/// source the view's builder attaches; empty when none is.
 #[derive(Clone, Default)]
-pub struct TypesPerSubjectEdge(Option<Arc<LazyTypesPerSubjectEdge>>);
+pub struct TypesPerSubjectEdge(Option<Arc<dyn TypesPerSubjectEdgeSource>>);
 
-/// The stats a [`TypesPerSubjectEdge`] is derived from, and the SID of each
-/// predicate id they use.
-type TypesPerSubjectEdgeInputs = (Arc<IndexStats>, Arc<[Sid]>);
+/// Where a [`TypesPerSubjectEdge`] reads its ratios: the live index root's,
+/// derived once there, or ratios already known.
+pub trait TypesPerSubjectEdgeSource: Send + Sync {
+    /// `property`'s ratio; `None` where it is unknown.
+    fn ratio(&self, property: &Sid) -> Option<f64>;
+}
 
-struct LazyTypesPerSubjectEdge {
-    inputs: std::sync::Mutex<Option<TypesPerSubjectEdgeInputs>>,
-    ratios: std::sync::OnceLock<HashMap<Sid, f64>>,
+impl TypesPerSubjectEdgeSource for HashMap<Sid, f64> {
+    fn ratio(&self, property: &Sid) -> Option<f64> {
+        self.get(property).copied()
+    }
 }
 
 impl TypesPerSubjectEdge {
-    /// Ratios derived from `stats`' per-graph property and class tables, with
-    /// `predicate_sids` naming each predicate id.
-    pub fn from_stats(stats: Arc<IndexStats>, predicate_sids: Arc<[Sid]>) -> Self {
-        Self(Some(Arc::new(LazyTypesPerSubjectEdge {
-            inputs: std::sync::Mutex::new(Some((stats, predicate_sids))),
-            ratios: std::sync::OnceLock::new(),
-        })))
+    /// Ratios read from `source`.
+    pub fn from_source(source: Arc<dyn TypesPerSubjectEdgeSource>) -> Self {
+        Self(Some(source))
     }
 
     /// Ratios already known.
     pub fn from_ratios(ratios: HashMap<Sid, f64>) -> Self {
-        let lazy = LazyTypesPerSubjectEdge {
-            inputs: std::sync::Mutex::new(None),
-            ratios: std::sync::OnceLock::new(),
-        };
-        let _ = lazy.ratios.set(ratios);
-        Self(Some(Arc::new(lazy)))
+        Self(Some(Arc::new(ratios)))
     }
 
     /// `property`'s ratio; `None` where it is unknown.
     pub fn get(&self, property: &Sid) -> Option<f64> {
-        let lazy = self.0.as_deref()?;
-        lazy.ratios
-            .get_or_init(|| {
-                let inputs = lazy
-                    .inputs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                inputs.map_or_else(HashMap::new, |(stats, sids)| {
-                    types_per_subject_edge(&stats, &sids)
-                })
-            })
-            .get(property)
-            .copied()
+        self.0.as_deref()?.ratio(property)
     }
 }
 
 impl std::fmt::Debug for TypesPerSubjectEdge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let derived = self.0.as_deref().and_then(|lazy| lazy.ratios.get());
         f.debug_tuple("TypesPerSubjectEdge")
-            .field(&derived)
+            .field(&self.0.as_ref().map(|_| "attached"))
             .finish()
     }
+}
+
+/// [`TypesPerSubjectEdge`]'s ratios from `stats`' per-graph property and class
+/// tables, with `predicate_sids` naming each predicate id. Graph by graph
+/// against that graph's own count of the property, then pooled. A property
+/// with facts in a graph without a class table (class tracking off there, or
+/// a system graph whose classes a build leaves out) has no ratio: its
+/// subjects' types there are unknown. A graph without facts of the property
+/// changes nothing.
+pub fn derive_types_per_subject_edge(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    types_per_subject_edge(stats, predicate_sids)
 }
 
 /// See [`TypesPerSubjectEdge`].
@@ -684,8 +672,8 @@ mod tests {
         let ratios = |graphs: Vec<GraphStatsEntry>| {
             let mut stats = entry_with(vec![], vec![]);
             stats.graphs = Some(graphs);
-            let view = TypesPerSubjectEdge::from_stats(Arc::new(stats), Arc::clone(&sids));
-            (view.get(&p), view.get(&q))
+            let ratios = derive_types_per_subject_edge(&stats, &sids);
+            (ratios.get(&p).copied(), ratios.get(&q).copied())
         };
         // Graph 0: three `p` facts on a subject of A and B, one untyped, and
         // one `q` fact on a B; graph 1: one `p` fact on an A.

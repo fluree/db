@@ -482,6 +482,9 @@ pub struct BinaryIndexStore {
     /// configuration (`set_ns_split_mode`, namespace augmentation), which
     /// cannot occur once the store is behind `Arc`.
     p_sid_table: std::sync::OnceLock<Arc<[Sid]>>,
+    /// This root's types per subject edge, derived on first read. See
+    /// [`Self::types_per_subject_edge`].
+    types_per_subject_edge: std::sync::OnceLock<std::collections::HashMap<Sid, f64>>,
     scan_hidden_p_ids: std::sync::OnceLock<Box<[u32]>>,
     /// Per persisted predicate, the subject id of its IRI, each resolved on
     /// its first use. See [`Self::predicate_subject_id`].
@@ -587,6 +590,7 @@ impl BinaryIndexStore {
             ns_split_mode: NsSplitMode::default(),
             ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
+            types_per_subject_edge: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
@@ -880,6 +884,7 @@ impl BinaryIndexStore {
             ns_split_mode: root.ns_split_mode,
             ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
+            types_per_subject_edge: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
@@ -1057,6 +1062,7 @@ impl BinaryIndexStore {
             ns_split_mode: self.ns_split_mode,
             ns_split_mode_set: self.ns_split_mode_set,
             p_sid_table: std::sync::OnceLock::new(),
+            types_per_subject_edge: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
@@ -2515,6 +2521,19 @@ impl BinaryIndexStore {
                 }
             }
             table.into()
+        })
+    }
+
+    /// This root's types per subject edge
+    /// ([`fluree_db_core::stats_view::derive_types_per_subject_edge`]), derived
+    /// from `stats` on the first call and kept with the root: `stats` must be
+    /// this root's own, and later calls read the first derivation.
+    pub fn types_per_subject_edge(
+        &self,
+        stats: &fluree_db_core::IndexStats,
+    ) -> &std::collections::HashMap<Sid, f64> {
+        self.types_per_subject_edge.get_or_init(|| {
+            fluree_db_core::stats_view::derive_types_per_subject_edge(stats, self.p_sid_table())
         })
     }
 
