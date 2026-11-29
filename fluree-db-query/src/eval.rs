@@ -654,7 +654,7 @@ fn lit_to_comparable(
 }
 
 /// Whether a datatype constraint is exactly xsd:float.
-fn is_xsd_float(dtc: &DatatypeConstraint) -> bool {
+pub(crate) fn is_xsd_float(dtc: &DatatypeConstraint) -> bool {
     matches!(
         dtc,
         DatatypeConstraint::Explicit(sid)

@@ -170,6 +170,22 @@ fn products() -> Vec<Product> {
             vec![id],
         ));
     }
+    // Stored as the doubles they were written as, compared by a FILTER at
+    // single precision: the two edge values pass the window as doubles but
+    // equal its strict bounds as floats.
+    for (id, value) in [
+        ("float_in", "150.25"),
+        ("float_at_upper", "219.999999"),
+        ("float_at_lower", "-19.9999999"),
+    ] {
+        out.push(p(
+            id,
+            vec!["f1"],
+            vec![numeric(value, "float")],
+            vec![json!(500)],
+            vec![id],
+        ));
+    }
     for (id, value) in [
         ("big_in", "9223372036854776001"),
         ("big_out", "9223372036854776120"),
@@ -244,12 +260,19 @@ fn expected_date_labels(products: &[Product]) -> Vec<String> {
     labels
 }
 
+/// A value as a FILTER compares it: an `xsd:float` at single precision
+/// (the window bounds are integers, which a float comparison reads as floats
+/// exactly), anything else exactly.
 fn numeric_value(v: &JsonValue) -> Option<BigDecimal> {
     if let Some(n) = v.as_i64() {
-        Some(n.into())
-    } else {
-        BigDecimal::from_str(v.get("@value")?.as_str()?).ok()
+        return Some(n.into());
     }
+    let lexical = v.get("@value")?.as_str()?;
+    if v.get("@type")?.as_str()?.ends_with("#float") {
+        let single: f32 = lexical.parse().ok()?;
+        return BigDecimal::try_from(single).ok();
+    }
+    BigDecimal::from_str(lexical).ok()
 }
 
 fn in_range(values: &[JsonValue], center: i64, half: i64) -> bool {
@@ -405,6 +428,24 @@ async fn rows_of(
     normalize_rows(&res.to_jsonld(&view.snapshot).expect("to_jsonld"))
 }
 
+/// [`Q5_SHAPE`]'s labels from the generic join and FILTER: both values are
+/// projected, so neither probe is folded into a semi-join.
+async fn generic_labels(fluree: &MemoryFluree, view: &fluree_db_api::GraphDb) -> Vec<String> {
+    let sparql = Q5_SHAPE.replace(
+        "SELECT DISTINCT ?product ?label WHERE",
+        "SELECT DISTINCT ?label ?s1 ?s2 WHERE",
+    );
+    assert_ne!(sparql, Q5_SHAPE);
+    let mut labels: Vec<String> = rows_of(fluree, view, &sparql)
+        .await
+        .iter()
+        .filter_map(|row| row.as_array()?.first()?.as_str().map(str::to_string))
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
 /// The label column of the Q5-shaped query's rows, sorted.
 async fn labels_of(
     fluree: &MemoryFluree,
@@ -454,6 +495,11 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         expected.iter().any(|l| l == "e") && expected.iter().any(|l| l == "g2"),
         "fixture sanity: multi-valued and duplicate-candidate cases are in range"
     );
+    assert!(
+        expected.iter().any(|l| l == "float_in")
+            && !expected.iter().any(|l| l.starts_with("float_at")),
+        "fixture sanity: a float inside the window, and two on its bounds at single precision"
+    );
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, LEDGER).await;
@@ -475,6 +521,10 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
     let view = fluree.db(LEDGER).await.expect("indexed view");
     let before = events.find_events("fast-path outcome").len();
     assert_eq!(labels_of(&fluree, &view, Q5_SHAPE).await, expected);
+    // The generic join and FILTER, which no fold reaches, agree.
+    for v in [&novelty_view, &view] {
+        assert_eq!(generic_labels(&fluree, v).await, expected);
+    }
     let outcomes = semijoin_outcomes(&events, before);
     assert!(
         !outcomes.is_empty() && outcomes.iter().all(|o| o == "proceed"),

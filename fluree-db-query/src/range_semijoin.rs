@@ -200,7 +200,9 @@ impl Envelope {
 
 /// A value of the probed predicate as the semi-join keeps it: inline numerics
 /// stay raw so the row check is a comparison, anything else keeps its binding
-/// for the expression path.
+/// for the expression path. An `xsd:float` is stored as the double it was
+/// written as but compares at single precision, so it takes the expression
+/// path too.
 #[derive(Clone, Debug)]
 enum WalkValue {
     Int(i64),
@@ -214,7 +216,14 @@ impl WalkValue {
             Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_INT.as_u8() => {
                 WalkValue::Int(ObjKey::from_u64(*o_key).decode_i64())
             }
-            Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_F64.as_u8() => {
+            Binding::EncodedLit {
+                o_kind,
+                o_key,
+                dt_id,
+                ..
+            } if *o_kind == ObjKind::NUM_F64.as_u8()
+                && *dt_id != fluree_db_core::ids::DatatypeDictId::FLOAT.as_u16() =>
+            {
                 WalkValue::Float(ObjKey::from_u64(*o_key).decode_f64())
             }
             Binding::Lit {
@@ -223,8 +232,9 @@ impl WalkValue {
             } => WalkValue::Int(*n),
             Binding::Lit {
                 val: FlakeValue::Double(d),
+                dtc,
                 ..
-            } => WalkValue::Float(*d),
+            } if !crate::eval::is_xsd_float(dtc) => WalkValue::Float(*d),
             other => WalkValue::Other(Box::new(other.clone())),
         }
     }
@@ -236,6 +246,13 @@ impl WalkValue {
             WalkValue::Other(_) => None,
         }
     }
+}
+
+/// What a batch's subject probe returned: the subjects with a value inside
+/// the batch's one window, or every probed value for the rows to check.
+enum Probed {
+    Subjects(Vec<u64>),
+    Values(ValueIndex),
 }
 
 /// Values of one condition's predicate for a set of subjects, in one flat
@@ -693,23 +710,30 @@ impl RangeSemiJoinOperator {
                         if !walkable_numeric(o_type) {
                             continue;
                         }
-                        match key_bounds(envelope, o_type.decode_kind()) {
-                            Some((lo, hi)) => {
-                                // The routing keys bound the rows, but history
-                                // can widen them into another o_type, whose
-                                // o_key does not compare with `lo`/`hi`.
-                                let bounds = crate::join::post_o_key_bounds(
-                                    &read_ordered_key_v2(RunSortOrder::Post, &entry.first_key),
-                                    &read_ordered_key_v2(RunSortOrder::Post, &entry.last_key),
-                                    (p_id, ot),
-                                );
-                                match bounds {
-                                    Some((first, last)) if last >= lo && first <= hi => {}
-                                    _ => continue,
+                        // A float's key orders its stored double, not the
+                        // single-precision value a FILTER compares, so its
+                        // rows are checked one by one, as a mixed leaflet's.
+                        if o_type == OType::XSD_FLOAT {
+                            None
+                        } else {
+                            match key_bounds(envelope, o_type.decode_kind()) {
+                                Some((lo, hi)) => {
+                                    // The routing keys bound the rows, but history
+                                    // can widen them into another o_type, whose
+                                    // o_key does not compare with `lo`/`hi`.
+                                    let bounds = crate::join::post_o_key_bounds(
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.first_key),
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.last_key),
+                                        (p_id, ot),
+                                    );
+                                    match bounds {
+                                        Some((first, last)) if last >= lo && first <= hi => {}
+                                        _ => continue,
+                                    }
+                                    Some((ot, lo, hi))
                                 }
-                                Some((ot, lo, hi))
+                                None => None,
                             }
-                            None => None,
                         }
                     }
                     _ => None,
@@ -806,7 +830,9 @@ impl RangeSemiJoinOperator {
                         }
                         let value = match val {
                             FlakeValue::Long(n) => WalkValue::Int(n),
-                            FlakeValue::Double(d) => WalkValue::Float(d),
+                            FlakeValue::Double(d) if OType::from_u16(ot) != OType::XSD_FLOAT => {
+                                WalkValue::Float(d)
+                            }
                             other => WalkValue::Other(Box::new(materialized_object_binding(
                                 store, ot, p_id, other, None, None,
                             ))),
@@ -863,8 +889,7 @@ impl RangeSemiJoinOperator {
             [only] if only.numeric => Some(&only.exact),
             _ => None,
         };
-        let mut probed: Option<ValueIndex> = None;
-        let mut matched: Option<Vec<u64>> = None;
+        let mut probed: Option<Probed> = None;
         if let (Some(store), Some(pred_sid), false) =
             (&store, &pred_sid, matches!(lane, ProbeLanePlan::Decline))
         {
@@ -897,23 +922,23 @@ impl RangeSemiJoinOperator {
                 },
                 probe_ops.as_mut(),
             )?;
-            if batch_bounds.is_some() {
+            probed = Some(if batch_bounds.is_some() {
                 let mut subjects: Vec<u64> = matches.iter().map(|m| m.subject_id).collect();
                 subjects.sort_unstable();
                 subjects.dedup();
-                matched = Some(subjects);
-            }
-            let mut values =
-                ValueIndex::with_capacity(if matched.is_some() { 0 } else { matches.len() });
-            for m in &matches {
-                if let Some(object) = &m.object {
-                    values.push(
-                        GroupKeyOwned::Sid(m.subject_id),
-                        WalkValue::from_binding(object),
-                    );
+                Probed::Subjects(subjects)
+            } else {
+                let mut values = ValueIndex::with_capacity(matches.len());
+                for m in &matches {
+                    if let Some(object) = &m.object {
+                        values.push(
+                            GroupKeyOwned::Sid(m.subject_id),
+                            WalkValue::from_binding(object),
+                        );
+                    }
                 }
-            }
-            probed = Some(values);
+                Probed::Values(values)
+            });
         }
 
         let mut fallback_rows = Vec::new();
@@ -926,10 +951,10 @@ impl RangeSemiJoinOperator {
                 continue;
             };
             let passes = match (batch.get(row, self.subject_var), &probed) {
-                (Some(Binding::EncodedSid { s_id, .. }), Some(_)) if matched.is_some() => matched
-                    .as_deref()
-                    .is_some_and(|subjects| subjects.binary_search(s_id).is_ok()),
-                (Some(Binding::EncodedSid { s_id, .. }), Some(values)) => {
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Subjects(subjects))) => {
+                    subjects.binary_search(s_id).is_ok()
+                }
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Values(values))) => {
                     let mut any = false;
                     for value in values.values_of(&GroupKeyOwned::Sid(*s_id)) {
                         if self.value_passes(c, interval, batch, row, value, ctx)? {
