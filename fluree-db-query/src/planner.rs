@@ -2307,14 +2307,16 @@ pub(crate) enum SeedEstimates {
     Corrected,
 }
 
-/// `FLUREE_PLANNER_SEED_ESTIMATES=corrected` scores the seed look-ahead's
-/// candidates with [`SeedEstimates::Corrected`], to measure what it changes.
+/// The seed look-ahead scores its candidates with
+/// [`SeedEstimates::Corrected`]; `FLUREE_PLANNER_SEED_ESTIMATES=current`
+/// scores them with [`SeedEstimates::Current`], to measure what that changes
+/// or to roll it back.
 pub(crate) fn seed_estimates() -> SeedEstimates {
     static MODE: std::sync::OnceLock<SeedEstimates> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("FLUREE_PLANNER_SEED_ESTIMATES").as_deref() {
-            Ok("corrected") => SeedEstimates::Corrected,
-            _ => SeedEstimates::Current,
+            Ok("current") => SeedEstimates::Current,
+            _ => SeedEstimates::Corrected,
         },
     )
 }

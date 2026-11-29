@@ -544,6 +544,24 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
             let ratio = |p: &str| ratios.get(&encoder.encode(&format!("http://example.org/{p}")));
             assert_eq!(ratio("producer"), Some(2.0));
             assert_eq!(ratio("tag"), Some(1.0));
+
+            // With novelty the planner's merged stats keep class counts only;
+            // its view still reads the ratios from the published index.
+            let r = fluree
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"},
+                            "@id": "ex:product0", "ex:producer": {"@id": "ex:maker9"}}),
+                )
+                .await
+                .expect("insert novelty");
+            let ledger = r.ledger;
+            assert!(ledger.snapshot.t < ledger.t(), "novelty present");
+            let db = graphdb_from_ledger(&ledger);
+            let planner = fluree_db_query::planner_stats_view(db.as_graph_db_ref())
+                .expect("planner stats");
+            let producer = encoder.encode("http://example.org/producer");
+            assert_eq!(planner.types_per_subject_edge.get(&producer), Some(2.0));
             let tag = view
                 .get_property_by_iri("http://example.org/tag")
                 .expect("tag stats");
