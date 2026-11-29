@@ -61,6 +61,19 @@ impl<E> ViewRun<E, std::convert::Infallible> {
     }
 }
 
+/// What an explain of `view` plans with: for a root view, the planner stats
+/// execution reads, so the reported orders are the ones that run. A governed
+/// view plans without statistics (see `prepare_explain_view`).
+fn explain_scope(view: &GraphDb) -> crate::explain::ExplainScope {
+    let root = view.is_root();
+    crate::explain::ExplainScope {
+        allow_semantic_elision: root,
+        stats: root
+            .then(|| fluree_db_query::query_planner_stats_view(view.as_graph_db_ref(), root))
+            .flatten(),
+    }
+}
+
 fn explain_policy_notice(mut result: JsonValue, view: &GraphDb) -> JsonValue {
     if view.is_root() {
         return result;
@@ -1048,13 +1061,7 @@ impl Fluree {
             &db.snapshot,
             query_json,
             db.default_context.as_ref(),
-            &crate::explain::ExplainScope {
-                allow_semantic_elision: db.is_root(),
-                value_counts: db
-                    .binary_store
-                    .as_ref()
-                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
-            },
+            &explain_scope(&db),
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1078,13 +1085,7 @@ impl Fluree {
             sparql,
             db.default_context.as_ref(),
             params,
-            &crate::explain::ExplainScope {
-                allow_semantic_elision: db.is_root(),
-                value_counts: db
-                    .binary_store
-                    .as_ref()
-                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
-            },
+            &explain_scope(&db),
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1106,13 +1107,7 @@ impl Fluree {
             cypher,
             db.default_context.as_ref(),
             params,
-            &crate::explain::ExplainScope {
-                allow_semantic_elision: db.is_root(),
-                value_counts: db
-                    .binary_store
-                    .as_ref()
-                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
-            },
+            &explain_scope(&db),
         )
         .map(|result| explain_policy_notice(result, &db))
     }

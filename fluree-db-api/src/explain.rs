@@ -406,8 +406,10 @@ fn plan_patterns_to_json(
 pub(crate) struct ExplainScope {
     /// The executor's semantic-elision gate for the view (root policy).
     pub allow_semantic_elision: bool,
-    /// The index's decoded value tables, as execution's planner reads them.
-    pub value_counts: Option<std::sync::Arc<fluree_db_core::stats_view::ValueCountsByPredicate>>,
+    /// The planner stats execution reads for the view
+    /// ([`fluree_db_query::query_planner_stats_view`]). `None` plans from the
+    /// snapshot's own indexed stats, as the snapshot-only entry points do.
+    pub stats: Option<std::sync::Arc<StatsView>>,
 }
 
 /// Shared explain logic operating on an already-parsed query.
@@ -499,20 +501,20 @@ fn explain_from_parsed(
         &normalize_term,
     );
 
-    let stats_view = snapshot.stats.as_ref().map(|stats| {
-        let mut view = StatsView::from_db_stats_with_namespaces(stats, snapshot);
-        view.value_counts = scope.value_counts.clone();
-        view
+    let stats_view: Option<std::sync::Arc<StatsView>> = scope.stats.clone().or_else(|| {
+        snapshot.stats.as_ref().map(|stats| {
+            std::sync::Arc::new(StatsView::from_db_stats_with_namespaces(stats, snapshot))
+        })
     });
     let stats_available = stats_view
-        .as_ref()
+        .as_deref()
         .map(fluree_db_core::StatsView::has_property_stats)
         .unwrap_or(false);
     // The goal execution plans the root for, so every view below shows the
     // order that runs (a small LIMIT keeps the greedy start).
-    let row_goal = fluree_db_query::root_row_goal(parsed, stats_view.as_ref());
+    let row_goal = fluree_db_query::root_row_goal(parsed, stats_view.as_deref());
     let execution_hints =
-        explain_execution_hints_for_goal(&expanded_patterns, stats_view.as_ref(), row_goal);
+        explain_execution_hints_for_goal(&expanded_patterns, stats_view.as_deref(), row_goal);
 
     // Compound-aware logical plan: the join order `planner::reorder_patterns`
     // produces (the same routine execution uses), rendered with user-facing
@@ -527,7 +529,7 @@ fn explain_from_parsed(
             .collect();
         let ordered = fluree_db_query::planner::reorder_patterns_for_goal(
             &normalized,
-            stats_view.as_ref(),
+            stats_view.as_deref(),
             &fluree_db_query::planner::SeedVars::default(),
             row_goal,
         );
@@ -539,7 +541,7 @@ fn explain_from_parsed(
             ordered
                 .iter()
                 .map(|p| {
-                    let n = logical_node(p, vars, &compactor, stats_view.as_ref(), &pins, &bound);
+                    let n = logical_node(p, vars, &compactor, stats_view.as_deref(), &pins, &bound);
                     bound.extend(p.produced_vars());
                     n
                 })
@@ -559,7 +561,7 @@ fn explain_from_parsed(
         let planning = fluree_db_query::PlanningContext::current()
             .with_dataset_scope(None)
             .with_semantic_elision(scope.allow_semantic_elision);
-        let stats_arc = stats_view.clone().map(std::sync::Arc::new);
+        let stats_arc = stats_view.clone();
         match fluree_db_query::build_operator_tree(parsed, stats_arc, &planning) {
             Ok(op) => serde_json::to_value(op.describe()).unwrap_or(JsonValue::Null),
             Err(e) => json!({ "error": e.name_variables(vars).to_string() }),
@@ -584,7 +586,7 @@ fn explain_from_parsed(
 
     let explain = fluree_db_query::explain_patterns_for_goal(
         &triples_in_order,
-        stats_view.as_ref(),
+        stats_view.as_deref(),
         row_goal,
     );
     let (original, optimized) =

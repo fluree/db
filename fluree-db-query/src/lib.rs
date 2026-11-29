@@ -213,6 +213,18 @@ pub fn planner_stats_view(db: GraphDbRef<'_>) -> Option<Arc<fluree_db_core::Stat
     let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
     stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), false)
 }
+
+/// The planner stats a query over `db` plans from, as execution reads them:
+/// the cached view with `allow_semantic_elision` as the query's planning
+/// context carries it. EXPLAIN plans from this so its orders are the ones
+/// that run.
+pub fn query_planner_stats_view(
+    db: GraphDbRef<'_>,
+    allow_semantic_elision: bool,
+) -> Option<Arc<fluree_db_core::StatsView>> {
+    let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
+    stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), allow_semantic_elision)
+}
 use fluree_db_core::GraphDbRef;
 use std::sync::Arc;
 
