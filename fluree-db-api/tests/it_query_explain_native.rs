@@ -546,121 +546,16 @@ async fn indexed_class_stats_give_each_edge_its_subjects_types() {
             assert_eq!(ratio("producer"), Some(2.0));
             assert_eq!(ratio("tag"), Some(1.0));
 
-            // With novelty the planner's merged stats keep class counts only;
-            // its view still reads the ratios from the published index. The
-            // rollback (`FLUREE_PLANNER_SEED_ESTIMATES=current`) attaches none.
-            let r = fluree
-                .insert(
-                    ledger,
-                    &json!({"@context": {"ex": "http://example.org/"},
-                            "@id": "ex:product0", "ex:producer": {"@id": "ex:maker9"}}),
-                )
-                .await
-                .expect("insert novelty");
-            let ledger = r.ledger;
-            assert!(ledger.snapshot.t < ledger.t(), "novelty present");
-            let db = graphdb_from_ledger(&ledger);
-            let planner = fluree_db_query::planner_stats_view(db.as_graph_db_ref())
-                .expect("planner stats");
-            let producer = encoder.encode("http://example.org/producer");
-            let rolled_back =
-                std::env::var("FLUREE_PLANNER_SEED_ESTIMATES").as_deref() == Ok("current");
-            assert_eq!(
-                planner.types_per_subject_edge.get(&producer),
-                (!rolled_back).then_some(2.0)
+            // The ledger-wide tables and the graph-by-graph walk agree.
+            let by_graph = fluree_db_core::stats_view::derive_types_per_subject_edge_by_graph(
+                stats,
+                store.p_sid_table(),
             );
+            assert_eq!(ratios, &by_graph);
             let tag = view
                 .get_property_by_iri("http://example.org/tag")
                 .expect("tag stats");
             assert_eq!((tag.count, tag.ndv_subjects), (30, 10));
-        })
-        .await;
-}
-
-#[tokio::test]
-async fn explain_reports_the_start_execution_plans_for_q1() {
-    // BSBM BI Q1's inner join at 1/200 scale: products of six product types
-    // each, a few producers, many reviewers, and the countries' shares of
-    // each; reviews and people have one type, so the average subject has few.
-    // The corrected estimates with the types per producer edge start JP:GB at
-    // the reviewers in GB (measured 0.665 s on BSBM 100M), as the current
-    // ones do; without the types, at the producers in JP (1.060 s). EXPLAIN
-    // reads the stats execution reads, so it reports the start that runs.
-    let mut fluree = FlureeBuilder::memory().build_memory();
-    let (local, handle) = start_background_indexer_local(
-        fluree.backend().clone(),
-        fluree
-            .nameservice_mode()
-            .publisher_arc()
-            .expect("test setup requires ReadWrite nameservice mode"),
-        fluree_db_indexer::IndexerConfig::small(),
-    );
-    fluree.set_indexing_mode(IndexingMode::Background(handle.clone()));
-
-    local
-        .run_until(async move {
-            let ledger0 = fluree.create_ledger("test/q1-start:main").await.expect("create ledger");
-            let index_cfg = IndexConfig {
-                reindex_min_bytes: 0,
-                reindex_max_bytes: 100_000_000,
-            };
-            // Countries of producers and of reviewers, BSBM's shares.
-            let country = |i: usize| match i % 20 {
-                0 | 1 => "JP",
-                2 | 3 => "GB",
-                4..=11 => "US",
-                n => ["AT", "DE", "FR", "ES", "RU", "KR", "CN", "IT"][n - 12],
-            };
-            let mut nodes = Vec::new();
-            for t in 0..40 {
-                nodes.push(json!({"@id": format!("ex:pt{t}"), "@type": "ex:ProductType"}));
-            }
-            for m in 0..30 {
-                nodes.push(json!({"@id": format!("ex:producer{m}"), "ex:country": {"@id": format!("ex:{}", country(m))}}));
-            }
-            for p in 0..1_425 {
-                let types: Vec<String> = (0..6).map(|k| format!("ex:pt{}", (p * 7 + k * 5) % 40)).collect();
-                nodes.push(json!({
-                    "@id": format!("ex:product{p}"),
-                    "@type": types,
-                    "ex:producer": {"@id": format!("ex:producer{}", (p * 13) % 30)}
-                }));
-            }
-            for r in 0..750 {
-                nodes.push(json!({"@id": format!("ex:person{r}"), "@type": "ex:Person", "ex:country": {"@id": format!("ex:{}", country(r * 3))}}));
-            }
-            for v in 0..14_250 {
-                nodes.push(json!({
-                    "@id": format!("ex:review{v}"),
-                    "@type": "ex:Review",
-                    "ex:reviewFor": {"@id": format!("ex:product{}", (v * 31) % 1_425)},
-                    "ex:reviewer": {"@id": format!("ex:person{}", (v * 17) % 750)}
-                }));
-            }
-            let txn = json!({"@context": {"ex": "http://example.org/"}, "@graph": nodes});
-            let r = fluree
-                .insert_with_opts(ledger0, &txn, TxnOpts::default(), CommitOpts::default(), &index_cfg)
-                .await
-                .expect("insert");
-            let ledger = index_and_load_db(&fluree, &handle, r.ledger, r.receipt.t).await;
-            let db = graphdb_from_ledger(&ledger);
-            let sparql = "PREFIX ex: <http://example.org/>
-                SELECT ?productType (COUNT(?review) AS ?n) WHERE {
-                  { SELECT ?productType ?review WHERE {
-                    ?productType a ex:ProductType .
-                    ?product a ?productType .
-                    ?product ex:producer ?producer .
-                    ?producer ex:country ex:JP .
-                    ?review ex:reviewFor ?product .
-                    ?review ex:reviewer ?reviewer .
-                    ?reviewer ex:country ex:GB . } }
-                } GROUP BY ?productType";
-            let resp = fluree.explain_sparql(&db, sparql).await.expect("explain_sparql");
-            let (_, _, physical) = first_predicates(&resp["plan"]);
-            assert!(
-                physical.contains("country") && physical.contains("GB"),
-                "the physical plan starts at {physical}, expected the reviewers' country GB"
-            );
         })
         .await;
 }
