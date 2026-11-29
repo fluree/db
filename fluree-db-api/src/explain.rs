@@ -417,6 +417,10 @@ pub(crate) struct ExplainScope<'a> {
     /// Whether it does when the query does not say (the view's or the
     /// ledger's setting).
     pub union_by_default: bool,
+    /// The view, for the union default graph a query reads
+    /// ([`crate::view::union_default_graph_of`]); `None` where
+    /// no union is possible.
+    pub union_view: Option<&'a crate::GraphDb>,
 }
 
 impl ExplainScope<'_> {
@@ -426,8 +430,26 @@ impl ExplainScope<'_> {
     /// query's switch decides, then the view's or ledger's default, and only
     /// where a union is possible at all.
     fn allows_semantic_elision(&self, requested_union: Option<bool>) -> bool {
-        let union = self.union_eligible && requested_union.unwrap_or(self.union_by_default);
-        self.allow_semantic_elision && !union
+        self.allow_semantic_elision && !self.reads_union(requested_union)
+    }
+
+    /// Whether a query that asks for `requested_union` reads a union default
+    /// graph: its own switch, then the view's or ledger's default, where a
+    /// union is possible at all.
+    fn reads_union(&self, requested_union: Option<bool>) -> bool {
+        self.union_eligible && requested_union.unwrap_or(self.union_by_default)
+    }
+
+    /// The union default graph such a query reads, which execution plans
+    /// over as a dataset (`execute_view_read`).
+    fn union_dataset(
+        &self,
+        requested_union: Option<bool>,
+    ) -> Option<fluree_db_query::dataset::DataSet<'_>> {
+        if !self.reads_union(requested_union) {
+            return None;
+        }
+        self.union_view.map(crate::view::union_default_graph_of)
     }
 }
 
@@ -580,9 +602,11 @@ fn explain_from_parsed(
     // build error (e.g. an unbound select var the executor would reject) is
     // surfaced in-band rather than failing the whole explain.
     let physical_value = {
-        // One ledger's own default graph, as the query runs over it.
+        // One ledger's default graph, or the union of its graphs, as the
+        // query runs over it.
+        let union = scope.union_dataset(parsed.union_default_graph);
         let planning = fluree_db_query::PlanningContext::current()
-            .with_dataset_scope(None)
+            .with_dataset_scope(union.as_ref())
             .with_semantic_elision(allow_semantic_elision);
         let stats_arc = stats_view.clone();
         match fluree_db_query::build_operator_tree(parsed, stats_arc, &planning) {
@@ -799,6 +823,7 @@ mod tests {
             db: None,
             union_eligible,
             union_by_default,
+            union_view: None,
         };
         for (root, eligible, by_default, requested, allows) in [
             (true, false, false, None, true),

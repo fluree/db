@@ -1045,6 +1045,7 @@ impl Fluree {
             db: root.then(|| view.as_graph_db_ref()),
             union_eligible,
             union_by_default: union_eligible && self.reads_union_default_graph(view, None).await?,
+            union_view: union_eligible.then_some(view),
         })
     }
 

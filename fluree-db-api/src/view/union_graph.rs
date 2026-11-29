@@ -163,6 +163,12 @@ pub(crate) fn union_default_dataset<'a>(
     if executable.query.union_default_graph != Some(true) {
         return None;
     }
+    Some(union_default_graph_of(view))
+}
+
+/// The union default graph of `view`: its default graph and every user graph,
+/// each also named.
+pub(crate) fn union_default_graph_of(view: &GraphDb) -> DataSet<'_> {
     let mut ds = DataSet::new()
         .implicit()
         .with_default_graph(member(view, DEFAULT_GRAPH_ID))
@@ -176,5 +182,5 @@ pub(crate) fn union_default_dataset<'a>(
             .with_default_graph(member(view, g_id))
             .with_named_graph(iri, member(view, g_id));
     }
-    Some(ds)
+    ds
 }

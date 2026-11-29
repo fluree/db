@@ -166,4 +166,4 @@ pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};
 pub use types::{
     ConfigReasoningBudget, DerivedFactsHandle, GraphDb, ReadView, ReasoningModePrecedence,
 };
-pub(crate) use union_graph::union_default_dataset;
+pub(crate) use union_graph::{union_default_dataset, union_default_graph_of};
