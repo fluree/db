@@ -16,8 +16,7 @@
 //! and a restart makes the next build read everything back from storage.
 //!
 //! Own test binary: every test keeps a summary for every entry, which the
-//! threshold read once per process from `FLUREE_STATS_INTEGER_MIN_VALUES`
-//! decides.
+//! threshold set once per process with `override_thresholds` decides.
 
 #![cfg(feature = "native")]
 
@@ -43,7 +42,10 @@ const EX: &str = "http://example.org/ns/";
 const G1: &str = "http://example.org/ns/g1";
 
 fn collect_everywhere() {
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
 }
 
 fn indexer_config() -> IndexerConfig {

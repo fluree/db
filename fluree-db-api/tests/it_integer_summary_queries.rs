@@ -7,8 +7,8 @@
 //! a property with a value outside the integer family, novelty, time travel,
 //! and an index that kept no ID statistics at all.
 //!
-//! Own test binary: it keeps a summary for every entry (the threshold is read
-//! once per process from `FLUREE_STATS_INTEGER_MIN_VALUES`) and toggles the
+//! Own test binary: it keeps a summary for every entry (the threshold is set
+//! once per process with `override_thresholds`) and toggles the
 //! process-global kill switch.
 
 #![cfg(feature = "native")]
@@ -158,7 +158,10 @@ async fn insert(fluree: &Fluree, id: &str, turtle: &str) {
 }
 
 async fn indexed_ledger(dir: &std::path::Path) -> (Fluree, String) {
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
     let fluree = FlureeBuilder::file(dir.to_string_lossy().to_string())
         .build()
         .expect("build Fluree");
@@ -554,7 +557,10 @@ async fn novelty_corrects_the_summary_over_the_ranges_it_touches() {
     let _guard = FastPathGuard::acquire();
     let (store, tracing_guard) = support::span_capture::init_test_tracing();
     let mut failures = Vec::new();
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
 
     let dir = tempfile::tempdir().expect("tmpdir");
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
@@ -727,7 +733,10 @@ async fn novelty_on_a_subject_spanning_leaves_is_corrected_once() {
     let _guard = FastPathGuard::acquire();
     let (store, tracing_guard) = support::span_capture::init_test_tracing();
     let mut failures = Vec::new();
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
 
     let dir = tempfile::tempdir().expect("tmpdir");
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
@@ -811,7 +820,10 @@ async fn each_graph_answers_from_its_own_summary() {
     let _guard = FastPathGuard::acquire();
     let (store, tracing_guard) = support::span_capture::init_test_tracing();
     let mut failures = Vec::new();
-    std::env::set_var("FLUREE_STATS_INTEGER_MIN_VALUES", "0");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
 
     let dir = tempfile::tempdir().expect("tmpdir");
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
