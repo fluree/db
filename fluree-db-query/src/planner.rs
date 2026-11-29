@@ -2272,7 +2272,7 @@ pub fn reorder_patterns_for_goal(
     let greedy = reorder_greedy(patterns, stats, seed);
     let small_goal = row_goal.is_some_and(|goal| goal <= crate::hash_join::ROW_GOAL_MAX);
     match stats {
-        Some(stats) if seed.schema.is_empty() && !small_goal && seed_lookahead_enabled() => {
+        Some(stats) if seed.schema.is_empty() && !small_goal => {
             look_ahead_seed(patterns, greedy, stats)
         }
         _ => greedy,
@@ -2289,15 +2289,6 @@ const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
 /// completing each candidate costs little beside the plan it can save.
 const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
 const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
-
-/// `FLUREE_PLANNER_SEED_LOOKAHEAD=0` plans without [`look_ahead_seed`], and
-/// without the types per subject edge only it reads, to measure what it
-/// changes. Read once per process.
-pub(crate) fn seed_lookahead_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("FLUREE_PLANNER_SEED_LOOKAHEAD").map_or(true, |v| v != "0"))
-}
 
 /// The greedy order picks its first triple by the smallest estimate alone,
 /// blind to what that start costs the steps after it: a small class whose
