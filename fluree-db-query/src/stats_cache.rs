@@ -197,11 +197,7 @@ fn stats_view_for_db_in(
         // leaves the class tables untouched.
         if crate::planner::seed_estimates() == crate::planner::SeedEstimates::Corrected {
             if let Some(store) = binary_store {
-                view.types_per_subject_edge =
-                    fluree_db_core::stats_view::TypesPerSubjectEdge::from_stats(
-                        Arc::clone(&stats),
-                        Arc::clone(store.p_sid_table()),
-                    );
+                view.types_per_subject_edge = types_per_subject_edge_for_root(db.snapshot, store);
             }
         }
         // Per-(class, predicate) coverage counts may be consulted for semantic
@@ -367,7 +363,8 @@ pub fn value_counts_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-    static DECODED: DecodedValueCounts = DecodedValueCounts::new();
+    static DECODED: RootCache<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> =
+        RootCache::new();
     // For measurement: `FLUREE_PLANNER_VALUE_COUNTS=0` plans without them.
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLED
@@ -389,7 +386,30 @@ pub fn value_counts_for_root(
     key.update(snapshot.ledger_id.as_str().as_bytes());
     key.update(&[0]);
     key.update(root.as_cid().hash().digest());
-    DECODED.get_or_build(key.digest128(), || decode_value_counts(graphs, store))
+    Some(DECODED.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
+}
+
+/// The index root's types per subject edge, derived once per root on first
+/// read and shared by every view built on it. They read the published
+/// index's class tables, since a novelty merge keeps class counts only: an
+/// estimate as of the publish, like the value tables.
+fn types_per_subject_edge_for_root(
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    store: &Arc<BinaryIndexStore>,
+) -> fluree_db_core::stats_view::TypesPerSubjectEdge {
+    use fluree_db_core::stats_view::TypesPerSubjectEdge;
+    static DERIVED: RootCache<TypesPerSubjectEdge> = RootCache::new();
+    let (Some(stats), Some(root)) = (snapshot.stats.as_ref(), snapshot.index_root_id()) else {
+        return TypesPerSubjectEdge::default();
+    };
+    let mut key = Xxh3::new();
+    key.update(b"types-per-subject-edge\0");
+    key.update(snapshot.ledger_id.as_str().as_bytes());
+    key.update(&[0]);
+    key.update(root.as_cid().hash().digest());
+    DERIVED.get_or_build(key.digest128(), || {
+        TypesPerSubjectEdge::from_stats(Arc::clone(stats), Arc::clone(store.p_sid_table()))
+    })
 }
 
 /// Each predicate's tables, merged across its graphs, decoded to values. A
@@ -433,17 +453,13 @@ fn decode_value_counts(
     )
 }
 
-/// A few roots' decoded value tables, most recent last.
-struct DecodedValueCounts {
-    slots: parking_lot::Mutex<
-        Vec<(
-            u128,
-            Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
-        )>,
-    >,
+/// A few roots' derived values (decoded value tables, types per edge), most
+/// recent last.
+struct RootCache<T> {
+    slots: parking_lot::Mutex<Vec<(u128, T)>>,
 }
 
-impl DecodedValueCounts {
+impl<T: Clone> RootCache<T> {
     const CAPACITY: usize = 16;
 
     const fn new() -> Self {
@@ -452,21 +468,17 @@ impl DecodedValueCounts {
         }
     }
 
-    fn get_or_build(
-        &self,
-        key: u128,
-        build: impl FnOnce() -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
-    ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-        if let Some((_, counts)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
-            return Some(Arc::clone(counts));
+    fn get_or_build(&self, key: u128, build: impl FnOnce() -> T) -> T {
+        if let Some((_, value)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
+            return value.clone();
         }
-        let counts = build();
+        let value = build();
         let mut slots = self.slots.lock();
         if slots.len() >= Self::CAPACITY {
             slots.remove(0);
         }
-        slots.push((key, Arc::clone(&counts)));
-        Some(counts)
+        slots.push((key, value.clone()));
+        value
     }
 }
 
