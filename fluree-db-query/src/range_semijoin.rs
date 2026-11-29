@@ -854,7 +854,17 @@ impl RangeSemiJoinOperator {
             }
             _ => ProbeLanePlan::Decline,
         };
+        // One numeric window for the whole batch (BSBM Q5's anchor bounds
+        // every row alike): the probe compares each value against it and
+        // returns only the subjects with a value inside, no values. Its bound
+        // check is the one `value_passes` makes on a numeric value, and a
+        // non-numeric value fails it as the filter's type error does.
+        let batch_bounds = match distinct {
+            [only] if only.numeric => Some(&only.exact),
+            _ => None,
+        };
         let mut probed: Option<ValueIndex> = None;
+        let mut matched: Option<Vec<u64>> = None;
         if let (Some(store), Some(pred_sid), false) =
             (&store, &pred_sid, matches!(lane, ProbeLanePlan::Decline))
         {
@@ -880,14 +890,21 @@ impl RangeSemiJoinOperator {
                 &SubjectProbeParams {
                     pred_sid,
                     subject_ids: &subject_ids,
-                    object_bounds: None,
+                    object_bounds: batch_bounds,
                     bound_object: None,
-                    emit_object: true,
+                    emit_object: batch_bounds.is_none(),
                     dict_overlay: dict_overlay.as_ref(),
                 },
                 probe_ops.as_mut(),
             )?;
-            let mut values = ValueIndex::with_capacity(matches.len());
+            if batch_bounds.is_some() {
+                let mut subjects: Vec<u64> = matches.iter().map(|m| m.subject_id).collect();
+                subjects.sort_unstable();
+                subjects.dedup();
+                matched = Some(subjects);
+            }
+            let mut values =
+                ValueIndex::with_capacity(if matched.is_some() { 0 } else { matches.len() });
             for m in &matches {
                 if let Some(object) = &m.object {
                     values.push(
@@ -909,6 +926,9 @@ impl RangeSemiJoinOperator {
                 continue;
             };
             let passes = match (batch.get(row, self.subject_var), &probed) {
+                (Some(Binding::EncodedSid { s_id, .. }), Some(_)) if matched.is_some() => matched
+                    .as_deref()
+                    .is_some_and(|subjects| subjects.binary_search(s_id).is_ok()),
                 (Some(Binding::EncodedSid { s_id, .. }), Some(values)) => {
                     let mut any = false;
                     for value in values.values_of(&GroupKeyOwned::Sid(*s_id)) {
