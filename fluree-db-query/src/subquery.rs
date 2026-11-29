@@ -484,6 +484,10 @@ impl Operator for SubqueryOperator {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut BoxedOperator> {
+        vec![&mut self.child]
+    }
+
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
     }
@@ -608,7 +612,7 @@ impl SubqueryOperator {
                 // parent uses an independent empty seed and runs the body once.
                 if self.inner.is_none() {
                     let seed = self.seed_for_row(parent, self.parent_row);
-                    let mut inner = self.build_inner_plan(seed)?;
+                    let mut inner = crate::analyze::adopt(self.build_inner_plan(seed)?, 0);
                     if let Err(error) = inner.open(ctx).await {
                         inner.close();
                         return Err(error);
@@ -832,7 +836,8 @@ impl SubqueryOperator {
     /// by their correlation-variable values, for hash-join probing in join-mode.
     /// An empty correlation set produces a single bucket (broadcast).
     async fn materialize(&self, ctx: &ExecutionContext<'_>) -> Result<MaterializedSubquery> {
-        let mut operator = self.build_inner_plan(Box::new(EmptyOperator::new()))?;
+        let mut operator =
+            crate::analyze::adopt(self.build_inner_plan(Box::new(EmptyOperator::new()))?, 0);
         let mut mat = MaterializedSubquery {
             rows: Vec::new(),
             index: IndexMap::new(),

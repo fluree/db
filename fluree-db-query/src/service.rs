@@ -256,13 +256,16 @@ impl ServiceOperator {
             }
             None => SeedOperator::from_row(schema, row),
         };
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &self.service.patterns,
-            None,
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &self.service.patterns,
+                None,
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
 
         match inner.open(ctx_to_use).await {
             Ok(()) => {}
@@ -476,6 +479,9 @@ impl ServiceOperator {
 impl Operator for ServiceOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

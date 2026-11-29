@@ -158,13 +158,16 @@ impl MembershipJoinOperator {
     async fn build_key_set(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
         #[allow(clippy::box_default)]
         let seed: BoxedOperator = Box::new(EmptyOperator::new());
-        let mut inner = build_where_operators_seeded(
-            Some(seed),
-            std::slice::from_ref(&Pattern::Triple(self.pattern.clone())),
-            None,
-            Some(&self.key_vars),
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(seed),
+                std::slice::from_ref(&Pattern::Triple(self.pattern.clone())),
+                None,
+                Some(&self.key_vars),
+                &self.planning,
+            )?,
+            0,
+        );
         let mut set = FxHashSet::default();
         let mut duplicate_ground_rows = false;
         inner.open(ctx).await?;
@@ -223,13 +226,16 @@ impl MembershipJoinOperator {
         columns: &mut [Vec<Binding>],
     ) -> Result<()> {
         let seed = SeedOperator::from_batch_row(input_batch, row_idx);
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            std::slice::from_ref(&Pattern::Triple(self.pattern.clone())),
-            None,
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                std::slice::from_ref(&Pattern::Triple(self.pattern.clone())),
+                None,
+                None,
+                &self.planning,
+            )?,
+            1,
+        );
         inner.open(ctx).await?;
         while let Some(batch) = inner.next_batch(ctx).await? {
             ctx.check_cancelled()?;
@@ -254,6 +260,9 @@ impl MembershipJoinOperator {
 impl Operator for MembershipJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
 
     fn schema(&self) -> &[VarId] {

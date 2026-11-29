@@ -989,13 +989,16 @@ impl RangeSemiJoinOperator {
             Pattern::Triple(cond.probe(self.subject_var)),
             Pattern::Filter(cond.filter.clone()),
         ];
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &patterns,
-            None,
-            Some(&[row_var]),
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &patterns,
+                None,
+                Some(&[row_var]),
+                &self.planning,
+            )?,
+            0,
+        );
         for row in rows {
             keep[*row] = false;
         }
@@ -1061,6 +1064,14 @@ fn decoded_binding(
 impl Operator for RangeSemiJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.input())]
+    }
+
+    /// The child, while no dedup stage built at `open()` holds it.
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match self.fallback_dedup {
+            Some(_) => Vec::new(),
+            None => self.child.iter_mut().collect(),
+        }
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
