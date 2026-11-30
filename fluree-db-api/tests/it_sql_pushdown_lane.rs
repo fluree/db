@@ -1487,6 +1487,16 @@ fn cases() -> Vec<Case> {
             routing: Routing::MustFire,
             declined: None,
         },
+        Case {
+            // Bo has no country, so his row is compatible with the outer
+            // "UK" and takes it.
+            name: "an outer value joins a row whose OPTIONAL variable is unbound",
+            sparql: "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE { VALUES (?c ?k) { (<http://example.org/customer/1> \"UK\") (<http://example.org/customer/2> \"UK\") } GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } } }",
+            sql: &[r#"SELECT "t0"."id" AS "c0", "t0"."name" AS "c1", "t0"."country" AS "c2" FROM "shop"."customers" AS "t0" JOIN (VALUES (1), (2)) AS "k" ("k0") ON "k"."k0" = "t0"."id" WHERE "t0"."id" IS NOT NULL AND "t0"."name" IS NOT NULL"#],
+            rows: &["k=UK n=Ada", "k=UK n=Bo"],
+            routing: Routing::MustFire,
+            declined: None,
+        },
         // String expressions push as the dialect's own functions where
         // their definition is SPARQL's: CONCAT, STRLEN and SUBSTR from a
         // positive position, over plain string columns; the bound value is
@@ -3910,6 +3920,21 @@ fn twins() -> Vec<Twin> {
             select: &["?o", "?t"],
             routing: Routing::MustFire,
         },
+        Twin {
+            name: "an outer value joins a row whose optional variable is unbound",
+            sparql: "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE { VALUES (?c ?k) { (<http://example.org/customer/1> \"UK\") (<http://example.org/customer/2> \"UK\") } GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } } }",
+            jsonld_where: json!([
+                ["values", [["?c", "?k"], [
+                    [{"@id": "http://example.org/customer/1"}, "UK"],
+                    [{"@id": "http://example.org/customer/2"}, "UK"]
+                ]]],
+                ["graph", "shop-sql:main",
+                    {"@id": "?c", "ex:name": "?n"},
+                    ["optional", {"@id": "?c", "ex:country": "?k"}]]
+            ]),
+            select: &["?n", "?k"],
+            routing: Routing::MustFire,
+        },
     ]
 }
 
@@ -4528,5 +4553,287 @@ async fn a_failed_source_lookup_still_fails_the_query() {
     assert_eq!(
         rows_of(&own_ledger.expect("a ledger loaded as a member needs no lookup")),
         ["d=http://example.org/d t=default graph title"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An outer value and a row whose OPTIONAL variable is unbound
+// ---------------------------------------------------------------------------
+
+/// Bo has no country, so the block leaves `?k` unbound on his row, which is
+/// compatible with any outer `?k`: the joined row keeps the outer value. It
+/// must be so whether the block's rows come from a statement or from the
+/// cache, and whether or not the outer side binds another variable to join
+/// on. The block's own `BIND` and `FILTER` run before that join, so they see
+/// `?k` unbound. Lane-only, against the rows SPARQL's bottom-up join gives:
+/// the per-scan lane evaluates the `OPTIONAL` with the outer `?k` already
+/// bound, so it also keeps Cy, whose country is another one.
+#[tokio::test]
+async fn an_outer_value_fills_an_optional_variable_the_block_leaves_unbound() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+    set_fast_paths_disabled(false);
+
+    // Past the dialect's 2,000-row key-set cap the block is cached, so after
+    // 2,001 outer rows that name no customer the rest meet the cached rows.
+    // The planner runs a large `VALUES` after the block, where no outer value
+    // reaches it; a sub-select around it keeps it first.
+    for (path, misses) in [("seeded", 0), ("cached", 2_001)] {
+        let misses = 1_000..1_000 + misses;
+        let both: String = misses
+            .clone()
+            .map(|i| format!("(<http://example.org/customer/{i}> \"UK\") "))
+            .chain((1..=3).map(|i| format!("(<http://example.org/customer/{i}> \"UK\") ")))
+            .collect();
+        let only_k: String = misses
+            .clone()
+            .map(|i| format!("\"none-{i}\" "))
+            .chain(["\"UK\"".to_string()])
+            .collect();
+        // With only `?k` to join on, Bo meets every outer row.
+        let mut every_k: Vec<String> = misses
+            .map(|i| format!("k=none-{i} n=Bo"))
+            .chain(["k=UK n=Ada".to_string(), "k=UK n=Bo".to_string()])
+            .collect();
+        every_k.sort();
+
+        let shapes = [
+            (
+                "two join variables",
+                format!(
+                    "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?c ?k WHERE {{ VALUES (?c ?k) {{ {both}}} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} }} }}"
+                ),
+                vec!["k=UK n=Ada".to_string(), "k=UK n=Bo".to_string()],
+            ),
+            (
+                "only the OPTIONAL variable",
+                format!(
+                    "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?k WHERE {{ VALUES ?k {{ {only_k} }} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} }} }}"
+                ),
+                every_k,
+            ),
+            (
+                "a BIND and a FILTER the engine runs",
+                format!(
+                    "SELECT ?n ?k ?z FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?c ?k WHERE {{ VALUES (?c ?k) {{ {both}}} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} \
+                     BIND(COALESCE(?k, \"unset\") AS ?z) \
+                     FILTER(COALESCE(?k, \"unset\") = \"unset\") }} }}"
+                ),
+                vec!["k=UK n=Bo z=unset".to_string()],
+            ),
+        ];
+        for (what, sparql, expected) in shapes {
+            let before_events = store.find_events("fast-path outcome").len();
+            let before_lowered = store.find_events("sql pushdown lowered").len();
+            let before_stmts = block_statements(&server).await.len();
+            let rows = rows_of(&query(&fluree, &format!("{PREFIX}{sparql}")).await);
+            assert_eq!(rows, expected, "{path}, {what}");
+            let lowered = &store.find_events("sql pushdown lowered")[before_lowered..];
+            assert!(
+                !lowered.is_empty()
+                    && lowered
+                        .iter()
+                        .all(|e| e.fields.get("child_vars").is_some_and(|v| v != "[]")),
+                "{path}, {what}: the outer values reach the block: {lowered:?}"
+            );
+            assert!(
+                proceeded_sites(&store, before_events)
+                    .iter()
+                    .any(|s| s == SITE),
+                "{path}, {what}: the block ran on the SQL lane"
+            );
+            let sent = block_statements(&server).await[before_stmts..].to_vec();
+            assert_eq!(
+                sent.iter().any(|s| s.starts_with("SELECT COUNT(*)")),
+                path == "cached",
+                "{path}, {what}: {sent:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A join on few keys is emitted a batch at a time
+// ---------------------------------------------------------------------------
+
+/// `buckets.events`: an event per row, in the bucket its `bucket` column
+/// names.
+const BUCKETS_R2RML: &str = r#"
+    @prefix rr: <http://www.w3.org/ns/r2rml#> .
+    @prefix ex: <http://example.org/> .
+
+    <http://example.org/mapping#Event>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "buckets.events" ] ;
+        rr:subjectMap [ rr:template "http://example.org/event/{id}" ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:bucket ;
+            rr:objectMap [ rr:template "http://example.org/bucket/{bucket}" ; rr:termType rr:IRI ]
+        ] .
+"#;
+
+/// `?b ex:bucket ?k` in the SQL source `buckets-sql`, joined to a `VALUES`
+/// block of `misses` outer rows in a bucket no event is in, then `hits` in
+/// the bucket all 101 events are in: each hit meets every event. The block's
+/// filter keeps every event, but the statement cannot run it, so it stays in
+/// the engine and keeps a `LIMIT` there too: each statement reads all 101.
+fn bucket_join(misses: usize, hits: usize, limit: &str, pragma: &str) -> String {
+    let rows: String = (0..misses + hits)
+        .map(|i| {
+            let bucket = if i < misses { 99 } else { 1 };
+            format!("(<http://example.org/a/{i}> <http://example.org/bucket/{bucket}>) ")
+        })
+        .collect();
+    format!(
+        "{pragma}PREFIX ex: <http://example.org/>\n\
+         SELECT ?a ?b FROM NAMED <buckets-sql:main> WHERE {{ \
+         VALUES (?a ?k) {{ {rows}}} \
+         GRAPH <buckets-sql:main> {{ ?b ex:bucket ?k FILTER(REGEX(STR(?b), \"[0-9]$\")) }} }} {limit}"
+    )
+}
+
+/// A statement page whose rows share their key with many outer rows, and
+/// an outer batch against a cached branch whose rows all share one key,
+/// each join to far more rows than they hold. Both are emitted one output
+/// batch at a time: a `LIMIT 1` over them is answered within a fuel limit
+/// of 5,000 emitted rows, where emitting each join whole (10,100 rows from
+/// the page, 101,000 from the cached rows) spent it before the first batch.
+/// Past `LIMIT`, the joins cut into batches still emit every row once: 101
+/// events do not divide a batch of 1,000 rows, so on the cached path, as on
+/// the page path, a batch fills partway through a row's matches.
+#[tokio::test]
+async fn a_join_on_few_keys_is_emitted_a_batch_at_a_time() {
+    let _lock = KILL_SWITCH.lock().await;
+    let events = (1..=101).map(|id| vec![json!(id), json!(1)]).collect();
+    let server = FakeSql::new()
+        .table(Table::new(
+            "buckets.events",
+            &[("id", "bigint"), ("bucket", "bigint")],
+            events,
+        ))
+        .mount()
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_sql_graph_source(SqlCreateConfig::new(
+            "buckets-sql",
+            server.uri(),
+            BUCKETS_R2RML.to_string(),
+        ))
+        .await
+        .expect("create sql source");
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+
+    // The dialect seeds up to 2,000 outer rows; past that the branch is
+    // cached, so 2,000 misses put the hits after them on the cached rows.
+    for (path, misses, hits) in [("seeded", 0, 100), ("cached", 2_000, 1_000)] {
+        let before = store.find_events("fast-path outcome").len();
+        let sparql = bucket_join(misses, hits, "LIMIT 1", "# PRAGMA max-fuel: 5\n");
+        let rows = fluree
+            .query_from()
+            .sparql(&sparql)
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(rows_of(&rows).len(), 1, "{path}");
+        assert!(
+            proceeded_sites(&store, before).iter().any(|s| s == SITE),
+            "{path}: the block ran on the SQL lane"
+        );
+    }
+
+    for (path, misses, hits) in [("seeded", 0, 30), ("cached", 2_001, 30)] {
+        let rows = rows_of(&query(&fluree, &bucket_join(misses, hits, "", "")).await);
+        assert_eq!(rows.len(), hits * 101, "{path}: every joined row");
+        let distinct: std::collections::BTreeSet<&String> = rows.iter().collect();
+        assert_eq!(distinct.len(), rows.len(), "{path}: each row once");
+    }
+}
+
+/// A cached block's rows and join index count against the query's memory
+/// budget: a budget they outgrow ends the query with a typed error, in the
+/// fetch, and the same budget is enough where nothing is cached. The charge
+/// goes with the cache, so a finished query and a failed one each hold no
+/// more than one that never cached.
+#[tokio::test]
+async fn a_cached_block_counts_against_the_memory_budget() {
+    const EVENTS: i64 = 4_000;
+    const BUDGET: usize = 500_000;
+    let _lock = KILL_SWITCH.lock().await;
+    // One event in the bucket the hit is in, the rest each in one of their
+    // own that no outer row names.
+    let events = (1..=EVENTS)
+        .map(|id| vec![json!(id), json!(if id == 1 { 1 } else { id + 100 })])
+        .collect();
+    let server = FakeSql::new()
+        .table(Table::new(
+            "buckets.events",
+            &[("id", "bigint"), ("bucket", "bigint")],
+            events,
+        ))
+        .mount()
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_sql_graph_source(SqlCreateConfig::new(
+            "buckets-sql",
+            server.uri(),
+            BUCKETS_R2RML.to_string(),
+        ))
+        .await
+        .expect("create sql source");
+    set_fast_paths_disabled(false);
+
+    // 2,001 misses pass the key-set cap, so the block is cached for the hit.
+    let sparql = bucket_join(2_001, 1, "", "");
+    let run = |budget: Option<usize>| {
+        let cancellation = fluree_db_api::QueryCancellation::new();
+        if let Some(budget) = budget {
+            cancellation.set_memory_limit(budget);
+        }
+        let query = fluree
+            .query_from()
+            .sparql(&sparql)
+            .cancellation(cancellation.clone());
+        async move { (query.execute_formatted().await, cancellation) }
+    };
+
+    // Nothing cached: the budget covers the rest of the query.
+    std::env::set_var("FLUREE_SQL_PUSHDOWN_CACHE_ROWS", "0");
+    let (seeded, seeded_memory) = run(Some(BUDGET)).await;
+    std::env::remove_var("FLUREE_SQL_PUSHDOWN_CACHE_ROWS");
+    assert_eq!(rows_of(&seeded.expect("seeded, under the budget")).len(), 1);
+    let uncached = seeded_memory.allocated_bytes();
+
+    let before = block_statements(&server).await.len();
+    let (cached, cached_memory) = run(None).await;
+    assert_eq!(rows_of(&cached.expect("cached, without a budget")).len(), 1);
+    let sent = block_statements(&server).await[before..].to_vec();
+    assert!(
+        sent.iter().any(|s| s.starts_with("SELECT COUNT(*)"))
+            && sent.last().is_some_and(|s| !s.contains("VALUES")),
+        "the block was counted, then fetched whole"
+    );
+    assert_eq!(
+        cached_memory.allocated_bytes(),
+        uncached,
+        "a finished query returns the cache's charge"
+    );
+
+    let (over, over_memory) = run(Some(BUDGET)).await;
+    match over {
+        Err(fluree_db_api::ApiError::Query(
+            fluree_db_query::QueryError::MemoryBudgetExceeded { used_bytes, .. },
+        )) => assert!(used_bytes > BUDGET, "{used_bytes}"),
+        other => panic!("cached, under the budget: {other:?}"),
+    }
+    assert!(
+        over_memory.allocated_bytes() <= uncached,
+        "a failed query returns the cache's charge: {} > {uncached}",
+        over_memory.allocated_bytes()
     );
 }
