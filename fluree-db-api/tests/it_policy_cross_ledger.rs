@@ -1584,3 +1584,157 @@ async fn dropped_policy_model_still_fails_writes_closed() {
         "the refusal names the missing model ledger: {err}"
     );
 }
+
+/// A write's policies and the class hierarchy they are expanded over come from
+/// one version of their model ledger, though it commits between the two reads.
+///
+/// The commit withdraws the grant to modify reports and makes secrets reports.
+/// A secret may be written at neither version, only under the old grant and
+/// the new hierarchy together. A report may be written at the first only.
+#[tokio::test]
+async fn a_write_policy_and_its_hierarchy_read_one_model_version() {
+    use crate::support::recording_ns::RecordingLookups;
+    use fluree_db_api::NameServiceMode;
+    let storage = fluree_db_core::MemoryStorage::new();
+    let names = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let writer = std::sync::Arc::new(
+        FlureeBuilder::memory()
+            .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone())),
+    );
+    let recording = std::sync::Arc::new(RecordingLookups::new(names));
+    let reader =
+        FlureeBuilder::memory().build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+
+    let model_id = "test/cross-ledger-write/one-version-model:main";
+    let grant = json!({
+        "@id": "ex:editReports", "@type": "f:AccessPolicy",
+        "f:onClass": {"@id": "ex:Report"},
+        "f:action": {"@id": "f:modify"}, "f:allow": true
+    });
+    let context = json!({
+        "ex": "http://example.org/ns/",
+        "f": "https://ns.flur.ee/db#",
+        "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+    });
+    let model = writer
+        .insert(
+            genesis_ledger(&writer, model_id),
+            &json!({"@context": context, "@graph": [grant]}),
+        )
+        .await
+        .expect("seed M")
+        .ledger;
+
+    let data_id = "test/cross-ledger-write/one-version-data:main";
+    let seeded = writer
+        .insert(
+            genesis_ledger(&writer, data_id),
+            &json!({"@context": context, "@graph": [
+                {"@id": "ex:r0", "@type": "ex:Report", "ex:title": "report"},
+                {"@id": "ex:s0", "@type": "ex:Secret", "ex:title": "secret"}
+            ]}),
+        )
+        .await
+        .expect("seed D");
+    let data = writer
+        .stage_owned(seeded.ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> a f:LedgerConfig ;
+                    f:policyDefaults <urn:cfg:policy> ;
+                    f:reasoningDefaults <urn:cfg:reasoning> .
+                <urn:cfg:policy> f:defaultAllow false ; f:policySource <urn:cfg:ref> .
+                <urn:cfg:reasoning> f:schemaSource <urn:cfg:ref> .
+                <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                <urn:cfg:src> f:ledger <{model_id}> ; f:graphSelector f:defaultGraph .
+            }}
+        ",
+            config_iri = config_graph_iri(data_id),
+        ))
+        .execute()
+        .await
+        .expect("configure D")
+        .ledger;
+
+    let policy = || async {
+        fluree_db_api::build_transact_policy_context(
+            &reader,
+            &data.snapshot,
+            data.novelty.as_ref(),
+            Some(data.novelty.as_ref()),
+            data.t(),
+            &GovernanceOptions::default(),
+        )
+        .await
+        .expect("policy")
+        .expect("a configured policy source governs writes")
+    };
+    let may_write = |policy: fluree_db_api::PolicyContext, subject: &'static str, note: i32| {
+        let writer = &writer;
+        async move {
+            let turtle =
+                format!("<http://example.org/ns/{subject}> <http://example.org/ns/note> {note} .");
+            let written = writer
+                .insert_turtle_with_opts(
+                    writer.ledger(data_id).await.expect("D"),
+                    &turtle,
+                    fluree_db_api::TxnOpts::default(),
+                    fluree_db_api::CommitOpts::default(),
+                    &fluree_db_api::IndexConfig {
+                        reindex_min_bytes: 100_000,
+                        reindex_max_bytes: 1_000_000_000,
+                    },
+                    Some(&policy),
+                )
+                .await;
+            match written {
+                Ok(_) => true,
+                Err(fluree_db_api::ApiError::Transact(
+                    fluree_db_api::TransactError::PolicyViolation(_),
+                )) => false,
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+    };
+
+    let before = policy().await;
+    let commit = {
+        let writer = std::sync::Arc::clone(&writer);
+        async move {
+            writer
+                .update(
+                    model,
+                    &json!({
+                        "@context": context,
+                        "delete": grant,
+                        "insert": {"@id": "ex:Secret", "rdfs:subClassOf": {"@id": "ex:Report"}}
+                    }),
+                )
+                .await
+                .expect("commit to M");
+        }
+    };
+    recording.after_next_live_head(model_id, commit);
+    let during = policy().await;
+    let after = policy().await;
+
+    let mut allowed = Vec::new();
+    for (note, (when, policy)) in
+        (0..).zip([("before", before), ("during", during), ("after", after)])
+    {
+        let report = may_write(policy.clone(), "r0", note).await;
+        let secret = may_write(policy, "s0", note).await;
+        allowed.push((when, report, secret));
+    }
+    assert_eq!(
+        allowed,
+        [
+            ("before", true, false),
+            ("during", true, false),
+            ("after", false, false)
+        ],
+        "(when the policy was built, a report may be written, a secret may be written)"
+    );
+}

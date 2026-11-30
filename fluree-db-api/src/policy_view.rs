@@ -462,38 +462,12 @@ pub async fn build_transact_policy_context(
         .and_then(|r| r.policy.as_ref())
         .and_then(|p| p.policy_source.as_ref());
 
-    // Cross-ledger ontology (f:schemaSource with f:ledger), so f:onClass /
-    // f:onProperty expansion sees the model ledger's hierarchy. Resolved only
-    // where a policy context is built from it: a write that runs without
-    // policy never depends on the model ledger being there.
-    let cross_ledger_schema = || async {
-        match resolved
-            .as_ref()
-            .and_then(|r| r.reasoning.as_ref())
-            .filter(|r| r.schema_source.as_ref().is_some_and(|s| s.ledger.is_some()))
-        {
-            Some(reasoning) => {
-                let ledger_id = snapshot.ledger_id.clone();
-                let mut schema_ctx = crate::cross_ledger::ResolveCtx::new(&ledger_id, fluree);
-                crate::cross_ledger::resolve_schema_closure_bundle(
-                    reasoning,
-                    snapshot,
-                    &mut schema_ctx,
-                )
-                .await
-                .map_err(|e| {
-                    crate::error::ApiError::config(format!(
-                        "cross-ledger f:schemaSource resolution failed: {e}"
-                    ))
-                })
-            }
-            None => Ok(None),
-        }
-    };
+    // The policies and the class hierarchy they are expanded over are resolved
+    // in one context, as `wrap_policy` resolves them, so both come from one
+    // version of a model ledger that holds both.
+    let mut ctx = crate::cross_ledger::ResolveCtx::new(&snapshot.ledger_id, fluree);
 
     if let Some(source) = source.filter(|s| s.ledger.is_some()) {
-        let ledger_id = snapshot.ledger_id.clone();
-        let mut ctx = crate::cross_ledger::ResolveCtx::new(&ledger_id, fluree);
         let config_policy_class = resolved
             .as_ref()
             .and_then(|r| r.policy.as_ref())
@@ -519,7 +493,7 @@ pub async fn build_transact_policy_context(
             // in D's default graph — the probe searches [0] only.
             &[0],
             restrictions,
-            cross_ledger_schema().await?,
+            write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
         )
         .await?;
         return Ok(Some(policy_ctx));
@@ -543,10 +517,31 @@ pub async fn build_transact_policy_context(
         to_t,
         &effective_opts,
         &policy_graphs,
-        cross_ledger_schema().await?,
+        write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
     )
     .await?;
     Ok(Some(policy_ctx))
+}
+
+/// The cross-ledger ontology (`f:schemaSource` with `f:ledger`) of a write's
+/// policy, so `f:onClass` / `f:onProperty` expansion sees the model ledger's
+/// hierarchy. Resolved only where a policy context is built from it: a write
+/// that runs without policy never depends on the model ledger being there.
+async fn write_policy_schema(
+    resolved: Option<&fluree_db_core::ledger_config::ResolvedConfig>,
+    snapshot: &LedgerSnapshot,
+    ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
+) -> Result<Option<Arc<fluree_db_query::schema_bundle::SchemaBundleFlakes>>> {
+    let Some(reasoning) = resolved.and_then(|r| r.reasoning.as_ref()) else {
+        return Ok(None);
+    };
+    crate::cross_ledger::resolve_schema_closure_bundle(reasoning, snapshot, ctx)
+        .await
+        .map_err(|e| {
+            crate::error::ApiError::config(format!(
+                "cross-ledger f:schemaSource resolution failed: {e}"
+            ))
+        })
 }
 
 /// Resolve the raw ledger config, memoized per-ledger by the novelty

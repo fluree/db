@@ -7,6 +7,7 @@ use fluree_db_nameservice::{
     NameServiceError, NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind,
     RefLookup, RefValue, Result, StatusLookup, StatusValue,
 };
+use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,16 @@ pub struct RecordingLookups {
     inner: Arc<dyn NameServicePublisher>,
     asked: Mutex<Vec<(Asked, String)>>,
     failing: AtomicBool,
+    after_live_head: Mutex<Option<AfterLiveHead>>,
+}
+
+/// What to run once the head of the named ledger has been read.
+struct AfterLiveHead(String, BoxFuture<'static, ()>);
+
+impl std::fmt::Debug for AfterLiveHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AfterLiveHead").field(&self.0).finish()
+    }
 }
 
 impl RecordingLookups {
@@ -34,7 +45,18 @@ impl RecordingLookups {
             inner,
             asked: Mutex::new(Vec::new()),
             failing: AtomicBool::new(false),
+            after_live_head: Mutex::new(None),
         }
+    }
+
+    /// Run `then` to completion between the next read of `id`'s live head and
+    /// its answer, so the caller gets the head from before it.
+    pub fn after_next_live_head(
+        &self,
+        id: &str,
+        then: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        *self.after_live_head.lock().unwrap() = Some(AfterLiveHead(id.to_string(), Box::pin(then)));
     }
 
     /// Fail every full record lookup from now on, or stop failing them.
@@ -134,6 +156,15 @@ impl NameServiceLookup for RecordingLookups {
     }
     async fn live_head(&self, id: &str) -> Result<Option<LiveHead>> {
         self.record(Asked::LiveHead, id);
-        self.inner.live_head(id).await
+        let head = self.inner.live_head(id).await;
+        let then = self
+            .after_live_head
+            .lock()
+            .unwrap()
+            .take_if(|AfterLiveHead(ledger, _)| ledger == id);
+        if let Some(AfterLiveHead(_, then)) = then {
+            then.await;
+        }
+        head
     }
 }
