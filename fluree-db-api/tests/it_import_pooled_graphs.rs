@@ -3299,7 +3299,8 @@ async fn cached_state(
 #[tokio::test]
 async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     use fluree_db_api::{
-        FreshnessCheck, MaintainIndexOptions, NotifyResult, NsNotify, RefreshOpts, RemoteWatermark,
+        FreshnessCheck, MaintainIndexOptions, NotifyResult, NsNotify, RefreshOpts, ReindexOptions,
+        RemoteWatermark,
     };
     let db_dir = tempfile::tempdir().unwrap();
     let data_dir = tempfile::tempdir().unwrap();
@@ -3322,15 +3323,33 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
          INSERT DATA { GRAPH ex:g2 { ex:z ex:val 20 . } GRAPH ex:g3 { ex:w ex:val 30 . } }",
     )
     .await;
+    let reads = Arc::new(support::recording_ns::RecordingLookups::new(
+        writer.nameservice_mode().publisher_arc().unwrap(),
+    ));
+    let index_only = FlureeBuilder::memory().build_with(
+        fluree_db_core::FileStorage::new(db_dir.path()).without_wal_replay(),
+        fluree_db_api::NameServiceMode::ReadOnly(reads.clone()),
+    );
+    let handle = index_only.ledger_cached(ledger_id).await.unwrap();
     let (root, _) = index_and_reload(&writer, ledger_id).await;
+    assert!(handle.index_t().await < root.index_t);
     assert!(!root.pool.as_ref().unwrap().deltas.is_empty());
 
-    let (index_only, catch_up) = (connect(), connect());
-    for reader in [&index_only, &catch_up] {
-        reader.ledger_cached(ledger_id).await.expect("cache ledger");
-    }
+    let catch_up = connect();
+    catch_up.ledger_cached(ledger_id).await.unwrap();
     let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
     let before = writer.nameservice().lookup(&id).await.unwrap().unwrap();
+    let notify_original = || {
+        index_only.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(before.clone()),
+        })
+    };
+    // A normal advance and a repeat notification each use the supplied record.
+    let read_count = reads.records_read().len();
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::IndexUpdated);
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+    assert_eq!(reads.records_read().len(), read_count);
     let compacted = writer
         .maintain_index(ledger_id, MaintainIndexOptions::default())
         .await
@@ -3346,7 +3365,6 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         index_head_id: Some(compacted_root.clone()),
         updated_at: std::time::Instant::now(),
     };
-    let handle = index_only.ledger_cached(ledger_id).await.unwrap();
     assert_eq!(
         handle.check_freshness(&watermark).await,
         FreshnessCheck::Stale
@@ -3367,16 +3385,9 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
 
     // The record read before the compaction names the root it replaced: the
     // reader does not step back to it, nor a peer watermark mark it stale.
-    let stale = index_only
-        .ledger_manager()
-        .unwrap()
-        .notify(NsNotify {
-            ledger_id: id.clone(),
-            record: Some(before.clone()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(stale, NotifyResult::Current);
+    let read_count = reads.records_read().len();
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+    assert_eq!(reads.records_read().len(), read_count);
     let state = cached_state(&index_only, ledger_id).await;
     assert_eq!(state.head_index_id.as_ref(), Some(&compacted_root));
     let stale_watermark = RemoteWatermark {
@@ -3388,6 +3399,46 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         FreshnessCheck::Current
     );
 
+    // A second replacement at the same t puts the original root beyond
+    // prev_index. Deliver the original record again, then collect both old
+    // roots and deliver it once more. Neither refresh may reopen that root.
+    let rebuilt = writer
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.index_t, root.index_t);
+    assert_ne!(rebuilt.root_id, compacted_root);
+    index_only
+        .refresh(ledger_id, RefreshOpts::default())
+        .await
+        .unwrap();
+    let read_count = reads.records_read().len();
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+    assert_eq!(reads.records_read().len(), read_count + 1);
+    assert_eq!(
+        handle.state_metrics().await.1.id.as_ref(),
+        Some(&rebuilt.root_id)
+    );
+
+    let store = writer.branched_content_store(ledger_id).await.unwrap();
+    fluree_db_indexer::clean_garbage(
+        store.as_ref(),
+        &rebuilt.root_id,
+        fluree_db_indexer::CleanGarbageConfig {
+            max_old_indexes: Some(0),
+            min_time_garbage_mins: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .get(before.index_head_id.as_ref().unwrap())
+        .await
+        .is_err());
+    assert!(store.get(&compacted_root).await.is_err());
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+
     sparql_update(
         &writer,
         ledger_id,
@@ -3395,6 +3446,11 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
          INSERT DATA { GRAPH ex:g2 { ex:v ex:val 50 . } }",
     )
     .await;
+    // Replanning from the current record also applies its new commit.
+    assert_eq!(
+        notify_original().await.unwrap(),
+        NotifyResult::CommitsApplied { count: 1 }
+    );
     let refreshed = catch_up
         .refresh(ledger_id, RefreshOpts::default())
         .await
@@ -3402,7 +3458,9 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         .unwrap();
     assert_eq!(refreshed.action, NotifyResult::CommitsApplied { count: 1 });
     let state = cached_state(&catch_up, ledger_id).await;
-    assert_eq!(state.head_index_id.as_ref(), Some(&compacted_root));
+    // This reader skipped the compacted root and can still reach the
+    // rebuilt root with its later commit after the intermediate root is gone.
+    assert_eq!(state.head_index_id.as_ref(), Some(&rebuilt.root_id));
     assert_eq!(
         (state.index_t(), state.t()),
         (root.index_t, root.index_t + 1)
