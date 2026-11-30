@@ -197,7 +197,8 @@ async fn reopens(version: &str) {
         .await
         .expect("v4's receipt answers the retry");
     assert_eq!(bob.commit.t, head_t, "{version}");
-    node.committer
+    let malformed = node
+        .committer
         .transact(request(
             "fixture-malformed",
             db,
@@ -205,6 +206,13 @@ async fn reopens(version: &str) {
         ))
         .await
         .expect_err("v4's recorded failure answers the retry");
+    // Staging the body again would fail too. On the v4.2.0 fixtures its
+    // error would differ from the recorded one.
+    assert_eq!(
+        Some(malformed.to_string().as_str()),
+        expected["malformed_error"].as_str(),
+        "{version}"
+    );
     if expected["noop_outcome"]
         .as_str()
         .is_some_and(|o| o.starts_with("Err"))
