@@ -20,7 +20,7 @@ A fourth, Fluree AI's hosted extraction pipeline — trained entity rankers, rel
 
 ## How well does it read?
 
-The parsing engine is scored on [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench): 200 public PDFs with hand-checked ground truth, three metrics (NID for reading order and text, TEDS for table structure, MHS for heading structure), and a harness neither written nor tuned by Fluree. fluree-doc-parse is not on that benchmark's public leaderboard: its rows below come from running the public harness on the engine revision this CLI ships, measured 2026-10-07, and the other engines' rows match the leaderboard. The top 8 of the 17 engines:
+The parsing engine is scored on [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench): 200 public PDFs with hand-checked ground truth, three metrics (NID for reading order and text, TEDS for table structure, MHS for heading structure), and a harness neither written nor tuned by Fluree. Fluree measured its two rows on 2026-10-07 using an earlier parser revision. Scores for the other engines come from the public leaderboard. The table shows the top 8 of 17 engines. Later measurements are available in the [upstream benchmark report](https://github.com/fluree/fluree-doc-parse/blob/650495c8cf133375252866ab0904626e6ceb0d42/docs/benchmarks/README.md).
 
 | # | engine | overall | NID | TEDS | MHS | s/doc |
 |---|---|---|---|---|---|---|
@@ -35,10 +35,10 @@ The parsing engine is scored on [opendataloader-bench](https://github.com/openda
 
 The two fluree-doc-parse rows are not the same distance from what `fluree doc` runs.
 
-- The **deterministic** engine — no model, no GPU, no API key, about 8 ms per document on a CPU — is exactly what every install runs, and what the local tier gets. It is the best model-free engine on the board: ahead of every other engine that runs without a model (nutrient and pdf-inspector, the other two under 10 ms per document), and ahead of most of the model-assisted ones too, including docling and marker. Only one model-assisted engine scores above it.
+- The **deterministic** engine — no model, no GPU, no API key, about 8 ms per document on a CPU — is the configuration the local tier uses. It is the best model-free engine on the board: ahead of every other engine that runs without a model (nutrient and pdf-inspector, the other two under 10 ms per document), and ahead of most of the model-assisted ones too, including docling and marker. Only one model-assisted engine scores above it.
 - The **cascade** is the engine's full configuration: a layout detector arbitrating headings and table regions, then Gemini reading the pages and regions the deterministic pass could not. `fluree doc` runs no layout detector, and with a vision model configured it sends those pages and regions to that model. So the cascade's first place is the engine's ceiling, not a score for `fluree doc` with a model configured, which has not been measured on its own.
 
-In vendor terms: the deterministic engine every install runs outscores Nutrient, Docling, Marker and pdf-inspector. Further down the same benchmark's [public leaderboard](https://github.com/opendataloader-project/opendataloader-bench) sit Unstructured (both its `hi_res` and fast modes), EdgeParse, MinerU, PyMuPDF4LLM, MarkItDown and LiteParse, all below 0.85 overall — the tools most document-to-text and RAG pipelines are built on today.
+In vendor terms: the deterministic engine in that run outscored Nutrient, Docling, Marker and pdf-inspector. Further down the same benchmark's [public leaderboard](https://github.com/opendataloader-project/opendataloader-bench) sit Unstructured (both its `hi_res` and fast modes), EdgeParse, MinerU, PyMuPDF4LLM, MarkItDown and LiteParse, all below 0.85 overall — the tools most document-to-text and RAG pipelines are built on today.
 
 Across that corpus 113 of the 200 documents never needed a model at all; of the 87 that did, the cascade's median cost was 1.7 s and the worst 18.9 s.
 
@@ -46,7 +46,7 @@ Every score reproduces from committed model-output caches without a GPU or a key
 
 ## Design philosophy
 
-- **Structure first, models second.** The parsing engine is deterministic and places third of seventeen engines on the public benchmark above with no model at all. Models are asked only about what the deterministic pass could not read, per page and per region, and their answers are arbitrated against what the page says rather than trusted outright.
+- **Structure first, models second.** The deterministic parser placed third of seventeen engines in the October benchmark above with no model at all. Models are asked only about what the deterministic pass could not read, per page and per region, and their answers are arbitrated against what the page says rather than trusted outright.
 - **Provenance is the product.** Every chunk cites the elements it was built from; every element carries character offsets and, for PDFs, its page and box. A highlight on the page and the text a model reasons over come from one parse, so they agree by construction.
 - **Re-runs cost only what changed.** Parses are cached on content, model readings on the crop's pixels. A document whose bytes, parser and embedding model are unchanged is skipped; a changed one is retracted and replaced, never diffed, and the previous extraction remains queryable at its commit.
 - **Known things stay known.** An entity you already have keeps its IRI when a document mentions it; the language model is told which entities are present and is gated by your ontology, so it can add to your graph but not rename or invent its vocabulary.
