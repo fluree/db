@@ -4668,9 +4668,9 @@ const BUCKETS_R2RML: &str = r#"
 
 /// `?b ex:bucket ?k` in the SQL source `buckets-sql`, joined to a `VALUES`
 /// block of `misses` outer rows in a bucket no event is in, then `hits` in
-/// the bucket all 100 events are in: each hit meets every event. The block's
+/// the bucket all 101 events are in: each hit meets every event. The block's
 /// filter keeps every event, but the statement cannot run it, so it stays in
-/// the engine and keeps a `LIMIT` there too: each statement reads all 100.
+/// the engine and keeps a `LIMIT` there too: each statement reads all 101.
 fn bucket_join(misses: usize, hits: usize, limit: &str, pragma: &str) -> String {
     let rows: String = (0..misses + hits)
         .map(|i| {
@@ -4690,13 +4690,15 @@ fn bucket_join(misses: usize, hits: usize, limit: &str, pragma: &str) -> String 
 /// an outer batch against a cached branch whose rows all share one key,
 /// each join to far more rows than they hold. Both are emitted one output
 /// batch at a time: a `LIMIT 1` over them is answered within a fuel limit
-/// of 5,000 emitted rows, where emitting each join whole (10,000 rows from
-/// the page, 100,000 from the cached rows) spent it before the first batch.
-/// Past `LIMIT`, the joins cut into batches still emit every row once.
+/// of 5,000 emitted rows, where emitting each join whole (10,100 rows from
+/// the page, 101,000 from the cached rows) spent it before the first batch.
+/// Past `LIMIT`, the joins cut into batches still emit every row once: 101
+/// events do not divide a batch of 1,000 rows, so on the cached path, as on
+/// the page path, a batch fills partway through a row's matches.
 #[tokio::test]
 async fn a_join_on_few_keys_is_emitted_a_batch_at_a_time() {
     let _lock = KILL_SWITCH.lock().await;
-    let events = (1..=100).map(|id| vec![json!(id), json!(1)]).collect();
+    let events = (1..=101).map(|id| vec![json!(id), json!(1)]).collect();
     let server = FakeSql::new()
         .table(Table::new(
             "buckets.events",
@@ -4736,7 +4738,7 @@ async fn a_join_on_few_keys_is_emitted_a_batch_at_a_time() {
 
     for (path, misses, hits) in [("seeded", 0, 30), ("cached", 2_001, 30)] {
         let rows = rows_of(&query(&fluree, &bucket_join(misses, hits, "", "")).await);
-        assert_eq!(rows.len(), hits * 100, "{path}: every joined row");
+        assert_eq!(rows.len(), hits * 101, "{path}: every joined row");
         let distinct: std::collections::BTreeSet<&String> = rows.iter().collect();
         assert_eq!(distinct.len(), rows.len(), "{path}: each row once");
     }
