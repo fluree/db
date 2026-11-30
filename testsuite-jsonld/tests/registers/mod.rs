@@ -215,9 +215,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0122", // Ignore some IRIs when that start with @ when expanding. (also `@ignoreMe` as an `@id`, refused)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc023", // composed type-scoped property-scoped contexts including @type:@vocab
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc024", // type-scoped + property-scoped + values evaluates against previous context
-    // A `@json` term drops a null value, where the algorithm keeps the JSON literal
-    // `null`. #2357
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tjs18", // Expand JSON literal (null)
     // Values the algorithm drops are kept (nulls, unmapped keys, free-floating
     // nodes and values, a value object with no `@value`), and empty arrays are
     // dropped. #2395
@@ -460,10 +457,6 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te120", // Ignore some values of @id with @, allow others. (also `@ignoreMe`, refused)
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te121", // Ignore some values of @reverse with @, allow others.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te122", // Ignore some IRIs when that start with @ when expanding. (also `@ignoreMe` as an `@id`, refused)
-    // A `@json` term drops a null value, where the algorithm keeps the JSON literal
-    // `null`. #2357
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tjs18", // Transform JSON literal (null)
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tjs22", // Transform JSON literal (null) aleady in expanded form.
     // Values the algorithm drops are kept (nulls, unmapped keys, free-floating
     // nodes and values, a value object with no `@value`), and empty arrays are
     // dropped. #2395

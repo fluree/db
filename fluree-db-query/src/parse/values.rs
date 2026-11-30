@@ -244,7 +244,7 @@ fn parse_typed_literal(
 
     let dt_iri = match map.get("@type").and_then(|v| v.as_str()) {
         Some("@id") => Some(Arc::from("@id")),
-        Some(t) => Some(Arc::from(ctx.expand_type(t)?)),
+        Some(t) => Some(ctx.literal_datatype(t)?),
         None => None,
     };
 
@@ -271,9 +271,17 @@ fn parse_iri_from_value(value_val: &JsonValue, ctx: &JsonLdParseCtx) -> Result<U
 }
 
 /// Parse literal value from @value field
-fn parse_literal_value(value_val: &JsonValue, dt_iri: Option<&str>) -> Result<LiteralValue> {
+pub(super) fn parse_literal_value(
+    value_val: &JsonValue,
+    dt_iri: Option<&str>,
+) -> Result<LiteralValue> {
     match value_val {
+        // A string @value already supplies the lexical form. Every other JSON
+        // value, including null, supplies the document itself.
         JsonValue::String(s) => Ok(LiteralValue::String(Arc::from(s.as_str()))),
+        _ if dt_iri == Some(fluree_vocab::rdf::JSON) => Ok(LiteralValue::string(
+            fluree_graph_ir::canonicalize_json_value(value_val),
+        )),
         JsonValue::Bool(b) => Ok(LiteralValue::Boolean(*b)),
         JsonValue::Number(n) => {
             if let Some(i) = fluree_graph_ir::json_integer(n) {
@@ -282,7 +290,7 @@ fn parse_literal_value(value_val: &JsonValue, dt_iri: Option<&str>) -> Result<Li
                 Ok(LiteralValue::Double(f))
             } else {
                 Err(ParseError::InvalidWhere(format!(
-                    "Unsupported number type in values: {n}"
+                    "Unsupported number type in @value: {n}"
                 )))
             }
         }
@@ -294,10 +302,7 @@ fn parse_literal_value(value_val: &JsonValue, dt_iri: Option<&str>) -> Result<Li
 }
 
 /// Parse vector literal from array @value
-pub(super) fn parse_vector_literal(
-    arr: &[JsonValue],
-    dt_iri: Option<&str>,
-) -> Result<LiteralValue> {
+fn parse_vector_literal(arr: &[JsonValue], dt_iri: Option<&str>) -> Result<LiteralValue> {
     // Allow vector literals only when explicitly typed
     let is_vec = dt_iri.is_some_and(|dt| {
         dt == fluree_vocab::fluree::EMBEDDING_VECTOR

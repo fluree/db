@@ -618,6 +618,8 @@ A transaction, a bulk import and a JSON-LD query now read these term definitions
 
 A JSON-LD `where` clause reads a `@vocab` and a `@json` term the same way, so a pattern written under the context of the insert matches what the insert wrote: `"status": "Active"` looks for the IRI, and `"doc": 5` for the JSON literal `5`. A variable, and a value object (`{"@value": ...}`), keep their meaning under a `@json` term. A pattern on a term defined as `null` is refused. A map in `where` stays a node pattern under an `@index` term: to match a value written through an index map, write the value itself (`"m": "x"`, not `"m": {"a": "x"}`).
 
+On a term typed `@json`, `"doc": null` stores the JSON literal `null`, and the same `where` pattern matches it. The JSON string `"null"` is a separate value. A bare `null` on an ordinary property writes no fact. If the `@json` term also declares `"@container": "@list"`, the whole JSON document is the list's only member. For example, `"doc": []` stores a one-member list containing the JSON array `[]`.
+
 Data already stored is not rewritten; see the next section for what that means for values these terms wrote before.
 
 #### Data written by an earlier release that reads differently

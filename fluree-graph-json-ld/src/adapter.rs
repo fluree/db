@@ -833,7 +833,7 @@ fn process_literal<S: GraphSink>(
     match val {
         // A string `@value` holds an already serialized JSON document, and
         // takes the string path below.
-        Value::Object(_) | Value::Array(_) | Value::Number(_) | Value::Bool(_)
+        Value::Object(_) | Value::Array(_) | Value::Number(_) | Value::Bool(_) | Value::Null
             if datatype.is_json() =>
         {
             let json_str = crate::normalize::normalize(val);

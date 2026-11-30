@@ -90,6 +90,41 @@ async fn a_second_list_is_compact_under_its_own_id() {
 }
 
 #[tokio::test]
+async fn a_json_typed_list_holds_one_whole_json_document() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let context = json!({"ex": EX, "p": {"@id": "ex:p", "@type": "@json", "@container": "@list"}});
+    let ledger = fluree.create_ledger("it/json-list:main").await.unwrap();
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": context,
+                "opts": {"rejectUnmappedTerms": true},
+                "@graph": [
+                    {"@id": "ex:empty", "p": []},
+                    {"@id": "ex:array", "p": [1, null]},
+                    {"@id": "ex:null", "p": null}
+                ]
+            }),
+        )
+        .await
+        .unwrap()
+        .ledger;
+    for (name, value) in [
+        ("empty", json!([])),
+        ("array", json!([1, null])),
+        ("null", json!(null)),
+    ] {
+        assert_eq!(places(&ledger, name, "p").await, [Some((0, 0))], "{name}");
+        let q = json!({"@context": context, "select": "?s", "where": {"@id": "?s", "p": value}});
+        let rows = support::query_jsonld_formatted(&fluree, &ledger, &q)
+            .await
+            .unwrap();
+        assert_eq!(rows, json!([format!("ex:{name}")]));
+    }
+}
+
+#[tokio::test]
 async fn two_lists_in_one_turtle_insert() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = support::genesis_ledger(&fluree, "it/list-identity/turtle").await;

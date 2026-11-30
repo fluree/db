@@ -917,7 +917,6 @@ fn parse_property(
                     .iter()
                     .any(|k| obj.contains_key(*k))
             }
-            JsonValue::Null => true,
             _ => false,
         };
         if !is_pattern_syntax {
@@ -1733,8 +1732,7 @@ fn parse_value_object(
                 (Some(Arc::from("@id")), None)
             } else {
                 // @type is a constant IRI: the literal matches that datatype only
-                let expanded = ctx.expand_type(dt)?;
-                (Some(Arc::from(expanded.as_str())), None)
+                (Some(ctx.literal_datatype(dt)?), None)
             }
         } else {
             (None, None)
@@ -1848,34 +1846,11 @@ fn parse_value_object(
 
     // Otherwise parse @value as a literal (or a variable string like "?x")
     let term = match value_val {
-        JsonValue::String(s) => {
-            if is_variable(s) {
-                UnresolvedTerm::var(s)
-            } else {
-                UnresolvedTerm::string(s)
-            }
-        }
-        JsonValue::Number(n) => {
-            if let Some(i) = fluree_graph_ir::json_integer(n) {
-                UnresolvedTerm::long(i)
-            } else if let Some(f) = n.as_f64() {
-                UnresolvedTerm::double(f)
-            } else {
-                return Err(ParseError::InvalidWhere(format!(
-                    "Unsupported number type in @value: {n}"
-                )));
-            }
-        }
-        JsonValue::Bool(b) => UnresolvedTerm::boolean(*b),
-        JsonValue::Array(items) => UnresolvedTerm::Literal(super::values::parse_vector_literal(
-            items,
+        JsonValue::String(s) if is_variable(s) => UnresolvedTerm::var(s),
+        _ => UnresolvedTerm::Literal(super::values::parse_literal_value(
+            value_val,
             explicit_dt.as_deref(),
         )?),
-        _ => {
-            return Err(ParseError::InvalidWhere(
-                "@value must be a string, number, bool, or array (vector)".to_string(),
-            ))
-        }
     };
 
     Ok(ParsedValueObject {

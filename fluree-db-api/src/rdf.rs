@@ -1202,6 +1202,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn json_null_and_list_containers_match_their_rdf_collections() {
+        let input = r#"{
+            "@context": {
+                "ex": "http://example.org/",
+                "doc": {"@id": "ex:doc", "@type": "@json"},
+                "items": {"@id": "ex:items", "@type": "@json", "@container": "@list"}
+            },
+            "@graph": [
+                {"@id": "ex:a", "ex:absent": null, "doc": null, "items": null},
+                {"@id": "ex:b", "items": []},
+                {"@id": "ex:c", "doc": "null", "items": [1, null]}
+            ]
+        }"#;
+        let expected = parse(
+            r#"PREFIX ex: <http://example.org/>
+               PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+               ex:a ex:doc "null"^^rdf:JSON ; ex:items ("null"^^rdf:JSON) .
+               ex:b ex:items ("[]"^^rdf:JSON) .
+               ex:c ex:doc "\"null\""^^rdf:JSON ; ex:items ("[1,null]"^^rdf:JSON) ."#,
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let canonical =
+            |dataset: &Dataset| canonicalize(dataset, &Default::default()).unwrap().nquads;
+        let expected = canonical(&expected);
+        for reject_unmapped_terms in [false, true] {
+            let options = ParseOptions {
+                reject_unmapped_terms,
+                ..Default::default()
+            };
+            let doc = parse_document_with(input, RdfFormat::JsonLd, options).unwrap();
+            assert_eq!(canonical(&doc.dataset), expected);
+            let expanded = serialize_expanded_jsonld(&doc.dataset, &[]).unwrap();
+            let again = parse_document_with(&expanded, RdfFormat::JsonLd, options).unwrap();
+            assert_eq!(canonical(&again.dataset), expected);
+        }
+    }
+
     /// Expanded JSON-LD: an array of nodes, every value in an array, each
     /// literal a value object, and no context.
     #[test]

@@ -13,6 +13,7 @@ use fluree_graph_json_ld::{
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// Parse-time policy flags for JSON-LD parsing.
 ///
@@ -151,10 +152,19 @@ impl JsonLdParseCtx {
         property_with_policy(s, &self.context, self.policy.strict_compact_iri)
     }
 
-    /// Expand a `@type` value or a datatype: against `@vocab`, else against
+    /// Expand a `@type` value: against `@vocab`, else against
     /// `@base`, as the expander resolves one on write.
     pub fn expand_type(&self, s: &str) -> fluree_graph_json_ld::Result<String> {
         fluree_graph_json_ld::expand_type_iri(s, &self.context, self.policy.strict_compact_iri)
+    }
+
+    /// Resolve an explicit value object's datatype to the IRI used in the index.
+    pub(super) fn literal_datatype(&self, s: &str) -> fluree_graph_json_ld::Result<Arc<str>> {
+        let iri = self.expand_type(s)?;
+        Ok(match iri.as_str() {
+            "@json" => Arc::from(fluree_vocab::rdf::JSON),
+            other => Arc::from(other),
+        })
     }
 
     /// Expand a compact IRI to its full form (uses `@vocab`, returns only the IRI).

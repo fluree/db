@@ -326,6 +326,20 @@ fn is_container_item(
                     .is_none_or(|term| term.id.as_deref() == Some(keyword))))
 }
 
+/// Apply the list container after expansion, so a JSON document stays one member.
+fn apply_list_container(values: Vec<JsonValue>, entry: Option<&ContextEntry>) -> Vec<JsonValue> {
+    if entry
+        .and_then(|e| e.container.as_ref())
+        .is_some_and(|c| c.contains(&Container::List))
+    {
+        let mut list = Map::new();
+        list.insert("@list".into(), JsonValue::Array(values));
+        vec![JsonValue::Object(list)]
+    } else {
+        values
+    }
+}
+
 /// Parse a value based on its type and context info. `context` expands the
 /// value; `nodes` is the context a node object in it starts from, without a
 /// type's scoped context that does not propagate.
@@ -342,8 +356,6 @@ fn parse_node_value(
     let id_val = entry.and_then(|e| e.id.as_deref());
 
     match value {
-        JsonValue::Null => Ok(vec![]),
-
         // A term typed `@json` makes its whole value one JSON literal,
         // whatever its shape. A string `@value` on a JSON literal is read
         // as an already serialized document, so a string goes in serialized:
@@ -356,8 +368,10 @@ fn parse_node_value(
             let mut obj = Map::new();
             obj.insert("@value".to_string(), literal);
             obj.insert("@type".to_string(), json!("@json"));
-            Ok(vec![JsonValue::Object(obj)])
+            Ok(apply_list_container(vec![JsonValue::Object(obj)], entry))
         }
+
+        JsonValue::Null => Ok(vec![]),
 
         JsonValue::Bool(b) => {
             let mut obj = Map::new();
@@ -481,18 +495,7 @@ fn parse_node_value(
                 }
             }
 
-            // Check if container is @list
-            if let Some(e) = entry {
-                if let Some(ref containers) = e.container {
-                    if containers.contains(&Container::List) {
-                        let mut obj = Map::new();
-                        obj.insert("@list".to_string(), JsonValue::Array(results));
-                        return Ok(vec![JsonValue::Object(obj)]);
-                    }
-                }
-            }
-
-            Ok(results)
+            Ok(apply_list_container(results, entry))
         }
 
         JsonValue::Object(map) => {
