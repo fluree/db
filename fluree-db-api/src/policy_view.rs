@@ -496,7 +496,7 @@ pub async fn build_transact_policy_context(
             write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
         )
         .await?;
-        return Ok(Some(policy_ctx));
+        return Ok(Some(with_model_heads(policy_ctx, ctx)));
     }
 
     // Resolve (and validate) the same-ledger selector first, matching the read
@@ -520,7 +520,24 @@ pub async fn build_transact_policy_context(
         write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
     )
     .await?;
-    Ok(Some(policy_ctx))
+    Ok(Some(with_model_heads(policy_ctx, ctx)))
+}
+
+/// `policy`, recording the model ledger versions `ctx` read it from, for the
+/// write's other checks to read them at.
+fn with_model_heads(
+    policy: PolicyContext,
+    ctx: crate::cross_ledger::ResolveCtx<'_>,
+) -> PolicyContext {
+    if ctx.resolved_heads.is_empty() {
+        return policy;
+    }
+    let heads = ctx
+        .resolved_heads
+        .into_iter()
+        .map(|(model, head)| (model, head.into()))
+        .collect();
+    policy.with_model_heads(heads)
 }
 
 /// The cross-ledger ontology (`f:schemaSource` with `f:ledger`) of a write's

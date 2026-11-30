@@ -1738,3 +1738,127 @@ async fn a_write_policy_and_its_hierarchy_read_one_model_version() {
         "(when the policy was built, a report may be written, a secret may be written)"
     );
 }
+
+/// A write reads its uniqueness constraints from the model version its policy
+/// was read from, though the model commits in between.
+///
+/// The commit withdraws the grant to write and the rule that emails are
+/// unique. A duplicate email may be written at neither version: the first
+/// refuses it as a duplicate, the second refuses every write.
+#[tokio::test]
+async fn a_write_reads_its_constraints_at_its_policys_model_version() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-write/constraints-model:main";
+    let context = json!({"ex": "http://example.org/ns/", "f": "https://ns.flur.ee/db#"});
+    let rules = json!([
+        {"@id": "ex:writeAll", "@type": "f:AccessPolicy",
+         "f:action": {"@id": "f:modify"}, "f:allow": true},
+        {"@id": "ex:email", "f:enforceUnique": true}
+    ]);
+    let model = fluree
+        .insert(
+            genesis_ledger(&fluree, model_id),
+            &json!({"@context": context, "@graph": rules}),
+        )
+        .await
+        .expect("seed M")
+        .ledger;
+
+    let data_id = "test/cross-ledger-write/constraints-data:main";
+    let seeded = fluree
+        .insert(
+            genesis_ledger(&fluree, data_id),
+            &json!({"@context": context, "@id": "ex:a", "ex:email": "a@example.org"}),
+        )
+        .await
+        .expect("seed D");
+    fluree
+        .stage_owned(seeded.ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> a f:LedgerConfig ;
+                    f:policyDefaults <urn:cfg:policy> ;
+                    f:transactDefaults <urn:cfg:transact> .
+                <urn:cfg:policy> f:defaultAllow false ; f:policySource <urn:cfg:ref> .
+                <urn:cfg:transact> f:uniqueEnabled true ; f:constraintsSource <urn:cfg:ref> .
+                <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                <urn:cfg:src> f:ledger <{model_id}> ; f:graphSelector f:defaultGraph .
+            }}
+        ",
+            config_iri = config_graph_iri(data_id),
+        ))
+        .execute()
+        .await
+        .expect("configure D");
+
+    let policy = || async {
+        let data = fluree.ledger(data_id).await.expect("D");
+        fluree_db_api::build_transact_policy_context(
+            &fluree,
+            &data.snapshot,
+            data.novelty.as_ref(),
+            Some(data.novelty.as_ref()),
+            data.t(),
+            &GovernanceOptions::default(),
+        )
+        .await
+        .expect("policy")
+        .expect("a configured policy source governs writes")
+    };
+    // What refused a write of `email` to `subject`, if anything.
+    let refusal = |policy: fluree_db_api::PolicyContext,
+                   subject: &'static str,
+                   email: &'static str| {
+        let fluree = &fluree;
+        async move {
+            let turtle = format!(
+                "<http://example.org/ns/{subject}> <http://example.org/ns/email> \"{email}\" ."
+            );
+            let written = fluree
+                .insert_turtle_with_opts(
+                    fluree.ledger(data_id).await.expect("D"),
+                    &turtle,
+                    fluree_db_api::TxnOpts::default(),
+                    fluree_db_api::CommitOpts::default(),
+                    &fluree_db_api::IndexConfig {
+                        reindex_min_bytes: 100_000,
+                        reindex_max_bytes: 1_000_000_000,
+                    },
+                    Some(&policy),
+                )
+                .await;
+            match written {
+                Ok(_) => None,
+                Err(fluree_db_api::ApiError::Transact(
+                    fluree_db_api::TransactError::PolicyViolation(_),
+                )) => Some("policy"),
+                Err(e) if e.to_string().contains("Unique constraint violation") => Some("unique"),
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+    };
+
+    let before = policy().await;
+    fluree
+        .update(model, &json!({"@context": context, "delete": rules}))
+        .await
+        .expect("commit to M");
+
+    assert_eq!(
+        refusal(before.clone(), "b", "a@example.org").await,
+        Some("unique"),
+        "a duplicate under the policy read before the commit"
+    );
+    assert_eq!(
+        refusal(before, "c", "c@example.org").await,
+        None,
+        "a new email under the policy read before the commit"
+    );
+    assert_eq!(
+        refusal(policy().await, "d", "d@example.org").await,
+        Some("policy"),
+        "under the policy read after the commit"
+    );
+}

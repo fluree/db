@@ -79,6 +79,24 @@ impl From<fluree_db_nameservice::RefValue> for ModelHead {
     }
 }
 
+impl From<ModelHead> for fluree_db_policy::PolicyModelHead {
+    fn from(head: ModelHead) -> Self {
+        Self {
+            t: head.t,
+            commit_id: head.commit_id,
+        }
+    }
+}
+
+impl From<fluree_db_policy::PolicyModelHead> for ModelHead {
+    fn from(head: fluree_db_policy::PolicyModelHead) -> Self {
+        Self {
+            t: head.t,
+            commit_id: head.commit_id,
+        }
+    }
+}
+
 /// The head each model ledger is read at, by the model's canonical id.
 pub(crate) type ModelHeads = HashMap<LedgerId, ModelHead>;
 
@@ -682,6 +700,21 @@ impl<'a> ResolveCtx<'a> {
         self.fluree
             .load_graph_db_historical(canonical_model_ledger_id, head.t, drops)
             .await
+    }
+
+    /// Read each model ledger `policy` was read from at that version, unless
+    /// this context already reads it at one: a write's other checks then
+    /// read a model at the version its policy did.
+    pub(crate) fn with_policy_heads(
+        mut self,
+        policy: Option<&fluree_db_policy::PolicyContext>,
+    ) -> Self {
+        for (model, head) in policy.iter().flat_map(|p| p.model_heads()) {
+            self.resolved_heads
+                .entry(model.clone())
+                .or_insert_with(|| head.clone().into());
+        }
+        self
     }
 
     /// Build a resolution context pre-seeded with head captures from
