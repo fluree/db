@@ -4,9 +4,10 @@
 use async_trait::async_trait;
 use fluree_db_nameservice::{
     ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads, LiveHead,
-    NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind, RefLookup,
-    RefValue, Result, StatusLookup, StatusValue,
+    NameServiceError, NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind,
+    RefLookup, RefValue, Result, StatusLookup, StatusValue,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What a lookup asked about a record.
@@ -24,6 +25,7 @@ pub enum Asked {
 pub struct RecordingLookups {
     inner: Arc<dyn NameServicePublisher>,
     asked: Mutex<Vec<(Asked, String)>>,
+    failing: AtomicBool,
 }
 
 impl RecordingLookups {
@@ -31,7 +33,13 @@ impl RecordingLookups {
         Self {
             inner,
             asked: Mutex::new(Vec::new()),
+            failing: AtomicBool::new(false),
         }
+    }
+
+    /// Fail every full record lookup from now on, or stop failing them.
+    pub fn fail_lookups(&self, failing: bool) {
+        self.failing.store(failing, Ordering::Relaxed);
     }
 
     /// Whether any lookup named an id containing `needle`.
@@ -107,6 +115,11 @@ impl ConfigLookup for RecordingLookups {
 impl NameServiceLookup for RecordingLookups {
     async fn lookup(&self, id: &str) -> Result<Option<NsRecord>> {
         self.record(Asked::Record, id);
+        // Other tasks run meanwhile, as they do while a remote one answers.
+        tokio::task::yield_now().await;
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(NameServiceError::storage("lookups are failing"));
+        }
         self.inner.lookup(id).await
     }
     async fn all_records(&self) -> Result<Vec<NsRecord>> {

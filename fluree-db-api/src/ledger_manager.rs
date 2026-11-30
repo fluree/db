@@ -305,6 +305,13 @@ struct LedgerHandleInner {
     /// path holds it alone until it installs that head, so queries go on
     /// reading `state` meanwhile ([`LedgerHandle::exclude_writers`]).
     writer: Arc<tokio::sync::Mutex<()>>,
+    /// Held by the request catching this ledger up
+    /// ([`LedgerManager::catch_up`]).
+    #[cfg(feature = "iceberg")]
+    catch_up: tokio::sync::Mutex<()>,
+    /// How many of those catch-ups have failed.
+    #[cfg(feature = "iceberg")]
+    failed_catch_ups: AtomicU64,
     /// Ledger ID (e.g., "mydb:main")
     ledger_id: LedgerId,
     /// Last access time (monotonic secs since process start)
@@ -487,6 +494,10 @@ impl LedgerHandle {
             inner: Arc::new(LedgerHandleInner {
                 state: Arc::new(RwLock::new(state)),
                 writer: Arc::new(tokio::sync::Mutex::new(())),
+                #[cfg(feature = "iceberg")]
+                catch_up: tokio::sync::Mutex::new(()),
+                #[cfg(feature = "iceberg")]
+                failed_catch_ups: AtomicU64::new(0),
                 ledger_id,
                 last_access: AtomicU64::new(monotonic_secs()),
                 binary_store: RwLock::new(binary_store),
@@ -3118,13 +3129,44 @@ impl LedgerManager {
     }
 
     /// Bring a cached ledger below `t` up to its nameservice record, read here
-    /// for its index head too, and return that record. `None` when the ledger
-    /// is not cached, or not below `t`, or has no record.
+    /// for its index head too, and return that record. `None` when the caller
+    /// is to go on at `t`: the ledger is not cached, is not below `t`, or has
+    /// no record, or a catch-up this call waited for brought it to `t` or
+    /// failed.
+    ///
+    /// One call per ledger catches up at a time. Concurrent ones would each
+    /// load the same commits, and all but the first to apply them would find
+    /// the state advanced and reload the ledger.
     #[cfg(feature = "iceberg")]
     pub(crate) async fn catch_up(&self, ledger_id: &LedgerId, t: i64) -> Result<Option<NsRecord>> {
-        if !self.current_t(ledger_id).await.is_some_and(|at| at < t) {
+        let Some(handle) = self.get_loaded_handle(ledger_id).await else {
+            return Ok(None);
+        };
+        if handle.state_metrics().await.0 >= t {
             return Ok(None);
         }
+        let failed_before = handle.inner.failed_catch_ups.load(Ordering::Acquire);
+        let _turn = handle.inner.catch_up.lock().await;
+        // Past `t`, it is read again below: a version at `t` is no longer the
+        // cached one. After a failure, the calls that waited for it do not
+        // each fail in turn. Later calls try again.
+        if handle.state_metrics().await.0 == t
+            || handle.inner.failed_catch_ups.load(Ordering::Acquire) != failed_before
+        {
+            return Ok(None);
+        }
+        let caught_up = self.catch_up_now(ledger_id).await;
+        if caught_up.is_err() {
+            handle
+                .inner
+                .failed_catch_ups
+                .fetch_add(1, Ordering::Release);
+        }
+        caught_up
+    }
+
+    #[cfg(feature = "iceberg")]
+    async fn catch_up_now(&self, ledger_id: &LedgerId) -> Result<Option<NsRecord>> {
         // Taken before the record is read, as `notify_planned` requires.
         let planned_on = self.line_of(ledger_id).await;
         let Some(record) = self.current_record(ledger_id).await? else {
@@ -3168,12 +3210,127 @@ impl LedgerManager {
 // Tests
 // ============================================================================
 
+#[cfg(all(test, feature = "iceberg"))]
+#[path = "../tests/support/recording_ns.rs"]
+#[allow(dead_code)]
+mod recording_ns;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn id(s: &str) -> LedgerId {
         LedgerId::parse(s).unwrap()
+    }
+
+    /// An instance whose cached copy of `ledger` is three commits behind one
+    /// sharing its storage, the nameservice it reads, and the current `t`.
+    #[cfg(feature = "iceberg")]
+    async fn instance_behind(
+        ledger: &str,
+    ) -> (
+        crate::Fluree,
+        Arc<super::recording_ns::RecordingLookups>,
+        i64,
+    ) {
+        use crate::{FlureeBuilder, NameServiceMode};
+        let storage = fluree_db_core::MemoryStorage::new();
+        let names = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+        let writer = FlureeBuilder::memory()
+            .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone()));
+        let mut state = writer.create_ledger(ledger).await.unwrap();
+
+        let recording = Arc::new(super::recording_ns::RecordingLookups::new(names));
+        let reader = FlureeBuilder::memory()
+            .build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+        reader.ledger_cached(ledger).await.unwrap();
+        for n in 0..3 {
+            let data =
+                serde_json::json!({"@id": format!("http://ex.org/{n}"), "http://ex.org/p": n});
+            state = writer.insert(state, &data).await.unwrap().ledger;
+        }
+        (reader, recording, state.t())
+    }
+
+    /// Requests that find one cached ledger behind together catch it up once:
+    /// one reads the record and applies its commits, and the rest wait for it
+    /// and find the ledger caught up, rather than reload it.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn concurrent_requests_catch_a_ledger_up_once() {
+        use super::recording_ns::Asked;
+        let ledger = id("catch-up-once:main");
+        let (reader, names, t) = instance_behind(&ledger).await;
+        let manager = reader.ledger_manager().unwrap();
+        let line = manager.line_of(&ledger).await;
+        let before = names.asked().len();
+
+        let caught_up =
+            futures::future::join_all((0..8).map(|_| manager.catch_up(&ledger, t))).await;
+
+        let records: Vec<_> = caught_up.into_iter().filter_map(Result::unwrap).collect();
+        assert_eq!(records.len(), 1, "one request caught the ledger up");
+        assert_eq!(records[0].commit_t, t);
+        assert_eq!(manager.current_t(&ledger).await, Some(t));
+        assert_eq!(
+            names.asked()[before..],
+            [(Asked::Record, ledger.to_string())]
+        );
+        assert_eq!(manager.line_of(&ledger).await, line, "it was not reloaded");
+    }
+
+    /// When a catch-up fails, the requests waiting for it go on at their own
+    /// version rather than each fail in turn. A later one tries again.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn requests_waiting_for_a_failed_catch_up_do_not_repeat_it() {
+        let ledger = id("catch-up-fails:main");
+        let (reader, names, t) = instance_behind(&ledger).await;
+        let manager = reader.ledger_manager().unwrap();
+        let before = names.asked().len();
+
+        names.fail_lookups(true);
+        let caught_up =
+            futures::future::join_all((0..8).map(|_| manager.catch_up(&ledger, t))).await;
+        assert_eq!(caught_up.iter().filter(|r| r.is_err()).count(), 1);
+        assert_eq!(
+            caught_up.iter().filter(|r| matches!(r, Ok(None))).count(),
+            7
+        );
+        assert_eq!(names.asked().len() - before, 1, "one lookup was made");
+
+        names.fail_lookups(false);
+        assert!(manager.catch_up(&ledger, t).await.unwrap().is_some());
+        assert_eq!(manager.current_t(&ledger).await, Some(t));
+    }
+
+    /// A request that waited while the ledger was caught up past its version
+    /// gets the newer record, whose version is the cached one. A cancelled
+    /// catch-up lets the next request take its turn.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn a_waiting_request_takes_a_newer_version_or_a_cancelled_turn() {
+        let ledger = id("catch-up-newer:main");
+        let (reader, _, t) = instance_behind(&ledger).await;
+        let manager = reader.ledger_manager().unwrap();
+
+        let mut cancelled = Box::pin(manager.catch_up(&ledger, t));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let mut waiting = Box::pin(manager.catch_up(&ledger, t - 1));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(cancelled);
+        let record = waiting.await.unwrap().expect("took the turn");
+        assert_eq!(record.commit_t, t);
+
+        let (reader, _, t) = instance_behind(&ledger).await;
+        let manager = reader.ledger_manager().unwrap();
+        let (first, second) = futures::join!(
+            manager.catch_up(&ledger, t),
+            manager.catch_up(&ledger, t - 1)
+        );
+        assert_eq!(first.unwrap().unwrap().commit_t, t);
+        let newer = second.unwrap().expect("the version past its own");
+        assert_eq!(newer.commit_t, t);
     }
 
     #[test]
