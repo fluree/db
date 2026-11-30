@@ -9,6 +9,7 @@ use crate::view::fluree_ext::LedgerLoads;
 use crate::view::{DataSetDb, GraphDb};
 use crate::{dataset, time_resolve, ApiError, DatasetSpec, Fluree, GovernanceOptions, Result};
 use fluree_db_core::VerifiedIdentity;
+use std::sync::Arc;
 
 macro_rules! build_dataset_view_from_spec {
     (
@@ -40,6 +41,7 @@ macro_rules! build_dataset_view_from_spec {
             for source in &spec.default_graphs {
                 let view = $self.load_dataset_source(source, &mut loads).await?;
                 let view = ($apply_policy)(view, source).await?;
+                loads.keep_model_heads(&view);
                 members.push(view.graph_source_id.clone());
                 // If this is a graph source, also register as a named graph
                 // so GRAPH <gs_id> patterns can resolve it during execution.
@@ -67,6 +69,7 @@ macro_rules! build_dataset_view_from_spec {
             for source in &spec.named_graphs {
                 let view = $self.load_dataset_source(source, &mut loads).await?;
                 let view = ($apply_policy)(view, source).await?;
+                loads.keep_model_heads(&view);
                 // Register under exactly ONE enumerable key: the name the user
                 // gave the member (its alias, else its text as written, pin
                 // included). A second key onto the same view would make
@@ -92,7 +95,7 @@ macro_rules! build_dataset_view_from_spec {
                 }
             }
 
-            Ok(dataset_db)
+            Ok(dataset_db.with_model_heads(loads.model_heads()))
         }
     }};
 }
@@ -261,7 +264,8 @@ impl Fluree {
 
     /// [`Self::load_view_from_source`] for one source of a dataset whose
     /// ledgers are loaded through `loads`, once per ledger and time (see
-    /// [`LedgerLoads`]).
+    /// [`LedgerLoads`]). The view carries the model heads captured there, for
+    /// its policy to be read at.
     async fn load_dataset_source(
         &self,
         source: &dataset::GraphSource,
@@ -300,13 +304,14 @@ impl Fluree {
         match loaded {
             Ok(view) => {
                 let view = Self::apply_graph_selector(view, address.graph())?;
-                self.resolve_and_attach_config(view).await
+                let view = self.resolve_and_attach_config(view).await?;
+                Ok(view.with_cross_ledger_resolved_heads(Arc::clone(loads.model_heads())))
             }
             Err(ref e) if e.is_not_found() => {
                 // A graph source reads the pinned table state; the pin rides the
                 // view to the R2RML provider, or is refused.
                 let spec = time_spec.cloned().unwrap_or(dataset::TimeSpec::Latest);
-                Box::pin(self.resolve_graph_source_address(address, &spec))
+                Box::pin(self.resolve_graph_source_in_dataset(address, &spec, loads))
                     .await?
                     .ok_or_else(|| ApiError::NotFound(address.id().to_string()))
             }
@@ -393,6 +398,185 @@ mod tests {
             let err = fluree.build_dataset_view(&spec).await.unwrap_err();
             assert_eq!(err.status_code(), 400, "{iri}: {err}");
             assert!(err.to_string().contains("no target"), "{iri}: {err}");
+        }
+    }
+
+    /// [`Fluree::build_dataset_view`], with the model ledger's override control
+    /// set to `f:OverrideNone` once the member `after` has its policy. Also the
+    /// head each governed member's policy read the model at, by member: the
+    /// finished dataset gives every member the same heads, whatever its policy
+    /// was read at.
+    #[cfg(feature = "iceberg")]
+    async fn build_with_model_commit_after(
+        fluree: &Fluree,
+        spec: &DatasetSpec,
+        after: &str,
+        model: &fluree_db_core::LedgerId,
+        read_at: &std::sync::Mutex<Vec<(String, crate::cross_ledger::ModelHead)>>,
+    ) -> Result<DataSetDb> {
+        let apply = |view, source: &dataset::GraphSource| {
+            let name = source.name().to_string();
+            let commits = name == after;
+            let wrapped = fluree.wrap_policy_defaults(view);
+            async move {
+                let view = wrapped.await?;
+                if view.has_policy() {
+                    let head = view.cross_ledger_resolved_heads()[model].clone();
+                    read_at.lock().unwrap().push((name, head));
+                }
+                if commits {
+                    let config = format!(
+                        "@prefix f: <https://ns.flur.ee/db#> .
+                         GRAPH <urn:fluree:{model}#config> {{
+                             <urn:cfg:main> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+                             <urn:cfg:policy> f:overrideControl f:OverrideNone .
+                         }}"
+                    );
+                    fluree
+                        .stage_owned(fluree.ledger(model).await?)
+                        .upsert_turtle(&config)
+                        .execute()
+                        .await?;
+                }
+                Ok::<_, ApiError>(view)
+            }
+        };
+        build_dataset_view_from_spec!(
+            fluree,
+            spec,
+            history_transform = |view| fluree.wrap_policy_defaults(view),
+            apply_policy = apply,
+        )
+    }
+
+    /// Members of one dataset governed by one model ledger, graph sources and
+    /// native ledgers in either order, read it at one version though it commits
+    /// between them. The primary member, which the model does not govern,
+    /// carries that version for the query to use.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn dataset_members_read_their_model_at_one_version() {
+        use fluree_db_core::ledger_config::OverrideControl;
+        use fluree_db_core::LedgerId;
+        let model = "model:main";
+        let model_id = LedgerId::parse(model).unwrap();
+        let members = ["gs-a:main", "gs-b:main", "governed:main"];
+        for (first, second) in members
+            .iter()
+            .flat_map(|a| members.iter().map(move |b| (*a, *b)))
+            .filter(|(a, b)| a != b)
+        {
+            let case = format!("{first} then {second}");
+            let fluree = FlureeBuilder::memory().build_memory();
+            fluree.create_ledger("plain").await.unwrap();
+            let ledger = fluree.create_ledger(model).await.unwrap();
+            let policy = serde_json::json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@id": "ex:readAll", "@type": "f:AccessPolicy",
+                "f:action": { "@id": "f:view" }, "f:allow": true
+            });
+            fluree.insert(ledger, &policy).await.unwrap();
+            for name in ["gs-a", "gs-b"] {
+                let config =
+                    crate::R2rmlCreateConfig::new_direct(name, "s3://bucket/wh/table", "mapping")
+                        .with_model(model)
+                        .to_iceberg_gs_config("mapping-address")
+                        .to_json()
+                        .unwrap();
+                fluree
+                    .publisher()
+                    .unwrap()
+                    .publish_graph_source(
+                        name,
+                        "main",
+                        fluree_db_nameservice::GraphSourceType::Iceberg,
+                        &config,
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let governed = fluree.create_ledger("governed").await.unwrap();
+            let config = format!(
+                "@prefix f: <https://ns.flur.ee/db#> .
+                 GRAPH <urn:fluree:governed:main#config> {{
+                     <urn:cfg:main> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+                     <urn:cfg:policy> f:policySource <urn:cfg:ref> .
+                     <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                     <urn:cfg:src> f:ledger <{model}> ; f:graphSelector f:defaultGraph .
+                 }}"
+            );
+            fluree
+                .stage_owned(governed)
+                .upsert_turtle(&config)
+                .execute()
+                .await
+                .unwrap();
+
+            let head = || async {
+                let record = fluree
+                    .nameservice()
+                    .lookup(&model_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                crate::cross_ledger::ModelHead {
+                    t: record.commit_t,
+                    commit_id: record.commit_head_id,
+                }
+            };
+            let override_none = |dataset: &DataSetDb, name: &str| {
+                let config = dataset.named[name].resolved_config().unwrap();
+                matches!(
+                    config.policy.as_ref().unwrap().override_control,
+                    OverrideControl::None
+                )
+            };
+            let spec = DatasetSpec::new()
+                .with_default(source("plain:main"))
+                .with_named(source(first))
+                .with_named(source(second));
+
+            let before = head().await;
+            let read_at = std::sync::Mutex::default();
+            let dataset = build_with_model_commit_after(&fluree, &spec, first, &model_id, &read_at)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let after = head().await;
+            assert_ne!(before, after, "{case}: the model committed");
+            assert_eq!(
+                read_at.into_inner().unwrap(),
+                [
+                    (first.to_string(), before.clone()),
+                    (second.to_string(), before.clone())
+                ],
+                "{case}: the version each policy was read at"
+            );
+            for view in dataset.default.iter().chain(dataset.named.values()) {
+                assert_eq!(
+                    view.cross_ledger_resolved_heads().get(&model_id),
+                    Some(&before),
+                    "{case}: {}",
+                    view.ledger_id
+                );
+            }
+
+            let later = fluree.build_dataset_view(&spec).await.unwrap();
+            for view in later.default.iter().chain(later.named.values()) {
+                assert_eq!(
+                    view.cross_ledger_resolved_heads().get(&model_id),
+                    Some(&after),
+                    "{case}, built after the commit: {}",
+                    view.ledger_id
+                );
+            }
+            for name in [first, second].iter().filter(|n| n.starts_with("gs-")) {
+                assert!(!override_none(&dataset, name), "{case}: {name}");
+                assert!(
+                    override_none(&later, name),
+                    "{case}, built after the commit: {name}"
+                );
+            }
         }
     }
 }

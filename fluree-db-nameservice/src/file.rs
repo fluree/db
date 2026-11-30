@@ -31,7 +31,7 @@ use crate::{
     check_cas_expectation, deserialize_json, parse_default_context_value, ref_values_match,
     serialize_json, AdminPublisher, CasResult, CommitPublisher, ConfigCasResult, ConfigLookup,
     ConfigPublisher, ConfigValue, GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord,
-    GraphSourceType, IndexPublisher, LedgerHeads, LedgerLifecycle, NameServiceError,
+    GraphSourceType, IndexPublisher, LedgerHeads, LedgerLifecycle, LiveHead, NameServiceError,
     NsLookupResult, NsRecord, RefKind, RefLookup, RefPublisher, RefValue, Result, StatusCasResult,
     StatusLookup, StatusPublisher, StatusValue,
 };
@@ -316,44 +316,10 @@ impl FileNameService {
     /// identity from the file rather than the path: a path does not determine
     /// `name:branch` once names and branches may both contain `/`.
     async fn read_record_at(&self, relative: &str) -> Result<Option<NsRecord>> {
-        use fluree_db_core::StorageRead;
-        let main_address = format!("fluree:file://{NS_VERSION}/{relative}.json");
         let index_address = format!("fluree:file://{NS_VERSION}/{relative}.index.json");
-
-        // Read the main record bytes once.
-        let main_bytes = match self.storage.read_bytes(&main_address).await {
-            Ok(bytes) => bytes,
-            Err(fluree_db_core::Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(NameServiceError::from(e)),
-        };
-
-        // A graph-source record shares the `ns@v2/{name}/{branch}.json` address
-        // space with ledger records but uses a different schema (no `f:ledger`).
-        // Report it as "not a ledger" (Ok(None)) so single-alias resolution
-        // yields a clean not-found and callers fall back to graph-source
-        // resolution — instead of failing to deserialize NsFileV2 with a
-        // "missing field `f:ledger`" error. This is the single guard shared by
-        // all ledger read paths (`lookup`, `branch_records`, `all_records`).
-        if Self::is_graph_source_from_bytes(&main_bytes) {
-            return Ok(None);
-        }
-
-        // Enumeration hands us sidecar keys too (`{branch}.index.json`,
-        // `{gs}.snapshots.json`): a branch may legitimately be named
-        // `x.index`, so the suffix alone cannot say which file this is.
-        if crate::ns_format::has_sidecar_suffix(&main_address)
-            && !crate::ns_format::is_ledger_main_record(&main_bytes)
-        {
-            return Ok(None);
-        }
-
-        let main: NsFileV2 = parse_record(&main_bytes, &main_address)?;
-        let Some(ledger_id) =
-            crate::ns_format::persisted_ledger_id(&main.ledger.id, &main.branch, &main_address)
-        else {
+        let Some((ledger_id, main)) = self.read_main_at(relative).await? else {
             return Ok(None);
         };
-
         // Read index file (if exists)
         let index_file: Option<NsIndexFileV2> = self.read_json_from_address(&index_address).await?;
 
@@ -401,6 +367,49 @@ impl FileNameService {
         }
 
         Ok(Some(record))
+    }
+
+    /// The main file at `ns@v2/{relative}.json`, without its index file, and
+    /// the ledger it names. `None` when there is none, or it is not a ledger's
+    /// main file.
+    async fn read_main_at(&self, relative: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
+        use fluree_db_core::StorageRead;
+        let main_address = format!("fluree:file://{NS_VERSION}/{relative}.json");
+
+        // Read the main record bytes once.
+        let main_bytes = match self.storage.read_bytes(&main_address).await {
+            Ok(bytes) => bytes,
+            Err(fluree_db_core::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(NameServiceError::from(e)),
+        };
+
+        // A graph-source record shares the `ns@v2/{name}/{branch}.json` address
+        // space with ledger records but uses a different schema (no `f:ledger`).
+        // Report it as "not a ledger" (Ok(None)) so single-alias resolution
+        // yields a clean not-found and callers fall back to graph-source
+        // resolution — instead of failing to deserialize NsFileV2 with a
+        // "missing field `f:ledger`" error. This is the single guard shared by
+        // all ledger read paths (`lookup`, `branch_records`, `all_records`).
+        if Self::is_graph_source_from_bytes(&main_bytes) {
+            return Ok(None);
+        }
+
+        // Enumeration hands us sidecar keys too (`{branch}.index.json`,
+        // `{gs}.snapshots.json`): a branch may legitimately be named
+        // `x.index`, so the suffix alone cannot say which file this is.
+        if crate::ns_format::has_sidecar_suffix(&main_address)
+            && !crate::ns_format::is_ledger_main_record(&main_bytes)
+        {
+            return Ok(None);
+        }
+
+        let main: NsFileV2 = parse_record(&main_bytes, &main_address)?;
+        let Some(ledger_id) =
+            crate::ns_format::persisted_ledger_id(&main.ledger.id, &main.branch, &main_address)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((ledger_id, main)))
     }
 
     /// Head pointers only: same files and merge rule as `load_record`, minus
@@ -547,6 +556,16 @@ impl crate::NameServiceLookup for FileNameService {
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// One read: the main file holds the commit head and the status.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let main = self.read_main_at(&format!("{name}/{branch}")).await?;
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .filter(|(_, main)| main.ledger.id == name && main.branch == branch)
+            .and_then(|(id, main)| main.live_head(id)))
     }
 
     async fn branch_records(&self, ledger_name: &str) -> Result<Vec<NsRecord>> {
