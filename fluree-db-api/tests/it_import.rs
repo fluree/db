@@ -1292,7 +1292,7 @@ async fn import_refuses_a_reserved_predicate_however_it_is_spelled() {
     let assembled = refused_import(
         "prefix.jsonld",
         r#"{
-            "@context": {"fx": "https://ns.flur.ee/db#rei"},
+            "@context": {"fx": {"@id": "https://ns.flur.ee/db#rei", "@prefix": true}},
             "@id": "http://example.org/ns/alice",
             "fx:fiesSubject": {"@id": "http://example.org/ns/bob"}
         }"#,
@@ -1303,7 +1303,7 @@ async fn import_refuses_a_reserved_predicate_however_it_is_spelled() {
     let link = refused_import(
         "link.jsonld",
         r#"{
-            "@context": {"rx": "http://www.w3.org/1999/02/22-rdf-syntax-ns#rei"},
+            "@context": {"rx": {"@id": "http://www.w3.org/1999/02/22-rdf-syntax-ns#rei", "@prefix": true}},
             "@id": "http://example.org/ns/r",
             "rx:fies": {"@id": "http://example.org/ns/bob"}
         }"#,
@@ -1312,7 +1312,7 @@ async fn import_refuses_a_reserved_predicate_however_it_is_spelled() {
     assert!(link.contains("system-controlled"), "{link}");
 
     let ndjson = concat!(
-        "{\"@context\":{\"fx\":\"https://ns.flur.ee/db#rei\",\"x\":\"fx:fiesSubject\"}}\n",
+        "{\"@context\":{\"fx\":{\"@id\":\"https://ns.flur.ee/db#rei\",\"@prefix\":true},\"x\":\"fx:fiesSubject\"}}\n",
         "{\"@id\":\"http://example.org/ns/alice\",\"x\":{\"@id\":\"http://example.org/ns/bob\"}}\n",
     );
     let scoped = refused_import("shared.jsonl", ndjson).await;
