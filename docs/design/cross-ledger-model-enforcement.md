@@ -493,6 +493,11 @@ mode can be added without rewriting the failure taxonomy.
   `f:followOwlImports true` combined with a cross-ledger
   `f:schemaSource` fails closed (`ApiError::OntologyImport`)
   rather than silently reasoning over the starting graph alone.
+  Query preparation resolves the closure only when a reasoning
+  mode is in effect. A query that does not reason reads no schema
+  source, local or cross-ledger, and is not failed by one that
+  cannot be resolved. Policy class and property expansion
+  resolves a cross-ledger schema on every wrap.
 - `f:shapesSource` cross-ledger via the same shared resolver.
   M's SHACL shapes graph is projected into a wire artifact (the
   full ShapeCompiler predicate whitelist, including `sh:sparql`
