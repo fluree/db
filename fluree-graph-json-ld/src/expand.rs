@@ -274,7 +274,7 @@ fn coerced_datatype(
         }
         iri::validate_absolute(value)?;
     }
-    Ok(json!(value))
+    Ok(JsonValue::String(value.to_owned()))
 }
 
 /// A `@type` value's IRI, or a string a `"@type": "@vocab"` term coerces;
@@ -361,7 +361,7 @@ fn parse_node_value(
 
         JsonValue::Bool(b) => {
             let mut obj = Map::new();
-            obj.insert("@value".to_string(), json!(*b));
+            obj.insert("@value".to_string(), JsonValue::Bool(*b));
             if let Some(TypeValue::Iri(t)) = type_val {
                 obj.insert(
                     "@type".to_string(),
@@ -386,10 +386,12 @@ fn parse_node_value(
         JsonValue::String(s) => {
             // Check for @id or @type expansion
             if id_val == Some("@id") {
-                return Ok(vec![json!(node_reference(s, context, strict)?)]);
+                return Ok(vec![JsonValue::String(node_reference(s, context, strict)?)]);
             }
             if id_val == Some("@type") {
-                return Ok(vec![json!(iri_dispatch(s, context, false, strict)?)]);
+                return Ok(vec![JsonValue::String(iri_dispatch(
+                    s, context, false, strict,
+                )?)]);
             }
 
             // Check if type is @id (value should be expanded as IRI)
@@ -397,7 +399,7 @@ fn parse_node_value(
                 let mut obj = Map::new();
                 obj.insert(
                     "@id".to_string(),
-                    json!(node_reference(s, context, strict)?),
+                    JsonValue::String(node_reference(s, context, strict)?),
                 );
                 return Ok(vec![JsonValue::Object(obj)]);
             }
@@ -410,7 +412,7 @@ fn parse_node_value(
             }
 
             let mut obj = Map::new();
-            obj.insert("@value".to_string(), json!(s));
+            obj.insert("@value".to_string(), JsonValue::String(s.clone()));
 
             // A term's datatype excludes any language, the default one
             // included; a term's own `@language`, even `null`, overrides
@@ -458,25 +460,25 @@ fn parse_node_value(
                     });
                 }
 
-                let expanded = match item {
+                match item {
                     JsonValue::Object(map)
-                        if is_container_item(map, "@list", "list", context, entry)
-                            || is_container_item(map, "@set", "set", context, entry) =>
+                        if !is_container_item(map, "@list", "list", context, entry)
+                            && !is_container_item(map, "@set", "set", context, entry) =>
                     {
-                        parse_node_value(item, entry, context, nodes, &item_path, strict)?
+                        results.push(expand_nested_node(
+                            map,
+                            entry,
+                            context,
+                            nodes,
+                            &mut scoped_nodes,
+                            &item_path,
+                            strict,
+                        )?);
                     }
-                    JsonValue::Object(map) => vec![expand_nested_node(
-                        map,
-                        entry,
-                        context,
-                        nodes,
-                        &mut scoped_nodes,
-                        &item_path,
-                        strict,
-                    )?],
-                    _ => parse_node_value(item, entry, context, nodes, &item_path, strict)?,
-                };
-                results.extend(expanded);
+                    _ => results.extend(parse_node_value(
+                        item, entry, context, nodes, &item_path, strict,
+                    )?),
+                }
             }
 
             // Check if container is @list
@@ -769,12 +771,12 @@ fn parse_value_object(
             });
         };
         let iri_val = node_reference(iri, context, strict)?;
-        obj.insert("@id".to_string(), json!(iri_val));
+        obj.insert("@id".to_string(), JsonValue::String(iri_val));
     } else {
         obj.insert("@value".to_string(), val.clone());
 
         if let Some(t) = type_iri {
-            obj.insert("@type".to_string(), json!(t));
+            obj.insert("@type".to_string(), JsonValue::String(t));
         } else if let Some(l) = lang {
             let tag = Direction::language_tag(l, direction);
             obj.insert("@language".to_string(), JsonValue::String(tag.into_owned()));
@@ -1216,7 +1218,7 @@ fn expand_node_entries(
                 JsonValue::String(s) => {
                     result.insert(
                         "@id".to_string(),
-                        json!(node_reference(s, context, strict)?),
+                        JsonValue::String(node_reference(s, context, strict)?),
                     );
                 }
                 // A triple term, `{"@id": {"@id": s, p: o}}`: the embedded
