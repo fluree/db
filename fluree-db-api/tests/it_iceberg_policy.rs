@@ -2433,28 +2433,45 @@ async fn a_governed_source_and_its_native_twin_agree_under_override_control() {
 }
 
 /// A governed source's view reads its model at one version: the policies a
-/// request applies to it come from the model version its override control was
-/// read at, though the model commits after the view is resolved. A view
-/// resolved after the commit reads the new version.
+/// request applies to it, and the classes the model assigns its identity, come
+/// from the model version its override control was read at, though the model
+/// commits after the view is resolved. A view resolved after the commit reads
+/// the new version.
+///
+/// The commit withdraws the grant and gives `did:example:moved` the class it
+/// was granted to. That identity may read names at neither version, only under
+/// the old grant and the new class together.
 #[tokio::test]
 async fn a_governed_source_view_reads_its_model_at_one_version() {
     use fluree_db_api::{GovernanceOptions, GraphSnapshotQueryBuilder};
     let fluree = setup().await;
     let model = "one-version-model:main";
     override_model(&fluree, model, None).await;
-    let known = GovernanceOptions {
-        identity: Some("did:example:known".to_string()),
-        ..Default::default()
-    };
+    let ledger = fluree.ledger(model).await.expect("model ledger");
+    fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@id": "did:example:moved",
+                "f:policyClass": { "@id": "ex:OtherPolicy" }
+            }),
+        )
+        .await
+        .expect("second identity");
     let names = json!({
         "@context": context(),
         "select": ["?s", "?n"],
         "where": { "@id": "?s", "ex:name": "?n" }
     });
-    let rows = |view| {
-        let (fluree, known, names) = (&fluree, &known, &names);
+    let rows = |view, identity: &str| {
+        let (fluree, names) = (&fluree, &names);
+        let opts = GovernanceOptions {
+            identity: Some(identity.to_string()),
+            ..Default::default()
+        };
         async move {
-            let view = fluree.wrap_policy(view, known).await.expect("wrap policy");
+            let view = fluree.wrap_policy(view, &opts).await.expect("wrap policy");
             GraphSnapshotQueryBuilder::new_from_parts(fluree, &view)
                 .jsonld(names)
                 .with_r2rml()
@@ -2476,34 +2493,41 @@ async fn a_governed_source_view_reads_its_model_at_one_version() {
         );
     }
 
-    // The model withdraws the grant of `ex:name` to the identity's class.
     let ledger = fluree.ledger(model).await.expect("model ledger");
     fluree
         .update(
             ledger,
             &json!({
-                "@context": { "ex": "http://example.org/" },
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
                 "where": { "@id": "ex:readNames", "?p": "?o" },
-                "delete": { "@id": "ex:readNames", "?p": "?o" }
+                "delete": [
+                    { "@id": "ex:readNames", "?p": "?o" },
+                    { "@id": "did:example:moved", "f:policyClass": { "@id": "ex:OtherPolicy" } }
+                ],
+                "insert": {
+                    "@id": "did:example:moved", "f:policyClass": { "@id": "ex:ReaderPolicy" }
+                }
             }),
         )
         .await
-        .expect("withdraw grant");
+        .expect("withdraw grant and move the identity");
 
     for (source, view) in sources.iter().zip(before) {
-        assert_eq!(
-            rows(view).await,
-            5,
-            "{source}: view resolved before the commit"
-        );
         let after = fluree
             .db_or_graph_source(source)
             .await
             .expect("source view");
-        assert_eq!(
-            rows(after).await,
-            0,
-            "{source}: view resolved after the commit"
-        );
+        for (identity, want_before) in [("did:example:known", 5), ("did:example:moved", 0)] {
+            assert_eq!(
+                rows(view.clone(), identity).await,
+                want_before,
+                "{source}, {identity}: view resolved before the commit"
+            );
+            assert_eq!(
+                rows(after.clone(), identity).await,
+                0,
+                "{source}, {identity}: view resolved after the commit"
+            );
+        }
     }
 }

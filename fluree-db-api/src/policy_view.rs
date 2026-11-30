@@ -295,7 +295,7 @@ pub(crate) async fn resolve_cross_ledger_policy_restrictions(
     } else if effective_opts.identity.is_none() {
         [DEFAULT_POLICY_CLASS_IRI.to_string()].into_iter().collect()
     } else if let (true, Some(identity)) = (virtual_source, effective_opts.identity.as_deref()) {
-        identity_policy_classes_in_model(ctx.fluree, source, identity)
+        identity_policy_classes_in_model(ctx, source, identity)
             .await?
             .into_iter()
             .collect()
@@ -343,8 +343,11 @@ pub(crate) async fn resolve_cross_ledger_policy_restrictions(
 /// `<identity> f:policyClass ?class` read from the model ledger's policy graph,
 /// as class IRIs. Used for virtual sources, which have no ledger of their own
 /// to hold the identity's class assignments.
+///
+/// Read at the head `ctx` reads the model at, which the policies these classes
+/// select come from too.
 async fn identity_policy_classes_in_model(
-    fluree: &crate::Fluree,
+    ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     source: &fluree_db_core::ledger_config::GraphSourceRef,
     identity: &str,
 ) -> Result<Vec<String>> {
@@ -354,11 +357,21 @@ async fn identity_policy_classes_in_model(
     let Some(model) = source.ledger.as_deref() else {
         return Ok(Vec::new());
     };
-    let view = fluree.db(model).await?;
     let selector = source
         .graph_selector
         .as_deref()
         .unwrap_or(fluree_vocab::config_iris::DEFAULT_GRAPH);
+    let captured = fluree_db_core::LedgerId::parse(model)
+        .ok()
+        .and_then(|id| ctx.resolved_heads.get_key_value(&id))
+        .map(|(id, head)| (id.clone(), head.clone()));
+    let (model_id, head) = match captured {
+        Some(captured) => captured,
+        None => crate::cross_ledger::capture_model_head(model, selector, ctx)
+            .await
+            .map_err(crate::error::ApiError::CrossLedger)?,
+    };
+    let view = ctx.open_model_db(&model_id, &head).await?;
     let g_id = crate::cross_ledger::resolve_selector_g_id(&view.snapshot, selector, view.t)
         .map_err(crate::error::ApiError::CrossLedger)?;
     let Some(g_id) = g_id else {
