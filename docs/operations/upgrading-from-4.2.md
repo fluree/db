@@ -250,7 +250,10 @@ so finish upgrading the followers before an upgraded node leads: upgrade the
 leader last, as that procedure says. Until that leader binds the ledgers, an
 upgraded follower answers `404` to queries for them, so send reads to the
 nodes not yet upgraded, and holds the writes it owns at the front of their
-queues, to commit once the ledgers are bound. A client whose write waits
+queues, to commit once the ledgers are bound. Each voter owns about an equal
+share of the branches, so with one of three voters upgraded about a third of
+the branches hold their writes, and with two about two thirds, until an
+upgraded node leads. A client whose write waits
 longer than 60 seconds behind a follower's forward gets `504`; retry with the
 same `Idempotency-Key`.
 
