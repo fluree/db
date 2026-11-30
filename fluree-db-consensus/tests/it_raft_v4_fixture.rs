@@ -126,7 +126,15 @@ async fn names(fluree: &fluree_db_api::Fluree, ledger_id: &str) -> Option<Vec<St
     Some(names)
 }
 
-async fn reopens(version: &str) {
+/// What a node reopens over its log.
+#[derive(Clone, Copy)]
+enum Snapshot {
+    Kept,
+    /// Left out of the copy, so the whole state replays from the log.
+    Omitted,
+}
+
+async fn reopens(version: &str, snapshot: Snapshot) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/raft-v4")
         .join(version);
@@ -149,14 +157,21 @@ async fn reopens(version: &str) {
     let (raft_dir, data_dir) = (dir.path().join("raft"), dir.path().join("data"));
     copy_dir(&fixture.join("raft"), &raft_dir);
     copy_dir(&fixture.join("data"), &data_dir);
+    let snapshot_index = match snapshot {
+        Snapshot::Kept => expected["snapshot_index"].as_u64(),
+        Snapshot::Omitted => {
+            std::fs::remove_dir_all(raft_dir.join("snapshots")).expect("remove the snapshot");
+            None
+        }
+    };
 
     let (integration, fluree, node) = reopen(node_id, &raft_dir, &data_dir).await;
 
-    // The snapshot restored, and the log tail past it replayed.
+    // The snapshot, if any, restored, and the log past it replayed.
     let metrics = integration.raft.metrics().borrow().clone();
     assert_eq!(
         metrics.snapshot.map(|id| id.index),
-        expected["snapshot_index"].as_u64(),
+        snapshot_index,
         "{version}: the v4 snapshot is the node's snapshot"
     );
     assert_eq!(
@@ -250,7 +265,7 @@ async fn reopens(version: &str) {
             .borrow()
             .snapshot
             .map(|id| id.index)
-            > expected["snapshot_index"].as_u64()
+            > snapshot_index
     })
     .await;
     node.shutdown().await;
@@ -274,20 +289,29 @@ async fn reopens(version: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_v4_2_0_node_reopens() {
-    reopens("v4.2.0").await;
+    reopens("v4.2.0", Snapshot::Kept).await;
+}
+
+/// A v4.2.0 node purges its log when it takes its first snapshot and when
+/// it restarts, so one whose log was never purged normally has no snapshot.
+/// The v4.2.0 fixture's log is whole, so it is that node's log once its
+/// snapshot is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v4_2_0_node_without_a_snapshot_reopens() {
+    reopens("v4.2.0", Snapshot::Omitted).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_v4_2_9_node_reopens() {
-    reopens("v4.2.9").await;
+    reopens("v4.2.9", Snapshot::Kept).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_purged_v4_2_0_node_reopens() {
-    reopens("v4.2.0-purged").await;
+    reopens("v4.2.0-purged", Snapshot::Kept).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_purged_v4_2_9_node_reopens() {
-    reopens("v4.2.9-purged").await;
+    reopens("v4.2.9-purged", Snapshot::Kept).await;
 }
