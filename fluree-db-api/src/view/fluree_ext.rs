@@ -86,6 +86,18 @@ fn head_drops(snap: &LedgerView) -> Option<fluree_db_ledger::HeadDrops<'_>> {
 /// A model ledger and the version of it a governed source's view reads.
 type ModelVersion = (fluree_db_core::LedgerId, crate::cross_ledger::ModelHead);
 
+/// What a result is formatted against: the ledger or graph source it came
+/// from, without its config. It has no policy to query under, so it lends only
+/// the [`GraphDbRef`](fluree_db_core::GraphDbRef) a formatter reads, never a
+/// view to query.
+pub(crate) struct FormattingView(GraphDb);
+
+impl FormattingView {
+    pub(crate) fn as_graph_db_ref(&self) -> fluree_db_core::GraphDbRef<'_> {
+        self.0.as_graph_db_ref()
+    }
+}
+
 fn graph_db_from_cached_head(snap: LedgerView) -> GraphDb {
     let binary_store = snap.binary_store.clone();
     let ledger = snap.to_ledger_state();
@@ -805,20 +817,30 @@ impl Fluree {
             .await
     }
 
-    /// [`Self::db_or_graph_source`] for a dataset member: its address, at head.
-    /// A member that names no ledger (a bare graph IRI or graph keyword) has
-    /// nothing to load here.
-    pub(crate) async fn db_or_graph_source_for(
+    /// What to format a result over `source` against, at head, without reading
+    /// its config or its model ledger. A member that names no ledger (a bare
+    /// graph IRI or graph keyword) has nothing to load here.
+    pub(crate) async fn formatting_view(
         &self,
         source: &crate::dataset::GraphSource,
-    ) -> Result<GraphDb> {
+    ) -> Result<FormattingView> {
         let address = source.address().ok_or_else(|| {
             ApiError::invalid_query(format!(
                 "'{}' names no ledger to format the result against",
                 source.written()
             ))
         })?;
-        self.db_or_graph_source_address(address).await
+        let view = match self.load_graph_db(address.id()).await {
+            Ok(view) => view,
+            Err(ref e) if e.is_not_found() => {
+                self.graph_source_base(address.id(), &TimeSpec::Latest)
+                    .await?
+                    .ok_or_else(|| ApiError::NotFound(address.id().to_string()))?
+                    .0
+            }
+            Err(e) => return Err(e),
+        };
+        Self::select_graph(view, address.graph()).map(FormattingView)
     }
 
     async fn db_or_graph_source_address(&self, address: &LedgerRef) -> Result<GraphDb> {
@@ -1030,6 +1052,21 @@ impl Fluree {
         Ok(warnings)
     }
 
+    /// Whether `ledger_id` names a registered graph source, and the graph it
+    /// selects, if any, is there. Refuses what
+    /// [`resolve_graph_source`](Self::resolve_graph_source) refuses, without
+    /// reading the source's model ledger.
+    pub async fn is_graph_source(&self, ledger_id: &str) -> Result<bool> {
+        let address = Self::parse_unpinned(ledger_id)?;
+        match self
+            .graph_source_base(address.id(), &TimeSpec::Latest)
+            .await?
+        {
+            Some((view, _)) => Self::select_graph(view, address.graph()).map(|_| true),
+            None => Ok(false),
+        }
+    }
+
     pub async fn resolve_graph_source(&self, ledger_id: &str) -> Result<Option<GraphDb>> {
         self.resolve_graph_source_at(ledger_id, &TimeSpec::Latest)
             .await
@@ -1097,12 +1134,38 @@ impl Fluree {
         spec: &TimeSpec,
         loads: &LedgerLoads,
     ) -> Result<Option<GraphDb>> {
-        let gs_id = address.id().clone();
+        let Some((mut db, record)) = self.graph_source_base(address.id(), spec).await? else {
+            return Ok(None);
+        };
 
+        // The default graph routes to the virtual provider and uses its model
+        // configuration. Shared graph selection removes both when selecting an
+        // empty system graph, for fragments and explicit dataset selectors alike.
+        let (config, model_version) = self
+            .graph_source_model_config(&record, loads.model_heads())
+            .await?;
+        db.resolved_config = config;
+        db.cross_ledger_resolved_heads = Arc::clone(loads.model_heads());
+        if let Some((model, head)) = model_version {
+            Arc::make_mut(&mut db.cross_ledger_resolved_heads).insert(model, head);
+        }
+        Self::select_graph(db, address.graph()).map(Some)
+    }
+
+    /// The genesis view of the graph source `gs_id` at `spec`, and its record.
+    ///
+    /// The view has no config, so a governed source's policy would not apply to
+    /// a query on it. Only [`Self::resolve_graph_source_in_dataset`], which
+    /// attaches the config, may return it for querying.
+    async fn graph_source_base(
+        &self,
+        gs_id: &LedgerId,
+        spec: &TimeSpec,
+    ) -> Result<Option<(GraphDb, fluree_db_nameservice::GraphSourceRecord)>> {
         // A drop leaves the record as a tombstone.
         let Some(record) = self
             .nameservice()
-            .lookup_graph_source(&gs_id)
+            .lookup_graph_source(gs_id)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .filter(|record| !record.retracted)
@@ -1135,26 +1198,14 @@ impl Fluree {
             )));
         }
 
-        let snapshot = fluree_db_core::LedgerSnapshot::genesis(&gs_id);
+        let snapshot = fluree_db_core::LedgerSnapshot::genesis(gs_id);
         let state =
             fluree_db_ledger::LedgerState::new(snapshot, fluree_db_novelty::Novelty::new(0));
         let mut db = GraphDb::from_ledger_state(&state);
-
-        // The default graph routes to the virtual provider and uses its model
-        // configuration. Shared graph selection removes both when selecting an
-        // empty system graph, for fragments and explicit dataset selectors alike.
-        let (config, model_version) = self
-            .graph_source_model_config(&record, loads.model_heads())
-            .await?;
-        db.resolved_config = config;
-        db.cross_ledger_resolved_heads = Arc::clone(loads.model_heads());
-        if let Some((model, head)) = model_version {
-            Arc::make_mut(&mut db.cross_ledger_resolved_heads).insert(model, head);
-        }
         db.graph_source_id = Some(gs_id.to_string().into());
         db.graph_source_time = graph_source_time;
         db.over_graph_source = true;
-        Self::select_graph(db, address.graph()).map(Some)
+        Ok(Some((db, record)))
     }
 }
 

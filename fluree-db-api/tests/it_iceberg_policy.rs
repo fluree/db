@@ -19,6 +19,10 @@
 #[path = "support/fake_sql.rs"]
 mod fake_sql;
 
+#[path = "support/recording_ns.rs"]
+#[allow(dead_code)]
+mod recording_ns;
+
 #[path = "support/span_capture.rs"]
 mod span_capture;
 
@@ -2665,4 +2669,120 @@ async fn a_governed_source_applies_a_model_another_instance_recreated() {
     for source in &sources {
         assert_eq!(direct_rows(&reader, source, &known).await, 0, "{source}");
     }
+}
+
+/// What each way of querying a governed source asks the nameservice about its
+/// model, once the model is cached: each is a read of the model's live head
+/// alone. Checking that a source exists and formatting a result ask nothing.
+#[tokio::test]
+async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() {
+    use recording_ns::{Asked, RecordingLookups};
+    allow_local_table();
+    let storage = fluree_db_core::MemoryStorage::new();
+    let nameservice = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let fluree = FlureeBuilder::memory().build_with(
+        storage.clone(),
+        fluree_db_api::NameServiceMode::ReadWrite(nameservice.clone()),
+    );
+    let model = "counted-model:main";
+    override_model(&fluree, model, None).await;
+    let sources = sources_with_model(&fluree, "counted-gs", model).await;
+    let source = sources[0].as_str();
+    let twin = sources_with_model(&fluree, "counted-twin", model).await;
+    let twin = twin[0].as_str();
+
+    // An instance with a ledger cache, as a server has.
+    let recording = std::sync::Arc::new(RecordingLookups::new(nameservice));
+    let observed = FlureeBuilder::memory().build_with(
+        storage,
+        fluree_db_api::NameServiceMode::ReadOnly(recording.clone()),
+    );
+    let known = Some(json!({ "identity": "did:example:known" }));
+    let known_opts = || fluree_db_api::GovernanceOptions {
+        identity: Some("did:example:known".to_string()),
+        ..Default::default()
+    };
+    let direct =
+        format!("SELECT ?s ?n FROM <{source}> WHERE {{ ?s <http://example.org/name> ?n }}");
+    let lazy = "SELECT ?s ?n WHERE { ?s <http://example.org/name> ?n }";
+    let two_sources = json!({
+        "@context": context(),
+        "from-named": [source, twin],
+        "select": ["?s", "?n"],
+        "where": [["graph", source, { "@id": "?s", "ex:name": "?n" }]],
+        "opts": { "identity": "did:example:known" }
+    });
+
+    // Load the model, so that only what each query asks is left to count.
+    assert_eq!(direct_rows(&observed, source, &known).await, 5);
+
+    let mut wrong = Vec::new();
+    let mut count = |route: &str, asked_before: usize, want: usize| {
+        let asked: Vec<Asked> = recording.asked()[asked_before..]
+            .iter()
+            .filter(|(_, id)| id == model)
+            .map(|(kind, _)| *kind)
+            .collect();
+        if asked != vec![Asked::LiveHead; want] {
+            wrong.push(format!(
+                "{route}: want {want} live-head reads, got {asked:?}"
+            ));
+        }
+    };
+
+    let before = recording.asked().len();
+    assert!(observed.is_graph_source(source).await.expect("exists"));
+    assert!(!observed.is_graph_source(model).await.expect("a ledger"));
+    let probed = recording.asked()[before..]
+        .iter()
+        .filter(|(kind, id)| id == model && *kind != Asked::GraphSource)
+        .count();
+    assert_eq!(probed, 0, "an existence check reads no model");
+
+    let before = recording.asked().len();
+    assert_eq!(direct_rows(&observed, source, &known).await, 5);
+    count("JSON-LD connection", before, 4);
+
+    let before = recording.asked().len();
+    let rows = observed
+        .query_from()
+        .sparql(&direct)
+        .connection_opts(known_opts())
+        .execute_formatted()
+        .await
+        .expect("SPARQL");
+    assert_eq!(result_len(&rows), 5);
+    count("SPARQL connection, formatted", before, 4);
+
+    let before = recording.asked().len();
+    observed
+        .query_from()
+        .sparql(&direct)
+        .connection_opts(known_opts())
+        .execute_formatted_string()
+        .await
+        .expect("SPARQL string");
+    count("SPARQL connection, formatted string", before, 4);
+
+    let before = recording.asked().len();
+    observed
+        .graph(source)
+        .query()
+        .sparql(lazy)
+        .execute_formatted()
+        .await
+        .expect("graph handle");
+    count("SPARQL graph handle", before, 4);
+
+    let before = recording.asked().len();
+    let rows = observed
+        .query_from()
+        .jsonld(&two_sources)
+        .execute_formatted()
+        .await
+        .expect("dataset");
+    assert_eq!(result_len(&rows), 5);
+    count("JSON-LD dataset of two sources", before, 6);
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
