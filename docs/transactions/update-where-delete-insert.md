@@ -10,6 +10,13 @@ The WHERE/DELETE/INSERT pattern has three clauses:
 2. **DELETE**: Triples to retract (using variables from WHERE)
 3. **INSERT**: Triples to assert (using variables from WHERE)
 
+The JSON-LD update accepts `@context`, `ledger`, `graph`, `from`, `fromNamed`
+(also spelled `from-named`), `where`, `values`, `delete`, `insert`, `txn-meta`,
+and `opts` at the top level. An unknown key returns HTTP 400 before the update
+commits. To limit how many matches an update changes, put `limit` inside a
+`["query", …]` subquery in `where`. Use `orderBy` there to choose which
+matches to change.
+
 ```json
 {
   "@context": {

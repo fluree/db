@@ -74,6 +74,38 @@ async fn query_names(fluree: &fluree_db_api::Fluree, ledger: &LedgerState) -> Ve
 }
 
 #[tokio::test]
+async fn update_rejects_top_level_limit_before_deleting_any_matches() {
+    let ledger_id = "it/update-limit:main";
+    let (fluree, db) = seed_users(ledger_id).await;
+    let pattern = json!({"@id": "?s", "schema:name": "?name"});
+    let mut update = json!({
+        "ledger": ledger_id,
+        "@context": ctx_ex_schema(),
+        "where": pattern,
+        "delete": pattern,
+        "limit": 1
+    });
+    let err = fluree.update_with_ledger(&update).await.unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    assert!(err.to_string().contains("\"limit\""), "{err}");
+
+    let current = fluree.ledger(ledger_id).await.unwrap();
+    assert_eq!(current.t(), db.t());
+    assert_eq!(
+        query_names(&fluree, &current).await,
+        ["Alice", "Bob", "Jane"]
+    );
+
+    update.as_object_mut().unwrap().remove("limit");
+    update["where"] = json!([["query", {
+        "@context": ctx_ex_schema(),
+        "select": ["?s", "?name"], "where": pattern, "orderBy": "?name", "limit": 1
+    }]]);
+    let result = fluree.update_with_ledger(&update).await.unwrap();
+    assert_eq!(query_names(&fluree, &result.ledger).await, ["Bob", "Jane"]);
+}
+
+#[tokio::test]
 async fn update_delete_subject_ex_alice_removes_only_alice() {
     let (fluree, db) = seed_users("it/transact-update-delete-subject:main").await;
 

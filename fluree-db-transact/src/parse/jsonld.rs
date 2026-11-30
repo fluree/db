@@ -515,11 +515,22 @@ fn parse_update(
         .as_object()
         .ok_or_else(|| TransactError::Parse("Update transaction must be an object".to_string()))?;
 
-    // An update with neither clause can never change data. Rejecting it here
-    // (mirroring the empty-insert/upsert guards) prevents a mistargeted body —
-    // e.g. a Cypher envelope posted as JSON-LD — from committing an empty
-    // transaction and reporting success.
-    if !obj.contains_key("insert") && !obj.contains_key("delete") {
+    // An ignored modifier such as `limit` could turn a bounded delete into
+    // one over every match. Check only the keys of the update itself.
+    let mut has_write_clause = false;
+    for key in obj.keys() {
+        match key.as_str() {
+            "insert" | "delete" => has_write_clause = true,
+            "@context" | "ledger" | "graph" | "from" | "fromNamed" | "from-named" | "where"
+            | "values" | "opts" | "txn-meta" => {}
+            _ => {
+                return Err(TransactError::Parse(format!(
+                    "unknown top-level key {key:?} in JSON-LD update"
+                )));
+            }
+        }
+    }
+    if !has_write_clause {
         return Err(TransactError::Parse(
             "update transaction must contain an \"insert\" or \"delete\" clause".to_string(),
         ));
@@ -527,7 +538,7 @@ fn parse_update(
 
     let strict = strict_compact_iri(&opts, json);
 
-    // Extract transaction metadata (only from envelope-form documents with @graph)
+    // Updates carry transaction metadata in the `txn-meta` sidecar.
     let txn_meta = extract_txn_meta(json, context, ns_registry, strict)?;
 
     // Optional WHERE dataset scoping using query-style dataset keys.
@@ -3200,6 +3211,41 @@ mod tests {
     }
 
     #[test]
+    fn update_rejects_unknown_top_level_keys() {
+        for key in ["wheer", "reasonning", "groupBy", "ex:extra", "@graph"] {
+            let doc = json!({
+                "@context": {"ex": "http://example.org/"},
+                "insert": {"@id": "ex:s", "ex:p": 1},
+                (key): null
+            });
+            let err = parse_doc(&doc, TxnType::Update).unwrap_err();
+            assert!(matches!(err, TransactError::Parse(_)));
+            assert!(err.to_string().contains(&format!("{key:?}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn update_keys_are_checked_only_on_the_update_object() {
+        let ctx = json!({"@vocab": "http://example.org/"});
+        let node = json!({"@id": "urn:s", "limit": 2});
+        let update = json!({
+            "@context": ctx,
+            "insert": node,
+            "txn-meta": {"limit": 1},
+            "opts": {"policyClass": ["urn:policy"]}
+        });
+        let parsed = parse_doc(&update, TxnType::Update).unwrap();
+        assert_eq!(parsed.insert_templates.len(), 1);
+        assert_eq!(parsed.txn_meta.len(), 1);
+
+        let mut data = node;
+        data["@context"] = ctx;
+        for kind in [TxnType::Insert, TxnType::Upsert] {
+            assert_eq!(parse_doc(&data, kind).unwrap().insert_templates.len(), 1);
+        }
+    }
+
+    #[test]
     fn test_parse_update_without_insert_or_delete_rejected() {
         let mut ns_registry = test_registry();
 
@@ -3219,7 +3265,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("\"insert\" or \"delete\""),
+            err.to_string().contains("unknown top-level key"),
             "unexpected error: {err}"
         );
 
