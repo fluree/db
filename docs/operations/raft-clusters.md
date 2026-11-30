@@ -252,16 +252,18 @@ The Raft log and snapshot encodings (postcard for `Command`, `Response`, and `Na
 3. Repeat for the remaining followers.
 4. Trigger a leadership transfer (stop and restart the current leader); upgrade and restart it.
 
-Skipping versions is not supported. The safe path is N → N+1; for larger jumps, do them sequentially.
+Skipping versions is not supported, except from v4.2.0, which must go directly to 5.0, or to v4.2.10 or a later v4.2 release (see below). Otherwise the safe path is N → N+1; for larger jumps, do them sequentially.
 
 Permanent erasure is accepted once every member runs a release that supports it, and the first
 erasure request turns on garbage collection; after that, a member of an earlier release cannot
 rejoin. See
 [Garbage collection and permanent erasure](#garbage-collection-and-permanent-erasure).
 
-v4.3 binds every ledger to its name (see [Upgrading from 4.2 and earlier](upgrading-from-4.2.md)). A cluster moving from an earlier release does this once, on the first leader elected after the upgrade, through commands an older node cannot read — one more reason to finish the upgrade before a newly upgraded node leads.
+Release 5.0 binds every ledger to its name (see [Upgrading from 4.2 and earlier](upgrading-from-4.2.md)). A cluster moving from an earlier release does this once, on the first leader elected after the upgrade, through commands an older node cannot read — one more reason to finish the upgrade before a newly upgraded node leads.
 
-The Raft log's on-disk layout changed in v4.3 from one file per entry to append-only segments. A node folds its existing entry files into a segment the first time the new binary opens `--raft-storage-path`; the fold keeps the contiguous run above the purge cutoff, exactly what the old layout reported, and needs no operator action. It is per node, so it rolls with the upgrade above. An older binary cannot read segments; downgrading a node means restoring its `--raft-storage-path` from before the upgrade, or letting it rejoin as a fresh node and take a snapshot from the leader.
+The Raft log's on-disk layout changed in v4.2.1 from one file per entry to append-only segments. A node folds its existing entry files into a segment the first time the new binary opens `--raft-storage-path`; the fold keeps the contiguous run of entries above the purge cutoff (from index 0 on a log never purged) and needs no operator action. From v4.2.10, a node whose fold would drop a committed entry refuses to start and leaves every entry file in place. The fold is per node, so it rolls with the upgrade above. An older binary cannot read segments; downgrading a node means restoring its `--raft-storage-path` from before the upgrade, or letting it rejoin as a fresh node and take a snapshot from the leader.
+
+**Upgrading from v4.2.0 is the one exception to N → N+1.** Releases 4.2.1 through 4.2.9, and 5.0.0-alpha.1 through alpha.4, started that run at index 1, so on a v4.2.0 node whose log was never purged they found no run, deleted every entry file, and failed to start. Such a node has no `last_purged` file in its `--raft-storage-path` and `.entry` files under `log/`. Copy each node's `--raft-storage-path` while it is stopped (see [Before you upgrade](upgrading-from-4.2.md#before-you-upgrade)), then upgrade every node still on v4.2.0 directly to 5.0, or to v4.2.10 or a later v4.2 release, one node at a time as above. If a node already failed to start after such an upgrade, its log is gone: a member whose peers still hold theirs recovers as in [Recovering a failed node](#recovering-a-failed-node), and a single node, or a cluster in which every member lost its log, gets those entries back only from a copy of `--raft-storage-path` taken before that upgrade.
 
 ## Garbage collection and permanent erasure
 
@@ -475,7 +477,7 @@ If no leader is currently elected (mid-election), follower nodes return `503 Ser
 
 **When it happens:** Binary versions across the cluster differ enough that `Command` / `NameServiceState` encodings disagree.
 
-**Operator action:** Roll back the upgraded node; perform the upgrade one-node-at-a-time and only across adjacent versions. See [Rolling upgrades](#rolling-upgrades).
+**Operator action:** Roll back the upgraded node; perform the upgrade one-node-at-a-time and only across adjacent versions, except from v4.2.0. See [Rolling upgrades](#rolling-upgrades).
 
 ## Operational constraints and limits
 
