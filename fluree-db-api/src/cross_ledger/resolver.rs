@@ -181,7 +181,9 @@ pub async fn resolve_graph_ref(
 
 /// The canonical id of the model ledger `model` names, and the head this
 /// request reads it at: the one already captured in `ctx`, or the one the
-/// nameservice holds, captured now for every later read of the model.
+/// nameservice holds, captured now for every later read of the model. The
+/// nameservice is asked once per context, seeded heads or not, so a model
+/// dropped since it was pinned is refused.
 ///
 /// Same-instance is enforced implicitly: a ledger outside this nameservice
 /// cannot be looked up. (Cross-instance federation would be a separate
@@ -192,6 +194,10 @@ pub(crate) async fn capture_model_head(
     graph_iri: &str,
     ctx: &mut ResolveCtx<'_>,
 ) -> Result<(LedgerId, ModelHead), CrossLedgerError> {
+    let looked_up = ctx.looked_up.get(model);
+    if let Some((id, head)) = looked_up.and_then(|id| ctx.resolved_heads.get_key_value(id)) {
+        return Ok((id.clone(), head.clone()));
+    }
     let live = match ctx.fluree.nameservice().live_head(model).await {
         Ok(Some(live)) => live,
         Ok(None) => {
@@ -212,6 +218,8 @@ pub(crate) async fn capture_model_head(
         .entry(live.ledger_id.clone())
         .or_insert_with(|| live.commit.into())
         .clone();
+    ctx.looked_up
+        .insert(model.to_string(), live.ledger_id.clone());
     Ok((live.ledger_id, head))
 }
 

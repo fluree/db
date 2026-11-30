@@ -2741,7 +2741,7 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
 
     let before = recording.asked().len();
     assert_eq!(direct_rows(&observed, source, &known).await, 5);
-    count("JSON-LD connection", before, 4);
+    count("JSON-LD connection", before, 3);
 
     let before = recording.asked().len();
     let rows = observed
@@ -2752,7 +2752,7 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
         .await
         .expect("SPARQL");
     assert_eq!(result_len(&rows), 5);
-    count("SPARQL connection, formatted", before, 4);
+    count("SPARQL connection, formatted", before, 3);
 
     let before = recording.asked().len();
     observed
@@ -2762,7 +2762,7 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
         .execute_formatted_string()
         .await
         .expect("SPARQL string");
-    count("SPARQL connection, formatted string", before, 4);
+    count("SPARQL connection, formatted string", before, 3);
 
     let before = recording.asked().len();
     observed
@@ -2772,7 +2772,7 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
         .execute_formatted()
         .await
         .expect("graph handle");
-    count("SPARQL graph handle", before, 4);
+    count("SPARQL graph handle", before, 3);
 
     let before = recording.asked().len();
     let rows = observed
@@ -2782,7 +2782,7 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
         .await
         .expect("dataset");
     assert_eq!(result_len(&rows), 5);
-    count("JSON-LD dataset of two sources", before, 6);
+    count("JSON-LD dataset of two sources", before, 4);
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

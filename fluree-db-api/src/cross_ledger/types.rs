@@ -599,6 +599,12 @@ pub struct ResolveCtx<'a> {
     /// The head's `t` and commit are pinned together: a later stage
     /// opening M at the pinned `t` must key under the same commit.
     pub resolved_heads: HashMap<LedgerId, ModelHead>,
+    /// The canonical id of each model reference this context has looked up
+    /// in the nameservice, by the reference as written. A later resolution
+    /// here does not look it up again. Heads seeded from an earlier stage
+    /// are not in it, so each context checks once that a model it reads has
+    /// not been dropped.
+    pub(crate) looked_up: HashMap<String, LedgerId>,
     /// Active resolution stack (cycle detection). Keyed on the full
     /// resolution tuple including `ArtifactKind` so a `PolicyRules`
     /// resolve doesn't see a `Shapes` resolution of the same
@@ -622,6 +628,7 @@ impl<'a> ResolveCtx<'a> {
             data_ledger_id,
             fluree,
             resolved_heads: HashMap::new(),
+            looked_up: HashMap::new(),
             active: Vec::new(),
             memo: HashMap::new(),
             data_state: None,
@@ -697,6 +704,7 @@ impl<'a> ResolveCtx<'a> {
             data_ledger_id,
             fluree,
             resolved_heads,
+            looked_up: HashMap::new(),
             active: Vec::new(),
             memo: HashMap::new(),
             data_state: None,
