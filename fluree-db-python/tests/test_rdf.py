@@ -130,45 +130,6 @@ def test_a_collection_reads_as_its_rdf_list():
     assert len(by_predicate["rest"]) == 2 and len(by_predicate["list"]) == 1
 
 
-@pytest.mark.parametrize("compact", [False, True], ids=["explicit", "list-container"])
-def test_nested_jsonld_lists_preserve_the_rdf_graph(compact, tmp_path):
-    language = {"@value": "a", "@language": "fr"}
-    row = [language, language, {"@id": EX + "b"}]
-    if compact:
-        term = {"@id": EX + "items", "@container": "@list"}
-        value = [row, [], [[3]], 7]
-    else:
-        term = EX + "items"
-        value = {"@list": [{"@list": row}, {"@list": []}, {"@list": [{"@list": [3]}]}, 7]}
-    doc = {"@context": {"items": term}, "@graph": [
-        {"@id": EX + "g", "@graph": [{"@id": EX + "s", "items": value}]}]}
-    pattern = 'ex:s ex:items ( ("a"@fr "a"@fr ex:b) () ((3)) 7 )'
-    trig = PREFIXES + f"ex:g {{ {pattern} }}"
-    expected = fluree.canonicalize(fluree.parse(trig, "trig"))
-    assert fluree.canonicalize(fluree.parse(doc)) == expected
-
-    def check(ledger):
-        stored = fluree.parse(ledger.export(format="nquads", all_graphs=True), "nquads")
-        assert fluree.canonicalize(stored) == expected
-        assert ledger.query("# PRAGMA rdf-lists: true\n" + PREFIXES + f"ASK {{ GRAPH ex:g {{ {pattern} }} }}")
-
-    with fluree.connect(tmp_path / "db") as conn:
-        ledger = conn.create("nested-lists")
-        ledger.insert(doc)
-        check(ledger)
-        ledger.reindex()
-        check(ledger)
-    with fluree.connect(tmp_path / "db") as conn:
-        ledger = conn.ledger("nested-lists")
-        check(ledger)
-        ledger.update(PREFIXES + f"DELETE WHERE {{ GRAPH ex:g {{ {pattern} }} }}")
-        assert not fluree.parse(ledger.export(format="nquads", all_graphs=True), "nquads")
-        source = tmp_path / "source"
-        source.mkdir()
-        (source / "lists.jsonld").write_text(json.dumps(doc))
-        check(conn.create("imported", source=source))
-
-
 def test_literals_are_python_values():
     quads = fluree.parse(
         PREFIXES

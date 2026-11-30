@@ -2381,7 +2381,7 @@ fn parse_expanded_value_with_ctx(
 
             // Check for @list (ordered collection)
             if let Some(list_val) = obj.get("@list") {
-                return parse_list_head(list_val, scope, ctx, out);
+                return parse_list_value_with_ctx(list_val, scope, ctx, out);
             }
 
             if let Some(var_val) = obj.get("@variable") {
@@ -2697,56 +2697,46 @@ fn convert_typed_value_with_meta(
         .with_dtc(DatatypeConstraint::Explicit(datatype_sid)))
 }
 
-/// A list used as one RDF term. Its parent holds the head, and each cell
-/// carries an ordinary member and a link in the same graph. Top-level list
-/// properties continue to use the indexed members in `parse_list_values_with_ctx`.
-fn parse_list_head(
+/// Parse a @list value into a ParsedValue representing the first list element
+///
+/// Note: This function is called from `parse_expanded_value` which expects a single
+/// ParsedValue. For proper @list support, the caller (`parse_expanded_objects`) detects
+/// @list objects and uses `parse_list_values` instead to get all elements with indices.
+///
+/// This function only handles the fallback case and returns the first element.
+/// An empty @list denotes the IRI rdf:nil and returns that single term, in
+/// both this fallback and the `parse_list_values` path (issue #1694 twin).
+fn parse_list_value_with_ctx(
     list_val: &Value,
     scope: &GraphScope,
     ctx: &mut TemplateParseCtx<'_>,
     out: &mut Vec<TripleTemplate>,
 ) -> Result<ParsedValue> {
-    let items = list_val
-        .as_array()
-        .ok_or_else(|| TransactError::Parse("@list must contain an array".into()))?;
-    let nil = TemplateTerm::Sid(ctx.ns_registry.sid_for_iri(rdf::NIL));
+    // @list should contain an array
+    let items = match list_val {
+        Value::Array(arr) => arr,
+        _ => {
+            return Err(TransactError::Parse(
+                "@list must contain an array".to_string(),
+            ))
+        }
+    };
+
+    // An empty @list denotes the IRI rdf:nil (JSON-LD 1.1 § List to RDF
+    // Conversion) — same as `parse_list_values_with_ctx`. This position used
+    // to error ("Empty @list in unexpected position").
     if items.is_empty() {
-        return Ok(ParsedValue::new(nil));
+        return Ok(ParsedValue::new(TemplateTerm::Sid(
+            ctx.ns_registry.sid_for_iri(rdf::NIL),
+        )));
     }
-    let first = TemplateTerm::Sid(ctx.ns_registry.sid_for_iri(rdf::FIRST));
-    let rest = TemplateTerm::Sid(ctx.ns_registry.sid_for_iri(rdf::REST));
-    let head = ctx.blanks.issue();
-    let mut cell = head.clone();
-    for (i, item) in items.iter().enumerate() {
-        let member = parse_expanded_value_with_ctx(item, scope, ctx, out)?;
-        let next = if i + 1 == items.len() {
-            nil.clone()
-        } else {
-            ctx.blanks.issue()
-        };
-        scope.emit(
-            out,
-            ctx.ns_registry,
-            cell.clone(),
-            first.clone(),
-            member.term,
-            member.dtc,
-            None,
-            None,
-        );
-        scope.emit(
-            out,
-            ctx.ns_registry,
-            cell,
-            rest.clone(),
-            next.clone(),
-            None,
-            None,
-            None,
-        );
-        cell = next;
-    }
-    Ok(ParsedValue::new(head))
+
+    // Parse the first element with index 0
+    let first = &items[0];
+    let mut parsed = parse_single_list_item_with_ctx(first, scope, ctx, out)?;
+    parsed.list_index = Some(0);
+    parsed.list_id = Some(ctx.blanks.issue_list());
+    Ok(parsed)
 }
 
 /// Parse list items from a @list value, returning all elements with their indices
@@ -2780,7 +2770,7 @@ fn parse_list_values_with_ctx(
     let list = ctx.blanks.issue_list();
     let mut results = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let mut parsed = parse_expanded_value_with_ctx(item, scope, ctx, out)?;
+        let mut parsed = parse_single_list_item_with_ctx(item, scope, ctx, out)?;
         parsed.list_index = Some(index as i32);
         parsed.list_id = Some(list);
         results.push(parsed);
@@ -2815,6 +2805,58 @@ fn parse_list_values(
         &mut blanks,
     );
     parse_list_values_with_ctx(list_val, &GraphScope::default_graph(), &mut ctx, templates)
+}
+
+/// Parse a single item from a @list array
+///
+/// For `Value::Object` items, delegates to `parse_expanded_value` which already
+/// handles all object shapes: `@id` refs, `@value` literals, `@list`, `@variable`,
+/// and blank node objects (nested objects without JSON-LD keywords).
+fn parse_single_list_item_with_ctx(
+    item: &Value,
+    scope: &GraphScope,
+    ctx: &mut TemplateParseCtx<'_>,
+    out: &mut Vec<TripleTemplate>,
+) -> Result<ParsedValue> {
+    match item {
+        Value::Object(obj) => {
+            // Nested @list inside a list item is not supported (would silently
+            // lose data because parse_list_value only returns the first element).
+            if obj.contains_key("@list") {
+                return Err(TransactError::Parse(
+                    "Nested @list not supported".to_string(),
+                ));
+            }
+            parse_expanded_value_with_ctx(item, scope, ctx, out)
+        }
+        // Direct values — string list items are literals, not IRI references.
+        // Wrap in `{"@id": "..."}` to produce an IRI.
+        Value::String(s) => {
+            if s.starts_with('?') {
+                let var_id = ctx.vars.get_or_insert(s);
+                Ok(ParsedValue::new(TemplateTerm::Var(var_id)))
+            } else {
+                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::String(
+                    s.clone(),
+                ))))
+            }
+        }
+        Value::Number(n) => {
+            if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                Ok(ParsedValue::new(TemplateTerm::Value(value)))
+            } else {
+                Err(TransactError::Parse(format!(
+                    "Unsupported number in list: {n}"
+                )))
+            }
+        }
+        Value::Bool(b) => Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Boolean(
+            *b,
+        )))),
+        _ => Err(TransactError::Parse(format!(
+            "Unsupported list item type: {item:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]
