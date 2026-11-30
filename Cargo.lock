@@ -4693,6 +4693,8 @@ version = "5.0.0-alpha.4"
 dependencies = [
  "fluree-graph-ir",
  "fluree-vocab",
+ "iri-string",
+ "oxilangtag",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -7018,6 +7020,12 @@ name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
+name = "oxilangtag"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3b4eb570abd4a1dcb062c31fd37b832264d9dc7292c3e69acfe926c87b063f"
 
 [[package]]
 name = "p256"

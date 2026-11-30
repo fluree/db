@@ -1,3 +1,16 @@
+/// Validate the complete expanded RDF IRI, including percent escapes.
+pub fn validate_absolute(value: &str) -> crate::Result<()> {
+    iri_string::types::IriStr::new(value)
+        .map(|_| ())
+        .map_err(|_| crate::JsonLdError::InvalidIri { iri: value.into() })
+}
+
+/// A base or relative reference must be well-formed before resolving its
+/// path, since removing a dot segment can otherwise erase a malformed part.
+pub(crate) fn valid_reference(value: &str) -> bool {
+    iri_string::types::IriReferenceStr::new(value).is_ok()
+}
+
 /// Parse a compact IRI like "schema:name" into (prefix, suffix).
 /// Returns None if not a valid compact IRI.
 ///

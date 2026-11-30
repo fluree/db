@@ -288,8 +288,8 @@ pub struct ParseOptions<'a> {
     /// different prefixes, their statements can be put together without two
     /// anonymous nodes becoming one. Labels a document writes are kept.
     pub blank_prefix: Option<&'a str>,
-    /// Reject string contexts and unmapped JSON-LD properties and classes during expansion,
-    /// including empty properties.
+    /// Require well-formed JSON-LD IRIs and language tags, and reject string
+    /// contexts and unmapped terms during expansion, including empty properties.
     pub reject_unmapped_terms: bool,
 }
 
@@ -357,7 +357,7 @@ fn read(
             read_jsonld(text, options, &mut sink)?;
             let mut read = sink.into_ordered_dataset();
             lists_as_cells(&mut read.dataset, &mut read.order, blank_prefix);
-            check_absolute(&read.dataset)?;
+            check_jsonld_terms(&read.dataset)?;
             return Ok(read);
         }
     };
@@ -384,11 +384,15 @@ fn read_jsonld(
     })?;
     let invalid = |e: &dyn fmt::Display| RdfError::Invalid(e.to_string());
     let mut context = match options.base {
-        Some(base) => fluree_graph_json_ld::parse_context(&serde_json::json!({ "@base": base }))
-            .map_err(|e| invalid(&e))?,
+        Some(base) => fluree_graph_json_ld::ParsedContext::parse_with_term_policy(
+            &serde_json::json!({ "@base": base }),
+            options.reject_unmapped_terms,
+        )
+        .map_err(|e| invalid(&e))?,
         None => fluree_graph_json_ld::ParsedContext::new(),
     };
     context.reject_unmapped_terms = options.reject_unmapped_terms;
+    context.check_datatype_prefixes = options.reject_unmapped_terms;
     let expanded =
         fluree_graph_json_ld::expand_with_context(&doc, &context).map_err(|e| invalid(&e))?;
     fluree_graph_json_ld::adapter::to_graph_events(&expanded, sink).map_err(|e| invalid(&e))
@@ -519,15 +523,20 @@ fn blank_labels(term: &Term, out: &mut HashSet<String>) {
     }
 }
 
-/// Refuse an IRI that JSON-LD expansion left relative: no RDF syntax can
-/// write it. A property name with no context entry is the usual cause.
-fn check_absolute(dataset: &Dataset) -> Result<(), RdfError> {
+/// Refuse relative node IRIs and language tags that cannot be written in RDF text.
+fn check_jsonld_terms(dataset: &Dataset) -> Result<(), RdfError> {
     fn check(term: &Term) -> Result<(), RdfError> {
         match term {
             Term::Iri(iri) if !is_absolute_iri(iri) => Err(RdfError::Invalid(format!(
                 "\"{iri}\" is not an absolute IRI; define it in the @context, or pass a base"
             ))),
             Term::TripleTerm(t) => t.iter().try_for_each(check),
+            Term::Literal {
+                language: Some(tag),
+                ..
+            } if !fluree_graph_ir::syntax::is_lang_tag(tag) => {
+                Err(RdfError::Invalid(format!("invalid language tag {tag:?}")))
+            }
             _ => Ok(()),
         }
     }

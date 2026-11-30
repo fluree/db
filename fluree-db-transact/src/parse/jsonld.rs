@@ -1498,7 +1498,7 @@ pub(crate) fn resolve_written_graph(
                 .ok_or_else(|| refused.into())
         }
     };
-    match written {
+    let graph = match written {
         W::Var(var) => match role {
             GraphRole::UpdateTemplate => Ok(GraphName::Var(vars.get_or_insert(var))),
             GraphRole::Data => Err(TransactError::Parse(format!(
@@ -1523,7 +1523,13 @@ pub(crate) fn resolve_written_graph(
             fluree_db_core::graph_registry::txn_meta_graph_iri(ledger_id)
         ))),
         W::Expanded(iri) => named_graph(raw, &iri, ledger_id),
+    }?;
+    if context.reject_unmapped_terms {
+        if let GraphName::Iri(iri) = &graph {
+            fluree_graph_json_ld::iri::validate_absolute(iri.as_str())?;
+        }
     }
+    Ok(graph)
 }
 
 /// A graph named by `raw`, resolved to `iri`: that IRI when it is absolute,
@@ -1693,14 +1699,9 @@ pub(crate) fn expand_datatype_iri(
     context: &ParsedContext,
     strict: bool,
 ) -> std::result::Result<String, fluree_graph_json_ld::JsonLdError> {
-    expand_datatype_iri_with_policy(type_iri, context, strict)
-}
-
-fn expand_datatype_iri_with_policy(
-    type_iri: &str,
-    context: &ParsedContext,
-    strict: bool,
-) -> std::result::Result<String, fluree_graph_json_ld::JsonLdError> {
+    if context.reject_unmapped_terms {
+        return fluree_graph_json_ld::expand::literal_datatype(type_iri, context, strict);
+    }
     // Try context resolution first (unchecked — we have builtin fallbacks below)
     let (expanded, entry) = fluree_graph_json_ld::details(type_iri, context);
     if entry.is_some() {
@@ -1729,6 +1730,19 @@ fn expand_datatype_iri_with_policy(
     // No resolution path succeeded — apply strict guard
     fluree_graph_json_ld::details_with_policy(type_iri, context, strict)?;
     Ok(expanded)
+}
+
+/// IRI references in concrete transaction metadata and inline VALUES cells.
+pub(super) fn concrete_id(value: &str, context: &ParsedContext, strict: bool) -> Result<String> {
+    if context.reject_unmapped_terms {
+        let iri = fluree_graph_json_ld::expand::node_reference(value, context, strict)?;
+        if iri.starts_with('?') {
+            return Err(fluree_graph_json_ld::JsonLdError::InvalidIri { iri }.into());
+        }
+        Ok(iri)
+    } else {
+        Ok(fluree_graph_json_ld::details_with_policy(value, context, strict)?.0)
+    }
 }
 
 fn expand_builtin_xsd_datatype(local: &str) -> Option<&'static str> {
@@ -1884,8 +1898,7 @@ fn parse_values_cell(
                 let id_str = id_val.as_str().ok_or_else(|| {
                     TransactError::Parse("@id in values must be a string".to_string())
                 })?;
-                let (expanded, _) =
-                    fluree_graph_json_ld::details_with_policy(id_str, context, strict)?;
+                let expanded = concrete_id(id_str, context, strict)?;
                 if expanded.starts_with("_:") {
                     // Stable Fluree blank-node ids address the existing node;
                     // other labels keep fresh-mint skolemization semantics.
@@ -1904,15 +1917,19 @@ fn parse_values_cell(
                 TransactError::Parse("values object must contain @id or @value".to_string())
             })?;
 
-            if let Some(type_val) = map.get("@type").and_then(|v| v.as_str()) {
+            let datatype = if context.reject_unmapped_terms {
+                fluree_graph_json_ld::expand::literal_members(value_val, map, context)?.0
+            } else {
+                map.get("@type").and_then(Value::as_str)
+            };
+            if let Some(type_val) = datatype {
                 if type_val == "@id" {
                     let id_str = value_val.as_str().ok_or_else(|| {
                         TransactError::Parse(
                             "@value must be a string when @type is @id".to_string(),
                         )
                     })?;
-                    let (expanded, _) =
-                        fluree_graph_json_ld::details_with_policy(id_str, context, strict)?;
+                    let expanded = concrete_id(id_str, context, strict)?;
                     return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
                 }
 
@@ -2564,7 +2581,14 @@ fn parse_literal_value_with_meta(
     // Check for @type first - always route through typed coercion when present
     if let Some(type_val) = obj.get("@type") {
         if let Some(type_iri) = type_val.as_str() {
-            let expanded_type = expand_datatype_iri(type_iri, context, strict)?;
+            // Strict ingestion validated the datatype during expansion. Running
+            // a resolved IRI through the compact-prefix heuristic again can
+            // reject an opaque IRI that the document explicitly mapped.
+            let expanded_type = if context.reject_unmapped_terms {
+                std::borrow::Cow::Borrowed(type_iri)
+            } else {
+                std::borrow::Cow::Owned(expand_datatype_iri(type_iri, context, strict)?)
+            };
 
             // Handle @json specially
             if type_iri == "@json" || expanded_type == rdf::JSON {
@@ -2601,7 +2625,7 @@ fn parse_literal_value_with_meta(
             } else if type_iri == "@fulltext" {
                 fluree_vocab::fluree::FULL_TEXT
             } else {
-                expanded_type.as_str()
+                expanded_type.as_ref()
             };
 
             // Route all @value types through typed coercion
@@ -3061,6 +3085,41 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("must be true or false"));
+    }
+
+    #[test]
+    fn strict_terms_in_metadata_and_update_values() {
+        for (value, reason) in [
+            (json!({"@id":"http://example.org/bad%xx"}), "bad%xx"),
+            (json!({"@value":"x","@type":"relative"}), "relative"),
+            (
+                json!({"@value":"x","@language":"en-123456789"}),
+                "language tag",
+            ),
+            (
+                json!({"@value":"x","@language":"en","@type":"urn:datatype"}),
+                "@language",
+            ),
+        ] {
+            for (kind, doc) in [
+                (
+                    TxnType::Insert,
+                    json!({"@id":"urn:s","urn:p":1,"txn-meta":{"urn:note":value}}),
+                ),
+                (
+                    TxnType::Update,
+                    json!({"values":["?v",[value]],"insert":{"@id":"urn:s","urn:p":"?v"}}),
+                ),
+            ] {
+                let opts = TxnOpts {
+                    reject_unmapped_terms: Some(true),
+                    ..Default::default()
+                };
+                let err = parse_transaction(&doc, kind, opts, &mut test_registry(), TEST_LEDGER)
+                    .unwrap_err();
+                assert!(err.to_string().contains(reason), "{doc}: {err}");
+            }
+        }
     }
 
     #[test]

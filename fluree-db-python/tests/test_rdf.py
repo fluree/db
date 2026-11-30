@@ -49,6 +49,83 @@ def test_jsonld_context_urls_require_an_explicit_vocab_in_strict_mode():
             fluree.parse(doc, reject_unmapped_terms=True)
 
 
+def test_strict_jsonld_rejects_the_same_bad_terms_on_parse_and_write():
+    p = EX + "p"
+    node = {"@id": EX + "s", EX + "valid": 1}
+    cases = [
+        ({"@id": EX + "bad id"}, "bad id"),
+        ({"@context": {"@base": EX}, "@id": "bad id/../ok"}, "bad id"),
+        ({"@context": {"@base": EX + "bad base"}, "@id": "ok"}, "bad base"),
+        ({EX + "bad%xx": []}, "bad%xx"),
+        ({p: {"@id": EX + "bad ref"}}, "bad ref"),
+        ({"@type": EX + "bad class"}, "bad class"),
+        ({"@id": EX + "bad graph", "@graph": [{p: 1}]}, "bad graph"),
+        ({"@context": {"ref": {"@id": p, "@type": "@id"}}, "ref": "relative"}, "relative"),
+        ({p: {"@value": "x", "@type": "relative"}}, "relative"),
+        ({p: {"@value": "x", "@type": "_:dt"}}, "_:dt"),
+        ({p: {"@value": "x", "@type": EX + "bad%"}}, "bad%"),
+        ({p: {"@value": "x", "@type": "unmapped:dt"}}, "unmapped"),
+        ({"@context": {"p": {"@id": p, "@type": "unmapped:dt"}}, "p": "x"}, "unmapped"),
+        ({"@context": {"kind": "@type"}, p: {"@value": "x", "kind": "relative"}}, "relative"),
+        ({"@context": {"p": {"@id": p, "@context": {"kind": "@type"}}},
+          "p": {"@value": "x", "kind": "relative"}}, "relative"),
+        ({"@context": {"p": {"@id": p, "@type": "relative"}}, "p": [1, True]}, "relative"),
+        ({p: {"@value": "x", "@language": "not a lang"}}, "language tag"),
+        ({p: {"@value": "x", "@language": 42}}, "@language"),
+        ({p: {"@value": 42, "@language": "en"}}, "language"),
+        ({"@context": {"@language": "en-123456789"}, p: "x"}, "language tag"),
+        ({"@context": {"p": {"@id": p, "@language": False}}, "p": "x"}, "@language"),
+        ({"@context": {"p": {"@id": p, "@container": "@language"}}, "p": {"x-": "x"}},
+         "language tag"),
+    ]
+    opts = {"rejectUnmappedTerms": True}
+    with fluree.connect(":memory:") as conn:
+        ledger = conn.create("badterms")
+        for fields, error in cases:
+            doc = {**node, **fields}
+            with pytest.raises(InvalidRequestError, match=error):
+                fluree.parse(doc, reject_unmapped_terms=True)
+            for write in (ledger.insert, ledger.upsert):
+                with pytest.raises(InvalidRequestError, match=error):
+                    write({**doc, "opts": opts})
+            with pytest.raises(InvalidRequestError, match=error):
+                ledger.update({"insert": doc, "opts": opts})
+        assert not ledger.query({"select": "?v", "where": {"@id": EX + "s", EX + "valid": "?v"}})
+
+
+def test_strict_jsonld_preserves_valid_terms_and_opaque_json():
+    ctx = {"@base": EX, "p": {"@id": EX + "p", "@type": "custom"},
+           "label": EX + "label", "json": {"@id": EX + "json", "@type": "@json"}}
+    doc = {"@context": ctx, "@id": "café%20noir", "p": "x",
+           "label": {"@language": "zh-Hant-TW", "@direction": "ltr", "@value": "茶"},
+           "json": {"@id": "bad id", "@language": "not a lang"}}
+    quads = fluree.parse(doc, reject_unmapped_terms=True)
+    assert Quad(ex("café%20noir"), ex("p"), Literal("x", EX + "custom")) in quads
+    assert Quad(ex("café%20noir"), ex("label"), LangString("茶", "zh-Hant-TW", "ltr")) in quads
+    with fluree.connect(":memory:") as conn:
+        ledger = conn.create("goodterms")
+        ledger.insert({**doc, "opts": {"rejectUnmappedTerms": True}})
+        query = {"select": "?s", "where": {"@id": "?s", EX + "p": {"@value": "x", "@type": EX + "custom"}}}
+        assert ledger.query(query) == [EX + "café%20noir"]
+
+        # A mapped datatype may itself use an opaque scheme.
+        opaque = {"@context": {"ns": "custom:", "p": {"@id": EX + "p", "@type": "ns:kind"}},
+                  "@id": EX + "item", "p": "x"}
+        assert fluree.parse(opaque, reject_unmapped_terms=True) == [
+            Quad(ex("item"), ex("p"), Literal("x", "custom:kind"))]
+        ledger.insert({**opaque, "opts": {"rejectUnmappedTerms": True}})
+
+
+def test_invalid_rdf_language_tag_fails_on_default_read_and_write():
+    doc = {"@id": EX + "s", EX + "p": {"@value": "x", "@language": "not a lang"}}
+    with pytest.raises(InvalidRequestError, match="invalid language tag"):
+        fluree.parse(doc)
+    with fluree.connect(":memory:") as conn:
+        ledger = conn.create("invalidlang")
+        with pytest.raises(InvalidRequestError, match="invalid language tag"):
+            ledger.insert(doc)
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_jsonld_import_is_rejected_at_each_context_boundary(strict):
     imported = {"@import": EX + "remote"}

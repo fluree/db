@@ -63,7 +63,8 @@ def parse(
 
     With ``reject_unmapped_terms=True``, a JSON-LD property or class must
     resolve during expansion, even if the property holds an empty array.
-    This also rejects string contexts. Use an inline context with an explicit
+    Expanded IRIs and language tags must be well-formed, and a literal datatype
+    must resolve. This also rejects string contexts. Use an inline context with an explicit
     ``@vocab``. By default a string context supplies the vocabulary. Both modes
     reject ``@import``.
 

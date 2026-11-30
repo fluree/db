@@ -4,6 +4,25 @@ use fluree_vocab::iri::resolve_iri;
 use serde_json::{Map, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 
+/// Validate a JSON-LD language before a separate base direction is appended.
+pub(crate) fn check_language(language: &str) -> Result<()> {
+    oxilangtag::LanguageTag::parse(language)
+        .map(|_| ())
+        .map_err(|_| JsonLdError::InvalidLanguageTag {
+            tag: language.into(),
+        })
+}
+
+fn language_mapping(value: &JsonValue, strict_terms: bool) -> Result<Option<String>> {
+    if strict_terms && !value.is_null() {
+        check_language(value.as_str().ok_or(JsonLdError::InvalidKeywordValue {
+            keyword: "@language",
+            reason: "a language mapping must be a string or null",
+        })?)?;
+    }
+    Ok(value.as_str().map(str::to_owned))
+}
+
 /// Container types for JSON-LD @container values
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
@@ -93,6 +112,9 @@ pub struct ContextEntry {
     pub prefix: Prefix,
     /// The datatype (@type)
     pub type_: Option<TypeValue>,
+    /// The context resolved the coercion to an absolute IRI. Applying the
+    /// compact-prefix heuristic to it again can misread an opaque IRI.
+    pub datatype_resolved: bool,
     /// Reverse property (@reverse)
     pub reverse: Option<String>,
     /// Container type (@container)
@@ -262,6 +284,10 @@ pub struct ParsedContext {
     pub propagate: Option<bool>,
     /// Ingest option, inherited across context resets and never serialized into a context.
     pub reject_unmapped_terms: bool,
+    /// The strict RDF document reader checks datatype prefixes while allowing
+    /// opaque schemes in node IRIs. Transactions pass their compact-IRI
+    /// policy to the expander directly.
+    pub check_datatype_prefixes: bool,
     /// True if this context or a parent declared a value or language alias.
     pub has_literal_aliases: bool,
     /// Term definitions (string keys map to entries)
@@ -450,6 +476,7 @@ impl ParsedContext {
         match context {
             JsonValue::Null => Ok(ParsedContext {
                 reject_unmapped_terms: active.reject_unmapped_terms,
+                check_datatype_prefixes: active.check_datatype_prefixes,
                 ..ParsedContext::new()
             }),
 
@@ -510,7 +537,11 @@ pub(crate) fn resolve_vocab(active: &ParsedContext, s: &str) -> Option<String> {
     let expanded = crate::expand::iri(s, active, true);
     let relative = !iri::is_absolute(&expanded) && !expanded.starts_with("_:");
     let vocab = match active.base.as_deref() {
-        Some(base) if relative => Some(resolve_iri(base, &expanded)),
+        Some(base)
+            if relative && (!active.reject_unmapped_terms || iri::valid_reference(&expanded)) =>
+        {
+            Some(resolve_iri(base, &expanded))
+        }
         _ if expanded.is_empty() => None,
         _ => Some(expanded),
     };
@@ -560,6 +591,9 @@ fn parse_context_map(
     // relative `@base` resolves against the base already in effect.
     match map.get("@base") {
         Some(JsonValue::String(s)) => {
+            if result.reject_unmapped_terms && !iri::valid_reference(s) {
+                return Err(JsonLdError::InvalidIri { iri: s.clone() });
+            }
             result.base = Some(match result.base.as_deref() {
                 Some(current) => resolve_iri(current, s),
                 None if fluree_vocab::iri::is_absolute_iri(s) => s.clone(),
@@ -587,7 +621,7 @@ fn parse_context_map(
                 "direction" => result.direction = Some(Direction::parse(value)?),
                 "language" => {
                     result.language_null = value.is_null();
-                    result.language = value.as_str().map(std::string::ToString::to_string);
+                    result.language = language_mapping(value, result.reject_unmapped_terms)?;
                 }
                 "version" => {
                     result.version = value.as_f64();
@@ -769,7 +803,10 @@ impl<'a> TermDefinitions<'a, '_> {
                         "@type" => {
                             entry.type_ = match v {
                                 JsonValue::String(s) => {
-                                    Some(match self.expand_mapping(s, true)?.as_str() {
+                                    let mapped = self.expand_mapping(s, true)?;
+                                    entry.datatype_resolved =
+                                        s != &mapped && iri::is_absolute(&mapped);
+                                    Some(match mapped.as_str() {
                                         "@id" => TypeValue::Id,
                                         "@vocab" => TypeValue::Vocab,
                                         "@json" => TypeValue::Json,
@@ -800,6 +837,7 @@ impl<'a> TermDefinitions<'a, '_> {
                             let nested = ParsedContext::parse_guarded(
                                 ParsedContext {
                                     reject_unmapped_terms: self.context.reject_unmapped_terms,
+                                    check_datatype_prefixes: self.context.check_datatype_prefixes,
                                     ..ParsedContext::new()
                                 },
                                 v,
@@ -809,12 +847,8 @@ impl<'a> TermDefinitions<'a, '_> {
                         }
                         "@direction" => entry.direction = Some(Direction::parse(v)?),
                         "@language" => {
-                            if v.is_null() {
-                                entry.language = Some(None); // Explicitly cleared
-                            } else {
-                                entry.language =
-                                    Some(v.as_str().map(std::string::ToString::to_string));
-                            }
+                            entry.language =
+                                Some(language_mapping(v, self.context.reject_unmapped_terms)?);
                         }
                         _ => {} // Ignore unknown keys
                     }

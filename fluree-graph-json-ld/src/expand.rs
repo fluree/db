@@ -59,6 +59,9 @@ fn match_default(
             let full_iri = if vocab {
                 format!("{default}{compact_iri}")
             } else {
+                if context.reject_unmapped_terms && !iri::valid_reference(compact_iri) {
+                    return None;
+                }
                 fluree_vocab::iri::resolve_iri(default, compact_iri)
             };
             Some((
@@ -159,28 +162,31 @@ pub fn iri_checked(compact_iri: &str, context: &ParsedContext, vocab: bool) -> R
 
 /// Check a property or class after normal term and vocabulary resolution.
 pub(crate) fn check_mapped_term(written: &str, expanded: &str) -> Result<()> {
-    if !expanded.starts_with('@')
-        && !is_variable(expanded)
-        && !expanded.starts_with("_:")
-        && !fluree_vocab::iri::is_absolute_iri(expanded)
-    {
+    if crate::is_keyword_form(expanded) || is_variable(expanded) || expanded.starts_with("_:") {
+        return Ok(());
+    }
+    if !fluree_vocab::iri::is_absolute_iri(expanded) {
         return Err(JsonLdError::UnmappedTerm {
             term: written.into(),
         });
     }
-    Ok(())
+    iri::validate_absolute(expanded)
 }
 
 /// A string that names a node: an `@id`, or a value coerced to one. One in
 /// keyword form (`"@ignoreMe"`) names none: JSON-LD drops it, and Fluree
 /// refuses it, as it refuses such a key on a node.
-fn node_reference(s: &str, ctx: &ParsedContext, strict: bool) -> Result<String> {
+pub fn node_reference(s: &str, ctx: &ParsedContext, strict: bool) -> Result<String> {
     if crate::is_keyword_form(s) {
         return Err(JsonLdError::KeywordAsNodeReference {
             value: s.to_string(),
         });
     }
-    iri_dispatch(s, ctx, false, strict)
+    let expanded = iri_dispatch(s, ctx, false, strict)?;
+    if ctx.reject_unmapped_terms && !expanded.starts_with("_:") && !is_variable(&expanded) {
+        iri::validate_absolute(&expanded)?;
+    }
+    Ok(expanded)
 }
 
 fn iri_dispatch(s: &str, ctx: &ParsedContext, vocab: bool, strict: bool) -> Result<String> {
@@ -211,7 +217,19 @@ pub(crate) fn vocab_or_base(
     ctx: &ParsedContext,
     strict: bool,
 ) -> Result<(String, Option<ContextEntry>)> {
-    let result = match details(s, ctx, true) {
+    let result = resolve_type(s, ctx, strict)?;
+    if ctx.reject_unmapped_terms && !result.1.as_ref().is_some_and(|e| e.null_mapping) {
+        check_mapped_term(s, &result.0)?;
+    }
+    Ok(result)
+}
+
+fn resolve_type(
+    s: &str,
+    ctx: &ParsedContext,
+    strict: bool,
+) -> Result<(String, Option<ContextEntry>)> {
+    Ok(match details(s, ctx, true) {
         // No term, prefix or `@vocab` matched, so only `@base` can.
         (expanded, None) => match match_default(s, ctx, false) {
             Some((iri, entry)) => (iri, Some(entry)),
@@ -223,11 +241,40 @@ pub(crate) fn vocab_or_base(
             }
         },
         found => found,
-    };
-    if ctx.reject_unmapped_terms && !result.1.as_ref().is_some_and(|e| e.null_mapping) {
-        check_mapped_term(s, &result.0)?;
+    })
+}
+
+/// Resolve an explicit literal datatype. Only the supported value-object
+/// shorthands may occupy this position without an absolute IRI.
+pub fn literal_datatype(value: &str, ctx: &ParsedContext, strict: bool) -> Result<String> {
+    let (iri, entry) = resolve_type(value, ctx, strict || ctx.check_datatype_prefixes)?;
+    if ctx.reject_unmapped_terms {
+        if entry.is_some_and(|e| e.null_mapping) {
+            return Err(JsonLdError::UnmappedTerm { term: value.into() });
+        }
+        if iri == "@fulltext" {
+            return Ok(fluree_vocab::fluree::FULL_TEXT.into());
+        }
+        if !matches!(iri.as_str(), "@id" | "@json" | "@vector") {
+            iri::validate_absolute(&iri)?;
+        }
     }
-    Ok(result)
+    Ok(iri)
+}
+
+fn coerced_datatype(
+    value: &str,
+    entry: Option<&ContextEntry>,
+    ctx: &ParsedContext,
+    strict: bool,
+) -> Result<JsonValue> {
+    if ctx.reject_unmapped_terms {
+        if !entry.is_some_and(|term| term.datatype_resolved) {
+            return literal_datatype(value, ctx, strict).map(JsonValue::String);
+        }
+        iri::validate_absolute(value)?;
+    }
+    Ok(json!(value))
 }
 
 /// A `@type` value's IRI, or a string a `"@type": "@vocab"` term coerces;
@@ -316,7 +363,10 @@ fn parse_node_value(
             let mut obj = Map::new();
             obj.insert("@value".to_string(), json!(*b));
             if let Some(TypeValue::Iri(t)) = type_val {
-                obj.insert("@type".to_string(), json!(t));
+                obj.insert(
+                    "@type".to_string(),
+                    coerced_datatype(t, entry, context, strict)?,
+                );
             }
             Ok(vec![JsonValue::Object(obj)])
         }
@@ -325,7 +375,10 @@ fn parse_node_value(
             let mut obj = Map::new();
             obj.insert("@value".to_string(), JsonValue::Number(n.clone()));
             if let Some(TypeValue::Iri(t)) = type_val {
-                obj.insert("@type".to_string(), json!(t));
+                obj.insert(
+                    "@type".to_string(),
+                    coerced_datatype(t, entry, context, strict)?,
+                );
             }
             Ok(vec![JsonValue::Object(obj)])
         }
@@ -363,7 +416,10 @@ fn parse_node_value(
             // included; a term's own `@language`, even `null`, overrides
             // the default.
             if let Some(TypeValue::Iri(t)) = type_val {
-                obj.insert("@type".to_string(), json!(t));
+                obj.insert(
+                    "@type".to_string(),
+                    coerced_datatype(t, entry, context, strict)?,
+                );
             } else if let Some(lang) = context.string_language(entry) {
                 obj.insert(
                     "@language".to_string(),
@@ -470,12 +526,20 @@ fn parse_node_value(
                     if containers.contains(&Container::Language) {
                         let mut results = Vec::new();
                         for (lang, v) in map {
-                            let tag = (lang != "@none"
-                                && context.get(lang).and_then(|term| term.id.as_deref())
-                                    != Some("@none"))
-                            .then(|| {
-                                Direction::language_tag(lang, e.direction.or(context.direction))
-                            });
+                            let tag = if lang == "@none"
+                                || context.get(lang).and_then(|term| term.id.as_deref())
+                                    == Some("@none")
+                            {
+                                None
+                            } else {
+                                if context.reject_unmapped_terms {
+                                    crate::context::check_language(lang)?;
+                                }
+                                Some(Direction::language_tag(
+                                    lang,
+                                    e.direction.or(context.direction),
+                                ))
+                            };
                             let values = v
                                 .as_array()
                                 .map(Vec::as_slice)
@@ -603,6 +667,63 @@ fn expand_nested_node(
     expand_object(map, ctx, path, strict)
 }
 
+/// Read the explicit datatype and language of a value object. Transaction
+/// metadata and inline VALUES also read these fields outside node expansion.
+pub fn literal_members<'a>(
+    val: &JsonValue,
+    map: &'a Map<String, JsonValue>,
+    context: &ParsedContext,
+) -> Result<(Option<&'a str>, Option<&'a str>)> {
+    let string_member = |key: &'static str, short| -> Result<Option<&str>> {
+        match map.get(key).or_else(|| map.get(short)) {
+            Some(JsonValue::String(s)) => Ok(Some(s)),
+            Some(_) if context.reject_unmapped_terms => Err(JsonLdError::InvalidKeywordValue {
+                keyword: key,
+                reason: "expected a string in a value object",
+            }),
+            _ => Ok(None),
+        }
+    };
+    let mut datatype = string_member("@type", "type")?;
+    // Aliases of @type are class names on nodes and datatypes here. Only
+    // look for one after recognizing a value object in a context with one.
+    if context.type_key != "@type" {
+        for (key, value) in map {
+            if key != "@type"
+                && key != "type"
+                && context.get(key).and_then(|e| e.id.as_deref()) == Some("@type")
+            {
+                if datatype.is_some() {
+                    return Err(JsonLdError::InvalidKeywordValue {
+                        keyword: "@type",
+                        reason: "multiple keys expand to the same keyword",
+                    });
+                }
+                datatype = Some(value.as_str().ok_or(JsonLdError::InvalidKeywordValue {
+                    keyword: "@type",
+                    reason: "expected a datatype IRI string",
+                })?);
+            }
+        }
+    }
+    let language = string_member("@language", "language")?;
+    if let Some(tag) = language {
+        if datatype.is_some() {
+            return Err(JsonLdError::LanguageWithType);
+        }
+        if context.reject_unmapped_terms {
+            crate::context::check_language(tag)?;
+            if !val.is_string() && !val.is_null() {
+                return Err(JsonLdError::InvalidKeywordValue {
+                    keyword: "@language",
+                    reason: "a language-tagged value must be a string",
+                });
+            }
+        }
+    }
+    Ok((datatype, language))
+}
+
 /// Parse a @value object
 fn parse_value_object(
     val: &JsonValue,
@@ -612,28 +733,10 @@ fn parse_value_object(
     path: &Path<'_>,
     strict: bool,
 ) -> Result<JsonValue> {
-    // Check for explicit @type
-    let explicit_type = match map
-        .get("@type")
-        .or_else(|| map.get("type"))
-        .and_then(|t| t.as_str())
-    {
-        Some(t) => Some(vocab_or_base(t, context, strict)?.0),
-        None => None,
-    };
-
-    let explicit_language = map
-        .get("@language")
-        .or_else(|| map.get("language"))
-        .and_then(|l| l.as_str());
-
-    // A value object is taken as written: JSON-LD 1.1 gives a term's `@type`
-    // and `@language`, and the default language, only to a bare value (Value
-    // Expansion). Only an explicit `"@type": "@id"` makes it a reference.
-    let (type_iri, lang) = match (explicit_type, explicit_language) {
-        (Some(_), Some(_)) => return Err(JsonLdError::LanguageWithType),
-        (t, l) => (t, l),
-    };
+    let (datatype, lang) = literal_members(val, map, context)?;
+    let type_iri = datatype
+        .map(|t| literal_datatype(t, context, strict))
+        .transpose()?;
     // A value object typed `@id` gets its own message below, which names
     // its fix: a string IRI.
     if (val.is_array() || val.is_object())
@@ -756,9 +859,20 @@ fn parse_type<'c>(
                 for v in arr {
                     if let Some(s) = v.as_str() {
                         result.extend(resolve(s, context, strict)?);
+                    } else if context.reject_unmapped_terms {
+                        return Err(JsonLdError::InvalidKeywordValue {
+                            keyword: "@type",
+                            reason: "expected a class IRI string",
+                        });
                     }
                 }
                 result
+            }
+            _ if context.reject_unmapped_terms => {
+                return Err(JsonLdError::InvalidKeywordValue {
+                    keyword: "@type",
+                    reason: "expected a class IRI string or array",
+                })
             }
             _ => vec![],
         };
@@ -842,6 +956,7 @@ fn apply_scoped_context(active: &mut ParsedContext, scoped: &ParsedContext) {
             }
             if let Some(TypeValue::Iri(datatype)) = &entry.type_ {
                 if let Some(iri) = resolve(datatype) {
+                    entry.datatype_resolved = iri::is_absolute(&iri);
                     entry.type_ = Some(TypeValue::Iri(iri));
                 }
             }
@@ -849,6 +964,9 @@ fn apply_scoped_context(active: &mut ParsedContext, scoped: &ParsedContext) {
         })
         .collect();
     active.has_literal_aliases |= scoped.has_literal_aliases;
+    if scoped.type_key != "@type" {
+        active.type_key.clone_from(&scoped.type_key);
+    }
     active.terms.extend(resolved);
     if scoped.language.is_some() || scoped.language_null {
         active.language.clone_from(&scoped.language);
@@ -1108,6 +1226,12 @@ fn expand_node_entries(
                         "@id".to_string(),
                         expand_node_internal(v, keys.nodes, &key_path, strict)?,
                     );
+                }
+                _ if context.reject_unmapped_terms => {
+                    return Err(JsonLdError::InvalidKeywordValue {
+                        keyword: "@id",
+                        reason: "expected an IRI string or a triple term",
+                    })
                 }
                 _ => {}
             }

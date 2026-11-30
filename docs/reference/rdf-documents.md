@@ -185,8 +185,13 @@ object is a triple term into a reification.
   property with no `@context` entry. JSON-LD processors usually drop such a
   property without telling you; Fluree's reader names it instead.
   For Python use `fluree.parse(doc, reject_unmapped_terms=True)` to check
-  property and class names during expansion, including properties with empty
-  values. Rust exposes the same option on `rdf::ParseOptions`.
+  the full syntax of expanded IRIs, resolve literal datatypes, and validate
+  language tags, including context defaults and language-map keys. An error
+  identifies the invalid term and fails the document, including when a bad
+  property holds an empty array. Rust exposes the option on `rdf::ParseOptions`.
+  The RDF reader accepts custom schemes for node IRIs. In strict mode an
+  unfamiliar datatype such as `custom:kind` needs a context mapping. Known
+  schemes such as `urn:` work directly.
 - **Base direction.** A bare string takes the term or context direction. A
   value object takes its explicit `@direction`. With a language, the pair
   forms one tag (`ar--rtl`), which the writer emits as `@language` and

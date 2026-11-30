@@ -9,6 +9,9 @@ pub enum JsonLdError {
     #[error("Invalid IRI: {iri}")]
     InvalidIri { iri: String },
 
+    #[error("invalid language tag {tag:?}")]
+    InvalidLanguageTag { tag: String },
+
     #[error(
         "{value:?} has the form of a JSON-LD keyword, so it names no node; write it as an IRI"
     )]

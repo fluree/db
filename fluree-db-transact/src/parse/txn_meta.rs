@@ -44,9 +44,9 @@
 
 use crate::error::{Result, TransactError};
 use crate::namespace::NamespaceRegistry;
-use crate::parse::jsonld::expand_datatype_iri;
+use crate::parse::jsonld::{concrete_id, expand_datatype_iri};
 use fluree_db_novelty::{TxnMetaEntry, TxnMetaValue, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES};
-use fluree_graph_json_ld::{details_with_policy, property_with_policy, ParsedContext};
+use fluree_graph_json_ld::{property_with_policy, ParsedContext};
 use serde_json::Value;
 
 /// Refuse a txn-meta predicate a transaction may not set.
@@ -288,7 +288,7 @@ fn json_to_single_txn_meta_value(
                 let id_str = id_val.as_str().ok_or_else(|| {
                     TransactError::Parse("@id in txn-meta must be a string".to_string())
                 })?;
-                let (expanded, _) = details_with_policy(id_str, context, strict)?;
+                let expanded = concrete_id(id_str, context, strict)?;
                 let sid = ns_registry.sid_for_iri(&expanded);
                 return Ok(TxnMetaValue::Ref {
                     ns: sid.namespace_code,
@@ -327,12 +327,22 @@ fn parse_value_object(
     ns_registry: &mut NamespaceRegistry,
     strict: bool,
 ) -> Result<TxnMetaValue> {
-    // @type present → typed literal
-    if let Some(type_val) = obj.get("@type") {
-        let type_iri = type_val.as_str().ok_or_else(|| {
-            TransactError::Parse("@type in txn-meta must be a string".to_string())
-        })?;
+    let (datatype, language) = if context.reject_unmapped_terms {
+        fluree_graph_json_ld::expand::literal_members(val, obj, context)?
+    } else {
+        let field = |key| {
+            obj.get(key)
+                .map(|v| {
+                    v.as_str().ok_or_else(|| {
+                        TransactError::Parse(format!("{key} in txn-meta must be a string"))
+                    })
+                })
+                .transpose()
+        };
+        (field("@type")?, field("@language")?)
+    };
 
+    if let Some(type_iri) = datatype {
         // Expand the datatype IRI
         let expanded_type = expand_datatype_iri(type_iri, context, strict)?;
         let dt_sid = ns_registry.sid_for_iri(&expanded_type);
@@ -350,10 +360,10 @@ fn parse_value_object(
     }
 
     // @language present → language-tagged string
-    if let Some(lang_val) = obj.get("@language") {
-        let lang = lang_val.as_str().ok_or_else(|| {
-            TransactError::Parse("@language in txn-meta must be a string".to_string())
-        })?;
+    if let Some(lang) = language {
+        if !context.reject_unmapped_terms {
+            super::jsonld::check_lang_tag(lang)?;
+        }
 
         let value_str = val.as_str().ok_or_else(|| {
             TransactError::Parse("txn-meta language-tagged @value must be a string".to_string())
