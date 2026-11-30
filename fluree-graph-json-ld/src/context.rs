@@ -22,6 +22,43 @@ pub enum TypeValue {
     Iri(String), // Specific datatype IRI
 }
 
+/// A direction mapping. An explicit null clears an inherited mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Clear,
+    Ltr,
+    Rtl,
+}
+
+impl Direction {
+    pub fn parse(value: &JsonValue) -> Result<Self> {
+        match value {
+            JsonValue::Null => Ok(Self::Clear),
+            JsonValue::String(s) if s == "ltr" => Ok(Self::Ltr),
+            JsonValue::String(s) if s == "rtl" => Ok(Self::Rtl),
+            _ => Err(JsonLdError::InvalidKeywordValue {
+                keyword: "@direction",
+                reason: "a base direction is ltr, rtl or null",
+            }),
+        }
+    }
+
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Clear => None,
+            Self::Ltr => Some("ltr"),
+            Self::Rtl => Some("rtl"),
+        }
+    }
+
+    pub fn language_tag(language: &str, direction: Option<Self>) -> std::borrow::Cow<'_, str> {
+        match direction.and_then(Self::as_str) {
+            Some(d) => format!("{language}--{d}").into(),
+            None => language.into(),
+        }
+    }
+}
+
 /// A single context entry (term definition)
 #[derive(Debug, Clone, Default)]
 pub struct ContextEntry {
@@ -37,6 +74,8 @@ pub struct ContextEntry {
     pub context: Option<Box<ParsedContext>>,
     /// Language tag (@language)
     pub language: Option<Option<String>>, // Some(None) means explicitly cleared
+    /// Direction for strings under this term.
+    pub direction: Option<Direction>,
     /// Whether this entry defines @type (maps to @type keyword)
     pub is_type_definition: bool,
     /// Whether this entry was derived (copied from compact IRI to full IRI)
@@ -59,7 +98,8 @@ impl ContextEntry {
             || self.reverse.is_some()
             || self.container.is_some()
             || self.context.is_some()
-            || self.language.is_some();
+            || self.language.is_some()
+            || self.direction.is_some();
 
         if !has_extras {
             if let Some(ref id) = self.id {
@@ -126,6 +166,9 @@ impl ContextEntry {
                 }
             }
         }
+        if let Some(d) = self.direction {
+            obj.insert("@direction".into(), serde_json::json!(d.as_str()));
+        }
         if let Some(ref nested) = self.context {
             obj.insert("@context".to_string(), nested.to_json());
         }
@@ -151,6 +194,10 @@ pub struct ParsedContext {
     pub base: Option<String>,
     /// Default language (@language)
     pub language: Option<String>,
+    /// Explicit null clears the language in a scoped context.
+    pub language_null: bool,
+    /// Default base direction.
+    pub direction: Option<Direction>,
     /// JSON-LD version (@version)
     pub version: Option<f64>,
     /// Whether context is protected (@protected)
@@ -170,6 +217,21 @@ impl ParsedContext {
             type_key: "@type".to_string(),
             ..Default::default()
         }
+    }
+
+    /// Language of a bare string after applying term overrides and context defaults.
+    pub fn string_language<'a>(
+        &'a self,
+        term: Option<&'a ContextEntry>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let language = match term.and_then(|t| t.language.as_ref()) {
+            Some(language) => language.as_deref(),
+            None => self.language.as_deref(),
+        }?;
+        Some(Direction::language_tag(
+            language,
+            term.and_then(|t| t.direction).or(self.direction),
+        ))
     }
 
     /// Get a term entry by key
@@ -195,6 +257,8 @@ impl ParsedContext {
             && !self.vocab_null
             && self.base.is_none()
             && self.language.is_none()
+            && !self.language_null
+            && self.direction.is_none()
         {
             return JsonValue::Null;
         }
@@ -211,6 +275,12 @@ impl ParsedContext {
         }
         if let Some(ref lang) = self.language {
             ctx.insert("@language".to_string(), JsonValue::String(lang.clone()));
+        }
+        if self.language_null {
+            ctx.insert("@language".into(), JsonValue::Null);
+        }
+        if let Some(d) = self.direction {
+            ctx.insert("@direction".into(), serde_json::json!(d.as_str()));
         }
         if let Some(version) = self.version {
             ctx.insert("@version".to_string(), serde_json::json!(version));
@@ -390,7 +460,9 @@ fn parse_context_map(
                     result.vocab = compute_vocab(&result, value)?;
                     result.vocab_null = value.is_null();
                 }
+                "direction" => result.direction = Some(Direction::parse(value)?),
                 "language" => {
+                    result.language_null = value.is_null();
                     result.language = value.as_str().map(std::string::ToString::to_string);
                 }
                 "version" => {
@@ -656,6 +728,7 @@ fn parse_context_entry(
                         )?;
                         entry.context = Some(Box::new(nested));
                     }
+                    "@direction" => entry.direction = Some(Direction::parse(v)?),
                     "@language" => {
                         if v.is_null() {
                             entry.language = Some(None); // Explicitly cleared

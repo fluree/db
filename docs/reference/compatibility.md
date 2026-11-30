@@ -58,9 +58,11 @@ match it (`langMatches(LANG(?x), "en")` does). JSON-LD reads a value object's `@
 (`{"@value": "text", "@language": "en", "@direction": "ltr"}` is
 `"text"@en--ltr`, in a transaction, a query or `fluree.parse`) and writes the
 tag back as `@language` and `@direction`. A `@direction` with no language is
-dropped, as JSON-LD's conversion to RDF drops it; a `@direction` in a
-`@context`, as the default or on a term, is not read. First-class `rdf:dirLangString` is a future
-extension.
+dropped. Bare strings take their direction from the property's term definition
+or the context default. A null direction clears the default. Explicit value
+objects take their own language and direction. Older versions discarded
+context-derived directions at write time. Restoring them requires the original
+source document because the stored tag contains only the language.
 
 **Specification:** https://www.w3.org/TR/rdf12-concepts/
 

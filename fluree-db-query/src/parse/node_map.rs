@@ -13,6 +13,7 @@ use super::ast::{
 use super::error::{ParseError, Result};
 use super::graph_name::{classify_written_graph_name, WrittenGraphName};
 use super::policy::JsonLdParseCtx;
+use fluree_graph_json_ld::context::Direction;
 use fluree_graph_json_ld::{expand_iri, ParsedContext, TypeValue};
 use fluree_vocab::search_iris;
 use serde_json::Value as JsonValue;
@@ -1152,8 +1153,21 @@ fn parse_property(
     // Parse the object value (non-nested case)
     let object = parse_json_value(value, string_value, ctx.ctx, ctx.object_var_parsing)?;
 
-    // Create and add the pattern
-    let pattern = build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
+    let mut pattern =
+        build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
+    if !is_reverse
+        && term_type.is_none()
+        && matches!(string_value, StringValue::Literal)
+        && value
+            .as_str()
+            .is_some_and(|s| !(ctx.object_var_parsing && is_variable(s)))
+    {
+        if let Some(tag) = ctx.ctx.context.string_language(context_entry.as_ref()) {
+            pattern.dtc = Some(UnresolvedDatatypeConstraint::LangTag(Arc::from(
+                tag.as_ref(),
+            )));
+        }
+    }
     query.add_pattern(pattern);
 
     Ok(())
@@ -1715,16 +1729,17 @@ fn parse_value_object(
 
     // `@direction` joins the language tag, as a transaction stores it; with
     // no language it is dropped there, so it is here.
-    let constant_lang = match (constant_lang, obj.get("@direction")) {
-        (lang, None | Some(JsonValue::Null)) => lang,
-        (lang, Some(JsonValue::String(d))) if d == "ltr" || d == "rtl" => {
-            lang.map(|lang| Arc::from(format!("{lang}--{d}")))
-        }
-        (_, Some(_)) => {
+    let constant_lang = if let Some(d) = obj.get("@direction") {
+        let direction = Direction::parse(d).map_err(|e| ParseError::InvalidWhere(e.to_string()))?;
+        if explicit_dt.is_some() && direction != Direction::Clear {
             return Err(ParseError::InvalidWhere(
-                "@direction is \"ltr\" or \"rtl\"".to_string(),
-            ))
+                "a value object with @type cannot have a base direction".into(),
+            ));
         }
+        constant_lang
+            .map(|lang| Arc::from(Direction::language_tag(&lang, Some(direction)).as_ref()))
+    } else {
+        constant_lang
     };
 
     // Validate: a value object cannot have both a constant non-langString @type and

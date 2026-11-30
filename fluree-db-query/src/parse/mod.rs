@@ -2171,6 +2171,30 @@ mod tests {
     }
 
     #[test]
+    fn context_direction_in_where_constrains_only_literal_strings() {
+        let context = json!({"@vocab":"http://ex/","@language":"ar","@direction":"rtl",
+            "clear":{"@id":"http://ex/clear","@direction":null},
+            "other":{"@id":"http://ex/other","@direction":"ltr"}});
+        for (key, value, expected) in [
+            ("p", json!("x"), Some("ar--rtl")),
+            ("other", json!("x"), Some("ar--ltr")),
+            ("clear", json!("x"), Some("ar")),
+            ("p", json!("?v"), None),
+            ("p", json!(1), None),
+            ("p", json!({"@value":"x","@language":"de"}), Some("de")),
+        ] {
+            let query =
+                json!({"@context":context,"select":["?s"],"where":{"@id":"?s",(key):value}});
+            let (ast, _) = parse_query_ast(&query, None).unwrap();
+            let actual = triple(&ast.patterns[0]).dtc.as_ref().map(|dtc| match dtc {
+                fluree_vocab::UnresolvedDatatypeConstraint::LangTag(tag) => tag.as_ref(),
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(actual, expected, "{query}");
+        }
+    }
+
+    #[test]
     fn test_where_array_format() {
         let json = json!({
             "@context": { "ex": "http://example.org/" },
