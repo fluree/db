@@ -247,6 +247,7 @@ where
         resolve,
         selectors: HashMap::new(),
         named_graphs: HashMap::new(),
+        list_depth: 0,
     };
     match expanded {
         Value::Array(arr) => {
@@ -269,6 +270,8 @@ where
 /// One walk over an expanded document: the sink, and the caller's graph-name
 /// resolver.
 struct Walk<'s, S, F> {
+    // Direct callers may supply expanded JSON without going through the depth-checked expander.
+    list_depth: usize,
     sink: &'s mut S,
     resolve: F,
     /// The scope each graph name opened, by name as written: a document
@@ -573,7 +576,15 @@ where
                             "an @annotation names one triple, and a @list is several".to_string(),
                         ));
                     }
-                    return self.list(list_val, nested);
+                    if self.list_depth >= crate::expand::MAX_EXPAND_DEPTH {
+                        return Err(AdapterError::InvalidStructure(
+                            "JSON-LD list nesting too deep".into(),
+                        ));
+                    }
+                    self.list_depth += 1;
+                    let result = self.list(list_val, scope, nested);
+                    self.list_depth -= 1;
+                    return result;
                 }
 
                 // Nested/embedded node without @id - allocate blank node first,
@@ -609,6 +620,7 @@ where
     fn list<'v>(
         &mut self,
         list_val: &'v Value,
+        scope: Scope,
         nested: &mut Vec<(&'v Value, TermId)>,
     ) -> Result<ProcessedValue> {
         let items = match list_val {
@@ -631,12 +643,12 @@ where
         let mut indexed_items = Vec::with_capacity(items.len());
 
         for item in items {
-            // Process each list item as a single value (lists cannot be nested
-            // directly). A skipped null/unsupported item takes no position:
-            // positions run from 0 without gaps, and 0 begins a list.
-            if let Some(term_id) = self.list_item(item, nested)? {
-                indexed_items.push((indexed_items.len() as i32, term_id));
-            }
+            let term = match self.value(item, scope, nested)? {
+                ProcessedValue::Single(term) => term,
+                ProcessedValue::List(members) => self.list_head(members, scope)?,
+                ProcessedValue::None => continue,
+            };
+            indexed_items.push((indexed_items.len() as i32, term));
         }
         if indexed_items.is_empty() {
             return Ok(ProcessedValue::Single(self.sink.term_iri(rdf::NIL)));
@@ -645,65 +657,26 @@ where
         Ok(ProcessedValue::List(indexed_items))
     }
 
-    /// Process a single list item (cannot return a list, only single
-    /// values); a node object in it goes onto `nested`, as in [`Self::value`].
-    fn list_item<'v>(
-        &mut self,
-        value: &'v Value,
-        nested: &mut Vec<(&'v Value, TermId)>,
-    ) -> Result<Option<TermId>> {
-        match value {
-            Value::Object(obj) => {
-                // Check for @id (reference to another node)
-                if let Some(id_val) = obj.get("@id") {
-                    // A member carrying more than a bare `@id` asserts its own
-                    // triples, as an embedded node does outside a list.
-                    let id_str = id_val.as_str().ok_or_else(|| {
-                        AdapterError::InvalidStructure("@id must be a string".to_string())
-                    })?;
-                    let subject_id = node_term(id_str, self.sink);
-                    if obj.len() > 1 {
-                        nested.push((value, subject_id));
-                    }
-                    return Ok(Some(subject_id));
-                }
-
-                // Check for @value (literal)
-                if let Some(val) = obj.get("@value") {
-                    return match process_literal(val, obj, self.sink)? {
-                        ProcessedValue::Single(id) => Ok(Some(id)),
-                        _ => Ok(None),
-                    };
-                }
-
-                // Nested @list inside @list is an error in JSON-LD
-                if obj.contains_key("@list") {
-                    return Err(AdapterError::InvalidStructure(
-                        "Nested @list is not allowed".to_string(),
-                    ));
-                }
-
-                // Embedded node in list - allocate blank node and process
-                let subject_id = self.sink.term_blank(None);
-                nested.push((value, subject_id));
-                Ok(Some(subject_id))
-            }
-            // Direct scalar values
-            Value::String(s) => Ok(Some(self.sink.term_literal(
-                s,
-                Datatype::xsd_string(),
-                None,
-            ))),
-            Value::Number(n) => Ok(read_number(n).map(|number| {
-                let datatype = number.datatype();
-                number.term(datatype, self.sink)
-            })),
-            Value::Bool(b) => Ok(Some(
-                self.sink
-                    .term_literal_value(LiteralValue::Boolean(*b), Datatype::xsd_boolean()),
-            )),
-            _ => Ok(None),
+    /// A nested list needs one object term in its parent. Nonempty lists
+    /// reach here; `list` already returns `rdf:nil` for an empty list.
+    fn list_head(&mut self, members: Vec<(i32, TermId)>, scope: Scope) -> Result<TermId> {
+        let first = self.sink.term_iri(rdf::FIRST);
+        let rest = self.sink.term_iri(rdf::REST);
+        let nil = self.sink.term_iri(rdf::NIL);
+        let head = self.sink.term_blank(None);
+        let mut cell = head;
+        let mut members = members.into_iter().peekable();
+        while let Some((_, member)) = members.next() {
+            let next = if members.peek().is_some() {
+                self.sink.term_blank(None)
+            } else {
+                nil
+            };
+            self.emit(scope, cell, first, member, None)?;
+            self.emit(scope, cell, rest, next, None)?;
+            cell = next;
         }
+        Ok(head)
     }
 
     /// The `@annotation` on the value of `triple`: each annotation node is a
@@ -932,6 +905,23 @@ mod tests {
     use fluree_graph_ir::{Graph, GraphCollectorSink, SinkResult, Term};
     use fluree_vocab::rdf;
     use serde_json::json;
+
+    #[test]
+    fn deeply_nested_lists_in_an_already_expanded_document_are_refused() {
+        let mut member = json!({"@value": 1});
+        for _ in 0..=crate::expand::MAX_EXPAND_DEPTH {
+            member = Value::Object(serde_json::Map::from_iter([(
+                "@list".into(),
+                Value::Array(vec![member]),
+            )]));
+        }
+        let doc = Value::Object(serde_json::Map::from_iter([(
+            "urn:ex:p".into(),
+            Value::Array(vec![member]),
+        )]));
+        let err = to_graph_events(&doc, &mut GraphCollectorSink::new()).unwrap_err();
+        assert!(err.to_string().contains("nesting too deep"), "{err}");
+    }
 
     #[test]
     fn test_simple_triple() {

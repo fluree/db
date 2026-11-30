@@ -81,6 +81,7 @@ Fluree supports JSON-LD 1.1:
 - Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped. A term's `@type` and `@language`, and the default `@language`, apply to a bare value; a value object (`{"@value": ...}`) takes only its own
 - A term with `"@type": "@none"` preserves native JSON numbers, booleans and strings. A bare string still takes the applicable language and direction.
 - `@container` values `@list`, `@set`, `@language` and `@index`
+- Ordered lists can contain other lists. Use `{"@list": [{"@list": [1, 2]}, {"@list": []}]}` or declare the property with `"@container": "@list"` and write `[[1, 2], []]`. Both preserve order and empty inner lists. To delete this list by its contents, use SPARQL `DELETE WHERE { ex:s ex:items ((1 2) ()) }`. A nonempty inner list introduces a fresh blank node in a JSON-LD `delete` template, which the transaction rejects.
 - Nested objects
 - Arrays
 - @json literals, stored in the canonical form the Object-to-RDF transformation requires (RFC 8785). Integers past 2^53 are kept exact rather than rounded through a double

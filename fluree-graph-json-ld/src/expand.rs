@@ -279,6 +279,18 @@ fn is_container_item(
                     .is_none_or(|term| term.id.as_deref() == Some(keyword))))
 }
 
+fn list_object(items: Vec<JsonValue>) -> JsonValue {
+    let mut list = Map::new();
+    list.insert("@list".to_string(), JsonValue::Array(items));
+    JsonValue::Object(list)
+}
+
+fn has_list_container(entry: Option<&ContextEntry>) -> bool {
+    entry
+        .and_then(|e| e.container.as_ref())
+        .is_some_and(|c| c.contains(&Container::List))
+}
+
 /// Parse a value based on its type and context info. `context` expands the
 /// value; `nodes` is the context a node object in it starts from, without a
 /// type's scoped context that does not propagate.
@@ -391,12 +403,13 @@ fn parse_node_value(
                 return Ok(vec![JsonValue::Object(obj)]);
             }
 
-            let mut results = Vec::new();
+            let list_container = has_list_container(entry);
+            let mut results = Vec::with_capacity(arr.len());
             let mut scoped_nodes = None;
             for (i, item) in arr.iter().enumerate() {
                 let item_path = path.index(i);
 
-                if let JsonValue::Array(_) = item {
+                if item.is_array() && !list_container {
                     return Err(JsonLdError::NestedSequence {
                         idx: item_path.to_vec(),
                     });
@@ -423,15 +436,8 @@ fn parse_node_value(
                 results.extend(expanded);
             }
 
-            // Check if container is @list
-            if let Some(e) = entry {
-                if let Some(ref containers) = e.container {
-                    if containers.contains(&Container::List) {
-                        let mut obj = Map::new();
-                        obj.insert("@list".to_string(), JsonValue::Array(results));
-                        return Ok(vec![JsonValue::Object(obj)]);
-                    }
-                }
+            if list_container {
+                return Ok(vec![list_object(results)]);
             }
 
             Ok(results)
@@ -444,9 +450,11 @@ fn parse_node_value(
                 let list_path = path.key("@list");
                 let expanded =
                     parse_node_value(list_val, entry, context, nodes, &list_path, strict)?;
-                let mut obj = Map::new();
-                obj.insert("@list".to_string(), JsonValue::Array(expanded));
-                return Ok(vec![JsonValue::Object(obj)]);
+                // A list container already wrapped this array at its own level.
+                if list_val.is_array() && has_list_container(entry) && !is_vector_type(type_val) {
+                    return Ok(expanded);
+                }
+                return Ok(vec![list_object(expanded)]);
             }
 
             // Check for @set (flatten it)
