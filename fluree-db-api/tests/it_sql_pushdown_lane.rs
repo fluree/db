@@ -1487,6 +1487,16 @@ fn cases() -> Vec<Case> {
             routing: Routing::MustFire,
             declined: None,
         },
+        Case {
+            // Bo has no country, so his row is compatible with the outer
+            // "UK" and takes it.
+            name: "an outer value joins a row whose OPTIONAL variable is unbound",
+            sparql: "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE { VALUES (?c ?k) { (<http://example.org/customer/1> \"UK\") (<http://example.org/customer/2> \"UK\") } GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } } }",
+            sql: &[r#"SELECT "t0"."id" AS "c0", "t0"."name" AS "c1", "t0"."country" AS "c2" FROM "shop"."customers" AS "t0" JOIN (VALUES (1), (2)) AS "k" ("k0") ON "k"."k0" = "t0"."id" WHERE "t0"."id" IS NOT NULL AND "t0"."name" IS NOT NULL"#],
+            rows: &["k=UK n=Ada", "k=UK n=Bo"],
+            routing: Routing::MustFire,
+            declined: None,
+        },
         // String expressions push as the dialect's own functions where
         // their definition is SPARQL's: CONCAT, STRLEN and SUBSTR from a
         // positive position, over plain string columns; the bound value is
@@ -3910,6 +3920,21 @@ fn twins() -> Vec<Twin> {
             select: &["?o", "?t"],
             routing: Routing::MustFire,
         },
+        Twin {
+            name: "an outer value joins a row whose optional variable is unbound",
+            sparql: "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE { VALUES (?c ?k) { (<http://example.org/customer/1> \"UK\") (<http://example.org/customer/2> \"UK\") } GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } } }",
+            jsonld_where: json!([
+                ["values", [["?c", "?k"], [
+                    [{"@id": "http://example.org/customer/1"}, "UK"],
+                    [{"@id": "http://example.org/customer/2"}, "UK"]
+                ]]],
+                ["graph", "shop-sql:main",
+                    {"@id": "?c", "ex:name": "?n"},
+                    ["optional", {"@id": "?c", "ex:country": "?k"}]]
+            ]),
+            select: &["?n", "?k"],
+            routing: Routing::MustFire,
+        },
     ]
 }
 
@@ -4519,6 +4544,106 @@ async fn a_failed_source_lookup_still_fails_the_query() {
         rows_of(&own_ledger.expect("a ledger loaded as a member needs no lookup")),
         ["d=http://example.org/d t=default graph title"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// An outer value and a row whose OPTIONAL variable is unbound
+// ---------------------------------------------------------------------------
+
+/// Bo has no country, so the block leaves `?k` unbound on his row, which is
+/// compatible with any outer `?k`: the joined row keeps the outer value. It
+/// must be so whether the block's rows come from a statement or from the
+/// cache, and whether or not the outer side binds another variable to join
+/// on. The block's own `BIND` and `FILTER` run before that join, so they see
+/// `?k` unbound. Lane-only, against the rows SPARQL's bottom-up join gives:
+/// the per-scan lane evaluates the `OPTIONAL` with the outer `?k` already
+/// bound, so it also keeps Cy, whose country is another one.
+#[tokio::test]
+async fn an_outer_value_fills_an_optional_variable_the_block_leaves_unbound() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+    set_fast_paths_disabled(false);
+
+    // Past the dialect's 2,000-row key-set cap the block is cached, so after
+    // 2,001 outer rows that name no customer the rest meet the cached rows.
+    // The planner runs a large `VALUES` after the block, where no outer value
+    // reaches it; a sub-select around it keeps it first.
+    for (path, misses) in [("seeded", 0), ("cached", 2_001)] {
+        let misses = 1_000..1_000 + misses;
+        let both: String = misses
+            .clone()
+            .map(|i| format!("(<http://example.org/customer/{i}> \"UK\") "))
+            .chain((1..=3).map(|i| format!("(<http://example.org/customer/{i}> \"UK\") ")))
+            .collect();
+        let only_k: String = misses
+            .clone()
+            .map(|i| format!("\"none-{i}\" "))
+            .chain(["\"UK\"".to_string()])
+            .collect();
+        // With only `?k` to join on, Bo meets every outer row.
+        let mut every_k: Vec<String> = misses
+            .map(|i| format!("k=none-{i} n=Bo"))
+            .chain(["k=UK n=Ada".to_string(), "k=UK n=Bo".to_string()])
+            .collect();
+        every_k.sort();
+
+        let shapes = [
+            (
+                "two join variables",
+                format!(
+                    "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?c ?k WHERE {{ VALUES (?c ?k) {{ {both}}} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} }} }}"
+                ),
+                vec!["k=UK n=Ada".to_string(), "k=UK n=Bo".to_string()],
+            ),
+            (
+                "only the OPTIONAL variable",
+                format!(
+                    "SELECT ?n ?k FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?k WHERE {{ VALUES ?k {{ {only_k} }} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} }} }}"
+                ),
+                every_k,
+            ),
+            (
+                "a BIND and a FILTER the engine runs",
+                format!(
+                    "SELECT ?n ?k ?z FROM NAMED <shop-sql:main> WHERE {{ {{ SELECT ?c ?k WHERE {{ VALUES (?c ?k) {{ {both}}} }} }} \
+                     GRAPH <shop-sql:main> {{ ?c ex:name ?n OPTIONAL {{ ?c ex:country ?k }} \
+                     BIND(COALESCE(?k, \"unset\") AS ?z) \
+                     FILTER(COALESCE(?k, \"unset\") = \"unset\") }} }}"
+                ),
+                vec!["k=UK n=Bo z=unset".to_string()],
+            ),
+        ];
+        for (what, sparql, expected) in shapes {
+            let before_events = store.find_events("fast-path outcome").len();
+            let before_lowered = store.find_events("sql pushdown lowered").len();
+            let before_stmts = block_statements(&server).await.len();
+            let rows = rows_of(&query(&fluree, &format!("{PREFIX}{sparql}")).await);
+            assert_eq!(rows, expected, "{path}, {what}");
+            let lowered = &store.find_events("sql pushdown lowered")[before_lowered..];
+            assert!(
+                !lowered.is_empty()
+                    && lowered
+                        .iter()
+                        .all(|e| e.fields.get("child_vars").is_some_and(|v| v != "[]")),
+                "{path}, {what}: the outer values reach the block: {lowered:?}"
+            );
+            assert!(
+                proceeded_sites(&store, before_events)
+                    .iter()
+                    .any(|s| s == SITE),
+                "{path}, {what}: the block ran on the SQL lane"
+            );
+            let sent = block_statements(&server).await[before_stmts..].to_vec();
+            assert_eq!(
+                sent.iter().any(|s| s.starts_with("SELECT COUNT(*)")),
+                path == "cached",
+                "{path}, {what}: {sent:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

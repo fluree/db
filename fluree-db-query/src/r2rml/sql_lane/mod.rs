@@ -545,9 +545,31 @@ enum JoinPlan {
     Cross,
     Hash {
         join_vars: Vec<VarId>,
-        full_index: HashMap<Vec<GroupKeyOwned>, Vec<usize>>,
+        /// Whether the block may leave each join variable unbound (an
+        /// `OPTIONAL` one): a row that does meets any outer value there.
+        optional: Vec<bool>,
+        full_index: JoinIndex,
+        /// `full_index` on fewer join variables, by their positions: what a
+        /// row that leaves the others unbound looks its matches up in.
+        /// Built when a row first needs one.
+        by_bound: HashMap<Vec<usize>, JoinIndex>,
         partial_rows: Vec<(usize, Vec<Option<GroupKeyOwned>>)>,
     },
+}
+
+/// Row numbers by join key.
+type JoinIndex = HashMap<Vec<GroupKeyOwned>, Vec<usize>>;
+
+/// A joined row waiting to be batched.
+struct PendingRow {
+    /// The branch that produced it, so the branch's `BIND`s and residual
+    /// filters run over a homogeneous batch.
+    branch: usize,
+    values: Vec<Binding>,
+    /// The outer values, by column, of the variables the block left unbound.
+    /// The block's `BIND`s and residual filters see those variables unbound,
+    /// as its statement does, so the values go in after them.
+    outer: Vec<(usize, Binding)>,
 }
 
 /// A branch's rows, fetched once and joined to every outer batch in memory.
@@ -642,9 +664,7 @@ struct SqlBlockSource {
     row_budget: Option<usize>,
     topk: Option<(Vec<SortSpec>, usize)>,
     state: OperatorState,
-    /// Rows waiting to be batched, tagged with the branch that produced
-    /// them so the branch's residual filters run over a homogeneous batch.
-    pending: VecDeque<(usize, Vec<Binding>)>,
+    pending: VecDeque<PendingRow>,
     inflight: Option<InFlight>,
     child_done: bool,
     out_pos: HashMap<VarId, usize>,
@@ -1079,7 +1099,7 @@ impl SqlBlockSource {
                         };
                         let item = cursor.next;
                         cursor.next += 1;
-                        match page_matches(&joins[*branch], child_batch.len(), prod, ctx)? {
+                        match page_matches(&mut joins[*branch], child_batch.len(), prod, ctx)? {
                             Some(matches) => (item, matches, 0),
                             None => continue,
                         }
@@ -1315,7 +1335,12 @@ impl SqlBlockSource {
             return Ok(JoinPlan::Cross);
         }
         let join_vars: Vec<VarId> = positioned.iter().map(|(v, _)| *v).collect();
-        let mut full_index: HashMap<Vec<GroupKeyOwned>, Vec<usize>> = HashMap::new();
+        let vars = &self.lowered(branch).vars;
+        let optional = join_vars
+            .iter()
+            .map(|v| vars.get(v).is_some_and(|src| src.nullable))
+            .collect();
+        let mut full_index = JoinIndex::new();
         let mut partial_rows: Vec<(usize, Vec<Option<GroupKeyOwned>>)> = Vec::new();
         for row_idx in 0..child_batch.len() {
             let mut key: Vec<Option<GroupKeyOwned>> = Vec::with_capacity(join_vars.len());
@@ -1348,7 +1373,9 @@ impl SqlBlockSource {
         }
         Ok(JoinPlan::Hash {
             join_vars,
+            optional,
             full_index,
+            by_bound: HashMap::new(),
             partial_rows,
         })
     }
@@ -1368,12 +1395,20 @@ impl SqlBlockSource {
                 row[pos] = child_batch.column_by_idx(col_idx).unwrap()[child_row_idx].clone();
             }
         }
+        let mut outer = Vec::new();
         for (var, b) in prod {
             if let Some(&pos) = self.out_pos.get(var) {
-                row[pos] = b.clone();
+                let outer_value = std::mem::replace(&mut row[pos], b.clone());
+                if !b.is_bound() && outer_value.is_bound() {
+                    outer.push((pos, outer_value));
+                }
             }
         }
-        self.pending.push_back((branch, row));
+        self.pending.push_back(PendingRow {
+            branch,
+            values: row,
+            outer,
+        });
         Ok(())
     }
 
@@ -1381,7 +1416,7 @@ impl SqlBlockSource {
     /// residual filters applied. `all` flushes short runs.
     fn take_batch(&mut self, ctx: &ExecutionContext<'_>, all: bool) -> Result<Option<Batch>> {
         loop {
-            let Some(&(branch, _)) = self.pending.front() else {
+            let Some(&PendingRow { branch, .. }) = self.pending.front() else {
                 return Ok(None);
             };
             if !all && self.pending.len() < ctx.batch_size {
@@ -1391,16 +1426,18 @@ impl SqlBlockSource {
                 .pending
                 .iter()
                 .take(ctx.batch_size)
-                .take_while(|(b, _)| *b == branch)
+                .take_while(|r| r.branch == branch)
                 .count();
             let mut columns: Vec<Vec<Binding>> = (0..self.schema.len())
                 .map(|_| Vec::with_capacity(n))
                 .collect();
-            for _ in 0..n {
-                let (_, row) = self.pending.pop_front().unwrap();
-                for (i, b) in row.into_iter().enumerate() {
+            let mut outer: Vec<(usize, usize, Binding)> = Vec::new();
+            for row_idx in 0..n {
+                let row = self.pending.pop_front().unwrap();
+                for (i, b) in row.values.into_iter().enumerate() {
                     columns[i].push(b);
                 }
+                outer.extend(row.outer.into_iter().map(|(pos, b)| (row_idx, pos, b)));
             }
             let mut batch = Batch::new(Arc::clone(&self.schema), columns)
                 .map_err(|e| QueryError::Internal(e.to_string()))?;
@@ -1418,11 +1455,17 @@ impl SqlBlockSource {
                 batch = Batch::from_parts(schema, columns, len)
                     .map_err(|e| QueryError::Internal(e.to_string()))?;
             }
-            let mut kept = Some(batch);
-            for f in &self.resolved.branches[branch].residuals {
-                let Some(b) = kept.take() else { break };
-                kept = crate::filter::filter_batch(b, f, ctx)?;
-            }
+            let residuals = &self.resolved.branches[branch].residuals;
+            let kept = if outer.is_empty() {
+                let mut kept = Some(batch);
+                for f in residuals {
+                    let Some(b) = kept.take() else { break };
+                    kept = crate::filter::filter_batch(b, f, ctx)?;
+                }
+                kept
+            } else {
+                filter_then_fill(batch, residuals, outer, ctx)?
+            };
             let Some(batch) = kept else { continue };
             let stamp_ledger_id = match ctx.dataset {
                 Some(ds) if ds.spans_multiple_ledgers() => ds
@@ -1458,12 +1501,52 @@ fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
     }
 }
 
+/// The rows of `batch` the block's residual filters keep, with each `outer`
+/// value (its row, column and value) filled in once they have run.
+fn filter_then_fill(
+    batch: Batch,
+    residuals: &[PreparedBoolExpression],
+    outer: Vec<(usize, usize, Binding)>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<Batch>> {
+    let mut keep = vec![true; batch.len()];
+    for f in residuals {
+        for (row, keep) in batch.rows().zip(&mut keep) {
+            if *keep {
+                *keep = f.eval_to_bool_non_strict(&row, Some(ctx))?;
+            }
+        }
+    }
+    let (schema, mut columns, len) = batch.into_parts();
+    for (row_idx, pos, value) in outer {
+        columns[pos][row_idx] = value;
+    }
+    let batch =
+        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))?;
+    Ok(batch.filter_rows(&keep))
+}
+
+/// `full` on the join variables at `positions` only.
+fn index_on(full: &JoinIndex, positions: &[usize]) -> JoinIndex {
+    let mut index = JoinIndex::new();
+    for (key, rows) in full {
+        let key = positions.iter().map(|&i| key[i].clone()).collect();
+        index.entry(key).or_default().extend(rows);
+    }
+    // `full` is walked in no particular order.
+    for rows in index.values_mut() {
+        rows.sort_unstable();
+    }
+    index
+}
+
 /// The child rows a page's row meets under `join`: every row for a cross
 /// product, else the rows its key indexes and the rows with an unbound join
-/// variable that agree with it. `None` for a row that binds the join
-/// variables only in part, which meets none.
+/// variable that agree with it. An `OPTIONAL` join variable the page's row
+/// leaves unbound agrees with any value. `None` for a row that lacks a join
+/// variable altogether, which meets none.
 fn page_matches(
-    join: &JoinPlan,
+    join: &mut JoinPlan,
     child_rows: usize,
     prod: &[(VarId, Binding)],
     ctx: &ExecutionContext<'_>,
@@ -1472,7 +1555,9 @@ fn page_matches(
         JoinPlan::Cross => Ok(Some(Meets::Every(child_rows))),
         JoinPlan::Hash {
             join_vars,
+            optional,
             full_index,
+            by_bound,
             partial_rows,
         } => {
             let pkey: Vec<GroupKeyOwned> = join_vars
@@ -1486,12 +1571,27 @@ fn page_matches(
             if pkey.len() != join_vars.len() {
                 return Ok(None);
             }
-            let mut matches: Vec<usize> = full_index.get(&pkey).cloned().unwrap_or_default();
+            // Only an `OPTIONAL` variable is a wildcard: a required one comes
+            // back unbound when its value makes no term, which joins no
+            // outer value.
+            let any_value = |i: usize| optional[i] && matches!(pkey[i], GroupKeyOwned::Absent);
+            let mut matches: Vec<usize> = if (0..pkey.len()).any(any_value) {
+                let bound: Vec<usize> = (0..pkey.len()).filter(|&i| !any_value(i)).collect();
+                let key: Vec<GroupKeyOwned> = bound.iter().map(|&i| pkey[i].clone()).collect();
+                by_bound
+                    .entry(bound)
+                    .or_insert_with_key(|bound| index_on(full_index, bound))
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                full_index.get(&pkey).cloned().unwrap_or_default()
+            };
             for (child_row_idx, partial) in partial_rows {
                 let agrees = partial
                     .iter()
-                    .zip(pkey.iter())
-                    .all(|(c, p)| c.as_ref().is_none_or(|c| c == p));
+                    .enumerate()
+                    .all(|(i, c)| c.as_ref().is_none_or(|c| *c == pkey[i] || any_value(i)));
                 if agrees {
                     matches.push(*child_row_idx);
                 }
