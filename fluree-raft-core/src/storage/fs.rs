@@ -365,9 +365,11 @@ impl Inner {
     /// Fold per-entry files from earlier releases into one segment. The
     /// contiguous run above the purge cutoff is kept; orphans past a gap
     /// are dropped. A log never purged starts at index 0, where openraft
-    /// writes a cluster's first membership entry. The segment is published
-    /// by rename before any entry file is removed, so a crash at any
-    /// point leaves either the entries or the finished segment.
+    /// writes a cluster's first membership entry. A committed entry outside
+    /// the run fails the open before anything is written or removed. The
+    /// segment is published by rename before any entry file is removed, so
+    /// a crash at any point leaves either the entries or the finished
+    /// segment.
     fn migrate_legacy_entries(&mut self) -> Result<(), StorageError> {
         let mut indices = Vec::new();
         let mut has_segment = false;
@@ -401,6 +403,25 @@ impl Inner {
                     })
                 })
                 .collect();
+            // `load_committed` runs after the fold, so the watermark is
+            // still in the legacy file.
+            let committed: Option<LogId> =
+                read_postcard(&self.root.join("committed"), "decode committed")?;
+            if let Some(committed) = committed {
+                let end = run.last().copied();
+                if let Some(&stranded) = indices
+                    .iter()
+                    .find(|&&i| self.live(i) && i <= committed.index && end.is_none_or(|e| i > e))
+                {
+                    return Err(StorageError::corruption(format!(
+                        "raft log entry {stranded} in {} is at or below the committed \
+                         index {} but outside the contiguous run from index {anchor}; \
+                         nothing was folded or removed",
+                        self.log_dir.display(),
+                        committed.index
+                    )));
+                }
+            }
             if let Some(&first) = run.first() {
                 let mut buf = SEGMENT_MAGIC.to_vec();
                 buf.extend_from_slice(&first.to_le_bytes());
@@ -1762,6 +1783,65 @@ mod tests {
             store.read_committed().await.unwrap(),
             Some(LogId::new(1, 3))
         );
+    }
+
+    fn write_legacy_log(dir: &TempDir, indices: &[u64], committed: u64) {
+        let log_dir = dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        for &i in indices {
+            let bytes = postcard::to_allocvec(&entry(1, i)).unwrap();
+            std::fs::write(log_dir.join(entry_filename(i)), bytes).unwrap();
+        }
+        let committed = postcard::to_allocvec(&LogId::new(1, committed)).unwrap();
+        std::fs::write(dir.path().join("committed"), committed).unwrap();
+    }
+
+    /// A committed entry the fold cannot place fails the open and leaves
+    /// the directory as it was, both past a gap and with no run at all.
+    #[tokio::test]
+    async fn a_fold_that_would_drop_a_committed_entry_refuses_and_keeps_the_files() {
+        for (indices, stranded) in [(&[0, 1, 3][..], 3), (&[1, 2, 3][..], 1)] {
+            let dir = TempDir::new().unwrap();
+            write_legacy_log(&dir, indices, 3);
+
+            let err = FsRaftLogStore::open(dir.path())
+                .await
+                .err()
+                .expect("a committed entry is outside the run");
+            assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("raft log entry {stranded} ")),
+                "{err}"
+            );
+            let mut names: Vec<String> = std::fs::read_dir(dir.path().join("log"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            let expected: Vec<String> = indices.iter().map(|&i| entry_filename(i)).collect();
+            assert_eq!(names, expected, "no entry removed, no segment written");
+            assert!(dir.path().join("committed").exists());
+        }
+    }
+
+    /// Entries past a gap that were never committed are a torn batch, and
+    /// the fold still drops them.
+    #[tokio::test]
+    async fn a_fold_drops_uncommitted_entries_past_a_gap() {
+        let dir = TempDir::new().unwrap();
+        write_legacy_log(&dir, &[0, 1, 3], 1);
+
+        let store = reopen(&dir).await;
+        let indices: Vec<u64> = store
+            .read_range(0..100)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.log_id.index)
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+        assert!(!dir.path().join("log").join(entry_filename(3)).exists());
     }
 
     /// Simulates a crash after `purge_through` wrote the marker but
