@@ -931,6 +931,11 @@ pub struct TxnOpts {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_compact_iri: Option<bool>,
 
+    /// Require JSON-LD properties and classes to resolve to IRIs.
+    /// Overrides the transaction body's `opts.rejectUnmappedTerms` (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reject_unmapped_terms: Option<bool>,
+
     /// LPG-style edge-annotation lifecycle: when `Some(true)`, the
     /// cascade that fires on a base-edge retract also retracts the
     /// body metadata of **every** annotation pointing at that edge,

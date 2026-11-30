@@ -20,6 +20,32 @@ def ex(name):
     return IRI(EX + name)
 
 
+def test_jsonld_unmapped_terms_and_context_direction():
+    doc = {"@context": {"@language": "ar", "@direction": "rtl", "p": EX + "p"},
+           "@id": EX + "s", "p": "مرحبا"}
+    expected = [Quad(ex("s"), ex("p"), LangString("مرحبا", "ar", "rtl"))]
+    assert fluree.parse(doc, reject_unmapped_terms=True) == expected
+    doc["typo"] = []
+    assert fluree.parse(doc) == expected
+    with pytest.raises(InvalidRequestError, match="Unmapped JSON-LD term 'typo'"):
+        fluree.parse(doc, reject_unmapped_terms=True)
+
+
+def test_directional_jsonld_query_matches_only_the_written_language_and_direction():
+    with fluree.connect(":memory:") as conn:
+        ledger = conn.create("direction")
+        for label, direction in [("a", "rtl"), ("b", "ltr"), ("c", None)]:
+            ledger.insert({"@context": {"@vocab": EX, "@language": "ar", "@direction": direction},
+                           "@id": EX + label, "title": "مرحبا"})
+        query = {"@context": {"@language": "ar", "@direction": "rtl"},
+                 "select": "?s", "where": {"@id": "?s", EX + "title": "مرحبا"}}
+        assert ledger.query(query) == [EX + "a"]
+        with pytest.raises(InvalidRequestError, match="Unmapped JSON-LD term 'typo'"):
+            ledger.insert({"@id": EX + "d", EX + "title": "ok", "typo": 1,
+                           "opts": {"rejectUnmappedTerms": True}})
+        assert not list(ledger.query({"select": ["?v"], "where": {"@id": EX + "d", EX + "title": "?v"}}))
+
+
 def test_every_format_reads_the_same_quads():
     triples = [Quad(ex("a"), ex("p"), ex("b")), Quad(ex("a"), ex("name"), "A")]
     texts = {

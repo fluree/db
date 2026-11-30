@@ -7,7 +7,7 @@
 use super::graph_name::GraphNameEnv;
 use super::PathAliasMap;
 use fluree_graph_json_ld::{
-    details_with_policy, details_with_vocab_policy, expand_iri_with_policy, ContextEntry,
+    details_with_vocab_policy, expand_iri_with_policy, property_with_policy, ContextEntry,
     ParsedContext,
 };
 use serde_json::Value as JsonValue;
@@ -147,7 +147,7 @@ impl JsonLdParseCtx {
         &self,
         s: &str,
     ) -> fluree_graph_json_ld::Result<(String, Option<ContextEntry>)> {
-        details_with_policy(s, &self.context, self.policy.strict_compact_iri)
+        property_with_policy(s, &self.context, self.policy.strict_compact_iri)
     }
 
     /// Expand a `@type` value or a datatype: against `@vocab`, else against

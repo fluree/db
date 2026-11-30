@@ -46,6 +46,7 @@ def parse(
     base: str | None = None,
     literals: _Literal["value", "lexical"] = "value",
     blank_prefix: str | None = None,
+    reject_unmapped_terms: bool = False,
 ) -> Quads:
     """The quads of an RDF document: Turtle, TriG, N-Triples, N-Quads or
     JSON-LD, in the order the document writes them, as a :class:`Quads`
@@ -59,6 +60,9 @@ def parse(
     ``.json``) gives the format when ``format`` does not; or a JSON-LD
     document as a dict or list. Turtle, TriG and JSON-LD resolve relative
     IRIs against ``base``.
+
+    With ``reject_unmapped_terms=True``, a JSON-LD property or class must
+    resolve during expansion, even if the property holds an empty array.
 
     RDF 1.2 is read whole: a triple term is a :class:`Triple`, and an
     annotation or reified triple is the quad ``(reifier, rdf:reifies,
@@ -112,7 +116,7 @@ def parse(
             return trusted_triple(term[1], term[2], value(term[3]))
         return literal(term)
 
-    quads, prefixes = native.parse_rdf(data, format, base, blank_prefix)
+    quads, prefixes = native.parse_rdf(data, format, base, blank_prefix, reject_unmapped_terms)
     return Quads((trusted_quad(s, p, value(o), g) for s, p, o, g in quads), dict(prefixes))
 
 

@@ -151,8 +151,21 @@ fn parse_rooted(
 
     // The document's top-level context, read once: every stage below
     // resolves against it, and the expander does not apply it again.
-    let root = top_context(json)
+    let mut root = top_context(json)
         .map_err(|e| TransactError::Parse(format!("failed to parse @context: {e}")))?;
+
+    root.reject_unmapped_terms = match opts.reject_unmapped_terms {
+        Some(setting) => setting,
+        None => match json.get("opts").and_then(|o| o.get("rejectUnmappedTerms")) {
+            None => false,
+            Some(Value::Bool(setting)) => *setting,
+            Some(_) => {
+                return Err(TransactError::Parse(
+                    "opts.rejectUnmappedTerms must be true or false".into(),
+                ))
+            }
+        },
+    };
 
     // Each clause is expanded once. Reserved predicates are refused in that
     // expansion, which is the document as written, by the IRIs the parser
@@ -2922,6 +2935,74 @@ mod tests {
         let stripped = strip_opts_for_expansion(&doc, &ctx).unwrap();
         assert!(stripped.get("graph").is_none());
         assert!(stripped.get("@graph").is_some());
+    }
+
+    #[test]
+    fn reject_unmapped_terms_at_write_boundaries() {
+        let parse = |doc: &Value, kind, opts| {
+            parse_transaction(doc, kind, opts, &mut test_registry(), "test:main")
+        };
+        let opts = || TxnOpts {
+            reject_unmapped_terms: Some(true),
+            ..Default::default()
+        };
+        for kind in [TxnType::Insert, TxnType::Upsert] {
+            let mut doc = json!({"@id":"urn:ex:s","foo":1});
+            parse(&doc, kind, TxnOpts::default()).unwrap();
+            doc["opts"] = json!({"rejectUnmappedTerms":true});
+            assert!(parse(&doc, kind, TxnOpts::default())
+                .unwrap_err()
+                .to_string()
+                .contains("Unmapped JSON-LD term 'foo'"));
+            let override_off = TxnOpts {
+                reject_unmapped_terms: Some(false),
+                ..Default::default()
+            };
+            parse(&doc, kind, override_off).unwrap();
+            doc["@context"] = json!({"@vocab":"http://ex/"});
+            parse(&doc, kind, opts()).unwrap();
+        }
+        for (doc, bad) in [
+            (json!({"@id":"urn:s","@type":"Person"}), "Person"),
+            (
+                json!({"@context":{"@vocab":"http://ex/"},"child":{"@context":null,"foo":[]}}),
+                "foo",
+            ),
+            (
+                json!({"@graph":[{"@id":"urn:a","urn:p":1},{"@id":"urn:b","typo":2}]}),
+                "typo",
+            ),
+            (
+                json!({"@graph":[{"@id":"urn:a","urn:p":1}],"txn-meta":{"@context":{},"badmeta":1}}),
+                "badmeta",
+            ),
+        ] {
+            let err = parse(&doc, TxnType::Insert, opts()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("Unmapped JSON-LD term '{bad}'")),
+                "{err}"
+            );
+        }
+        for doc in [
+            json!({"insert":{"@id":"urn:s","foo":1}}),
+            json!({"delete":{"@id":"urn:s","foo":1}}),
+            json!({"where":{"@id":"?s","foo":"?v"},"insert":{"@id":"?s","urn:ex:p":1}}),
+        ] {
+            let err = parse(&doc, TxnType::Update, opts()).unwrap_err();
+            assert!(
+                err.to_string().contains("Unmapped JSON-LD term 'foo'"),
+                "{err}"
+            );
+        }
+        let ok = json!({"@context":{"foo":null,"data":{"@id":"urn:ex:data","@type":"@json"}},
+            "@id":"urn:ex:s","foo":1,"data":{"unmapped":1}});
+        parse(&ok, TxnType::Insert, opts()).unwrap();
+        let invalid = json!({"opts":{"rejectUnmappedTerms":"yes"},"@id":"urn:s","foo":1});
+        assert!(parse(&invalid, TxnType::Insert, TxnOpts::default())
+            .unwrap_err()
+            .to_string()
+            .contains("must be true or false"));
     }
 
     #[test]

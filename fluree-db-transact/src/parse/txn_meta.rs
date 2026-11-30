@@ -46,7 +46,7 @@ use crate::error::{Result, TransactError};
 use crate::namespace::NamespaceRegistry;
 use crate::parse::jsonld::expand_datatype_iri;
 use fluree_db_novelty::{TxnMetaEntry, TxnMetaValue, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES};
-use fluree_graph_json_ld::{details_with_policy, ParsedContext};
+use fluree_graph_json_ld::{details_with_policy, property_with_policy, ParsedContext};
 use serde_json::Value;
 
 /// Refuse a txn-meta predicate a transaction may not set.
@@ -143,11 +143,13 @@ pub fn extract_txn_meta(
 
         // The block may override @context; otherwise inherit the outer context.
         let block_context_owned = if let Some(ctx_val) = block_obj.get("@context") {
-            Some(fluree_graph_json_ld::parse_context(ctx_val).map_err(|e| {
+            let mut local = fluree_graph_json_ld::parse_context(ctx_val).map_err(|e| {
                 TransactError::Parse(format!(
                     "invalid @context inside '{TXN_META_SIDECAR_KEY}': {e}"
                 ))
-            })?)
+            })?;
+            local.reject_unmapped_terms = context.reject_unmapped_terms;
+            Some(local)
         } else {
             None
         };
@@ -190,7 +192,7 @@ fn extract_one_entry(
     strict: bool,
     entries: &mut Vec<TxnMetaEntry>,
 ) -> Result<()> {
-    let (expanded_iri, _) = details_with_policy(key, context, strict)?;
+    let (expanded_iri, _) = property_with_policy(key, context, strict)?;
     super::edge_annotations::refuse_reserved_predicate(&expanded_iri)?;
 
     let sid = ns_registry.sid_for_iri(&expanded_iri);

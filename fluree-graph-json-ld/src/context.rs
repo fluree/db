@@ -206,6 +206,8 @@ pub struct ParsedContext {
     /// context, it also applies to the node objects nested in the typed
     /// node. Not inherited by contexts parsed on top of it.
     pub propagate: Option<bool>,
+    /// Ingest option, inherited across context resets and never serialized into a context.
+    pub reject_unmapped_terms: bool,
     /// Term definitions (string keys map to entries)
     pub terms: HashMap<String, ContextEntry>,
 }
@@ -341,7 +343,10 @@ impl ParsedContext {
         }
 
         match context {
-            JsonValue::Null => Ok(ParsedContext::default()), // null resets context
+            JsonValue::Null => Ok(ParsedContext {
+                reject_unmapped_terms: active.reject_unmapped_terms,
+                ..ParsedContext::new()
+            }),
 
             JsonValue::String(s) => {
                 // String context: default vocab

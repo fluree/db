@@ -157,6 +157,20 @@ pub fn iri_checked(compact_iri: &str, context: &ParsedContext, vocab: bool) -> R
 
 // ── Internal dispatch: strict=true → checked, strict=false → unchecked ──
 
+/// Check a property or class after normal term and vocabulary resolution.
+pub(crate) fn check_mapped_term(written: &str, expanded: &str) -> Result<()> {
+    if !expanded.starts_with('@')
+        && !is_variable(expanded)
+        && !expanded.starts_with("_:")
+        && !fluree_vocab::iri::is_absolute_iri(expanded)
+    {
+        return Err(JsonLdError::UnmappedTerm {
+            term: written.into(),
+        });
+    }
+    Ok(())
+}
+
 /// A string that names a node: an `@id`, or a value coerced to one. One in
 /// keyword form (`"@ignoreMe"`) names none: JSON-LD drops it, and Fluree
 /// refuses it, as it refuses such a key on a node.
@@ -197,19 +211,23 @@ pub(crate) fn vocab_or_base(
     ctx: &ParsedContext,
     strict: bool,
 ) -> Result<(String, Option<ContextEntry>)> {
-    match details(s, ctx, true) {
+    let result = match details(s, ctx, true) {
         // No term, prefix or `@vocab` matched, so only `@base` can.
         (expanded, None) => match match_default(s, ctx, false) {
-            Some((iri, entry)) => Ok((iri, Some(entry))),
+            Some((iri, entry)) => (iri, Some(entry)),
             None => {
                 if strict {
                     guard_unresolved(&expanded)?;
                 }
-                Ok((expanded, None))
+                (expanded, None)
             }
         },
-        found => Ok(found),
+        found => found,
+    };
+    if ctx.reject_unmapped_terms && !result.1.as_ref().is_some_and(|e| e.null_mapping) {
+        check_mapped_term(s, &result.0)?;
     }
+    Ok(result)
 }
 
 /// A `@type` value's IRI, or a string a `"@type": "@vocab"` term coerces;
@@ -1091,6 +1109,9 @@ fn expand_node_entries(
             continue;
         }
 
+        if context.reject_unmapped_terms {
+            check_mapped_term(k, &expanded_key)?;
+        }
         // Expand value
         let expanded_values =
             parse_node_value(v, entry.as_ref(), context, keys.nodes, &key_path, strict)?;

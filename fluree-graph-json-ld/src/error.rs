@@ -14,6 +14,11 @@ pub enum JsonLdError {
     )]
     KeywordAsNodeReference { value: String },
 
+    #[error(
+        "Unmapped JSON-LD term '{term}': define it in @context, set @vocab, or use an absolute IRI"
+    )]
+    UnmappedTerm { term: String },
+
     #[error("Invalid IRI mapping for term '{term}'")]
     InvalidIriMapping { term: String, context: JsonValue },
 

@@ -170,6 +170,7 @@ Top-level parse-time options. These control how the transaction is parsed (not w
 
 Currently supported keys:
 
+- **`rejectUnmappedTerms`** (boolean, default `false`) rejects a property or class that expands to a plain name. For example, `{"opts":{"rejectUnmappedTerms":true},"@id":"urn:doc:1","foo":1}` fails with an error naming `foo`. Defining `foo` in `@context` or setting an absolute `@vocab` allows the write. An explicit null term mapping still discards that property. The Rust override is `TxnOpts.reject_unmapped_terms`. This option addresses term resolution. Validation of compact IRI prefixes is controlled separately.
 - **`strictCompactIri`** (bool, default `true`): Reject unresolved compact-looking IRIs (`prefix:suffix` where the prefix is missing from `@context`). Disable only for legacy data where bare `prefix:suffix` strings are intentional. See [IRIs and @context — Strict Compact-IRI Guard](../concepts/iri-and-context.md#strict-compact-iri-guard).
 
 Programmatic Rust callers can override `strictCompactIri` via `TxnOpts.strict_compact_iri`, which takes precedence over the JSON `opts` value.

@@ -175,7 +175,17 @@ pub enum RdfError {
 /// node's `@reifies`, and a triple term `{"@id": {"@id": s, p: o}}`.
 pub fn parse(text: &str, format: RdfFormat, base: Option<&str>) -> Result<Dataset, RdfError> {
     let sink = GraphCollectorSink::with_named_graphs();
-    read(text, format, base, DEFAULT_BLANK_PREFIX, sink).map(|read| read.dataset)
+    read(
+        text,
+        format,
+        ParseOptions {
+            base,
+            ..Default::default()
+        },
+        DEFAULT_BLANK_PREFIX,
+        sink,
+    )
+    .map(|read| read.dataset)
 }
 
 /// A document read with its order: the dataset [`parse`] gives, the
@@ -278,6 +288,8 @@ pub struct ParseOptions<'a> {
     /// different prefixes, their statements can be put together without two
     /// anonymous nodes becoming one. Labels a document writes are kept.
     pub blank_prefix: Option<&'a str>,
+    /// Reject unmapped JSON-LD properties and classes during expansion, including empty properties.
+    pub reject_unmapped_terms: bool,
 }
 
 /// [`parse`], keeping the document's order and prefixes.
@@ -308,7 +320,7 @@ pub fn parse_document_with(
     let sink = GraphCollectorSink::with_named_graphs()
         .with_blank_prefix(blank_prefix)
         .recording_order();
-    let read = read(text, format, options.base, blank_prefix, sink)?;
+    let read = read(text, format, options, blank_prefix, sink)?;
     Ok(Document {
         dataset: read.dataset,
         order: read.order,
@@ -323,7 +335,7 @@ const DEFAULT_BLANK_PREFIX: &str = "b";
 fn read(
     text: &str,
     format: RdfFormat,
-    base: Option<&str>,
+    options: ParseOptions<'_>,
     blank_prefix: &str,
     mut sink: GraphCollectorSink,
 ) -> Result<OrderedDataset, RdfError> {
@@ -334,13 +346,14 @@ fn read(
             } else {
                 Dialect::Turtle
             };
+            let base = options.base;
             let options = ParserOptions::conformant().with_dialect(dialect);
             parse_with_prefixes_base_options(text, &mut sink, &[], base, options)
         }
         RdfFormat::NTriples => parse_ntriples(text, &mut sink),
         RdfFormat::NQuads => parse_nquads(text, &mut sink),
         RdfFormat::JsonLd => {
-            read_jsonld(text, base, &mut sink)?;
+            read_jsonld(text, options, &mut sink)?;
             let mut read = sink.into_ordered_dataset();
             lists_as_cells(&mut read.dataset, &mut read.order, blank_prefix);
             check_absolute(&read.dataset)?;
@@ -353,7 +366,7 @@ fn read(
 
 fn read_jsonld(
     text: &str,
-    base: Option<&str>,
+    options: ParseOptions<'_>,
     sink: &mut GraphCollectorSink,
 ) -> Result<(), RdfError> {
     let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| {
@@ -369,16 +382,14 @@ fn read_jsonld(
         }
     })?;
     let invalid = |e: &dyn fmt::Display| RdfError::Invalid(e.to_string());
-    let expanded = match base {
-        Some(base) => {
-            let context =
-                fluree_graph_json_ld::parse_context(&serde_json::json!({ "@base": base }))
-                    .map_err(|e| invalid(&e))?;
-            fluree_graph_json_ld::expand_with_context(&doc, &context)
-        }
-        None => fluree_graph_json_ld::expand(&doc),
-    }
-    .map_err(|e| invalid(&e))?;
+    let mut context = match options.base {
+        Some(base) => fluree_graph_json_ld::parse_context(&serde_json::json!({ "@base": base }))
+            .map_err(|e| invalid(&e))?,
+        None => fluree_graph_json_ld::ParsedContext::new(),
+    };
+    context.reject_unmapped_terms = options.reject_unmapped_terms;
+    let expanded =
+        fluree_graph_json_ld::expand_with_context(&doc, &context).map_err(|e| invalid(&e))?;
     fluree_graph_json_ld::adapter::to_graph_events(&expanded, sink).map_err(|e| invalid(&e))
 }
 
@@ -1372,8 +1383,8 @@ mod tests {
         );
         let labels = |format, doc: &str, blank_prefix| {
             let options = ParseOptions {
-                base: None,
                 blank_prefix,
+                ..Default::default()
             };
             let read = parse_document_with(doc, format, options).unwrap();
             blank_node_labels(&read.dataset)
@@ -1401,8 +1412,8 @@ mod tests {
 
         for unusable in ["-", "a b", "_:x"] {
             let options = ParseOptions {
-                base: None,
                 blank_prefix: Some(unusable),
+                ..Default::default()
             };
             let refused = parse_document_with(&doc, json_ld, options);
             assert!(matches!(refused, Err(RdfError::Invalid(_))), "{unusable:?}");

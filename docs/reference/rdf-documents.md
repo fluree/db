@@ -180,10 +180,13 @@ object is a triple term into a reification.
 - **An IRI left relative after expansion is an error.** This is usually a
   property with no `@context` entry. JSON-LD processors usually drop such a
   property without telling you; Fluree's reader names it instead.
-- **`@direction` is read from a value object only.** It joins the language
-  tag (`ar` and `rtl` read as `"…"@ar--rtl`), and the writer gives it back as
-  `@language` and `@direction`. A default `@direction` in a `@context` is not
-  read, and a direction with no language is dropped.
+  For Python use `fluree.parse(doc, reject_unmapped_terms=True)` to check
+  property and class names during expansion, including properties with empty
+  values. Rust exposes the same option on `rdf::ParseOptions`.
+- **Base direction.** A bare string takes the term or context direction. A
+  value object takes its explicit `@direction`. With a language, the pair
+  forms one tag (`ar--rtl`), which the writer emits as `@language` and
+  `@direction`. A string with a direction alone reads as a plain string.
 - **No framing:** output is compacted only with the prefixes you pass.
 
 ## Canonicalization

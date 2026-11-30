@@ -262,11 +262,21 @@ pub fn details_with_policy(
     context: &ParsedContext,
     strict: bool,
 ) -> Result<(String, Option<ContextEntry>)> {
-    if strict {
-        expand::details_checked(compact_iri, context, true)
-    } else {
-        Ok(expand::details(compact_iri, context, true))
+    details_with_vocab_policy(compact_iri, context, true, strict)
+}
+
+/// Resolve a predicate, applying the caller's unmapped-term policy as well
+/// as its compact-IRI policy.
+pub fn property_with_policy(
+    compact_iri: &str,
+    context: &ParsedContext,
+    strict: bool,
+) -> Result<(String, Option<ContextEntry>)> {
+    let result = details_with_policy(compact_iri, context, strict)?;
+    if context.reject_unmapped_terms && !result.1.as_ref().is_some_and(|term| term.null_mapping) {
+        expand::check_mapped_term(compact_iri, &result.0)?;
     }
+    Ok(result)
 }
 
 /// Expand IRI details with explicit vocab/base control, strict or permissive.
