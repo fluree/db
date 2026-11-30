@@ -70,6 +70,9 @@ pub struct ModelHead {
     pub commit_id: Option<ContentId>,
 }
 
+/// The head each model ledger is read at, by the model's canonical id.
+pub(crate) type ModelHeads = HashMap<LedgerId, ModelHead>;
+
 /// Memo / cycle-detection / governance-cache key. Includes `ArtifactKind`
 /// so concurrent (within one request) resolutions for different artifact
 /// kinds against the same `(ledger, graph, head)` don't collide.

@@ -5,6 +5,7 @@
 use fluree_db_core::VerifiedIdentity;
 use std::sync::Arc;
 
+use crate::cross_ledger::ModelHeads;
 use crate::view::{GraphDb, ReasoningModePrecedence};
 use crate::{
     config_resolver, time_resolve, ApiError, Fluree, GovernanceOptions, LedgerHandle, LedgerView,
@@ -40,9 +41,13 @@ use tracing::Instrument;
 ///
 /// Keyed by the parsed [`LedgerId`], so `ledger` and `ledger:main` are one
 /// ledger here.
+///
+/// It also holds the head each model ledger is read at: the first member to
+/// read a model captures its head, and every other member reads it there.
 #[derive(Default)]
 pub(crate) struct LedgerLoads {
     loads: Vec<(LedgerId, Option<TimeSpec>, GraphDb)>,
+    model_heads: Arc<ModelHeads>,
 }
 
 impl LedgerLoads {
@@ -55,6 +60,20 @@ impl LedgerLoads {
 
     fn insert(&mut self, ledger_id: LedgerId, spec: Option<&TimeSpec>, view: &GraphDb) {
         self.loads.push((ledger_id, spec.cloned(), view.clone()));
+    }
+
+    /// The model heads the members so far have captured.
+    pub(crate) fn model_heads(&self) -> &Arc<ModelHeads> {
+        &self.model_heads
+    }
+
+    /// Keep the model heads `view` captured. One already kept stays.
+    pub(crate) fn keep_model_heads(&mut self, view: &GraphDb) {
+        for (model, head) in view.cross_ledger_resolved_heads().iter() {
+            if !self.model_heads.contains_key(model) {
+                Arc::make_mut(&mut self.model_heads).insert(model.clone(), head.clone());
+            }
+        }
     }
 }
 
@@ -872,10 +891,11 @@ impl Fluree {
     ///
     /// Also returns the model version the override control was read at, for
     /// the view to carry: the source's policies are then read at that version
-    /// too.
+    /// too. A model in `model_heads` is read at its head there.
     pub(crate) async fn graph_source_model_config(
         &self,
         record: &fluree_db_nameservice::GraphSourceRecord,
+        model_heads: &ModelHeads,
     ) -> Result<(
         Option<fluree_db_core::ledger_config::ResolvedConfig>,
         Option<ModelVersion>,
@@ -891,7 +911,7 @@ impl Fluree {
                 config.as_mut().and_then(|c| c.policy.as_mut()),
             ) {
                 let (override_control, read_at) =
-                    Box::pin(self.model_override_control(model)).await?;
+                    Box::pin(self.model_override_control(model, model_heads)).await?;
                 policy.override_control = override_control;
                 version = read_at;
             }
@@ -899,14 +919,15 @@ impl Fluree {
         }
         #[cfg(not(feature = "iceberg"))]
         {
-            let _ = record;
+            let _ = (record, model_heads);
             Ok((None, None))
         }
     }
 
     /// The override control the model ledger `model` configures for its
-    /// policy defaults, and the model version it was read at: the head its
-    /// nameservice record names, as for every cross-ledger reference. A model
+    /// policy defaults, and the model version it was read at: its head in
+    /// `model_heads`, or else the one its nameservice record names, as for
+    /// every cross-ledger reference. A model
     /// that is not a ledger yet resolves to the default, at no version: the
     /// source's policy cannot be read from it either, so a governed request
     /// fails there.
@@ -919,31 +940,22 @@ impl Fluree {
     async fn model_override_control(
         &self,
         model: &str,
+        model_heads: &ModelHeads,
     ) -> Result<(
         fluree_db_core::ledger_config::OverrideControl,
         Option<ModelVersion>,
     )> {
         let id = LedgerId::parse(model)?;
-        // Taken before the record is read, as `notify_planned` requires.
-        let planned_on = match &self.ledger_manager {
-            Some(manager) => Some(manager.line_of(&id).await),
-            None => None,
+        let (id, head) = match model_heads.get(&id) {
+            Some(head) => (id, head.clone()),
+            None => match self.current_model_version(&id).await? {
+                Some(version) => version,
+                None => return Ok((Default::default(), None)),
+            },
         };
-        let record = match self.nameservice().lookup(&id).await? {
-            Some(record) if !record.retracted => record,
-            _ => return Ok((Default::default(), None)),
-        };
-        let id = record.ledger_id.clone();
-        let head = crate::cross_ledger::ModelHead {
-            t: record.commit_t,
-            commit_id: record.commit_head_id.clone(),
-        };
-        if let (Some(manager), Some(planned_on)) = (&self.ledger_manager, planned_on) {
-            catch_up_cached_model(manager, record, planned_on).await;
-        }
-        // Serves the cached model only at the record's commit. One at the same
-        // `t` on another commit (the model was dropped and created again) is
-        // not caught up above, and is passed over here.
+        // Serves the cached model only at that commit. One at the same `t` on
+        // another commit (the model was dropped and created again) is not
+        // caught up, and is passed over here.
         let view = self
             .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
             .await?;
@@ -954,6 +966,32 @@ impl Fluree {
             .map(|policy| policy.override_control.clone())
             .unwrap_or_default();
         Ok((override_control, Some((id, head))))
+    }
+
+    /// The version of `model` its nameservice record names, with a cached copy
+    /// behind it caught up; `None` when there is no such ledger.
+    #[cfg(feature = "iceberg")]
+    async fn current_model_version(&self, model: &LedgerId) -> Result<Option<ModelVersion>> {
+        // Taken before the record is read, as `notify_planned` requires.
+        let planned_on = match &self.ledger_manager {
+            Some(manager) => Some(manager.line_of(model).await),
+            None => None,
+        };
+        let record = match self.nameservice().lookup(model).await? {
+            Some(record) if !record.retracted => record,
+            _ => return Ok(None),
+        };
+        let version = (
+            record.ledger_id.clone(),
+            crate::cross_ledger::ModelHead {
+                t: record.commit_t,
+                commit_id: record.commit_head_id.clone(),
+            },
+        );
+        if let (Some(manager), Some(planned_on)) = (&self.ledger_manager, planned_on) {
+            catch_up_cached_model(manager, record, planned_on).await;
+        }
+        Ok(Some(version))
     }
 
     /// Validate a graph source's `--model` reference at registration and
@@ -1074,6 +1112,18 @@ impl Fluree {
         address: &LedgerRef,
         spec: &TimeSpec,
     ) -> Result<Option<GraphDb>> {
+        self.resolve_graph_source_in_dataset(address, spec, &LedgerLoads::default())
+            .await
+    }
+
+    /// [`Self::resolve_graph_source_address`] for one source of a dataset: a
+    /// model another member has read is read at the same head.
+    pub(crate) async fn resolve_graph_source_in_dataset(
+        &self,
+        address: &LedgerRef,
+        spec: &TimeSpec,
+        loads: &LedgerLoads,
+    ) -> Result<Option<GraphDb>> {
         let gs_id = address.id().clone();
 
         // A drop leaves the record as a tombstone.
@@ -1120,11 +1170,13 @@ impl Fluree {
         // The default graph routes to the virtual provider and uses its model
         // configuration. Shared graph selection removes both when selecting an
         // empty system graph, for fragments and explicit dataset selectors alike.
-        let (config, model_version) = self.graph_source_model_config(&record).await?;
+        let (config, model_version) = self
+            .graph_source_model_config(&record, loads.model_heads())
+            .await?;
         db.resolved_config = config;
+        db.cross_ledger_resolved_heads = Arc::clone(loads.model_heads());
         if let Some((model, head)) = model_version {
-            db.cross_ledger_resolved_heads =
-                Arc::new(std::collections::HashMap::from([(model, head)]));
+            Arc::make_mut(&mut db.cross_ledger_resolved_heads).insert(model, head);
         }
         db.graph_source_id = Some(gs_id.to_string().into());
         db.graph_source_time = graph_source_time;
