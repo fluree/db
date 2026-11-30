@@ -720,20 +720,26 @@ fn holds_structured_value(type_iri: Option<&str>, val: &JsonValue) -> bool {
     }
 }
 
+/// Alternate spelling to check when a context aliases the type keyword.
+fn type_mapping(context: &ParsedContext) -> Option<&str> {
+    if context.type_key == "@type" {
+        return None;
+    }
+    context.get(&context.type_key)?.id.as_deref()
+}
+
 /// Parse @type values and return expanded types with potentially updated
 /// context, and whether the types' scoped contexts reach the node objects
 /// nested in the node: only one marked `"@propagate": true` does.
 fn parse_type<'c>(
     node_map: &Map<String, JsonValue>,
     context: &'c ParsedContext,
+    type_id: Option<&str>,
     strict: bool,
 ) -> Result<(Vec<String>, Cow<'c, ParsedContext>, bool)> {
-    let type_key = &context.type_key;
-    let type_id = context.get(type_key).and_then(|e| e.id.clone());
-
     let type_val = node_map
-        .get(type_key)
-        .or_else(|| type_id.as_ref().and_then(|id| node_map.get(id)));
+        .get(&context.type_key)
+        .or_else(|| type_id.and_then(|key| node_map.get(key)));
 
     if let Some(type_val) = type_val {
         // A value object where a node goes is refused later, as no node; its
@@ -986,7 +992,8 @@ fn expand_object(
     strict: bool,
 ) -> Result<JsonValue> {
     // Parse @type and get updated context
-    let (types, context_with_types, propagates) = parse_type(map, merged_context, strict)?;
+    let type_id = type_mapping(merged_context);
+    let (types, context_with_types, propagates) = parse_type(map, merged_context, type_id, strict)?;
 
     // Build result
     let mut result = Map::new();
@@ -997,8 +1004,6 @@ fn expand_object(
     }
 
     // Process other keys
-    let type_key = merged_context.type_key.clone();
-    let type_id = merged_context.get(&type_key).and_then(|e| e.id.clone());
     let keys = NodeKeys {
         context: &context_with_types,
         nodes: if propagates {
@@ -1006,8 +1011,8 @@ fn expand_object(
         } else {
             merged_context
         },
-        type_key: &type_key,
-        type_id: type_id.as_deref(),
+        type_key: &merged_context.type_key,
+        type_id,
         strict,
     };
     expand_node_entries(map, &keys, path, false, &mut result)?;
@@ -1205,7 +1210,12 @@ fn expand_nest_value(
                 })
             }
         };
-        let (types, _, _) = parse_type(nested, keys.context, keys.strict)?;
+        let (types, _, _) = parse_type(
+            nested,
+            keys.context,
+            type_mapping(keys.context),
+            keys.strict,
+        )?;
         if !types.is_empty() {
             let slot = result
                 .entry("@type".to_string())
