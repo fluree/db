@@ -959,15 +959,14 @@ impl Worker {
     }
 
     /// Stage a retention batch: exact retractions committed only against the
-    /// head they were verified at. A moved head (or novelty near its limit)
+    /// head they were verified at. A moved head, or novelty near its limit,
     /// poisons the entry at once with a reason the submitting worker reads
-    /// as "recompute", instead of retrying a batch that can never apply.
+    /// as "recompute" or "defer" (see [`retention_failure`]).
     async fn stage_retention(
         &self,
         ledger_id: &str,
         batch: &str,
     ) -> Result<StagedOutcome, WorkerError> {
-        use fluree_db_api::retention::{DEFERRED, HEAD_MOVED};
         let batch = crate::local::decode_retention_batch(batch).map_err(|e| {
             stage(PoisonReason::BodyMalformed {
                 error: e.to_string(),
@@ -981,17 +980,7 @@ impl Worker {
             .await;
         let (write_guard, staged_commit) = match built {
             Ok(built) => built,
-            Err(e) if e.is_commit_conflict() => {
-                return Err(stage(PoisonReason::BodyMalformed {
-                    error: format!("{HEAD_MOVED} (verified at t {expected_t}): {e}"),
-                }))
-            }
-            Err(ApiError::Transact(fluree_db_api::TransactError::NoveltyAtMax)) => {
-                return Err(stage(PoisonReason::BodyMalformed {
-                    error: DEFERRED.to_string(),
-                }))
-            }
-            Err(e) => return Err(build_commit_failure(e)),
+            Err(e) => return Err(retention_failure(e, expected_t)),
         };
         let write_guard = write_guard
             .ok_or_else(|| stage_failure("retention batch: the ledger manager holds no lock"))?;
@@ -2064,6 +2053,29 @@ fn build_commit_failure(err: ApiError) -> WorkerError {
     }
 }
 
+/// A retention batch that failed to build. A batch whose head moved is
+/// recomputed, and one that finds novelty with no room until a build drains
+/// it is deferred, as outside a cluster; either is poisoned at once with the
+/// reason the submitting worker reads. Anything else fails as a transaction
+/// would.
+fn retention_failure(err: ApiError, expected_t: i64) -> WorkerError {
+    use fluree_db_api::retention::{DEFERRED, HEAD_MOVED};
+    if err.is_commit_conflict() {
+        return stage(PoisonReason::BodyMalformed {
+            error: format!("{HEAD_MOVED} (verified at t {expected_t}): {err}"),
+        });
+    }
+    if matches!(
+        crate::local::novelty_refusal(&err),
+        Some(crate::local::NoveltyRefusal::Drainable)
+    ) {
+        return stage(PoisonReason::BodyMalformed {
+            error: DEFERRED.to_string(),
+        });
+    }
+    build_commit_failure(err)
+}
+
 /// A novelty refusal: a delta too large for novelty however far it drains
 /// is poisoned with its own reason, and one that fits once it drains waits
 /// for a build.
@@ -2230,6 +2242,38 @@ mod tests {
 
     fn cid(seed: u8) -> ContentId {
         ContentId::new(ContentKind::Commit, &[seed])
+    }
+
+    /// A retention batch that finds novelty full is deferred whether novelty
+    /// is at its ceiling or the batch would cross it, as outside a cluster;
+    /// one too large for novelty however far it drains is refused.
+    #[test]
+    fn a_retention_batch_defers_on_novelty_that_drains() {
+        use fluree_db_api::{retention::DEFERRED, TransactError};
+        let deferred = |err: TransactError| {
+            let failure = retention_failure(ApiError::Transact(err), 4);
+            matches!(&failure, WorkerError::Stage(reason)
+                if matches!(&**reason, PoisonReason::BodyMalformed { error } if error == DEFERRED))
+        };
+        assert!(deferred(TransactError::NoveltyAtMax));
+        assert!(deferred(TransactError::NoveltyWouldExceed {
+            current_bytes: 60,
+            delta_bytes: 50,
+            max_bytes: 100,
+        }));
+        let too_large = retention_failure(
+            ApiError::Transact(TransactError::NoveltyWouldExceed {
+                current_bytes: 0,
+                delta_bytes: 100,
+                max_bytes: 100,
+            }),
+            4,
+        );
+        assert!(
+            matches!(&too_large, WorkerError::Stage(reason)
+                if matches!(**reason, PoisonReason::NoveltyDeltaTooLarge { .. })),
+            "{too_large:?}"
+        );
     }
 
     #[test]
