@@ -642,6 +642,11 @@ fn head_object_term(
             }
         }
         JsonValue::Object(map) => {
+            let canonical = ctx
+                .context
+                .canonical_literal_aliases(map)
+                .map_err(|err| invalid(label, err.to_string()))?;
+            let map = canonical.as_ref().unwrap_or(map);
             if let Some(inner) = map.get("@value") {
                 return head_value_object(inner, map, ctx, snapshot, label);
             }

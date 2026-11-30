@@ -259,18 +259,24 @@ fn is_vector_type(type_val: Option<&TypeValue>) -> bool {
     )
 }
 
-/// Check if map is a @list container
-fn is_list_item(map: &Map<String, JsonValue>) -> bool {
-    (map.contains_key("@list") || map.contains_key("list"))
-        && (map.len() == 1
-            || (map.len() == 2 && (map.contains_key("@index") || map.contains_key("index"))))
-}
-
-/// Check if map is a @set container
-fn is_set_item(map: &Map<String, JsonValue>) -> bool {
-    (map.contains_key("@set") || map.contains_key("set"))
-        && (map.len() == 1
-            || (map.len() == 2 && (map.contains_key("@index") || map.contains_key("index"))))
+/// Keep Fluree's unprefixed list/set shorthand unless the active context
+/// gives the key its own meaning.
+fn is_container_item(
+    map: &Map<String, JsonValue>,
+    keyword: &str,
+    short: &str,
+    context: &ParsedContext,
+    entry: Option<&ContextEntry>,
+) -> bool {
+    (map.len() == 1
+        || (map.len() == 2 && (map.contains_key("@index") || map.contains_key("index"))))
+        && (map.contains_key(keyword)
+            || (map.contains_key(short)
+                && entry
+                    .and_then(|e| e.context.as_ref())
+                    .and_then(|ctx| ctx.get(short))
+                    .or_else(|| context.get(short))
+                    .is_none_or(|term| term.id.as_deref() == Some(keyword))))
 }
 
 /// Parse a value based on its type and context info. `context` expands the
@@ -398,15 +404,13 @@ fn parse_node_value(
 
                 let expanded = match item {
                     JsonValue::Object(map)
-                        if map.contains_key("@value")
-                            || map.contains_key("value")
-                            || is_list_item(map)
-                            || is_set_item(map) =>
+                        if is_container_item(map, "@list", "list", context, entry)
+                            || is_container_item(map, "@set", "set", context, entry) =>
                     {
                         parse_node_value(item, entry, context, nodes, &item_path, strict)?
                     }
-                    JsonValue::Object(_) => vec![expand_nested_node(
-                        item,
+                    JsonValue::Object(map) => vec![expand_nested_node(
+                        map,
                         entry,
                         context,
                         nodes,
@@ -435,7 +439,7 @@ fn parse_node_value(
 
         JsonValue::Object(map) => {
             // Check for @list
-            if is_list_item(map) {
+            if is_container_item(map, "@list", "list", context, entry) {
                 let list_val = map.get("@list").or_else(|| map.get("list")).unwrap();
                 let list_path = path.key("@list");
                 let expanded =
@@ -446,14 +450,18 @@ fn parse_node_value(
             }
 
             // Check for @set (flatten it)
-            if is_set_item(map) {
+            if is_container_item(map, "@set", "set", context, entry) {
                 let set_val = map.get("@set").or_else(|| map.get("set")).unwrap();
                 return parse_node_value(set_val, entry, context, nodes, &path.key("@set"), strict);
             }
 
-            // Check for @value
-            if map.contains_key("@value") || map.contains_key("value") {
-                return parse_value_object(map, context, nodes, path, strict);
+            if entry.and_then(|e| e.container.as_ref()).is_some()
+                && (map.contains_key("@value")
+                    || (map.contains_key("value") && !context.contains("value")))
+            {
+                return Ok(vec![expand_nested_node(
+                    map, entry, context, nodes, &mut None, path, strict,
+                )?]);
             }
 
             // Check for @container: @language
@@ -536,7 +544,7 @@ fn parse_node_value(
             }
 
             Ok(vec![expand_nested_node(
-                value, entry, context, nodes, &mut None, path, strict,
+                map, entry, context, nodes, &mut None, path, strict,
             )?])
         }
     }
@@ -546,7 +554,7 @@ fn parse_node_value(
 /// property's scoped context applied. A lone `{"@id": …}` reference stays in
 /// `context`, as the expansion algorithm keeps it in the typed node's.
 fn expand_nested_node(
-    value: &JsonValue,
+    map: &Map<String, JsonValue>,
     entry: Option<&ContextEntry>,
     context: &ParsedContext,
     nodes: &ParsedContext,
@@ -559,10 +567,17 @@ fn expand_nested_node(
         apply_scoped_context(&mut merged, scoped);
         merged
     };
-    let is_reference = value.as_object().is_some_and(|map| {
-        map.len() == 1 && map.keys().all(|k| k == "@id" || *k == context.id_key)
-    });
-    let ctx = match (entry.and_then(|e| e.context.as_deref()), is_reference) {
+    guard_depth(path)?;
+    // A type-scoped context still applies to references and value objects.
+    let use_active = !std::ptr::eq(context, nodes)
+        && ((map.len() == 1 && map.keys().all(|k| k == "@id" || *k == context.id_key))
+            || map.contains_key("@value")
+            || map.contains_key("value")
+            || (context.has_literal_aliases
+                && map.keys().any(|k| {
+                    context.get(k).and_then(|term| term.id.as_deref()) == Some("@value")
+                })));
+    let ctx = match (entry.and_then(|e| e.context.as_deref()), use_active) {
         (None, true) => Cow::Borrowed(context),
         (None, false) => Cow::Borrowed(nodes),
         (Some(scoped), true) => Cow::Owned(with_scoped(context, scoped)),
@@ -570,19 +585,33 @@ fn expand_nested_node(
             Cow::Borrowed(&*scoped_nodes.get_or_insert_with(|| with_scoped(nodes, scoped)))
         }
     };
-    expand_node_internal(value, &ctx, path, strict)
+    let local;
+    let ctx = if let Some(definition) = get_context(map) {
+        local = ParsedContext::parse(Some(&ctx), definition)?;
+        &local
+    } else {
+        &*ctx
+    };
+    let canonical = ctx.canonical_literal_aliases(map)?;
+    let members = canonical.as_ref().unwrap_or(map);
+    if let Some(val) = members
+        .get("@value")
+        .or_else(|| members.get("value").filter(|_| !ctx.contains("value")))
+    {
+        return parse_value_object(val, members, ctx, nodes, path, strict);
+    }
+    expand_object(map, ctx, path, strict)
 }
 
 /// Parse a @value object
 fn parse_value_object(
+    val: &JsonValue,
     map: &Map<String, JsonValue>,
     context: &ParsedContext,
     nodes: &ParsedContext,
     path: &Path<'_>,
     strict: bool,
-) -> Result<Vec<JsonValue>> {
-    let val = map.get("@value").or_else(|| map.get("value")).unwrap();
-
+) -> Result<JsonValue> {
     // Check for explicit @type
     let explicit_type = match map
         .get("@type")
@@ -664,7 +693,7 @@ fn parse_value_object(
     }
     keep_lifetime_shorthand(map, &mut obj);
 
-    Ok(vec![JsonValue::Object(obj)])
+    Ok(JsonValue::Object(obj))
 }
 
 /// `@ttl` / `@expiresAt`: a transaction's shorthand for the lifetime of the
@@ -807,6 +836,7 @@ fn apply_scoped_context(active: &mut ParsedContext, scoped: &ParsedContext) {
             (term.clone(), entry)
         })
         .collect();
+    active.has_literal_aliases |= scoped.has_literal_aliases;
     active.terms.extend(resolved);
     if scoped.language.is_some() || scoped.language_null {
         active.language.clone_from(&scoped.language);
@@ -1299,6 +1329,63 @@ pub fn node_checked(node_map: &JsonValue, context: &ParsedContext) -> Result<Jso
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn literal_aliases_follow_the_active_context() {
+        let doc = json!({"@context":{
+            "@vocab":"urn:ex:", "v":"@value", "lang":"@language",
+            "scoped":{"@id":"urn:ex:scoped","@context":{"text":"@value"}},
+            "raw":{"@id":"urn:ex:raw","@type":"@json"}, "list":"@value",
+            "byIndex":{"@id":"urn:ex:byIndex","@container":"@index"}
+        }, "items":[{"v":"one","lang":"en"},{"@value":"deux","lang":"fr"},
+                     {"@context":{"v":"urn:ex:field"},"v":"node"}],
+           "scoped":{"text":"three","lang":"en"}, "short":{"list":"four"},
+           "byIndex":{"@value":"five"},
+           "raw":{"v":"keep","lang":"as data"}});
+        let result = crate::expand_checked(&doc).unwrap();
+        assert_eq!(
+            result["urn:ex:items"],
+            json!([
+                {"@value":"one","@language":"en"},{"@value":"deux","@language":"fr"},
+                {"urn:ex:field":[{"@value":"node"}]}
+            ])
+        );
+        assert_eq!(result["urn:ex:short"], json!([{"@value":"four"}]));
+        assert_eq!(result["urn:ex:byIndex"], json!([{"@value":"five"}]));
+        assert_eq!(
+            result["urn:ex:scoped"],
+            json!([{"@value":"three","@language":"en"}])
+        );
+        assert_eq!(
+            result["urn:ex:raw"][0]["@value"],
+            json!({"v":"keep","lang":"as data"})
+        );
+        for invalid in [
+            json!({"v":"x","@value":"y"}),
+            json!({"v":"x","lang":"en","@language":"fr"}),
+        ] {
+            let bad = json!({"@context":{"v":"@value","lang":"@language"},"urn:ex:p":invalid});
+            assert!(matches!(
+                crate::expand_checked(&bad),
+                Err(JsonLdError::InvalidKeywordValue { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn none_type_mapping_preserves_native_values_and_language_defaults() {
+        let definition =
+            json!({"@language":"ar","@direction":"rtl","p":{"@id":"urn:ex:p","@type":"@none"}});
+        let context = ParsedContext::parse(None, &definition).unwrap();
+        assert_eq!(context.to_json()["p"]["@type"], "@none");
+        let doc = json!({"@context":definition, "p":["01",1,true,{"@value":"plain"}]});
+        assert_eq!(
+            crate::expand_checked(&doc).unwrap()["urn:ex:p"],
+            json!([
+                {"@value":"01","@language":"ar--rtl"},{"@value":1},{"@value":true},{"@value":"plain"}
+            ])
+        );
+    }
 
     #[test]
     fn test_expand_iri_exact_match() {

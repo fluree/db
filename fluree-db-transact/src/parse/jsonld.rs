@@ -1881,6 +1881,8 @@ fn parse_values_cell(
                 return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
             }
 
+            let canonical = context.canonical_literal_aliases(map)?;
+            let map = canonical.as_ref().unwrap_or(map);
             let value_val = map.get("@value").ok_or_else(|| {
                 TransactError::Parse("values object must contain @id or @value".to_string())
             })?;

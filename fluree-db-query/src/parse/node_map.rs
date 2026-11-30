@@ -828,6 +828,29 @@ fn parse_property(
         return parse_path_alias_usage(path_expr, value, subject, ctx.ctx, query);
     }
 
+    // Keep JSON-typed property payloads opaque. All other object patterns use
+    // the normal literal parser after resolving any value/language aliases.
+    let canonical = if ctx.ctx.context.has_literal_aliases {
+        match value.as_object() {
+            Some(map)
+                if !ctx
+                    .ctx
+                    .context
+                    .get(key)
+                    .is_some_and(|term| term.type_ == Some(TypeValue::Json)) =>
+            {
+                ctx.ctx
+                    .context
+                    .canonical_literal_aliases(map)?
+                    .map(JsonValue::Object)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let value = canonical.as_ref().unwrap_or(value);
+
     // Check if predicate is a variable (e.g., "?p")
     let (predicate, context_entry, is_reverse) = if is_variable(key) {
         // Variable predicates must bind to references (variables or @id),
@@ -1156,7 +1179,7 @@ fn parse_property(
     let mut pattern =
         build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
     if !is_reverse
-        && term_type.is_none()
+        && matches!(term_type, None | Some(TypeValue::Uncoerced))
         && matches!(string_value, StringValue::Literal)
         && value
             .as_str()

@@ -192,6 +192,8 @@ fn parse_jsonld_object(
         return parse_iri_binding(id_val, ctx);
     }
 
+    let canonical = ctx.context.canonical_literal_aliases(map)?;
+    let map = canonical.as_ref().unwrap_or(map);
     // Handle @value with @type and @language
     parse_typed_literal(map, ctx)
 }

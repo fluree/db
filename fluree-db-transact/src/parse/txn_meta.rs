@@ -295,6 +295,8 @@ fn json_to_single_txn_meta_value(
                 });
             }
 
+            let canonical = context.canonical_literal_aliases(obj)?;
+            let obj = canonical.as_ref().unwrap_or(obj);
             // @value object → literal with optional @type or @language
             if let Some(val) = obj.get("@value") {
                 return parse_value_object(val, obj, context, ns_registry, strict);

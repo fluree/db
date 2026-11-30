@@ -77,8 +77,9 @@ Fluree supports JSON-LD 1.1:
 - @graph for multiple entities, and named graph objects (an object whose `@id` names the graph and whose `@graph` holds its nodes)
 - @reverse, @included and @nest
 - @value and @type for literals
-- @language for language tags
+- @language for language tags. A context can alias both `@value` and `@language`, so `{"text": "bonjour", "lang": "fr"}` denotes `"bonjour"@fr` under `{"text": "@value", "lang": "@language"}`.
 - Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped. A term's `@type` and `@language`, and the default `@language`, apply to a bare value; a value object (`{"@value": ...}`) takes only its own
+- A term with `"@type": "@none"` preserves native JSON numbers, booleans and strings. A bare string still takes the applicable language and direction.
 - `@container` values `@list`, `@set`, `@language` and `@index`
 - Nested objects
 - Arrays
@@ -492,6 +493,10 @@ Type the property's values `xsd:double` in the client's context to keep writing 
 JSON-LD output from CONSTRUCT, `rdf::serialize` and the ontology writer writes a number or boolean bare only where a JSON-LD reader gets the same literal back: a whole `xsd:double` is written `{"@value": 10.0, "@type": "http://www.w3.org/2001/XMLSchema#double"}`, and a number or boolean under any datatype other than `xsd:integer`, `xsd:double` or `xsd:boolean` (`xsd:int`, `xsd:long`, `xsd:float`, a datatype of your own) carries its `@type`. Each used to be a bare number, read back as `xsd:integer` or `xsd:double`. A SELECT result still writes a stored `xsd:double` as a bare number, so a whole one sent back untyped is an integer.
 
 A JSON number of 16 or more significant digits can also read differently; see [A JSON number reads as the nearest double](#a-json-number-reads-as-the-nearest-double).
+
+#### Literal keyword aliases and uncoerced values
+
+An insert or query can now use the context's aliases for `@value` and `@language` inside a value object. Earlier versions could interpret the object as a nested node or lose its language. A property declared with `"@type": "@none"` now accepts an ordinary string, number or boolean. To correct older data that used one of these forms, compare the stored facts with the original document before replacing them.
 
 #### A JSON-LD value object is taken as written (breaking)
 

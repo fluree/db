@@ -18,6 +18,7 @@ pub enum Container {
 pub enum TypeValue {
     Id,          // @id - value is an IRI reference
     Vocab,       // @vocab
+    Uncoerced,   // @none - retain native values and normal language defaults
     Json,        // @json - JSON literal
     Iri(String), // Specific datatype IRI
 }
@@ -122,6 +123,7 @@ impl ContextEntry {
             let type_str = match t {
                 TypeValue::Id => "@id".to_string(),
                 TypeValue::Vocab => "@vocab".to_string(),
+                TypeValue::Uncoerced => "@none".to_string(),
                 TypeValue::Json => "@json".to_string(),
                 TypeValue::Iri(iri) => iri.clone(),
             };
@@ -208,6 +210,8 @@ pub struct ParsedContext {
     pub propagate: Option<bool>,
     /// Ingest option, inherited across context resets and never serialized into a context.
     pub reject_unmapped_terms: bool,
+    /// True if this context or a parent declared a value or language alias.
+    pub has_literal_aliases: bool,
     /// Term definitions (string keys map to entries)
     pub terms: HashMap<String, ContextEntry>,
 }
@@ -234,6 +238,35 @@ impl ParsedContext {
             language,
             term.and_then(|t| t.direction).or(self.direction),
         ))
+    }
+
+    /// Canonicalize the immediate members of a literal object when it uses a keyword
+    /// alias. Leave nested payloads (especially RDF JSON) untouched.
+    pub fn canonical_literal_aliases(
+        &self,
+        map: &Map<String, JsonValue>,
+    ) -> Result<Option<Map<String, JsonValue>>> {
+        if !self.has_literal_aliases {
+            return Ok(None);
+        }
+        let mut canonical = None;
+        for key in map.keys().filter(|key| !key.starts_with('@')) {
+            let keyword = match self.get(key).and_then(|term| term.id.as_deref()) {
+                Some("@value") => "@value",
+                Some("@language") => "@language",
+                _ => continue,
+            };
+            let result = canonical.get_or_insert_with(|| map.clone());
+            if result.contains_key(keyword) {
+                return Err(JsonLdError::InvalidKeywordValue {
+                    keyword,
+                    reason: "multiple keys expand to the same keyword",
+                });
+            }
+            let value = result.remove(key).expect("original alias key");
+            result.insert(keyword.to_owned(), value);
+        }
+        Ok(canonical)
     }
 
     /// Get a term entry by key
@@ -493,6 +526,9 @@ fn parse_context_map(
             let entry =
                 parse_context_entry(key, value, map, base, default_vocab.as_deref(), depth)?;
 
+            result.has_literal_aliases |=
+                matches!(entry.id.as_deref(), Some("@value" | "@language"));
+
             // Track if this entry defines @id
             if entry.id.as_deref() == Some("@id") {
                 result.id_key = key.clone();
@@ -615,6 +651,7 @@ fn parse_type_value(
                 "@id" => Ok(Some(TypeValue::Id)),
                 "@vocab" => Ok(Some(TypeValue::Vocab)),
                 "@json" => Ok(Some(TypeValue::Json)),
+                "@none" => Ok(Some(TypeValue::Uncoerced)),
                 _ => Ok(Some(TypeValue::Iri(resolved))),
             }
         }

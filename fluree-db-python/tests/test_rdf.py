@@ -46,6 +46,28 @@ def test_directional_jsonld_query_matches_only_the_written_language_and_directio
         assert not list(ledger.query({"select": ["?v"], "where": {"@id": EX + "d", EX + "title": "?v"}}))
 
 
+def test_jsonld_literal_aliases_and_none_in_reads_writes_and_queries():
+    ctx = {"p": {"@id": EX + "p", "@type": "@none"}, "text": "@value", "lang": "@language"}
+    docs = [{"@context": ctx, "@id": EX + label, "p": value}
+            for label, value in [("fr", {"text": "01", "lang": "fr"}),
+                                 ("en", {"@value": "01", "lang": "en"}),
+                                 ("str", "01"), ("num", 1)]]
+    assert [fluree.parse(doc)[0].object for doc in docs] == [
+        LangString("01", "fr"), LangString("01", "en"), "01", 1]
+    with fluree.connect(":memory:") as conn:
+        ledger = conn.create("literal-aliases")
+        for doc in docs:
+            ledger.insert(doc)
+
+        def subjects(value, context=ctx):
+            return ledger.query({"@context": context, "select": "?s",
+                                 "where": {"@id": "?s", "p": value}})
+
+        assert subjects({"text": "01", "lang": "fr"}) == [EX + "fr"]
+        assert subjects("01", {**ctx, "@language": "en"}) == [EX + "en"]
+        assert subjects(1) == [EX + "num"]
+
+
 def test_every_format_reads_the_same_quads():
     triples = [Quad(ex("a"), ex("p"), ex("b")), Quad(ex("a"), ex("name"), "A")]
     texts = {

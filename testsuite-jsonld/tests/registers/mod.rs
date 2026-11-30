@@ -240,9 +240,8 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0046", // Free-floating nodes
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0047", // Free-floating values in sets and free-floating lists
     // Context and keyword features: a type-scoped `null` context or `@base` is
-    // ignored; keyword aliases in term definitions;
-    // `@type: @none`; `@reverse` and `@nest` edge cases; a nested graph object with
-    // no `@id`. #2395
+    // ignored, keyword aliases in term definitions, reverse/nest edge cases,
+    // and a nested graph object with no `@id`. #2395
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0043", // Using reverse properties inside a @reverse-container
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0051", // Expansion of keyword aliases in term definitions
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc014", // type-scoped context nullification
@@ -250,7 +249,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc037", // property-scoped contexts which are alias of @nest
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc038", // Bibframe example (poor-mans inferrence)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tin06", // json.api example
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#ttn02", // @type: @none expands strings as value objects
     // A list of lists is refused (a list member is a value of its property, so it
     // cannot itself be a list), and so is an array nested in a `@set`, which the
     // algorithm flattens. #2395
@@ -495,9 +493,8 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te046", // Free-floating nodes are removed
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te047", // Remove free-floating set values and lists
     // Context and keyword features: a type-scoped `null` context or `@base` is
-    // ignored; keyword aliases in term definitions;
-    // `@type: @none`; `@reverse` and `@nest` edge cases; a nested graph object with
-    // no `@id`. #2395
+    // ignored, keyword aliases in term definitions, reverse/nest edge cases,
+    // and a nested graph object with no `@id`. #2395
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc014", // type-scoped context nullification
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc015", // type-scoped base
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc037", // property-scoped contexts which are alias of @nest
@@ -506,7 +503,6 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te043", // Using reverse properties inside a @reverse-container
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te051", // Expansion of keyword aliases in term definitions
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tin06", // json.api example
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ttn02", // @type: @none expands strings as value objects
     // A list of lists is refused (a list member is a value of its property, so it
     // cannot itself be a list), and so is an array nested in a `@set`, which the
     // algorithm flattens. #2395
