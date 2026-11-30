@@ -169,7 +169,7 @@ async fn reopens(version: &str) {
         "{version}: the log tail replayed: {:?}",
         metrics.last_applied
     );
-    // The new leader binds the ledgers v4 registered before name bindings.
+    // The ledgers v4 registered resolve by name.
     let ns = integration.nameservice();
     eventually("the v4 ledgers to be bound", async || {
         ns.lookup(db).await.ok().flatten().is_some()
