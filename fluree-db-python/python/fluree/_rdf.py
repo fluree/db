@@ -63,6 +63,9 @@ def parse(
 
     With ``reject_unmapped_terms=True``, a JSON-LD property or class must
     resolve during expansion, even if the property holds an empty array.
+    This also rejects string contexts. Use an inline context with an explicit
+    ``@vocab``. By default a string context supplies the vocabulary. Both modes
+    reject ``@import``.
 
     RDF 1.2 is read whole: a triple term is a :class:`Triple`, and an
     annotation or reified triple is the quad ``(reifier, rdf:reifies,

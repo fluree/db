@@ -28,7 +28,7 @@ use fluree_db_query::parse::{
 use fluree_db_query::VarRegistry;
 use fluree_graph_json_ld::{
     classify_graph_value, expand_with_context_policy, expand_with_root_context, iri_named_graph,
-    is_keyword_form, node_graph, parse_context, GraphValue, NodeGraph, ParsedContext,
+    is_keyword_form, node_graph, GraphValue, NodeGraph, ParsedContext,
 };
 use fluree_vocab::{
     rdf::{self, TYPE},
@@ -149,12 +149,7 @@ fn parse_rooted(
     read_body_constraints(json, &mut opts)?;
     refuse_query_only_opts(json)?;
 
-    // The document's top-level context, read once: every stage below
-    // resolves against it, and the expander does not apply it again.
-    let mut root = top_context(json)
-        .map_err(|e| TransactError::Parse(format!("failed to parse @context: {e}")))?;
-
-    root.reject_unmapped_terms = match opts.reject_unmapped_terms {
+    let reject_unmapped_terms = match opts.reject_unmapped_terms {
         Some(setting) => setting,
         None => match json.get("opts").and_then(|o| o.get("rejectUnmappedTerms")) {
             None => false,
@@ -166,6 +161,11 @@ fn parse_rooted(
             }
         },
     };
+
+    // The document's top-level context, read once: every stage below
+    // resolves against it, and the expander does not apply it again.
+    let root = top_context(json, reject_unmapped_terms)
+        .map_err(|e| TransactError::Parse(format!("failed to parse @context: {e}")))?;
 
     // Each clause is expanded once. Reserved predicates are refused in that
     // expansion, which is the document as written, by the IRIs the parser
@@ -1612,13 +1612,19 @@ fn parse_update_templates_with_ctx(
 
 /// The document's top-level `@context`, as every stage of the parser reads
 /// it.
-fn top_context(json: &Value) -> fluree_graph_json_ld::Result<ParsedContext> {
+fn top_context(
+    json: &Value,
+    reject_unmapped_terms: bool,
+) -> fluree_graph_json_ld::Result<ParsedContext> {
     match json.get("@context") {
         Some(ctx_val) => {
             fluree_graph_json_ld::note_lone_base(ctx_val);
-            parse_context(ctx_val)
+            ParsedContext::parse_with_term_policy(ctx_val, reject_unmapped_terms)
         }
-        None => Ok(ParsedContext::new()),
+        None => Ok(ParsedContext {
+            reject_unmapped_terms,
+            ..ParsedContext::new()
+        }),
     }
 }
 
@@ -2951,6 +2957,45 @@ mod tests {
     }
 
     #[test]
+    fn strict_context_policy_applies_to_update_envelopes_and_commit_metadata() {
+        for (kind, mut doc) in [
+            (
+                TxnType::Insert,
+                json!({"@context":"https://schema.org", "@id":"urn:s", "name":"Ann"}),
+            ),
+            (
+                TxnType::Upsert,
+                json!({"@context":[null,"https://schema.org"], "@id":"urn:s", "name":"Ann"}),
+            ),
+            (
+                TxnType::Update,
+                json!({"@context":"https://schema.org", "insert":{"@id":"urn:s","name":"Ann"}}),
+            ),
+            (
+                TxnType::Insert,
+                json!({"@graph":[{"@id":"urn:s","urn:p":1}],
+                "txn-meta":{"@context":"https://schema.org","name":"Ann"}}),
+            ),
+        ] {
+            let parse = |doc: &Value, opts| {
+                parse_transaction(doc, kind, opts, &mut test_registry(), "test:main")
+            };
+            parse(&doc, TxnOpts::default()).unwrap();
+            doc["opts"] = json!({"rejectUnmappedTerms":true});
+            let err = parse(&doc, TxnOpts::default()).unwrap_err();
+            assert!(err.to_string().contains("string @context"), "{err}");
+            parse(
+                &doc,
+                TxnOpts {
+                    reject_unmapped_terms: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn reject_unmapped_terms_at_write_boundaries() {
         let parse = |doc: &Value, kind, opts| {
             parse_transaction(doc, kind, opts, &mut test_registry(), "test:main")
@@ -3196,7 +3241,7 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            &top_context(&json).unwrap(),
+            &top_context(&json, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3257,7 +3302,7 @@ mod tests {
         });
         let err = parse_update(
             &cypher_envelope,
-            &top_context(&cypher_envelope).unwrap(),
+            &top_context(&cypher_envelope, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3276,7 +3321,7 @@ mod tests {
         });
         let err = parse_update(
             &where_only,
-            &top_context(&where_only).unwrap(),
+            &top_context(&where_only, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3295,7 +3340,7 @@ mod tests {
         });
         let txn = parse_update(
             &explicit_empty_delete,
-            &top_context(&explicit_empty_delete).unwrap(),
+            &top_context(&explicit_empty_delete, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3324,7 +3369,7 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            &top_context(&json).unwrap(),
+            &top_context(&json, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3356,7 +3401,7 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            &top_context(&json).unwrap(),
+            &top_context(&json, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
@@ -3388,7 +3433,7 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            &top_context(&json).unwrap(),
+            &top_context(&json, false).unwrap(),
             ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,

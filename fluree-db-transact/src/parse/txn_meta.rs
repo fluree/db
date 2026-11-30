@@ -143,12 +143,13 @@ pub fn extract_txn_meta(
 
         // The block may override @context; otherwise inherit the outer context.
         let block_context_owned = if let Some(ctx_val) = block_obj.get("@context") {
-            let mut local = fluree_graph_json_ld::parse_context(ctx_val).map_err(|e| {
-                TransactError::Parse(format!(
-                    "invalid @context inside '{TXN_META_SIDECAR_KEY}': {e}"
-                ))
-            })?;
-            local.reject_unmapped_terms = context.reject_unmapped_terms;
+            let local =
+                ParsedContext::parse_with_term_policy(ctx_val, context.reject_unmapped_terms)
+                    .map_err(|e| {
+                        TransactError::Parse(format!(
+                            "invalid @context inside '{TXN_META_SIDECAR_KEY}': {e}"
+                        ))
+                    })?;
             Some(local)
         } else {
             None

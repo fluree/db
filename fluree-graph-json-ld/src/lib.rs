@@ -90,6 +90,28 @@ pub fn parse_context(context: &JsonValue) -> Result<ParsedContext> {
     ParsedContext::parse(None, context)
 }
 
+/// Parse the document's root context and register its namespaces with an RDF
+/// sink. Sorting makes namespace allocation independent of hash-map iteration.
+pub fn root_context_for_sink(
+    doc: &JsonValue,
+    sink: &mut impl fluree_graph_ir::GraphSink,
+) -> Result<ParsedContext> {
+    let Some(raw) = doc.get("@context") else {
+        return Ok(ParsedContext::new());
+    };
+    let ctx = parse_context(raw)?;
+    let mut prefixes: Vec<_> = ctx
+        .terms
+        .iter()
+        .filter_map(|(name, entry)| Some((name, entry.prefix_iri()?)))
+        .collect();
+    prefixes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (name, iri) in prefixes {
+        sink.on_prefix(name, iri);
+    }
+    Ok(ctx)
+}
+
 /// Log, once per process, that a context object sets `@base` and no
 /// `@vocab`. Such a `@base` resolves references only, as JSON-LD defines;
 /// before 5.0 a Fluree transaction, query, datalog rule or BM25 index

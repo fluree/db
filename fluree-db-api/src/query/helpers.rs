@@ -113,17 +113,17 @@ pub(crate) fn inject_default_prefixes(
     default_context: Option<&JsonValue>,
 ) {
     if ast.prologue.prefixes.is_empty() {
-        if let Some(ctx_obj) = default_context.and_then(|v| v.as_object()) {
-            for (short, iri_val) in ctx_obj {
-                if let Some(iri) = iri_val.as_str() {
-                    ast.prologue
-                        .prefixes
-                        .push(fluree_db_sparql::ast::PrefixDecl::new(
-                            short.as_str(),
-                            iri,
-                            fluree_db_sparql::SourceSpan::new(0, 0),
-                        ));
-                }
+        if let Some(ctx) =
+            default_context.and_then(|ctx| fluree_graph_json_ld::parse_context(ctx).ok())
+        {
+            for (short, iri) in ctx.into_prefixes() {
+                ast.prologue
+                    .prefixes
+                    .push(fluree_db_sparql::ast::PrefixDecl::new(
+                        short.as_str(),
+                        iri.as_str(),
+                        fluree_db_sparql::SourceSpan::new(0, 0),
+                    ));
             }
         }
     }

@@ -25,14 +25,14 @@ fn match_exact(compact_iri: &str, context: &ParsedContext) -> Option<(String, Co
 /// Attempts prefix match with a compact-iri.
 /// Returns (full_iri, context_entry) if successful.
 fn match_prefix(compact_iri: &str, context: &ParsedContext) -> Option<(String, ContextEntry)> {
-    iri::parse_prefix(compact_iri).and_then(|(prefix, suffix)| {
-        context.get(&prefix).and_then(|entry| {
-            entry.id.as_ref().map(|prefix_iri| {
-                let full_iri = format!("{prefix_iri}{suffix}");
-                (full_iri, entry.clone())
-            })
-        })
-    })
+    let (prefix, suffix) = iri::split_prefix(compact_iri)?;
+    if prefix == "_" {
+        return None;
+    }
+    let namespace = context.get(prefix)?.prefix_iri()?;
+    // A prefix supplies only the namespace. Coercions and containers belong
+    // to the property itself, not the prefix used to spell it.
+    Some((format!("{namespace}{suffix}"), ContextEntry::default()))
 }
 
 /// Uses default vocab/base if compact-iri doesn't look like an IRI.
@@ -806,10 +806,13 @@ fn apply_scoped_context(active: &mut ParsedContext, scoped: &ParsedContext) {
         .as_deref()
         .map(|written| (written, crate::context::resolve_vocab(active, written)));
     let resolve = |iri: &str| -> Option<String> {
-        match iri::parse_prefix(iri) {
+        match iri::split_prefix(iri) {
             Some((prefix, suffix)) => {
-                let prefix_iri = active.get(&prefix)?.id.as_deref()?;
-                (!prefix_iri.starts_with('@')).then(|| format!("{prefix_iri}{suffix}"))
+                if prefix == "_" || scoped.contains(prefix) {
+                    return None;
+                }
+                let prefix_iri = active.get(prefix)?.prefix_iri()?;
+                Some(format!("{prefix_iri}{suffix}"))
             }
             None if !iri.starts_with('@') && !iri::any_iri(iri) => match &own_vocab {
                 // Parsing joined the term to the scoped `@vocab` as written.
@@ -829,6 +832,9 @@ fn apply_scoped_context(active: &mut ParsedContext, scoped: &ParsedContext) {
         .map(|(term, entry)| {
             let mut entry = entry.clone();
             if let Some(iri) = entry.id.as_deref().and_then(resolve) {
+                if entry.prefix == crate::context::Prefix::Relative && iri::is_absolute(&iri) {
+                    entry.prefix = crate::context::Prefix::Enabled;
+                }
                 entry.id = Some(iri);
             }
             if let Some(iri) = entry.reverse.as_deref().and_then(resolve) {

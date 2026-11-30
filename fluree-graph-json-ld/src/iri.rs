@@ -7,10 +7,14 @@
 ///
 /// Special case: ":suffix" is valid with prefix = ":"
 pub fn parse_prefix(s: &str) -> Option<(String, String)> {
+    split_prefix(s).map(|(prefix, suffix)| (prefix.into(), suffix.into()))
+}
+
+pub(crate) fn split_prefix(s: &str) -> Option<(&str, &str)> {
     // Special case: prefix is ":"
     if s.starts_with(':') && s.len() > 1 {
         let suffix = &s[1..];
-        return Some((":".to_string(), suffix.to_string()));
+        return Some((":", suffix));
     }
 
     // Find the first colon
@@ -33,7 +37,7 @@ pub fn parse_prefix(s: &str) -> Option<(String, String)> {
             return None;
         }
 
-        return Some((prefix.to_string(), suffix.to_string()));
+        return Some((prefix, suffix));
     }
 
     None

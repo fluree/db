@@ -464,7 +464,7 @@ pub fn prefixes_to_context(fluree_dir: &Path) -> serde_json::Value {
     serde_json::Value::Object(
         prefixes
             .into_iter()
-            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .map(|(k, v)| (k, fluree_graph_json_ld::context::prefix_definition(&v)))
             .collect(),
     )
 }

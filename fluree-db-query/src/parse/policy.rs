@@ -91,7 +91,8 @@ impl JsonLdParseCtx {
             .is_some_and(|(prefix, _)| {
                 self.context
                     .get(prefix)
-                    .is_some_and(|entry| entry.id.is_some())
+                    .and_then(|entry| entry.prefix_iri())
+                    .is_some()
             });
         if !defined_prefix || self.dataset_names.contains(raw) {
             return raw.to_string();

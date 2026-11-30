@@ -1650,6 +1650,7 @@ name = "fluree-graph-format"
 version = "5.0.0-alpha.4"
 dependencies = [
  "fluree-graph-ir",
+ "fluree-graph-json-ld",
  "fluree-vocab",
  "hashbrown 0.16.1",
  "serde",

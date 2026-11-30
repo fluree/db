@@ -288,7 +288,8 @@ pub struct ParseOptions<'a> {
     /// different prefixes, their statements can be put together without two
     /// anonymous nodes becoming one. Labels a document writes are kept.
     pub blank_prefix: Option<&'a str>,
-    /// Reject unmapped JSON-LD properties and classes during expansion, including empty properties.
+    /// Reject string contexts and unmapped JSON-LD properties and classes during expansion,
+    /// including empty properties.
     pub reject_unmapped_terms: bool,
 }
 

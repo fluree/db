@@ -106,6 +106,7 @@ fn compact_with(
             continue;
         };
         let (compacted, key) = match shortens {
+            Namespace::Term(term) if term == ":" => (Some(format!(":{suffix}")), term.as_str()),
             Namespace::Term(term) => (Some(format!("{term}:{suffix}")), term.as_str()),
             Namespace::Vocab => (vocab_term(suffix), "@vocab"),
             Namespace::Base => (base_reference(namespace, suffix), "@base"),
@@ -143,8 +144,8 @@ fn vocab_term(suffix: &str) -> Option<String> {
     (!suffix.is_empty() && !suffix.contains(':')).then(|| suffix.to_string())
 }
 
-/// The namespaces a context shortens IRIs by, longest first. A prefix term
-/// or the base ends in `/` or `#`; `@vocab` joins as written, so it is one
+/// The namespaces a context shortens IRIs by, longest first. An eligible prefix term uses its mapped IRI.
+/// A base ends in `/` or `#`; `@vocab` joins as written, so it is one
 /// whatever it ends in. For one IRI the vocabulary wins over the base (a
 /// property shortened by the base's rule, `#name`, reads back as a
 /// reference) and both win over a term.
@@ -153,9 +154,12 @@ fn namespaces(context: &ParsedContext, include_vocab: bool) -> Vec<(String, Name
     let mut by_iri: HashMap<String, Namespace> = context
         .terms
         .iter()
-        .filter(|(_, entry)| !entry.derived)
-        .filter_map(|(term, entry)| Some((entry.id.clone()?, Namespace::Term(term.clone()))))
-        .filter(|(iri, _)| ends_a_namespace(iri))
+        .filter_map(|(term, entry)| {
+            Some((
+                entry.prefix_iri()?.to_owned(),
+                Namespace::Term(term.clone()),
+            ))
+        })
         .collect();
     if let Some(base) = context.base.as_ref().filter(|b| ends_a_namespace(b)) {
         by_iri.insert(base.clone(), Namespace::Base);
@@ -252,8 +256,8 @@ mod tests {
     fn a_vocab_ending_in_neither_slash_nor_hash_compacts() {
         let ctx = ParsedContext::parse(None, &json!({"@vocab": "urn:ex:", "p": "urn:p:"})).unwrap();
         assert_eq!(compact("urn:ex:name", &ctx), "name");
-        // A prefix still needs to end in `/` or `#`.
-        assert_eq!(compact("urn:p:x", &ctx), "urn:p:x");
+        // A colon is also a prefix delimiter.
+        assert_eq!(compact("urn:p:x", &ctx), "p:x");
     }
 
     #[test]

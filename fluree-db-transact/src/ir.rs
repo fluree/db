@@ -931,7 +931,7 @@ pub struct TxnOpts {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_compact_iri: Option<bool>,
 
-    /// Require JSON-LD properties and classes to resolve to IRIs.
+    /// Require JSON-LD properties and classes to resolve to IRIs and reject string contexts.
     /// Overrides the transaction body's `opts.rejectUnmappedTerms` (default false).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_unmapped_terms: Option<bool>,

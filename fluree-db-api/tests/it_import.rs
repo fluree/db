@@ -633,10 +633,16 @@ async fn import_jsonld_directory_then_query() {
     std::fs::write(
         data_dir.path().join("01_alice.jsonld"),
         r#"{
-            "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
+            "@context": {
+                "ex": "http://example.org/ns/",
+                "schema": "http://schema.org/",
+                "name": "schema:name",
+                "field": {"@id": "urn:field", "@prefix": true}
+            },
             "@id": "ex:alice",
             "@type": "ex:Person",
-            "schema:name": "Alice"
+            "name": "Alice",
+            "field:x": 1
         }"#,
     )
     .unwrap();
@@ -670,6 +676,17 @@ async fn import_jsonld_directory_then_query() {
         .ledger("test/import-jsonld-dir:main")
         .await
         .expect("load ledger");
+
+    let defaults = fluree
+        .get_default_context("test/import-jsonld-dir:main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(defaults["field"], json!({"@id":"urn:field","@prefix":true}));
+    assert!(
+        defaults.get("name").is_none(),
+        "an exact term was persisted as a prefix"
+    );
 
     let query = json!({
         "@context": {

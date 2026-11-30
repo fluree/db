@@ -31,6 +31,52 @@ def test_jsonld_unmapped_terms_and_context_direction():
         fluree.parse(doc, reject_unmapped_terms=True)
 
 
+def test_jsonld_context_urls_require_an_explicit_vocab_in_strict_mode():
+    expected = [Quad(ex("s"), ex("name"), "Ann")]
+    for ctx in [EX.rstrip("/"), [None, EX], {"@vocab": EX}]:
+        doc = {"@context": ctx, "@id": EX + "s", "name": "Ann"}
+        assert fluree.parse(doc) == expected
+        if isinstance(ctx, dict):
+            assert fluree.parse(doc, reject_unmapped_terms=True) == expected
+        else:
+            with pytest.raises(InvalidRequestError, match="string @context"):
+                fluree.parse(doc, reject_unmapped_terms=True)
+    for doc in [
+        {"@id": EX + "s", EX + "child": {"@context": EX, "name": "Ann"}},
+        {"@context": {"unused": {"@id": EX + "unused", "@context": EX}}},
+    ]:
+        with pytest.raises(InvalidRequestError, match="string @context"):
+            fluree.parse(doc, reject_unmapped_terms=True)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_jsonld_import_is_rejected_at_each_context_boundary(strict):
+    imported = {"@import": EX + "remote"}
+    for ctx in [imported, [None, imported],
+                {"unused": {"@id": EX + "unused", "@context": imported}},
+                {"unused": {"@id": EX + "unused", **imported}}]:
+        with pytest.raises(InvalidRequestError, match="@import"):
+            fluree.parse({"@context": ctx, "@id": EX + "s"}, reject_unmapped_terms=strict)
+    payload = {"@context": imported}
+    doc = {"@context": {"data": {"@id": EX + "data", "@type": "@json"}},
+           "@id": EX + "s", "data": payload}
+    assert len(fluree.parse(doc, reject_unmapped_terms=strict)) == 1
+
+
+def test_jsonld_property_names_and_prefixes_have_distinct_roles():
+    ctx = {"name": "http://schema.org/name",
+           "ns": {"@id": EX + "field", "@prefix": True, "@type": "@id"}}
+    quads = fluree.parse({"@context": ctx, "@id": EX + "s", "name:x": "v", "ns:x": "v"})
+    assert set(quads) == {Quad(ex("s"), IRI("name:x"), "v"), Quad(ex("s"), ex("fieldx"), "v")}
+
+
+def test_jsonld_serializer_preserves_a_non_delimited_namespace():
+    quads = [Quad(ex("s"), ex("fieldx"), 3)]
+    doc = json.loads(fluree.serialize(quads, "jsonld", prefixes={"p": EX + "field"}))
+    assert doc["@context"]["p"] == {"@id": EX + "field", "@prefix": True}
+    assert fluree.parse(doc) == quads
+
+
 def test_directional_jsonld_query_matches_only_the_written_language_and_direction():
     with fluree.connect(":memory:") as conn:
         ledger = conn.create("direction")

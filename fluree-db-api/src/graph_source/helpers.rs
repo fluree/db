@@ -16,20 +16,9 @@ use std::collections::{HashMap, HashSet};
 /// Returns a map from prefix (e.g., "ex") to namespace IRI (e.g., "http://example.org/").
 /// Excludes JSON-LD keywords like `@vocab`, `@base`, etc.
 pub fn extract_prefix_map(context: &JsonValue) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if let JsonValue::Object(obj) = context {
-        for (key, value) in obj {
-            // Skip JSON-LD keywords (start with @)
-            if key.starts_with('@') {
-                continue;
-            }
-            if let JsonValue::String(ns) = value {
-                // Simple string value = prefix mapping
-                map.insert(key.clone(), ns.clone());
-            }
-        }
-    }
-    map
+    fluree_graph_json_ld::parse_context(context)
+        .map(|ctx| ctx.into_prefixes().collect())
+        .unwrap_or_default()
 }
 
 /// Expand prefixed IRIs in @id fields of JSON-LD results to full IRIs.

@@ -172,11 +172,15 @@ object is a triple term into a reification.
 
 ## JSON-LD limits
 
-- **Remote contexts are not fetched.** A string `@context` such as
-  `"https://schema.org/"` is taken as the vocabulary IRI: `name` expands to
-  `https://schema.org/name`. Term definitions published at that URL are never
-  loaded, so a context that maps terms elsewhere must be given inline as an
-  object.
+- **Contexts are local.** By default, `"@context": "https://schema.org"` sets
+  the vocabulary to `https://schema.org/`. Strict mode rejects a string
+  context anywhere in the document. Use `"@context": {"@vocab": "https://schema.org/"}`
+  in either mode. Fluree rejects `@import` in both modes. Supply imported
+  definitions inline.
+- **Prefix terms.** `{"ex": "https://example.org/"}` lets `ex:p` expand to
+  `https://example.org/p`. An ordinary property mapping such as
+  `{"name": "https://schema.org/name"}` maps only `name`. To declare a
+  prefix in an object definition, set `"@prefix": true` alongside `@id`.
 - **An IRI left relative after expansion is an error.** This is usually a
   property with no `@context` entry. JSON-LD processors usually drop such a
   property without telling you; Fluree's reader names it instead.

@@ -102,6 +102,14 @@ The **@context** is a JSON-LD mechanism that defines how to interpret the data. 
 
 The @context maps `name` → `http://xmlns.com/foaf/0.1/name` and `Person` → `http://xmlns.com/foaf/0.1/Person`.
 
+These are exact mappings. To write `foaf:name`, declare a namespace with
+`{"foaf": "http://xmlns.com/foaf/0.1/"}`. A simple string definition can
+introduce a prefix when its IRI ends in a delimiter such as `/`, `#`, or
+`:`. An object definition needs an explicit `"@prefix": true`. For example,
+`{"field": {"@id": "urn:field", "@prefix": true}}` expands `field:x` to
+`urn:fieldx`. Use that form if an existing context relied on an ordinary
+term doubling as a namespace.
+
 ### Standard Prefixes
 
 Fluree includes many standard prefixes by default:
