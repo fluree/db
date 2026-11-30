@@ -160,22 +160,37 @@ fn block_cache_max_bytes() -> usize {
         .unwrap_or(BLOCK_CACHE_MAX_BYTES)
 }
 
+/// The heap a binding's string owns. Encoded and numeric bindings own
+/// nothing.
+fn heap_bytes(b: &Binding) -> usize {
+    match b {
+        Binding::Iri(s) | Binding::IriMatch { iri: s, .. } => s.len(),
+        Binding::Lit {
+            val: fluree_db_core::FlakeValue::String(s),
+            ..
+        } => s.len(),
+        _ => 0,
+    }
+}
+
 /// A row's footprint in the block cache: the bindings plus the heap their
-/// strings own. Encoded and numeric bindings own nothing.
+/// strings own.
 fn row_bytes(row: &[(VarId, Binding)]) -> usize {
     row.iter()
-        .map(|(_, b)| {
-            let heap = match b {
-                Binding::Iri(s) | Binding::IriMatch { iri: s, .. } => s.len(),
-                Binding::Lit {
-                    val: fluree_db_core::FlakeValue::String(s),
-                    ..
-                } => s.len(),
-                _ => 0,
-            };
-            std::mem::size_of::<(VarId, Binding)>() + heap
-        })
+        .map(|(_, b)| std::mem::size_of::<(VarId, Binding)>() + heap_bytes(b))
         .sum()
+}
+
+/// A cached row's footprint in the join index, as an entry of its own: its
+/// key, a copy of its join values, and its row number. An estimate: rows
+/// that share a key share the entry, and the table's spare room is left out.
+fn index_entry_bytes(row: &[(VarId, Binding)], join_vars: &[VarId]) -> usize {
+    let key: usize = row
+        .iter()
+        .filter(|(v, _)| join_vars.contains(v))
+        .map(|(_, b)| std::mem::size_of::<GroupKeyOwned>() + heap_bytes(b))
+        .sum();
+    std::mem::size_of::<(Vec<GroupKeyOwned>, Vec<usize>)>() + key + std::mem::size_of::<usize>()
 }
 
 /// Whether the planner should route this GRAPH block through the lane.
@@ -582,6 +597,9 @@ struct CachedBlock {
     /// `(row, key)` of rows with an unbound join variable, which agree with
     /// any outer value there.
     partial: Vec<(usize, Vec<Option<GroupKeyOwned>>)>,
+    /// The rows' and their index's charge on the query's memory budget,
+    /// returned when the cache drops.
+    _charge: fluree_db_core::MemoryCharge,
 }
 
 /// Whether a branch answers outer batches from a cache or from seeded
@@ -1011,8 +1029,15 @@ impl SqlBlockSource {
         };
         ctx.tracker.record_statement(&self.graph_iri, &sql);
         let b = &self.resolved.branches[branch];
+        let join_vars: Vec<VarId> = child_batch
+            .schema()
+            .iter()
+            .copied()
+            .filter(|v| lowered.block_vars.contains(v))
+            .collect();
         let mut rows: Vec<Vec<(VarId, Binding)>> = Vec::with_capacity(count);
         let mut bytes = 0usize;
+        let mut charge = ctx.memory_charge();
         while let Some(page) = stream.next().await {
             ctx.checkpoint()?;
             let page = match page {
@@ -1024,9 +1049,12 @@ impl SqlBlockSource {
             };
             let batches = b.materializer.split_page(page, &b.lowered.outputs)?;
             let num_rows = batches.values().next().map(|b| b.num_rows).unwrap_or(0);
+            let mut page_bytes = 0usize;
             for i in 0..num_rows {
                 let row = b.materializer.row(&batches, i)?;
-                bytes += row_bytes(&row);
+                let row_size = row_bytes(&row);
+                bytes += row_size;
+                page_bytes += row_size + index_entry_bytes(&row, &join_vars);
                 rows.push(row);
             }
             if rows.len() > max_rows {
@@ -1042,13 +1070,10 @@ impl SqlBlockSource {
                 );
                 return Ok(BlockCache::Seeded);
             }
+            // A page past either cap leaves the block seeded, and its rows
+            // go: only rows the cache keeps count against the query.
+            ctx.charge(&mut charge, page_bytes)?;
         }
-        let join_vars: Vec<VarId> = child_batch
-            .schema()
-            .iter()
-            .copied()
-            .filter(|v| lowered.block_vars.contains(v))
-            .collect();
         let mut index: HashMap<Vec<GroupKeyOwned>, Vec<usize>> = HashMap::new();
         let mut partial = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
@@ -1076,6 +1101,7 @@ impl SqlBlockSource {
             join_vars,
             index,
             partial,
+            _charge: charge,
         }))
     }
 

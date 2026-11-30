@@ -4743,3 +4743,87 @@ async fn a_join_on_few_keys_is_emitted_a_batch_at_a_time() {
         assert_eq!(distinct.len(), rows.len(), "{path}: each row once");
     }
 }
+
+/// A cached block's rows and join index count against the query's memory
+/// budget: a budget they outgrow ends the query with a typed error, in the
+/// fetch, and the same budget is enough where nothing is cached. The charge
+/// goes with the cache, so a finished query and a failed one each hold no
+/// more than one that never cached.
+#[tokio::test]
+async fn a_cached_block_counts_against_the_memory_budget() {
+    const EVENTS: i64 = 4_000;
+    const BUDGET: usize = 500_000;
+    let _lock = KILL_SWITCH.lock().await;
+    // One event in the bucket the hit is in, the rest each in one of their
+    // own that no outer row names.
+    let events = (1..=EVENTS)
+        .map(|id| vec![json!(id), json!(if id == 1 { 1 } else { id + 100 })])
+        .collect();
+    let server = FakeSql::new()
+        .table(Table::new(
+            "buckets.events",
+            &[("id", "bigint"), ("bucket", "bigint")],
+            events,
+        ))
+        .mount()
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_sql_graph_source(SqlCreateConfig::new(
+            "buckets-sql",
+            server.uri(),
+            BUCKETS_R2RML.to_string(),
+        ))
+        .await
+        .expect("create sql source");
+    set_fast_paths_disabled(false);
+
+    // 2,001 misses pass the key-set cap, so the block is cached for the hit.
+    let sparql = bucket_join(2_001, 1, "", "");
+    let run = |budget: Option<usize>| {
+        let cancellation = fluree_db_api::QueryCancellation::new();
+        if let Some(budget) = budget {
+            cancellation.set_memory_limit(budget);
+        }
+        let query = fluree
+            .query_from()
+            .sparql(&sparql)
+            .cancellation(cancellation.clone());
+        async move { (query.execute_formatted().await, cancellation) }
+    };
+
+    // Nothing cached: the budget covers the rest of the query.
+    std::env::set_var("FLUREE_SQL_PUSHDOWN_CACHE_ROWS", "0");
+    let (seeded, seeded_memory) = run(Some(BUDGET)).await;
+    std::env::remove_var("FLUREE_SQL_PUSHDOWN_CACHE_ROWS");
+    assert_eq!(rows_of(&seeded.expect("seeded, under the budget")).len(), 1);
+    let uncached = seeded_memory.allocated_bytes();
+
+    let before = block_statements(&server).await.len();
+    let (cached, cached_memory) = run(None).await;
+    assert_eq!(rows_of(&cached.expect("cached, without a budget")).len(), 1);
+    let sent = block_statements(&server).await[before..].to_vec();
+    assert!(
+        sent.iter().any(|s| s.starts_with("SELECT COUNT(*)"))
+            && sent.last().is_some_and(|s| !s.contains("VALUES")),
+        "the block was counted, then fetched whole"
+    );
+    assert_eq!(
+        cached_memory.allocated_bytes(),
+        uncached,
+        "a finished query returns the cache's charge"
+    );
+
+    let (over, over_memory) = run(Some(BUDGET)).await;
+    match over {
+        Err(fluree_db_api::ApiError::Query(
+            fluree_db_query::QueryError::MemoryBudgetExceeded { used_bytes, .. },
+        )) => assert!(used_bytes > BUDGET, "{used_bytes}"),
+        other => panic!("cached, under the budget: {other:?}"),
+    }
+    assert!(
+        over_memory.allocated_bytes() <= uncached,
+        "a failed query returns the cache's charge: {} > {uncached}",
+        over_memory.allocated_bytes()
+    );
+}

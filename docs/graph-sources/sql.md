@@ -296,9 +296,10 @@ pushable. In that statement:
   seeded. On a 1M-row Postgres table, 50,000 outer keys against a
   100,000-row block run 2.2x faster this way, and 5,000 keys stay seeded.
   The row cap is `FLUREE_SQL_PUSHDOWN_CACHE_ROWS` (`0` keeps every batch
-  seeded). An `OPTIONAL` variable is never in the key set: a row that leaves
-  it unbound joins any outer value and takes it, once the block's own `BIND`s
-  and filters have run;
+  seeded). The fetched rows and their join index count against the query's
+  memory budget for as long as they are held. An `OPTIONAL` variable is
+  never in the key set: a row that leaves it unbound joins any outer value
+  and takes it, once the block's own `BIND`s and filters have run;
 - a `BIND` in the block keeps the block on one statement: the statement
   returns the columns the expression reads and the engine computes the
   value per row, before any residual filter (so a `FILTER` over the bound
