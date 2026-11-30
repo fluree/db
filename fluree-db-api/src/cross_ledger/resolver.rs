@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::CrossLedgerError;
 use fluree_db_core::ledger_config::GraphSourceRef;
-use fluree_db_nameservice::NsRecord;
+use fluree_db_core::LedgerId;
 use std::sync::Arc;
 
 /// Resolve a cross-ledger `GraphSourceRef` to a term-neutral artifact.
@@ -27,7 +27,7 @@ use std::sync::Arc;
 ///    validate this is a cross-ledger ref (`f:ledger` and
 ///    `f:graphSelector` both set).
 /// 2. Canonicalize the model ledger id via the nameservice
-///    (`nameservice.lookup`); fail with `ModelLedgerMissing` if the
+///    (`nameservice.live_head`); fail with `ModelLedgerMissing` if the
 ///    ledger is absent or retracted on this instance.
 /// 3. Reject `#config` / `#txn-meta` selectors before any storage
 ///    round-trip on M.
@@ -110,51 +110,13 @@ pub async fn resolve_graph_ref(
                 detail: "cross-ledger references require an explicit f:graphSelector".into(),
             })?;
 
-    // (2) Canonicalize via the nameservice. Same-instance is enforced
-    // implicitly: anything outside our nameservice can't be looked
-    // up. (Cross-instance federation would surface here as a separate
-    // resolver path; Phase next.)
-    let ns_record: NsRecord = match ctx.fluree.nameservice().lookup(raw_ledger_ref).await {
-        Ok(Some(record)) if !record.retracted => record,
-        Ok(Some(_retracted)) => {
-            return Err(CrossLedgerError::ModelLedgerMissing {
-                ledger_id: raw_ledger_ref.to_string(),
-            });
-        }
-        Ok(None) => {
-            return Err(CrossLedgerError::ModelLedgerMissing {
-                ledger_id: raw_ledger_ref.to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(CrossLedgerError::TranslationFailed {
-                ledger_id: raw_ledger_ref.to_string(),
-                graph_iri: graph_iri.to_string(),
-                detail: format!("nameservice lookup failed: {e}"),
-            });
-        }
-    };
-    let canonical_ledger_id = ns_record.ledger_id.clone();
+    // (2) + (4) Canonicalize via the nameservice and capture M's head.
+    let (canonical_ledger_id, head) = capture_model_head(raw_ledger_ref, graph_iri, ctx).await?;
 
     // (3) Reserved-graph guard against the *canonical* id so an alias
     // can't slip a #config selector through by typing it for a
     // different alias spelling.
     reject_if_reserved_graph(&canonical_ledger_id, graph_iri)?;
-
-    // (4) M's head: lazy per-request capture. f:atT pins are
-    // rejected at step (1) above (Phase 3, not yet implemented), so
-    // every cross-ledger reference resolves against M's current head
-    // for the duration of the request. Per-model entries are written
-    // once and reused; subsequent unpinned references to the same M
-    // in the same request hit the cache.
-    let head = ctx
-        .resolved_heads
-        .entry(canonical_ledger_id.clone())
-        .or_insert_with(|| ModelHead {
-            t: ns_record.commit_t,
-            commit_id: ns_record.commit_head_id.clone(),
-        })
-        .clone();
 
     let key: ResolutionKey = (
         kind,
@@ -215,6 +177,50 @@ pub async fn resolve_graph_ref(
     ctx.memo.insert(key.clone(), arc.clone());
     ctx.fluree.governance_cache().insert(key, arc.clone());
     Ok(arc)
+}
+
+/// The canonical id of the model ledger `model` names, and the head this
+/// request reads it at: the one already captured in `ctx`, or the one the
+/// nameservice holds, captured now for every later read of the model. The
+/// nameservice is asked once per context, seeded heads or not, so a model
+/// dropped since it was pinned is refused.
+///
+/// Same-instance is enforced implicitly: a ledger outside this nameservice
+/// cannot be looked up. (Cross-instance federation would be a separate
+/// resolver path.) `f:atT` pins are rejected before this is reached.
+/// `graph_iri` is the graph the caller is after, for its errors.
+pub(crate) async fn capture_model_head(
+    model: &str,
+    graph_iri: &str,
+    ctx: &mut ResolveCtx<'_>,
+) -> Result<(LedgerId, ModelHead), CrossLedgerError> {
+    let looked_up = ctx.looked_up.get(model);
+    if let Some((id, head)) = looked_up.and_then(|id| ctx.resolved_heads.get_key_value(id)) {
+        return Ok((id.clone(), head.clone()));
+    }
+    let live = match ctx.fluree.nameservice().live_head(model).await {
+        Ok(Some(live)) => live,
+        Ok(None) => {
+            return Err(CrossLedgerError::ModelLedgerMissing {
+                ledger_id: model.to_string(),
+            });
+        }
+        Err(e) => {
+            return Err(CrossLedgerError::TranslationFailed {
+                ledger_id: model.to_string(),
+                graph_iri: graph_iri.to_string(),
+                detail: format!("nameservice lookup failed: {e}"),
+            });
+        }
+    };
+    let head = ctx
+        .resolved_heads
+        .entry(live.ledger_id.clone())
+        .or_insert_with(|| live.commit.into())
+        .clone();
+    ctx.looked_up
+        .insert(model.to_string(), live.ledger_id.clone());
+    Ok((live.ledger_id, head))
 }
 
 /// Dispatch per `ArtifactKind` to the subsystem-specific projector.
