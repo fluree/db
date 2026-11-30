@@ -91,11 +91,14 @@ const MAX_STAGE_ATTEMPTS: u32 = 3;
 /// case wait before poisoning is `100 + 200 = 300ms`.
 const STAGE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 
-/// First wait before re-staging an entry that waits at the queue front
-/// ([`WorkerError::NoveltyFull`], [`WorkerError::AwaitingBinding`]). Doubles
-/// per wait, up to [`WAIT_RETRY_MAX_BACKOFF`].
-const WAIT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
-const WAIT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(2);
+/// How often an entry waiting at the queue front
+/// ([`WorkerError::NoveltyFull`], [`WorkerError::AwaitingBinding`]) reads
+/// the replicated state for a change that could let it stage.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Longest such an entry goes without being staged again. Its change may
+/// have landed before it was staged, while this node's view still lagged.
+const WAIT_RESTAGE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Cross-node propose path for [`SmCommand::PoisonQueueEntry`].
 ///
@@ -327,6 +330,7 @@ impl Worker {
         let mut waits: u32 = 0;
         loop {
             attempt += 1;
+            let staged_at = wait_signal(&*self.shared_state.read().await, &self.ref_key);
             match self.try_advance_head(&entry).await {
                 Ok(()) => return Ok(()),
                 Err(error @ (WorkerError::Transient(_) | WorkerError::PolicyDenied(_))) => {
@@ -418,10 +422,10 @@ impl Worker {
                     } else {
                         debug!(queue_id = entry.queue_id, waits, %error, "still waiting");
                     }
-                    let backoff = WAIT_RETRY_BASE_BACKOFF
-                        .saturating_mul(1 << (waits - 1).min(16))
-                        .min(WAIT_RETRY_MAX_BACKOFF);
-                    tokio::time::sleep(backoff).await;
+                    if !self.wait_to_restage(entry.queue_id, staged_at).await {
+                        // Cleared, or its branch dropped: nothing to stage.
+                        return Ok(());
+                    }
                     self.wait_out_hold().await;
                     self.refresh_before_restage(entry.queue_id).await;
                     continue;
@@ -430,6 +434,32 @@ impl Worker {
                     return self.propose_poison(entry.queue_id, *reason).await;
                 }
                 Err(other) => return Err(other),
+            }
+        }
+    }
+
+    /// Wait until the replicated state has changed since `staged_at` in a way
+    /// that could let entry `queue_id` stage, or [`WAIT_RESTAGE_INTERVAL`]
+    /// passes. Staging a large transaction again on every poll would compete
+    /// with the build it waits for. Returns false once the entry is no longer
+    /// at the queue front.
+    async fn wait_to_restage(&self, queue_id: u64, staged_at: WaitSignal) -> bool {
+        let deadline = tokio::time::Instant::now() + WAIT_RESTAGE_INTERVAL;
+        loop {
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+            let state = self.shared_state.read().await;
+            let front = state
+                .queues
+                .get(&self.ref_key)
+                .and_then(|queue| queue.front())
+                .map(|entry| entry.queue_id);
+            if front != Some(queue_id) {
+                return false;
+            }
+            if wait_signal(&state, &self.ref_key) != staged_at
+                || tokio::time::Instant::now() >= deadline
+            {
+                return true;
             }
         }
     }
@@ -1677,6 +1707,24 @@ impl Worker {
     }
 }
 
+/// What in the replicated state can let an entry waiting at the queue front
+/// stage: the branch's index time (a build drained novelty), and whether its
+/// ledger is bound, its branch fenced, or dropped.
+type WaitSignal = (Option<i64>, bool, bool, bool);
+
+fn wait_signal(state: &crate::raft::state_machine::NameServiceState, key: &RefKey) -> WaitSignal {
+    (
+        state
+            .refs
+            .get(key)
+            .and_then(|r| r.index.as_ref())
+            .map(|index| index.t),
+        state.bindings.contains_key(&key.ledger_name),
+        state.fences.contains_key(key),
+        state.retracted.contains(key),
+    )
+}
+
 /// Whether an erasure activation being prepared holds `key`'s head.
 fn held_in(state: &crate::raft::state_machine::NameServiceState, key: &RefKey) -> bool {
     state
@@ -2778,6 +2826,70 @@ mod tests {
                 "{kind}: {outcome:?}"
             );
         }
+    }
+
+    /// An entry waiting at the queue front is staged again once its branch's
+    /// index moves, and otherwise only every [`WAIT_RESTAGE_INTERVAL`]. It
+    /// stops waiting once it is no longer at the front.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_entry_restages_on_a_new_index_and_stops_once_cleared() {
+        let (worker, _, state) = fenced_worker_and_state(1, false);
+        let key = RefKey::new("test/db", "main");
+        let set_index = |state: &mut NameServiceState, t: i64| {
+            state.refs.insert(
+                key.clone(),
+                crate::raft::state_machine::RefEntry {
+                    head: cid(1),
+                    t: 5,
+                    last_advanced_at_millis: 1,
+                    last_advanced_index: 1,
+                    index: Some(crate::raft::state_machine::IndexState { head: cid(2), t }),
+                    source_branch: None,
+                    branches: 0,
+                },
+            );
+        };
+        {
+            let mut state = state.write().await;
+            set_index(&mut state, 2);
+            state.queues.insert(
+                key.clone(),
+                VecDeque::from([enqueued_entry(7, cid(3), BodyKind::JsonLdInsert)]),
+            );
+        }
+        let signal = || async { wait_signal(&*state.read().await, &key) };
+
+        let started = tokio::time::Instant::now();
+        assert!(worker.wait_to_restage(7, signal().await).await);
+        assert!(
+            started.elapsed() >= WAIT_RESTAGE_INTERVAL,
+            "nothing changed: {:?}",
+            started.elapsed()
+        );
+
+        let staged_at = signal().await;
+        let started = tokio::time::Instant::now();
+        let waiting = worker.wait_to_restage(7, staged_at);
+        let publish = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            set_index(&mut *state.write().await, 4);
+        };
+        let (restage, ()) = tokio::join!(waiting, publish);
+        assert!(restage);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let staged_at = signal().await;
+        let waiting = worker.wait_to_restage(7, staged_at);
+        let clear = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            state.write().await.queues.remove(&key);
+        };
+        let (restage, ()) = tokio::join!(waiting, clear);
+        assert!(!restage, "a cleared entry is not staged again");
     }
 
     /// A branch frozen since takes no commit: the entry is poisoned, not
