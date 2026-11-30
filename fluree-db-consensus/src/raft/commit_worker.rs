@@ -262,6 +262,20 @@ impl Worker {
             && fluree_db_nameservice::lifecycle::migratable(name, branch)
     }
 
+    /// A revert, push, merge or rebase that failed to stage. Novelty and a
+    /// ledger awaiting its binding wait as they do for a transaction;
+    /// anything else is retried and then poisoned.
+    async fn staging_error(&self, what: &str, err: ApiError) -> WorkerError {
+        if let Some(failure) = novelty_failure(&err) {
+            return failure;
+        }
+        let message = format!("{what} failed: {err}");
+        if self.awaits_binding().await {
+            return WorkerError::AwaitingBinding(message);
+        }
+        stage_failure(&message)
+    }
+
     /// Whether an erasure activation being prepared holds the branch's
     /// head, so that a stage now would only be refused.
     async fn held(&self) -> bool {
@@ -1045,12 +1059,15 @@ impl Worker {
             commit,
             branch_basis,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_revert(&ledger_name, &branch, selection, strategy)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_revert failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_revert", e).await),
+        };
 
         let Some(GuardedStagedCommit {
             write_guard,
@@ -1189,12 +1206,15 @@ impl Worker {
             final_state,
             indexing_status,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_push(&ledger_id, payload, &governance, &self.staging.index_config)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_push failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_push", e).await),
+        };
 
         Ok(StagedOutcome {
             receipt: AppliedReceipt::Push(PushApplied {
@@ -1239,7 +1259,7 @@ impl Worker {
             new_head_t,
             commit,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_merge(
@@ -1249,7 +1269,10 @@ impl Worker {
                 strategy,
             )
             .await
-            .map_err(|e| stage_failure(&format!("prepare_merge failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_merge", e).await),
+        };
 
         // Defensive: if prepare_merge resolves a different target
         // than the queue entry's branch, the transactor and worker
@@ -1339,12 +1362,15 @@ impl Worker {
             final_state,
             pending_replays,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_rebase(&ledger_name, &branch, strategy)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_rebase failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_rebase", e).await),
+        };
 
         // No advance: every replay was skipped or had no effect.
         // Republish the pre-rebase head so the queue entry completes
@@ -2016,16 +2042,8 @@ fn stage_failure(message: &str) -> WorkerError {
 /// node's view (a commit or namespace conflict, policy or SHACL over lagging
 /// state, an index this node has not loaded: 503) and stays transient.
 fn build_commit_failure(err: ApiError) -> WorkerError {
-    match crate::local::novelty_refusal(&err) {
-        Some(crate::local::NoveltyRefusal::TooLarge) => {
-            return stage(PoisonReason::NoveltyDeltaTooLarge {
-                error: err.to_string(),
-            })
-        }
-        Some(crate::local::NoveltyRefusal::Drainable) => {
-            return WorkerError::NoveltyFull(err.to_string())
-        }
-        None => {}
+    if let Some(failure) = novelty_failure(&err) {
+        return failure;
     }
     if matches!(
         &err,
@@ -2043,6 +2061,18 @@ fn build_commit_failure(err: ApiError) -> WorkerError {
             error: err.to_string(),
         }),
         _ => stage_failure(&format!("build_commit failed: {err}")),
+    }
+}
+
+/// A novelty refusal: a delta too large for novelty however far it drains
+/// is poisoned with its own reason, and one that fits once it drains waits
+/// for a build.
+fn novelty_failure(err: &ApiError) -> Option<WorkerError> {
+    match crate::local::novelty_refusal(err)? {
+        crate::local::NoveltyRefusal::TooLarge => Some(stage(PoisonReason::NoveltyDeltaTooLarge {
+            error: err.to_string(),
+        })),
+        crate::local::NoveltyRefusal::Drainable => Some(WorkerError::NoveltyFull(err.to_string())),
     }
 }
 
@@ -2614,6 +2644,96 @@ mod tests {
         })
         .await;
         assert!(matches!(dropped, WorkerError::Transient(_)), "{dropped:?}");
+    }
+
+    /// A revert, push, merge or rebase on a ledger awaiting its binding
+    /// waits for it as a transaction does, rather than recording a failure
+    /// under its key.
+    #[tokio::test]
+    async fn every_kind_on_a_ledger_awaiting_its_binding_waits() {
+        let mut state = NameServiceState::default();
+        state.ledgers.insert(
+            "test/legacy".into(),
+            crate::raft::state_machine::LedgerRecord {
+                created_at_millis: 1,
+                created_index: 1,
+                branches: vec!["main".into()],
+            },
+        );
+        let worker = Worker::new(
+            RefKey::new("test/legacy", "main"),
+            SharedState::view_of(Arc::new(RwLock::new(state))),
+            PublishingChannel {
+                commits: Arc::new(FencedPublisher::default()) as _,
+                outcomes: Arc::new(NoPoison),
+                staged_receipts: Arc::new(StagedReceiptMap::default()),
+            },
+            StagingContext {
+                fluree: Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory()),
+                index_config: fluree_db_api::server_defaults::default_index_config(),
+            },
+        );
+        let strategy = fluree_db_api::ConflictStrategy::default;
+        // The node that accepted the push stored its commit before enqueueing.
+        let stored = worker
+            .staging
+            .fluree
+            .content_store(&worker.storage_namespace().await.unwrap())
+            .put(ContentKind::Commit, b"a pushed commit")
+            .await
+            .unwrap();
+        let push = QueuedPush {
+            commit_cids: vec![stored],
+            blobs: HashMap::new(),
+            governance: GovernanceOptions::default(),
+            submission: None,
+        };
+        let outcomes = [
+            (
+                "revert",
+                worker
+                    .process_revert(QueuedRevert {
+                        selection: fluree_db_api::RevertSelection::single(
+                            fluree_db_api::CommitRef::Exact(cid(1)),
+                        ),
+                        strategy: fluree_db_api::ConflictStrategy::Abort,
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            ("push", worker.process_push(push).await.err()),
+            (
+                "merge",
+                worker
+                    .process_merge(QueuedMerge {
+                        source_branch: "dev".into(),
+                        target_branch: Some("main".into()),
+                        strategy: strategy(),
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "rebase",
+                worker
+                    .process_rebase(QueuedRebase {
+                        strategy: strategy(),
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+        ];
+        for (kind, outcome) in outcomes {
+            // The ledger does not load, rather than anything about the request.
+            assert!(
+                matches!(&outcome, Some(WorkerError::AwaitingBinding(message))
+                    if message.to_lowercase().contains("not found")),
+                "{kind}: {outcome:?}"
+            );
+        }
     }
 
     /// A branch frozen since takes no commit: the entry is poisoned, not

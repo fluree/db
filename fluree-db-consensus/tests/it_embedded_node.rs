@@ -2948,21 +2948,24 @@ async fn a_no_op_on_a_ledger_with_no_commit_completes_at_t_0() {
     node.shutdown().await;
 }
 
-/// A write that finds novelty full waits at the queue front for an index
-/// build to drain it, and then commits: it is not poisoned while the build
-/// it needs is still to come. A write too large for novelty however far it
-/// drains is refused as it is outside a cluster.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_that_finds_novelty_full_commits_once_a_build_drains_it() {
-    use fluree_db_consensus::SubmissionError;
-    use fluree_db_nameservice::{IndexPublisher, WriteBasis};
+/// Subjects in one round of the novelty tests' writes.
+const NOVELTY_ROUND: usize = 200;
 
-    // One round's novelty, measured outside the cluster. The ceiling admits
-    // one round and not two; nothing indexes on this node but the test.
-    const NODES: usize = 200;
+/// A node whose novelty ceiling admits one round of [`NOVELTY_ROUND`] and
+/// not two, measured outside the cluster. Nothing indexes on it but the
+/// test.
+async fn stand_up_one_round_of_novelty(
+    node_id: u64,
+) -> (
+    Arc<RaftIntegration>,
+    Arc<fluree_db_api::Fluree>,
+    EmbeddedRaftNode,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
     let probe = FlureeBuilder::memory().build_memory();
     probe.create_ledger("probe/novelty").await.unwrap();
-    let TransactionBody::JsonLdInsert(round) = bulk_request("probe/novelty:main", NODES).body
+    let TransactionBody::JsonLdInsert(round) =
+        bulk_request("probe/novelty:main", NOVELTY_ROUND).body
     else {
         unreachable!()
     };
@@ -2973,12 +2976,50 @@ async fn a_write_that_finds_novelty_full_commits_once_a_build_drains_it() {
         .ledger
         .novelty_size();
     let max = one_round * 3 / 2;
-    let (integration, fluree, node, _dirs) = stand_up_with(
-        14,
+    stand_up_with(
+        node_id,
         |builder| builder.with_novelty_thresholds(1, max),
         |config| config,
     )
-    .await;
+    .await
+}
+
+/// Build `ledger_id`'s index and publish it, draining its novelty.
+async fn drain_novelty(
+    integration: &RaftIntegration,
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+) {
+    use fluree_db_nameservice::{IndexPublisher, WriteBasis};
+    let built = fluree.build_index(ledger_id).await.expect("build");
+    let fence = integration
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("lookup")
+        .and_then(|record| record.fence);
+    integration
+        .nameservice()
+        .publish_index_fenced(
+            ledger_id,
+            WriteBasis::fenced(fence),
+            built.index_t,
+            &built.root_id,
+        )
+        .await
+        .expect("publish index");
+}
+
+/// A write that finds novelty full waits at the queue front for an index
+/// build to drain it, and then commits: it is not poisoned while the build
+/// it needs is still to come. A write too large for novelty however far it
+/// drains is refused as it is outside a cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_finds_novelty_full_commits_once_a_build_drains_it() {
+    use fluree_db_consensus::SubmissionError;
+
+    const NODES: usize = NOVELTY_ROUND;
+    let (integration, fluree, node, _dirs) = stand_up_one_round_of_novelty(14).await;
     let ledger_id = "embedded/novelty:main";
     fluree
         .create_ledger("embedded/novelty")
@@ -3003,23 +3044,7 @@ async fn a_write_that_finds_novelty_full_commits_once_a_build_drains_it() {
         second.await
     );
 
-    let built = fluree.build_index(ledger_id).await.expect("build");
-    let fence = integration
-        .nameservice()
-        .lookup(ledger_id)
-        .await
-        .expect("lookup")
-        .and_then(|record| record.fence);
-    integration
-        .nameservice()
-        .publish_index_fenced(
-            ledger_id,
-            WriteBasis::fenced(fence),
-            built.index_t,
-            &built.root_id,
-        )
-        .await
-        .expect("publish index");
+    drain_novelty(&integration, &fluree, ledger_id).await;
     let receipt = tokio::time::timeout(Duration::from_secs(30), second)
         .await
         .expect("commits once novelty drains")
@@ -3044,5 +3069,64 @@ async fn a_write_that_finds_novelty_full_commits_once_a_build_drains_it() {
         matches!(too_large, Err(SubmissionError::NoveltyDeltaTooLarge { .. })),
         "{too_large:?}"
     );
+    node.shutdown().await;
+}
+
+/// A revert that finds novelty full waits for a build as a transaction
+/// does, and then commits, rather than recording a failure under its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_that_finds_novelty_full_commits_once_a_build_drains_it() {
+    use fluree_db_api::{CommitRef, ConflictStrategy, RevertSelection};
+    use fluree_db_consensus::{IdempotencyKey, RevertRequest};
+
+    let (integration, fluree, node, _dirs) = stand_up_one_round_of_novelty(15).await;
+    let ledger_id = "embedded/novelty-revert:main";
+    fluree
+        .create_ledger("embedded/novelty-revert")
+        .await
+        .expect("create ledger");
+    // The first commit cannot be reverted, so the round is the second.
+    node.committer
+        .transact(bulk_request_round(ledger_id, 1, 0))
+        .await
+        .expect("a first commit");
+    let round = node
+        .committer
+        .transact(bulk_request_round(ledger_id, NOVELTY_ROUND, 1))
+        .await
+        .expect("one round fits");
+    // Retracting the round needs as much novelty again.
+    let revert = || RevertRequest {
+        idempotency_key: Some(IdempotencyKey::new("revert").unwrap()),
+        ledger_name: "embedded/novelty-revert".into(),
+        branch: "main".into(),
+        selection: RevertSelection::single(CommitRef::Exact(round.commit.commit_id.clone())),
+        strategy: ConflictStrategy::Abort,
+    };
+
+    let committer = Arc::clone(&node.committer);
+    let request = revert();
+    let reverting = tokio::spawn(async move { committer.revert(request).await });
+    // Well past the staging retries a transient failure gets.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !reverting.is_finished(),
+        "the revert waits for a build: {:?}",
+        reverting.await
+    );
+
+    drain_novelty(&integration, &fluree, ledger_id).await;
+    let receipt = tokio::time::timeout(Duration::from_secs(30), reverting)
+        .await
+        .expect("commits once novelty drains")
+        .expect("task")
+        .expect("the revert commits");
+    assert_eq!(receipt.new_head_t, 3);
+    let retried = node
+        .committer
+        .revert(revert())
+        .await
+        .expect("the receipt answers the retry");
+    assert_eq!(retried.new_head_t, 3);
     node.shutdown().await;
 }
