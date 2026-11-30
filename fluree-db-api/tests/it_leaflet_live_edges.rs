@@ -343,6 +343,59 @@ async fn distinct_subjects_past_a_retraction_at_each_boundary() {
     .await;
 }
 
+/// An incremental build retracts each subject's first value. Where a leaflet
+/// ends on that row while its subject continues in the next leaflet, the
+/// leaflet keeps the earlier subject's rows and the retracted row's history,
+/// so its last routing key names a subject its rows don't hold: the seam must
+/// read the left leaflet's rows, not only the right one's.
+#[tokio::test]
+async fn a_left_leaflets_last_key_widened_by_an_incremental_build() {
+    check(
+        subjects_with(20, &[1, 2, 3, 4, 5]),
+        retract_v(1),
+        &distinct_subjects(),
+    )
+    .await;
+}
+
+fn big(k: i64) -> Value {
+    json!({
+        "@value": format!("1000000000000000000000000{k:04}"),
+        "@type": "http://www.w3.org/2001/XMLSchema#integer"
+    })
+}
+
+/// Big integers are arena handles: 30 of them on `ex:big`, each held by `a`
+/// and `b`, with `z`'s fact retracted at every boundary.
+#[tokio::test]
+async fn big_integer_objects_past_a_retraction_at_each_boundary() {
+    let mut nodes = Vec::new();
+    let mut del = Vec::new();
+    for k in 0..30i64 {
+        for suffix in ["a", "b", "z"] {
+            nodes.push(json!({ "@id": format!("ex:g{k:03}{suffix}"), "ex:big": big(k) }));
+        }
+        del.push(json!({ "@id": format!("ex:g{k:03}z"), "ex:big": big(k) }));
+    }
+    check(
+        json!({ "@context": ctx(), "@graph": nodes }),
+        json!({ "@context": ctx(), "delete": del }),
+        &[
+            Probe::sparql(
+                "distinct big integers",
+                "distinct object COUNT",
+                "SELECT (COUNT(DISTINCT ?o) AS ?n) WHERE { ?s ?p ?o }",
+            ),
+            Probe::sparql(
+                "distinct big integers of one predicate",
+                "COUNT(DISTINCT)",
+                "SELECT (COUNT(DISTINCT ?o) AS ?n) WHERE { ?s ex:big ?o }",
+            ),
+        ],
+    )
+    .await;
+}
+
 /// The other side of the boundary rule: rows 1 and 2 end one leaflet, the
 /// retracted 3 widens the next one's first key, and 5 continues the subject
 /// there. The subject spans the boundary and must be counted once.
