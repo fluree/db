@@ -67,6 +67,41 @@ fn head_drops(snap: &LedgerView) -> Option<fluree_db_ledger::HeadDrops<'_>> {
 /// A model ledger and the version of it a governed source's view reads.
 type ModelVersion = (fluree_db_core::LedgerId, crate::cross_ledger::ModelHead);
 
+/// Bring a cached model behind `record` up to it, so the reads of a governed
+/// source's model are served from the cache rather than each loading the
+/// record's version. Best effort: a read at the record's commit is right
+/// without it.
+#[cfg(feature = "iceberg")]
+async fn catch_up_cached_model(
+    manager: &crate::LedgerManager,
+    record: fluree_db_nameservice::NsRecord,
+    planned_on: crate::ledger_manager::Line,
+) {
+    let behind = manager
+        .current_t(&record.ledger_id)
+        .await
+        .is_some_and(|t| t < record.commit_t);
+    if !behind {
+        return;
+    }
+    let ledger_id = record.ledger_id.clone();
+    let caught_up = Box::pin(manager.notify_planned(
+        crate::NsNotify {
+            ledger_id: ledger_id.clone(),
+            record: Some(record),
+        },
+        Some(planned_on),
+    ))
+    .await;
+    if let Err(error) = caught_up {
+        tracing::warn!(
+            model = %ledger_id,
+            %error,
+            "could not bring the cached model ledger up to its nameservice record"
+        );
+    }
+}
+
 fn graph_db_from_cached_head(snap: LedgerView) -> GraphDb {
     let binary_store = snap.binary_store.clone();
     let ledger = snap.to_ledger_state();
@@ -870,10 +905,16 @@ impl Fluree {
     }
 
     /// The override control the model ledger `model` configures for its
-    /// policy defaults, resolved at its head as for any query of it, and the
-    /// version it was read at. A model that is not a ledger yet resolves to
-    /// the default, at no version: the source's policy cannot be read from it
-    /// either, so a governed request fails there.
+    /// policy defaults, and the model version it was read at: the head its
+    /// nameservice record names, as for every cross-ledger reference. A model
+    /// that is not a ledger yet resolves to the default, at no version: the
+    /// source's policy cannot be read from it either, so a governed request
+    /// fails there.
+    ///
+    /// The cached model does not name the version. A request for a governed
+    /// source does not name its model, so nothing else in the request brings
+    /// this instance's copy up to another instance's commits, or replaces a
+    /// copy of a model dropped and created again.
     #[cfg(feature = "iceberg")]
     async fn model_override_control(
         &self,
@@ -882,28 +923,37 @@ impl Fluree {
         fluree_db_core::ledger_config::OverrideControl,
         Option<ModelVersion>,
     )> {
-        let handle = match self.ledger_cached(model).await {
-            Ok(handle) => handle,
-            Err(e) if e.is_not_found() => return Ok((Default::default(), None)),
-            Err(e) => return Err(e),
+        let id = LedgerId::parse(model)?;
+        // Taken before the record is read, as `notify_planned` requires.
+        let planned_on = match &self.ledger_manager {
+            Some(manager) => Some(manager.line_of(&id).await),
+            None => None,
         };
-        let head = handle.snapshot().await;
-        let version = (
-            head.snapshot.ledger_id.clone(),
-            crate::cross_ledger::ModelHead {
-                t: head.t,
-                commit_id: head.head_commit_id.clone(),
-            },
-        );
+        let record = match self.nameservice().lookup(&id).await? {
+            Some(record) if !record.retracted => record,
+            _ => return Ok((Default::default(), None)),
+        };
+        let id = record.ledger_id.clone();
+        let head = crate::cross_ledger::ModelHead {
+            t: record.commit_t,
+            commit_id: record.commit_head_id.clone(),
+        };
+        if let (Some(manager), Some(planned_on)) = (&self.ledger_manager, planned_on) {
+            catch_up_cached_model(manager, record, planned_on).await;
+        }
+        // Serves the cached model only at the record's commit. One at the same
+        // `t` on another commit (the model was dropped and created again) is
+        // not caught up above, and is passed over here.
         let view = self
-            .resolve_and_attach_config(graph_db_from_cached_head(head))
+            .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
             .await?;
+        let view = self.resolve_and_attach_config(view).await?;
         let override_control = view
             .resolved_config()
             .and_then(|config| config.policy.as_ref())
             .map(|policy| policy.override_control.clone())
             .unwrap_or_default();
-        Ok((override_control, Some(version)))
+        Ok((override_control, Some((id, head))))
     }
 
     /// Validate a graph source's `--model` reference at registration and

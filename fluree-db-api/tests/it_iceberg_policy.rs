@@ -84,12 +84,17 @@ fn table_location() -> String {
     )
 }
 
-async fn setup() -> fluree_db_api::Fluree {
+fn allow_local_table() -> String {
     let loc = table_location();
     std::env::set_var(
         "FLUREE_ICEBERG_LOCAL_ROOTS",
         loc.strip_prefix("file://").unwrap_or(&loc),
     );
+    loc
+}
+
+async fn setup() -> fluree_db_api::Fluree {
+    let loc = allow_local_table();
     let fluree = FlureeBuilder::memory().build_memory();
     for (name, mapping) in [("local-people", PEOPLE_R2RML), ("local-kinds", KINDS_R2RML)] {
         let cfg = R2rmlCreateConfig::new_direct(name, &loc, mapping)
@@ -2529,5 +2534,135 @@ async fn a_governed_source_view_reads_its_model_at_one_version() {
                 "{source}, {identity}: view resolved after the commit"
             );
         }
+    }
+}
+
+/// Two instances over one storage and nameservice, each with its own ledger
+/// cache: what one commits, the other's cached copy does not hold.
+fn instances_sharing_storage() -> (fluree_db_api::Fluree, fluree_db_api::Fluree) {
+    allow_local_table();
+    let storage = fluree_db_core::MemoryStorage::new();
+    let nameservice = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let instance = || {
+        FlureeBuilder::memory().build_with(
+            storage.clone(),
+            fluree_db_api::NameServiceMode::ReadWrite(nameservice.clone()),
+        )
+    };
+    (instance(), instance())
+}
+
+/// The `t` and head commit of `fluree`'s cached copy of `ledger`.
+async fn cached_head(
+    fluree: &fluree_db_api::Fluree,
+    ledger: &str,
+) -> (i64, Option<fluree_db_core::ContentId>) {
+    let head = fluree
+        .ledger_cached(ledger)
+        .await
+        .expect("cached ledger")
+        .snapshot()
+        .await;
+    (head.t, head.head_commit_id.clone())
+}
+
+/// A governed source applies its model's current policies on an instance whose
+/// cached copy of the model is behind another instance's commit to it, and the
+/// read brings that copy up to the commit.
+#[tokio::test]
+async fn a_governed_source_applies_a_grant_another_instance_withdrew() {
+    let (writer, reader) = instances_sharing_storage();
+    let model = "shared-model:main";
+    override_model(&writer, model, None).await;
+    let sources = sources_with_model(&writer, "shared-gs", model).await;
+    let known = Some(json!({ "identity": "did:example:known" }));
+    for source in &sources {
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+
+    for source in &sources {
+        let ledger = writer.ledger(model).await.expect("model ledger");
+        writer
+            .update(
+                ledger,
+                &json!({
+                    "@context": { "ex": "http://example.org/" },
+                    "where": { "@id": "ex:readNames", "?p": "?o" },
+                    "delete": { "@id": "ex:readNames", "?p": "?o" }
+                }),
+            )
+            .await
+            .expect("withdraw grant");
+        let written = cached_head(&writer, model).await;
+        assert!(
+            cached_head(&reader, model).await.0 < written.0,
+            "{source}: the reader's cached model is behind"
+        );
+
+        assert_eq!(direct_rows(&reader, source, &known).await, 0, "{source}");
+        assert_eq!(
+            cached_head(&reader, model).await,
+            written,
+            "{source}: the read brought the reader's cached model up to the commit"
+        );
+
+        // Grant it again, for the next source.
+        let ledger = writer.ledger(model).await.expect("model ledger");
+        writer
+            .insert(
+                ledger,
+                &json!({
+                    "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                    "@id": "ex:readNames", "@type": "ex:ReaderPolicy",
+                    "f:action": { "@id": "f:view" },
+                    "f:onClass": [{ "@id": "ex:Person" }],
+                    "f:onProperty": [{ "@id": "ex:name" }], "f:allow": true
+                }),
+            )
+            .await
+            .expect("grant again");
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+}
+
+/// A governed source applies the policies of the model that exists, on an
+/// instance still caching one of that name dropped by another instance, though
+/// the new model is at the dropped one's `t`.
+#[tokio::test]
+async fn a_governed_source_applies_a_model_another_instance_recreated() {
+    let (writer, reader) = instances_sharing_storage();
+    let model = "recreated-model:main";
+    override_model(&writer, model, None).await;
+    let sources = sources_with_model(&writer, "recreated-gs", model).await;
+    let known = Some(json!({ "identity": "did:example:known" }));
+    for source in &sources {
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+
+    writer
+        .drop_ledger("recreated-model", fluree_db_api::DropMode::Hard)
+        .await
+        .expect("drop the model");
+    let ledger = writer.create_ledger(model).await.expect("model ledger");
+    writer
+        .insert(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@id": "did:example:known", "f:policyClass": { "@id": "ex:ReaderPolicy" }
+            }),
+        )
+        .await
+        .expect("seed the new model, with no grant");
+    let (written_t, written_commit) = cached_head(&writer, model).await;
+    let (cached_t, cached_commit) = cached_head(&reader, model).await;
+    assert_eq!(cached_t, written_t, "both models are at one t");
+    assert_ne!(
+        cached_commit, written_commit,
+        "the reader caches the dropped model"
+    );
+
+    for source in &sources {
+        assert_eq!(direct_rows(&reader, source, &known).await, 0, "{source}");
     }
 }
