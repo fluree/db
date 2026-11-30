@@ -3117,6 +3117,25 @@ impl LedgerManager {
         Ok(self.nameservice_mode.reader().lookup(ledger_id).await?)
     }
 
+    /// Bring a cached ledger below `t` up to its nameservice record, read here
+    /// for its index head too, and return that record. `None` when the ledger
+    /// is not cached, or not below `t`, or has no record.
+    #[cfg(feature = "iceberg")]
+    pub(crate) async fn catch_up(&self, ledger_id: &LedgerId, t: i64) -> Result<Option<NsRecord>> {
+        if !self.current_t(ledger_id).await.is_some_and(|at| at < t) {
+            return Ok(None);
+        }
+        // Taken before the record is read, as `notify_planned` requires.
+        let planned_on = self.line_of(ledger_id).await;
+        let Some(record) = self.current_record(ledger_id).await? else {
+            return Ok(None);
+        };
+        if !record.retracted {
+            self.notify_with(record.clone(), planned_on).await?;
+        }
+        Ok(Some(record))
+    }
+
     /// The line of the cached ledger, for a record its caller is about to
     /// read and pass to [`Self::notify_planned`]. A ledger not cached now has
     /// a line no handle has.

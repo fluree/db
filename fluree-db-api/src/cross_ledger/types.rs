@@ -70,6 +70,15 @@ pub struct ModelHead {
     pub commit_id: Option<ContentId>,
 }
 
+impl From<fluree_db_nameservice::RefValue> for ModelHead {
+    fn from(commit: fluree_db_nameservice::RefValue) -> Self {
+        Self {
+            t: commit.t,
+            commit_id: commit.id,
+        }
+    }
+}
+
 /// The head each model ledger is read at, by the model's canonical id.
 pub(crate) type ModelHeads = HashMap<LedgerId, ModelHead>;
 

@@ -25,8 +25,8 @@ use crate::{
     deserialize_json, parse_default_context_value, serialize_json, AdminPublisher, BranchLifecycle,
     CasResult, CommitPublisher, ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue,
     GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher,
-    LedgerHeads, LedgerLifecycle, NameServiceError, NameServiceLookup, NsLookupResult, NsRecord,
-    RefKind, RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup,
+    LedgerHeads, LedgerLifecycle, LiveHead, NameServiceError, NameServiceLookup, NsLookupResult,
+    NsRecord, RefKind, RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup,
     StatusPublisher, StatusValue,
 };
 use async_trait::async_trait;
@@ -393,44 +393,9 @@ where
             .ok_or_else(|| {
                 NameServiceError::storage(format!("not an ns record key: {main_key}"))
             })?;
-
-        // Read the main record bytes once.
-        let main_bytes = match self.storage.read_bytes(main_key).await {
-            Ok(bytes) => bytes,
-            Err(CoreError::NotFound(_)) => return Ok(None),
-            Err(e) => {
-                return Err(NameServiceError::storage(format!(
-                    "Failed to read {main_key}: {e}"
-                )))
-            }
-        };
-
-        // A graph-source record shares the `ns@v2/{name}/{branch}.json` key space
-        // with ledger records but uses a different schema (no `f:ledger`). Report
-        // it as "not a ledger" (Ok(None)) so single-alias resolution yields a
-        // clean not-found and callers fall back to graph-source resolution —
-        // instead of failing to deserialize NsFileV2 with a "missing field
-        // `f:ledger`" error. Single guard shared by all ledger read paths.
-        if Self::is_graph_source_from_bytes(&main_bytes) {
-            return Ok(None);
-        }
-
-        // Enumeration hands us sidecar keys too (`{branch}.index.json`,
-        // `{gs}.snapshots.json`): a branch may legitimately be named
-        // `x.index`, so the suffix alone cannot say which file this is.
-        if crate::ns_format::has_sidecar_suffix(main_key)
-            && !crate::ns_format::is_ledger_main_record(&main_bytes)
-        {
-            return Ok(None);
-        }
-
-        let main: NsFileV2 = parse_record(&main_bytes, main_key)?;
-        let Some(ledger_id) =
-            crate::ns_format::persisted_ledger_id(&main.ledger.id, &main.branch, main_key)
-        else {
+        let Some((ledger_id, main)) = self.read_main_at(main_key).await? else {
             return Ok(None);
         };
-
         // Read index file (if exists)
         let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
 
@@ -478,6 +443,48 @@ where
         }
 
         Ok(Some(record))
+    }
+
+    /// The main file at `main_key`, without its index file, and the ledger it
+    /// names. `None` when there is none, or it is not a ledger's main file.
+    async fn read_main_at(&self, main_key: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
+        // Read the main record bytes once.
+        let main_bytes = match self.storage.read_bytes(main_key).await {
+            Ok(bytes) => bytes,
+            Err(CoreError::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(NameServiceError::storage(format!(
+                    "Failed to read {main_key}: {e}"
+                )))
+            }
+        };
+
+        // A graph-source record shares the `ns@v2/{name}/{branch}.json` key space
+        // with ledger records but uses a different schema (no `f:ledger`). Report
+        // it as "not a ledger" (Ok(None)) so single-alias resolution yields a
+        // clean not-found and callers fall back to graph-source resolution —
+        // instead of failing to deserialize NsFileV2 with a "missing field
+        // `f:ledger`" error. Single guard shared by all ledger read paths.
+        if Self::is_graph_source_from_bytes(&main_bytes) {
+            return Ok(None);
+        }
+
+        // Enumeration hands us sidecar keys too (`{branch}.index.json`,
+        // `{gs}.snapshots.json`): a branch may legitimately be named
+        // `x.index`, so the suffix alone cannot say which file this is.
+        if crate::ns_format::has_sidecar_suffix(main_key)
+            && !crate::ns_format::is_ledger_main_record(&main_bytes)
+        {
+            return Ok(None);
+        }
+
+        let main: NsFileV2 = parse_record(&main_bytes, main_key)?;
+        let Some(ledger_id) =
+            crate::ns_format::persisted_ledger_id(&main.ledger.id, &main.branch, main_key)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((ledger_id, main)))
     }
 
     /// Perform an atomic read-modify-write on a JSON value.
@@ -579,6 +586,16 @@ where
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// One read: the main file holds the commit head and the status.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let main = self.read_main_at(&self.ns_key(&name, &branch)).await?;
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .filter(|(_, main)| main.ledger.id == name && main.branch == branch)
+            .and_then(|(id, main)| main.live_head(id)))
     }
 
     /// One LIST under the ledger's prefix and a bounded number of record
@@ -1781,12 +1798,14 @@ mod tests {
     #[derive(Debug)]
     struct MemoryCasStorage {
         data: RwLock<HashMap<String, Vec<u8>>>,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl MemoryCasStorage {
         fn new() -> Self {
             Self {
                 data: RwLock::new(HashMap::new()),
+                reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -1806,6 +1825,8 @@ mod tests {
         }
 
         async fn read_bytes(&self, address: &str) -> fluree_db_core::Result<Vec<u8>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.data
                 .read()
                 .unwrap()
@@ -1932,6 +1953,105 @@ mod tests {
 
     fn make_storage_ns() -> StorageNameService<MemoryCasStorage> {
         StorageNameService::new(MemoryCasStorage::new(), "test")
+    }
+
+    /// `live_head` reads the main file only, with or without an index file,
+    /// through every wrapper a server puts around the nameservice. One that
+    /// does not forward it reads both files.
+    #[tokio::test]
+    async fn live_head_reads_one_object_through_every_wrapper() {
+        use crate::mount::{CompositeNameService, RemoteMount};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::Arc;
+        let storage = Arc::new(make_storage_ns());
+        for (ledger, index) in [("indexed:main", true), ("plain:main", false)] {
+            storage.init(ledger).await.unwrap();
+            let commit = ContentId::new(fluree_db_core::ContentKind::Commit, b"head");
+            publish_commit(&*storage, ledger, 2, &commit).await;
+            if index {
+                let root = ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"root");
+                storage.publish_index(ledger, 1, &root).await.unwrap();
+            }
+        }
+
+        let notifying = Arc::new(crate::NotifyingNameService::new(
+            Arc::clone(&storage),
+            Arc::new(crate::LedgerEventBus::new(16)),
+        ));
+        let composite = CompositeNameService::new(
+            notifying.clone(),
+            vec![RemoteMount::new("remote", notifying.clone())],
+        )
+        .unwrap();
+        let wrapped: [(&str, Arc<dyn NameServiceLookup>, &str); 4] = [
+            ("storage", storage.clone(), ""),
+            ("notifying", notifying, ""),
+            ("composite, local", Arc::new(composite.clone()), ""),
+            ("composite, mounted", Arc::new(composite), "remote/"),
+        ];
+        for (wrapper, ns, prefix) in wrapped {
+            for ledger in ["indexed:main", "plain:main"] {
+                let id = format!("{prefix}{ledger}");
+                let before = storage.storage.reads.load(Relaxed);
+                let head = ns.live_head(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                assert_eq!(reads, 1, "{wrapper}: {id}");
+                assert_eq!(head.ledger_id, id, "{wrapper}");
+
+                let before = storage.storage.reads.load(Relaxed);
+                let record = ns.lookup(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                assert_eq!(reads, 2, "{wrapper}: {id}, the full record");
+                assert_eq!(head, LiveHead::from(record), "{wrapper}: {id}");
+            }
+        }
+    }
+
+    /// `live_head` is the head of `lookup`'s record wherever that record is
+    /// live, and `None` elsewhere, on each backend that keeps its own records.
+    #[tokio::test]
+    async fn live_head_agrees_with_lookup_on_every_backend() {
+        async fn check(backend: &str, ns: &dyn crate::NameServicePublisher) {
+            let commit = ContentId::new(fluree_db_core::ContentKind::Commit, b"head");
+            let root = ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"root");
+            for ledger in ["unborn:main", "live:main", "dropped:main"] {
+                ns.init(ledger).await.unwrap();
+            }
+            for ledger in ["live:main", "dropped:main"] {
+                let head = RefValue {
+                    id: Some(commit.clone()),
+                    t: 3,
+                };
+                ns.fast_forward_commit(ledger, &head, 3).await.unwrap();
+                ns.publish_index(ledger, 2, &root).await.unwrap();
+            }
+            ns.retract("dropped:main").await.unwrap();
+            ns.publish_graph_source("source", "main", GraphSourceType::Iceberg, "{}", &[])
+                .await
+                .unwrap();
+
+            for (id, live) in [
+                ("unborn:main", true),
+                ("live:main", true),
+                ("dropped:main", false),
+                ("source:main", false),
+                ("unknown:main", false),
+            ] {
+                let head = ns.live_head(id).await.unwrap();
+                let record = ns.lookup(id).await.unwrap().filter(|r| !r.retracted);
+                assert_eq!(head.is_some(), live, "{backend}: {id}");
+                assert_eq!(head, record.map(LiveHead::from), "{backend}: {id}");
+            }
+            let live = ns.live_head("live:main").await.unwrap().unwrap();
+            assert_eq!((live.commit.t, live.commit.id), (3, Some(commit)));
+        }
+        check("storage", &make_storage_ns()).await;
+        check("memory", &crate::memory::MemoryNameService::new()).await;
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            check("file", &crate::file::FileNameService::new(dir.path())).await;
+        }
     }
 
     /// Wrapper that simulates a concurrent modification on the first

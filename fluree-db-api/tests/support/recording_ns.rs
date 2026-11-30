@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use fluree_db_nameservice::{
-    ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads,
+    ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads, LiveHead,
     NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind, RefLookup,
     RefValue, Result, StatusLookup, StatusValue,
 };
@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 pub enum Asked {
     /// A read of a ledger's (or any resource's) own record or heads.
     Record,
+    /// A read of only a live ledger's commit head.
+    LiveHead,
     /// A probe for a graph-source record under the id.
     GraphSource,
 }
@@ -47,7 +49,7 @@ impl RecordingLookups {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(kind, _)| *kind == Asked::Record)
+            .filter(|(kind, _)| *kind != Asked::GraphSource)
             .map(|(_, id)| id.clone())
             .collect()
     }
@@ -116,5 +118,9 @@ impl NameServiceLookup for RecordingLookups {
     async fn heads(&self, id: &str) -> Result<Option<LedgerHeads>> {
         self.record(Asked::Record, id);
         self.inner.heads(id).await
+    }
+    async fn live_head(&self, id: &str) -> Result<Option<LiveHead>> {
+        self.record(Asked::LiveHead, id);
+        self.inner.live_head(id).await
     }
 }

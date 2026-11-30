@@ -86,41 +86,6 @@ fn head_drops(snap: &LedgerView) -> Option<fluree_db_ledger::HeadDrops<'_>> {
 /// A model ledger and the version of it a governed source's view reads.
 type ModelVersion = (fluree_db_core::LedgerId, crate::cross_ledger::ModelHead);
 
-/// Bring a cached model behind `record` up to it, so the reads of a governed
-/// source's model are served from the cache rather than each loading the
-/// record's version. Best effort: a read at the record's commit is right
-/// without it.
-#[cfg(feature = "iceberg")]
-async fn catch_up_cached_model(
-    manager: &crate::LedgerManager,
-    record: fluree_db_nameservice::NsRecord,
-    planned_on: crate::ledger_manager::Line,
-) {
-    let behind = manager
-        .current_t(&record.ledger_id)
-        .await
-        .is_some_and(|t| t < record.commit_t);
-    if !behind {
-        return;
-    }
-    let ledger_id = record.ledger_id.clone();
-    let caught_up = Box::pin(manager.notify_planned(
-        crate::NsNotify {
-            ledger_id: ledger_id.clone(),
-            record: Some(record),
-        },
-        Some(planned_on),
-    ))
-    .await;
-    if let Err(error) = caught_up {
-        tracing::warn!(
-            model = %ledger_id,
-            %error,
-            "could not bring the cached model ledger up to its nameservice record"
-        );
-    }
-}
-
 fn graph_db_from_cached_head(snap: LedgerView) -> GraphDb {
     let binary_store = snap.binary_store.clone();
     let ledger = snap.to_ledger_state();
@@ -968,30 +933,38 @@ impl Fluree {
         Ok((override_control, Some((id, head))))
     }
 
-    /// The version of `model` its nameservice record names, with a cached copy
-    /// behind it caught up; `None` when there is no such ledger.
+    /// The version of `model` the nameservice holds, with a cached copy behind
+    /// it caught up; `None` when there is no such ledger.
+    ///
+    /// Catching up keeps the reads of a governed source's model in the cache,
+    /// rather than each loading the version it is pinned at. It is best effort:
+    /// a read at the pinned commit is right without it.
     #[cfg(feature = "iceberg")]
     async fn current_model_version(&self, model: &LedgerId) -> Result<Option<ModelVersion>> {
-        // Taken before the record is read, as `notify_planned` requires.
-        let planned_on = match &self.ledger_manager {
-            Some(manager) => Some(manager.line_of(model).await),
-            None => None,
+        let Some(live) = self.nameservice().live_head(model).await? else {
+            return Ok(None);
         };
-        let record = match self.nameservice().lookup(model).await? {
-            Some(record) if !record.retracted => record,
-            _ => return Ok(None),
+        let pinned = (live.ledger_id, live.commit.into());
+        let Some(manager) = &self.ledger_manager else {
+            return Ok(Some(pinned));
         };
-        let version = (
-            record.ledger_id.clone(),
-            crate::cross_ledger::ModelHead {
-                t: record.commit_t,
-                commit_id: record.commit_head_id.clone(),
-            },
-        );
-        if let (Some(manager), Some(planned_on)) = (&self.ledger_manager, planned_on) {
-            catch_up_cached_model(manager, record, planned_on).await;
+        match Box::pin(manager.catch_up(&pinned.0, pinned.1.t)).await {
+            // The record caught up to can be past the head read above.
+            Ok(Some(record)) if record.retracted => Ok(None),
+            Ok(Some(record)) => {
+                let live = fluree_db_nameservice::LiveHead::from(record);
+                Ok(Some((live.ledger_id, live.commit.into())))
+            }
+            Ok(None) => Ok(Some(pinned)),
+            Err(error) => {
+                tracing::warn!(
+                    model = %pinned.0,
+                    %error,
+                    "could not bring the cached model ledger up to its nameservice record"
+                );
+                Ok(Some(pinned))
+            }
         }
-        Ok(Some(version))
     }
 
     /// Validate a graph source's `--model` reference at registration and

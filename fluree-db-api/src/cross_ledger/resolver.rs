@@ -16,7 +16,6 @@ use super::types::{
 use super::CrossLedgerError;
 use fluree_db_core::ledger_config::GraphSourceRef;
 use fluree_db_core::LedgerId;
-use fluree_db_nameservice::NsRecord;
 use std::sync::Arc;
 
 /// Resolve a cross-ledger `GraphSourceRef` to a term-neutral artifact.
@@ -28,7 +27,7 @@ use std::sync::Arc;
 ///    validate this is a cross-ledger ref (`f:ledger` and
 ///    `f:graphSelector` both set).
 /// 2. Canonicalize the model ledger id via the nameservice
-///    (`nameservice.lookup`); fail with `ModelLedgerMissing` if the
+///    (`nameservice.live_head`); fail with `ModelLedgerMissing` if the
 ///    ledger is absent or retracted on this instance.
 /// 3. Reject `#config` / `#txn-meta` selectors before any storage
 ///    round-trip on M.
@@ -181,8 +180,8 @@ pub async fn resolve_graph_ref(
 }
 
 /// The canonical id of the model ledger `model` names, and the head this
-/// request reads it at: the one already captured in `ctx`, or its nameservice
-/// record's, captured now for every later read of the model.
+/// request reads it at: the one already captured in `ctx`, or the one the
+/// nameservice holds, captured now for every later read of the model.
 ///
 /// Same-instance is enforced implicitly: a ledger outside this nameservice
 /// cannot be looked up. (Cross-instance federation would be a separate
@@ -193,9 +192,9 @@ pub(crate) async fn capture_model_head(
     graph_iri: &str,
     ctx: &mut ResolveCtx<'_>,
 ) -> Result<(LedgerId, ModelHead), CrossLedgerError> {
-    let record: NsRecord = match ctx.fluree.nameservice().lookup(model).await {
-        Ok(Some(record)) if !record.retracted => record,
-        Ok(_) => {
+    let live = match ctx.fluree.nameservice().live_head(model).await {
+        Ok(Some(live)) => live,
+        Ok(None) => {
             return Err(CrossLedgerError::ModelLedgerMissing {
                 ledger_id: model.to_string(),
             });
@@ -210,13 +209,10 @@ pub(crate) async fn capture_model_head(
     };
     let head = ctx
         .resolved_heads
-        .entry(record.ledger_id.clone())
-        .or_insert_with(|| ModelHead {
-            t: record.commit_t,
-            commit_id: record.commit_head_id.clone(),
-        })
+        .entry(live.ledger_id.clone())
+        .or_insert_with(|| live.commit.into())
         .clone();
-    Ok((record.ledger_id, head))
+    Ok((live.ledger_id, head))
 }
 
 /// Dispatch per `ArtifactKind` to the subsystem-specific projector.
