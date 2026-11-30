@@ -69,7 +69,12 @@ impl LedgerLoads {
 
     /// Keep the model heads `view` captured. One already kept stays.
     pub(crate) fn keep_model_heads(&mut self, view: &GraphDb) {
-        for (model, head) in view.cross_ledger_resolved_heads().iter() {
+        let policy_schema = view.policy_schema_heads.iter().flat_map(|h| h.iter());
+        for (model, head) in view
+            .cross_ledger_resolved_heads()
+            .iter()
+            .chain(policy_schema)
+        {
             if !self.model_heads.contains_key(model) {
                 Arc::make_mut(&mut self.model_heads).insert(model.clone(), head.clone());
             }
@@ -1258,7 +1263,7 @@ impl Fluree {
         // Callers may construct a view directly from staged/loaded ledger state.
         // Such a view must not bypass ledger override controls just because
         // config has not been attached yet (for example GraphQL read-back).
-        let view = self.resolve_and_attach_config(view).await?;
+        let mut view = self.resolve_and_attach_config(view).await?;
         let effective_opts = if let Some(ref resolved) = view.resolved_config {
             config_resolver::merge_policy_opts(resolved, opts)
         } else {
@@ -1291,7 +1296,7 @@ impl Fluree {
             let mut ctx = crate::cross_ledger::ResolveCtx::with_resolved_heads(
                 &ledger_id_owned,
                 self,
-                (**view.cross_ledger_resolved_heads()).clone(),
+                view.model_heads(),
             );
             // The class-filter chain, identity contract (bind-only, never a
             // rule selector), and PolicyRules dispatch all live in the shared
@@ -1389,9 +1394,9 @@ impl Fluree {
                 let mut ctx = crate::cross_ledger::ResolveCtx::with_resolved_heads(
                     &ledger_id_owned,
                     self,
-                    (**view.cross_ledger_resolved_heads()).clone(),
+                    view.model_heads(),
                 );
-                crate::cross_ledger::resolve_schema_closure_bundle(
+                let schema = crate::cross_ledger::resolve_schema_closure_bundle(
                     reasoning,
                     &view.snapshot,
                     &mut ctx,
@@ -1401,7 +1406,10 @@ impl Fluree {
                     crate::error::ApiError::config(format!(
                         "cross-ledger f:schemaSource resolution failed: {e}"
                     ))
-                })?
+                })?;
+                // For the query's own reads of these models.
+                view.policy_schema_heads = Some(Arc::new(ctx.resolved_heads));
+                schema
             }
             None => None,
         };
