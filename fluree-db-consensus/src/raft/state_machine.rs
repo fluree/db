@@ -555,10 +555,7 @@ pub struct NameServiceState {
     pub dropped: HashMap<String, VersionedJson>,
     /// The fence and frozen flag of each branch created under a binding.
     pub fences: HashMap<RefKey, FenceState>,
-    /// Permanent erasure: generations, holds and activations. This field
-    /// and those after it were appended together, after every released
-    /// field, so a snapshot taken before them still decodes through
-    /// [`NameServiceStateV2`].
+    /// Permanent erasure: generations, holds and activations.
     pub erasure: ErasureState,
     /// Collection's open intents.
     pub collect: CollectState,
@@ -567,9 +564,7 @@ pub struct NameServiceState {
     /// The log index of the membership in force: what a check of every
     /// member, such as collection's enabling, is bound to.
     pub membership_index: u64,
-    /// Per-`name:branch` reasoning-indexes documents, as JSON. Appended after
-    /// every field above, so a snapshot taken before them still decodes
-    /// through [`NameServiceStateV3`].
+    /// Per-`name:branch` reasoning-indexes documents, as JSON.
     pub reasoning_indexes: HashMap<String, StoredReasoningIndexes>,
     /// Each branch's index head revision, the record's `index_seq`: the log
     /// index of the command that last changed the head. It rises with every
@@ -660,118 +655,9 @@ struct NameServiceStateV1 {
     configured_voters: BTreeSet<NodeId>,
 }
 
-/// [`NameServiceState`] as snapshotted before erasure state.
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-struct NameServiceStateV2 {
-    refs: HashMap<RefKey, RefEntry>,
-    ledgers: HashMap<String, LedgerRecord>,
-    retracted: HashSet<RefKey>,
-    idempotency: HashMap<IdempotencyCacheKey, ApplyOutcome>,
-    queues: HashMap<RefKey, VecDeque<QueueEntry>>,
-    next_queue_id: u64,
-    recently_cleared: HashMap<RefKey, ClearMarker>,
-    evicted_idempotency_count: u64,
-    queue_config: QueueConfig,
-    status: HashMap<String, StoredStatus>,
-    config: HashMap<String, StoredConfig>,
-    graph_sources: HashMap<String, GraphSourceRecord>,
-    worker_eligible_voters: BTreeSet<NodeId>,
-    configured_voters: BTreeSet<NodeId>,
-    bindings: HashMap<String, VersionedJson>,
-    dropped: HashMap<String, VersionedJson>,
-    fences: HashMap<RefKey, FenceState>,
-}
-
-/// [`NameServiceState`] as snapshotted before reasoning indexes.
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-struct NameServiceStateV3 {
-    refs: HashMap<RefKey, RefEntry>,
-    ledgers: HashMap<String, LedgerRecord>,
-    retracted: HashSet<RefKey>,
-    idempotency: HashMap<IdempotencyCacheKey, ApplyOutcome>,
-    queues: HashMap<RefKey, VecDeque<QueueEntry>>,
-    next_queue_id: u64,
-    recently_cleared: HashMap<RefKey, ClearMarker>,
-    evicted_idempotency_count: u64,
-    queue_config: QueueConfig,
-    status: HashMap<String, StoredStatus>,
-    config: HashMap<String, StoredConfig>,
-    graph_sources: HashMap<String, GraphSourceRecord>,
-    worker_eligible_voters: BTreeSet<NodeId>,
-    configured_voters: BTreeSet<NodeId>,
-    bindings: HashMap<String, VersionedJson>,
-    dropped: HashMap<String, VersionedJson>,
-    fences: HashMap<RefKey, FenceState>,
-    erasure: ErasureState,
-    collect: CollectState,
-    erasure_cleanup: CleanupState,
-    membership_index: u64,
-}
-
-impl From<NameServiceStateV3> for NameServiceState {
-    fn from(v3: NameServiceStateV3) -> Self {
-        Self {
-            refs: v3.refs,
-            ledgers: v3.ledgers,
-            retracted: v3.retracted,
-            idempotency: v3.idempotency,
-            queues: v3.queues,
-            next_queue_id: v3.next_queue_id,
-            recently_cleared: v3.recently_cleared,
-            evicted_idempotency_count: v3.evicted_idempotency_count,
-            queue_config: v3.queue_config,
-            status: v3.status,
-            config: v3.config,
-            graph_sources: v3.graph_sources,
-            worker_eligible_voters: v3.worker_eligible_voters,
-            configured_voters: v3.configured_voters,
-            bindings: v3.bindings,
-            dropped: v3.dropped,
-            fences: v3.fences,
-            erasure: v3.erasure,
-            collect: v3.collect,
-            erasure_cleanup: v3.erasure_cleanup,
-            membership_index: v3.membership_index,
-            reasoning_indexes: HashMap::new(),
-            index_seqs: HashMap::new(),
-        }
-    }
-}
-
-impl From<NameServiceStateV2> for NameServiceState {
-    fn from(v2: NameServiceStateV2) -> Self {
-        NameServiceStateV3 {
-            refs: v2.refs,
-            ledgers: v2.ledgers,
-            retracted: v2.retracted,
-            idempotency: v2.idempotency,
-            queues: v2.queues,
-            next_queue_id: v2.next_queue_id,
-            recently_cleared: v2.recently_cleared,
-            evicted_idempotency_count: v2.evicted_idempotency_count,
-            queue_config: v2.queue_config,
-            status: v2.status,
-            config: v2.config,
-            graph_sources: v2.graph_sources,
-            worker_eligible_voters: v2.worker_eligible_voters,
-            configured_voters: v2.configured_voters,
-            bindings: v2.bindings,
-            dropped: v2.dropped,
-            fences: v2.fences,
-            erasure: ErasureState::default(),
-            collect: CollectState::default(),
-            erasure_cleanup: CleanupState::default(),
-            membership_index: 0,
-        }
-        .into()
-    }
-}
-
 impl From<NameServiceStateV1> for NameServiceState {
     fn from(v1: NameServiceStateV1) -> Self {
-        NameServiceStateV2 {
+        Self {
             refs: v1.refs,
             ledgers: v1.ledgers,
             retracted: v1.retracted,
@@ -789,8 +675,13 @@ impl From<NameServiceStateV1> for NameServiceState {
             bindings: HashMap::new(),
             dropped: HashMap::new(),
             fences: HashMap::new(),
+            erasure: ErasureState::default(),
+            collect: CollectState::default(),
+            erasure_cleanup: CleanupState::default(),
+            membership_index: 0,
+            reasoning_indexes: HashMap::new(),
+            index_seqs: HashMap::new(),
         }
-        .into()
     }
 }
 
@@ -1834,11 +1725,11 @@ impl NameServiceState {
         Ok(postcard::to_allocvec(self)?)
     }
 
-    /// This state as a snapshot taken before erasure state was appended
-    /// ([`NameServiceStateV2`]), which deployed clusters may hold.
+    /// This state as a 4.x release snapshots it ([`NameServiceStateV1`]),
+    /// without anything appended since.
     #[cfg(test)]
-    pub(crate) fn to_v2_snapshot(&self) -> Vec<u8> {
-        postcard::to_allocvec(&NameServiceStateV2 {
+    pub(crate) fn to_v1_snapshot(&self) -> Vec<u8> {
+        postcard::to_allocvec(&NameServiceStateV1 {
             refs: self.refs.clone(),
             ledgers: self.ledgers.clone(),
             retracted: self.retracted.clone(),
@@ -1853,9 +1744,6 @@ impl NameServiceState {
             graph_sources: self.graph_sources.clone(),
             worker_eligible_voters: self.worker_eligible_voters.clone(),
             configured_voters: self.configured_voters.clone(),
-            bindings: self.bindings.clone(),
-            dropped: self.dropped.clone(),
-            fences: self.fences.clone(),
         })
         .expect("a state encodes")
     }
@@ -1863,8 +1751,7 @@ impl NameServiceState {
     /// `snapshot`, of a state with no reasoning indexes or index counts, cut
     /// short within its erasure state: without the empty reasoning-indexes
     /// and index-count maps appended after it (one byte each), and one byte
-    /// more. Cut after the erasure state exactly, it would be a whole
-    /// snapshot of the layout before, and restore the same state.
+    /// more.
     #[cfg(test)]
     pub(crate) fn cut_within_erasure_state(snapshot: &[u8]) -> &[u8] {
         &snapshot[..snapshot.len() - 3]
@@ -1886,10 +1773,8 @@ impl NameServiceState {
         }
         match postcard::from_bytes(bytes) {
             Ok(state) => Ok(state),
-            Err(e) => whole::<NameServiceStateV3>(bytes)
+            Err(e) => whole::<NameServiceStateV1>(bytes)
                 .map(Self::from)
-                .or_else(|| whole::<NameServiceStateV2>(bytes).map(Self::from))
-                .or_else(|| whole::<NameServiceStateV1>(bytes).map(Self::from))
                 .ok_or(e.into()),
         }
     }
@@ -4791,41 +4676,12 @@ mod tests {
         assert_eq!(restored.bindings.len(), 1);
     }
 
-    /// A snapshot taken with erasure state and before reasoning indexes
-    /// restores whole, its erasure state included.
+    /// Reasoning-indexes documents survive a snapshot.
     #[test]
-    fn pre_reasoning_indexes_snapshot_restores() {
+    fn snapshots_keep_reasoning_indexes() {
         let mut state = NameServiceState::new();
         create_ledger_with_genesis(&mut state, "test/db");
         seed_head(&mut state, "test/db", "main", cid(1), 1);
-        state.membership_index = 9;
-        let v3 = NameServiceStateV3 {
-            refs: state.refs.clone(),
-            ledgers: state.ledgers.clone(),
-            retracted: state.retracted.clone(),
-            idempotency: state.idempotency.clone(),
-            queues: state.queues.clone(),
-            next_queue_id: state.next_queue_id,
-            recently_cleared: state.recently_cleared.clone(),
-            evicted_idempotency_count: state.evicted_idempotency_count,
-            queue_config: state.queue_config,
-            status: state.status.clone(),
-            config: state.config.clone(),
-            graph_sources: state.graph_sources.clone(),
-            worker_eligible_voters: state.worker_eligible_voters.clone(),
-            configured_voters: state.configured_voters.clone(),
-            bindings: state.bindings.clone(),
-            dropped: state.dropped.clone(),
-            fences: state.fences.clone(),
-            erasure: state.erasure.clone(),
-            collect: state.collect.clone(),
-            erasure_cleanup: state.erasure_cleanup.clone(),
-            membership_index: state.membership_index,
-        };
-        let bytes = postcard::to_allocvec(&v3).unwrap();
-        assert_eq!(NameServiceState::from_snapshot(&bytes).unwrap(), state);
-
-        // A document pushed into the current layout survives a snapshot.
         let response = apply(
             &mut state,
             Command::PushReasoningIndexes {
@@ -4842,8 +4698,7 @@ mod tests {
         let bytes = state.to_snapshot().unwrap();
         let restored = NameServiceState::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.reasoning_indexes.len(), 1);
-        // A damaged one is refused, not restored as the layout before
-        // without its documents.
+        // A damaged one is refused.
         assert!(NameServiceState::from_snapshot(&bytes[..bytes.len() - 1]).is_err());
     }
 
