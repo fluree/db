@@ -164,9 +164,11 @@ async fn prefix_blocks_indexed_and_with_novelty() {
         .await
         .unwrap();
     assert!(reads.metadata > 20, "{reads:?}");
+    // The empty `@fulltext` probe lands in the block between the plain and
+    // language-tagged strings, which it decodes again.
     assert!(
-        reads.scanned <= 4,
-        "only string/language boundary blocks: {reads:?}"
+        reads.scanned <= 5,
+        "only string/@fulltext/language boundary blocks: {reads:?}"
     );
     assert_eq!(reads.ops, 0);
     let reads = check(&fluree, &base, "other", "Com", 1, true)
@@ -432,13 +434,13 @@ async fn check_indexed_lists(fluree: &Fluree) {
     check(fluree, &list_view, "listName", "Com", 38, true).await;
 }
 
-/// `STRSTARTS` reads a plain or language-tagged string; the other types
-/// keyed by the string dictionary (`xsd:anyURI`, `xsd:token`,
+/// `STRSTARTS` reads a plain or language-tagged string and `@fulltext`; the
+/// other types keyed by the string dictionary (`xsd:anyURI`, `xsd:token`,
 /// `xsd:normalizedString`) are no match. A plain prefix filter on a clean
 /// index (the scan's pushdown), its count (the block lane) and a form no
 /// pushdown reads (`IF(true, ...)`) agree.
 #[tokio::test]
-async fn a_prefix_filter_reads_only_strings_and_language_strings() {
+async fn a_prefix_filter_reads_only_the_types_strstarts_reads() {
     let _reset = Reset;
     let db_dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
@@ -456,6 +458,10 @@ async fn a_prefix_filter_reads_only_strings_and_language_strings() {
             format!("\"Com normalized\"^^<{XSD}normalizedString>"),
         ),
         ("en", "\"Com english\"@en".to_string()),
+        (
+            "fulltext",
+            format!("\"Com fulltext\"^^<{}>", fluree_vocab::fluree::FULL_TEXT),
+        ),
     ] {
         ttl.push_str(&format!("<{EX}{s}> <{EX}name> {literal} .\n"));
     }
@@ -497,7 +503,11 @@ async fn a_prefix_filter_reads_only_strings_and_language_strings() {
             rows.sort();
             assert_eq!(
                 rows,
-                vec![format!("[\"{EX}en\"]"), format!("[\"{EX}plain\"]")],
+                vec![
+                    format!("[\"{EX}en\"]"),
+                    format!("[\"{EX}fulltext\"]"),
+                    format!("[\"{EX}plain\"]")
+                ],
                 "{form}, fast paths disabled: {disabled}"
             );
         }
@@ -511,5 +521,5 @@ async fn a_prefix_filter_reads_only_strings_and_language_strings() {
         .unwrap()
         .to_jsonld(&db.snapshot)
         .unwrap();
-    assert_eq!(n, json!([[2]]), "the block count");
+    assert_eq!(n, json!([[3]]), "the block count");
 }
