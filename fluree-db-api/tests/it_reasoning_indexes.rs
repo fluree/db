@@ -656,6 +656,7 @@ async fn the_branch_collector_keeps_dictionaries_an_index_reaches() {
         writer.nameservice(),
         &fluree_db_core::LedgerId::parse(id).unwrap(),
         Some(&[]),
+        None,
     )
     .await
     .unwrap();

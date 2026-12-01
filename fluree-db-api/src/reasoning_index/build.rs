@@ -1982,6 +1982,7 @@ mod tests {
                             fluree.nameservice(),
                             &ledger_id,
                             Some(&[]),
+                            None,
                         )
                         .await
                     };
@@ -2708,6 +2709,7 @@ mod tests {
             fluree.nameservice(),
             &ledger_id,
             Some(&[]),
+            None,
         )
         .await
         .unwrap();
