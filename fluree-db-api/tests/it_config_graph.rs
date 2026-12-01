@@ -6719,6 +6719,75 @@ async fn policy_source_unknown_graph_fails_closed() {
     );
 }
 
+/// The public builders that take options without a `Fluree` handle read the
+/// ledger's configured policy as every enforcement point does: a request with
+/// no policy inputs is governed by it, and one that would weaken it is
+/// refused.
+#[tokio::test]
+async fn public_policy_builders_apply_the_configured_policy() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/config-public-builders:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let config_iri = config_graph_iri(ledger_id);
+    let trig = format!(
+        r"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig .
+            <urn:config:main> f:policyDefaults <urn:config:policy> .
+            <urn:config:policy> f:defaultAllow false .
+        }}
+    "
+    );
+    let ledger = fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("config write")
+        .ledger;
+
+    let build = |opts: GovernanceOptions| {
+        let ledger = &ledger;
+        async move {
+            fluree_db_api::build_policy_context(
+                &ledger.snapshot,
+                ledger.novelty.as_ref(),
+                Some(ledger.novelty.as_ref()),
+                ledger.t(),
+                &opts,
+            )
+            .await
+        }
+    };
+    let governed = build(GovernanceOptions::default())
+        .await
+        .expect("the configured policy governs a request with no inputs");
+    assert!(
+        !governed.wrapper().is_root(),
+        "f:defaultAllow false governs, not root"
+    );
+    let err = build(GovernanceOptions {
+        default_allow: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect_err("a group naming no control refuses default-allow: true");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+
+    let wrapped = fluree_db_api::wrap_policy_view(&ledger, &GovernanceOptions::default())
+        .await
+        .expect("wrap");
+    assert!(!wrapped.is_root(), "the wrapped view is governed by config");
+    let err = fluree_db_api::wrap_identity_policy_view(&ledger, "did:example:user", true)
+        .await
+        .err()
+        .expect("an explicit default-allow: true is refused");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+}
+
 /// A governed read as of a `t` before the drop of the `f:policySource` graph
 /// is refused: the policy in force then is gone, and governing with none
 /// would show what it hid. As of a `t` after the drop, before the graph is
