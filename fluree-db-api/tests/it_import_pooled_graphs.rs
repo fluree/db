@@ -3292,6 +3292,80 @@ async fn cached_state(
     handle.snapshot().await.to_ledger_state()
 }
 
+/// A root published again at a later revision is the later head: a reader
+/// holding it from before takes the later revision, and a delayed record of
+/// the head between them does not take it back.
+#[tokio::test]
+async fn a_root_published_again_keeps_its_later_revision() {
+    use fluree_db_api::{MaintainIndexOptions, NotifyResult, NsNotify};
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-republish:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    sparql_update(
+        &writer,
+        ledger_id,
+        "PREFIX ex: <http://example.org/>
+         INSERT DATA { GRAPH ex:g2 { ex:z ex:val 20 . } }",
+    )
+    .await;
+    index_and_reload(&writer, ledger_id).await;
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let at_a = lookup().await;
+    let reader = connect();
+    reader.ledger_cached(ledger_id).await.unwrap();
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_a.index_head_id
+    );
+
+    let compacted = writer
+        .maintain_index(ledger_id, MaintainIndexOptions::default())
+        .await
+        .expect("maintain");
+    assert!(compacted.compacted, "{compacted:?}");
+    let at_b = lookup().await;
+    writer
+        .nameservice_mode()
+        .publisher_arc()
+        .unwrap()
+        .publish_index_allow_equal_fenced(
+            ledger_id,
+            at_b.write_basis(),
+            at_a.index_t,
+            at_a.index_head_id.as_ref().unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_a_again = lookup().await;
+    assert_eq!(at_a_again.index_head_id, at_a.index_head_id);
+    assert!(at_a.index_seq < at_b.index_seq && at_b.index_seq < at_a_again.index_seq);
+
+    let notify = |record| {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(record),
+        })
+    };
+    assert_eq!(notify(at_a_again).await.unwrap(), NotifyResult::Current);
+    assert_eq!(notify(at_b).await.unwrap(), NotifyResult::Current);
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_a.index_head_id
+    );
+}
+
 /// A root compacted at the same `t` reaches other connections: a reader that
 /// cached the ledger before the compaction adopts it on refresh, by itself or
 /// with a commit that landed after it, which it keeps; a record or a peer

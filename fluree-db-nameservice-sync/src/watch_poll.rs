@@ -68,6 +68,7 @@ impl crate::watch::RemoteWatch for PollRemoteWatch {
                                     || prev.index_t != record.index_t
                                     || prev.commit_head_id != record.commit_head_id
                                     || prev.index_head_id != record.index_head_id
+                                    || prev.index_seq != record.index_seq
                                     || prev.storage_root != record.storage_root
                                     || prev.config_version != record.config_version
                                 {

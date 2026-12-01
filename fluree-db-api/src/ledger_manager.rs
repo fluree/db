@@ -3264,6 +3264,19 @@ impl LedgerManager {
                 ?plan,
                 "notify: computed update plan"
             );
+            // The installed root, published again at a later revision: the
+            // cached state takes the revision, so a head between the two
+            // does not read as newer.
+            if !other_activation && record.index_seq > local_index.seq {
+                if let Some(id) = record.index_head_id.as_ref() {
+                    handle
+                        .inner
+                        .state
+                        .write()
+                        .await
+                        .note_index_revision(id, record.index_seq);
+                }
+            }
             break (record, local_t, plan);
         };
 

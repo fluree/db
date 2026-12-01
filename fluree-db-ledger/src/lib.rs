@@ -1036,9 +1036,8 @@ impl LedgerState {
             None => new_snapshot.t > current_index_t,
         };
         if !replaces {
-            // The same root, counted later: keep the later count.
-            if index_id.is_some() && index_id == self.head_index_id.as_ref() {
-                self.note_index_seq(index_seq);
+            if let Some(id) = index_id {
+                self.note_index_revision(id, index_seq);
             }
             return Ok(false);
         }
@@ -1172,20 +1171,31 @@ impl LedgerState {
             record.index_head_id = index_id.cloned();
             record.index_t = self.snapshot.t;
         }
-        self.note_index_seq(index_seq);
+        if let Some(ref mut record) = self.ns_record {
+            if index_seq > record.index_seq {
+                record.index_seq = index_seq;
+            }
+        }
 
         Ok(true)
     }
 
-    /// Record that the installed root was its branch's `seq`th index head,
-    /// when `seq` is known and later than the count held. An install from a
-    /// local build, which does not know its count, keeps the earlier one:
-    /// a head the branch counted later still replaces it.
-    fn note_index_seq(&mut self, seq: u64) {
-        if let Some(ref mut record) = self.ns_record {
-            if seq > record.index_seq {
+    /// Note that the installed root `id` is its branch's index head at
+    /// revision `seq`, when that is later than the revision held: a root
+    /// published again (A, then B, then A) must not be taken for its earlier
+    /// revision, or B would read as newer. Whether it did. An install from
+    /// a local build, which does not know its revision, keeps the earlier
+    /// one, so a head the branch counted later still replaces it.
+    pub fn note_index_revision(&mut self, id: &ContentId, seq: u64) -> bool {
+        if self.head_index_id.as_ref() != Some(id) {
+            return false;
+        }
+        match self.ns_record {
+            Some(ref mut record) if seq > record.index_seq => {
                 record.index_seq = seq;
+                true
             }
+            _ => false,
         }
     }
 
