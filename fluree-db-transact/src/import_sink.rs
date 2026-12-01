@@ -1373,6 +1373,11 @@ mod inner {
         /// node of this chunk. Any other triple about one, or a triple term
         /// naming one, rules it out as a cell, and is written straight away.
         fn holds_for_lists(&mut self, subject: TermId, flake: &Flake) -> bool {
+            // A ledger of RDF lists folds nothing: every triple is written as
+            // it comes.
+            if self.list_storage == ListStorage::Rdf {
+                return false;
+            }
             if let FlakeValue::TripleTerm(term) = &flake.o {
                 if !self.anon.is_empty() {
                     self.anon.remove(&term.s);
