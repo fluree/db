@@ -586,8 +586,8 @@ impl IndexStats {
 
 /// Where a snapshot finds a graph's class table when its stats do not hold
 /// it: the index's statistics store, through what its store has read.
+#[async_trait::async_trait]
 pub trait ClassTableSource: Send + Sync {
-    /// `g_id`'s table if it has been read; `None` when unknown here.
     /// `g_id`'s table if it has been read under the predicate keys `keys`
     /// (the snapshot's); `None` when unknown here.
     fn class_table(
@@ -595,6 +595,10 @@ pub trait ClassTableSource: Send + Sync {
         g_id: GraphId,
         keys: &HashMap<Sid, Sid>,
     ) -> Option<SharedList<ClassStatEntry>>;
+
+    /// Read the tables of `g_ids` from the statistics store under `keys`,
+    /// unless already read, for [`Self::class_table`] to answer.
+    async fn read(&self, g_ids: &[GraphId], keys: &HashMap<Sid, Sid>) -> std::io::Result<()>;
 }
 
 /// Take `tables`' counts out of `union`, which sums them among others: the

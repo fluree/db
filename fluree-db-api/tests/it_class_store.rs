@@ -620,6 +620,97 @@ async fn a_dropped_graph_leaves_the_union_whichever_way_it_is_kept() {
     assert_eq!(unions(&cold, LEDGER).await[1], recreated[1]);
 }
 
+/// The commits of `ledger` after `base`, for a push or a pull.
+async fn transfer(
+    fluree: &Fluree,
+    ledger: &str,
+    base: Option<&fluree_db_core::ContentId>,
+) -> fluree_db_api::PushCommitsRequest {
+    let store = fluree.branched_content_store(ledger).await.unwrap();
+    let head = fluree.ledger(ledger).await.unwrap().head_commit_id.unwrap();
+    let plan = fluree_db_core::plan_commit_transfer(store.as_ref(), &head, base)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut commits = Vec::new();
+    for cid in &plan.lineage {
+        commits.push(fluree_db_api::Base64Bytes(
+            store.get(cid).await.unwrap().into_vec(),
+        ));
+    }
+    fluree_db_api::PushCommitsRequest {
+        commits,
+        commit_ids: plan.lineage.clone(),
+        ..Default::default()
+    }
+}
+
+/// A drop a receiver takes by push or by pull takes the graph's classes out
+/// of a union whose per-graph tables its index keeps in the store, as the
+/// writer's inline union loses them.
+#[tokio::test]
+async fn a_pushed_or_pulled_drop_leaves_the_union() {
+    const PUSHED: &str = "it/class-store-pushed:main";
+    const PULLED: &str = "it/class-store-pulled:main";
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("graphs.trig"), two_graphs()).unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    fluree
+        .create(INLINE)
+        .import(src.path())
+        .execute()
+        .await
+        .unwrap();
+    let governance = fluree_db_api::GovernanceOptions::default();
+    let index_config = fluree_db_api::IndexConfig {
+        reindex_min_bytes: 100_000,
+        reindex_max_bytes: 1_000_000_000,
+    };
+    let imported = transfer(&fluree, INLINE, None).await;
+    for receiver in [PUSHED, PULLED] {
+        fluree.create_ledger(receiver).await.unwrap();
+    }
+    fluree
+        .push_commits(PUSHED, imported.clone(), &governance, &index_config)
+        .await
+        .expect("push");
+    fluree
+        .import_commits_incremental(PULLED, imported)
+        .await
+        .expect("pull");
+    for receiver in [PUSHED, PULLED] {
+        let root = reindex_ledger(&fluree, receiver, 1, 1 << 20).await;
+        assert_eq!(
+            root.stats.unwrap().class_placement,
+            ClassPlacement::DetailInStore
+        );
+    }
+    let before = unions(&fluree, INLINE).await;
+    assert_eq!(unions(&fluree, PUSHED).await[1], before[1]);
+
+    let base = fluree.ledger(INLINE).await.unwrap().head_commit_id.unwrap();
+    update(&fluree, INLINE, &format!("DROP GRAPH <{G1}>")).await;
+    let dropped = transfer(&fluree, INLINE, Some(&base)).await;
+    fluree
+        .push_commits(PUSHED, dropped.clone(), &governance, &index_config)
+        .await
+        .expect("push the drop");
+    fluree
+        .import_commits_incremental(PULLED, dropped)
+        .await
+        .expect("pull the drop");
+
+    let want = unions(&fluree, INLINE).await[1].clone();
+    assert_ne!(want, before[1]);
+    for receiver in [PUSHED, PULLED] {
+        assert_eq!(unions(&fluree, receiver).await[1], want, "{receiver}");
+    }
+}
+
 /// A view as of an earlier `t` reads the class stats an index keeps in its
 /// store as the head does: the union filled, and a graph dropped after the
 /// index taken out of it.

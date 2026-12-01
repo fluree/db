@@ -1825,12 +1825,7 @@ async fn stage_graph_mgmt(
         // graphs held.
         let mut ledger = ledger;
         if !drops.is_empty() {
-            if let Some(brp) = crate::staged_dicts::provider_of(&ledger) {
-                let store = Arc::clone(brp.store());
-                crate::staged_dicts::read_dropped_class_tables(&ledger.snapshot, &store, &drops)
-                    .await;
-            }
-            ledger.apply_graph_drops(&drops, new_t);
+            ledger.apply_graph_drops(&drops, new_t).await;
             crate::staged_dicts::hide_dropped_graphs(&mut ledger);
         }
         Ok((

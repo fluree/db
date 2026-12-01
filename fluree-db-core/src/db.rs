@@ -721,13 +721,35 @@ impl LedgerSnapshot {
             .class_table(g_id, &self.stats_predicate_keys)
     }
 
+    /// Read the class tables of `g_ids` that the index keeps in its
+    /// statistics store, unless already read, so that
+    /// [`Self::forget_graph_stats`] can take them out of the union. A no-op
+    /// when the root keeps them; one that cannot be read leaves the union as
+    /// it was. Call before applying a drop of `g_ids`.
+    pub async fn read_class_tables(&self, g_ids: &[crate::GraphId]) {
+        let in_store = self
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.class_placement.detail_in_store());
+        if !in_store || g_ids.is_empty() {
+            return;
+        }
+        let Some(source) = self.class_tables.as_ref() else {
+            tracing::warn!("class tables kept in the store, with no source to read them");
+            return;
+        };
+        if let Err(e) = source.read(g_ids, &self.stats_predicate_keys).await {
+            tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");
+        }
+    }
+
     /// Forget the index statistics of `g_ids`: a reader answering from them
     /// (the count shortcuts) would count facts a drop took. They come back
     /// with the next index build, which counts what the graphs hold then.
     ///
     /// Their class tables also leave the ledger-wide union, once each. A
     /// table the index keeps in its statistics store must have been read
-    /// first ([`Self::set_class_table_source`]); one that has not leaves the
+    /// first ([`Self::read_class_tables`]); one that has not leaves the
     /// union as it was, as before tables left it at all, until a later call
     /// finds it read.
     pub fn forget_graph_stats(&mut self, g_ids: &[crate::GraphId]) {
@@ -1568,7 +1590,15 @@ mod tests {
             classes: classes.map(Into::into),
         };
         struct Store(Vec<(crate::GraphId, Vec<ClassStatEntry>)>);
+        #[async_trait::async_trait]
         impl ClassTableSource for Store {
+            async fn read(
+                &self,
+                _g_ids: &[crate::GraphId],
+                _keys: &HashMap<Sid, Sid>,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
             fn class_table(
                 &self,
                 g_id: crate::GraphId,

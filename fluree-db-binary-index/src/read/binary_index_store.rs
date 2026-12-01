@@ -1004,9 +1004,11 @@ impl BinaryIndexStore {
     pub fn class_table_source(
         &self,
     ) -> Option<Arc<dyn fluree_db_core::index_stats::ClassTableSource>> {
-        self.class_tables
-            .in_store()
-            .then(|| Arc::new(self.class_tables.clone()) as _)
+        let cs = self.cas.as_ref().filter(|_| self.class_tables.in_store())?;
+        Some(Arc::new(super::class_tables::StoredClassTables::new(
+            self.class_tables.clone(),
+            Arc::clone(cs),
+        )))
     }
 
     /// This store's class tables: what it has read of its root's class

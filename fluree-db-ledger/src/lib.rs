@@ -1221,13 +1221,18 @@ impl LedgerState {
     /// statistics go, and novelty forgets every flake they hold, the
     /// `rdf:reifies` links and annotations of their edges among them.
     ///
+    /// Their class tables leave the ledger-wide union: those the index keeps
+    /// in its statistics store are read first
+    /// ([`LedgerSnapshot::read_class_tables`]), which is why this is async.
+    ///
     /// What the index holds of them is left to the caller, which owns the
     /// store type: `fluree_db_transact::hide_dropped_graphs` swaps in a store
     /// without them.
-    pub fn apply_graph_drops(&mut self, g_ids: &[fluree_db_core::GraphId], t: i64) {
+    pub async fn apply_graph_drops(&mut self, g_ids: &[fluree_db_core::GraphId], t: i64) {
         if g_ids.is_empty() {
             return;
         }
+        self.snapshot.read_class_tables(g_ids).await;
         Arc::make_mut(&mut self.snapshot).apply_graph_drops(g_ids, t);
         Arc::make_mut(&mut self.novelty).drop_graphs(g_ids);
     }
@@ -1253,12 +1258,12 @@ impl LedgerState {
     /// ahead of its flakes. The caller must register the envelope's graphs
     /// first and hide dropped graphs from its concrete index store afterward.
     /// Shared by peer catch-up and commit transfer.
-    pub fn apply_commit_graph_lifecycle(&mut self, commit: &Commit) {
+    pub async fn apply_commit_graph_lifecycle(&mut self, commit: &Commit) {
         let dropped = self
             .snapshot
             .graph_registry
             .graph_ids_of_drops(&commit.graph_drops);
-        self.apply_graph_drops(&dropped, commit.t);
+        self.apply_graph_drops(&dropped, commit.t).await;
         self.revive_graphs(commit.graph_delta.values().map(String::as_str), commit.t);
     }
 
@@ -1270,7 +1275,7 @@ impl LedgerState {
     ///
     /// Reuses the same delta-accumulation logic as `load_novelty()` but for a
     /// single commit, avoiding the stream/batch machinery.
-    pub fn apply_single_commit(&mut self, commit: Commit, ledger_id: &str) -> Result<()> {
+    pub async fn apply_single_commit(&mut self, commit: Commit, ledger_id: &str) -> Result<()> {
         let commit_t = commit.t;
         let current_t = self.t();
 
@@ -1331,7 +1336,7 @@ impl LedgerState {
             .apply_envelope_deltas(&commit.namespace_delta, commit.graph_delta.values())?;
         // Then the commit's drops, ahead of its own flakes, and the dropped
         // graphs it writes again.
-        self.apply_commit_graph_lifecycle(&commit);
+        self.apply_commit_graph_lifecycle(&commit).await;
 
         // Generate commit metadata flakes
         let mut meta_flakes = generate_commit_flakes(&commit, ledger_id, commit_t);
@@ -2095,8 +2100,8 @@ mod tests {
         ContentId::new(ContentKind::Commit, label.as_bytes())
     }
 
-    #[test]
-    fn test_apply_single_commit_happy_path() {
+    #[tokio::test]
+    async fn test_apply_single_commit_happy_path() {
         use fluree_db_core::IndexType;
 
         let snapshot = LedgerSnapshot::genesis("test:main");
@@ -2107,7 +2112,10 @@ mod tests {
         let commit = Commit::new(1, vec![make_flake(10, 1, 100, 1)])
             .with_id(make_test_commit_id("commit:1"));
 
-        state.apply_single_commit(commit, "test:main").unwrap();
+        state
+            .apply_single_commit(commit, "test:main")
+            .await
+            .unwrap();
 
         assert_eq!(state.t(), 1);
         assert_eq!(state.head_commit_id, Some(make_test_commit_id("commit:1")));
@@ -2115,33 +2123,33 @@ mod tests {
         assert!(state.novelty.iter_index(IndexType::Spot).count() >= 1);
     }
 
-    #[test]
-    fn test_apply_single_commit_multiple_sequential() {
+    #[tokio::test]
+    async fn test_apply_single_commit_multiple_sequential() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
         // Apply t=1
         let c1 = Commit::new(1, vec![make_flake(10, 1, 100, 1)])
             .with_id(make_test_commit_id("commit:1"));
-        state.apply_single_commit(c1, "test:main").unwrap();
+        state.apply_single_commit(c1, "test:main").await.unwrap();
         assert_eq!(state.t(), 1);
 
         // Apply t=2
         let c2 = Commit::new(2, vec![make_flake(11, 1, 200, 2)])
             .with_id(make_test_commit_id("commit:2"));
-        state.apply_single_commit(c2, "test:main").unwrap();
+        state.apply_single_commit(c2, "test:main").await.unwrap();
         assert_eq!(state.t(), 2);
         assert_eq!(state.head_commit_id, Some(make_test_commit_id("commit:2")));
     }
 
-    #[test]
-    fn test_apply_single_commit_rejects_missing_cid() {
+    #[tokio::test]
+    async fn test_apply_single_commit_rejects_missing_cid() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
         // Commit without an id
         let commit = Commit::new(1, vec![make_flake(10, 1, 100, 1)]);
-        let result = state.apply_single_commit(commit, "test:main");
+        let result = state.apply_single_commit(commit, "test:main").await;
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -2154,8 +2162,8 @@ mod tests {
         assert_eq!(state.t(), 0);
     }
 
-    #[test]
-    fn test_apply_single_commit_tolerates_backwards_event_time() {
+    #[tokio::test]
+    async fn test_apply_single_commit_tolerates_backwards_event_time() {
         // Replay/catch-up over already-durable commits must not wedge on a
         // non-monotonic event time (clock skew / pre-invariant history). The
         // build path rejects new violations; this path warns and continues.
@@ -2165,7 +2173,7 @@ mod tests {
         let c1 = Commit::new(1, vec![make_flake(10, 1, 100, 1)])
             .with_id(make_test_commit_id("commit:1"))
             .with_time("2026-01-02T00:00:00Z");
-        state.apply_single_commit(c1, "test:main").unwrap();
+        state.apply_single_commit(c1, "test:main").await.unwrap();
 
         // c2's event time steps backwards relative to c1 — must still apply.
         let c2 = Commit::new(2, vec![make_flake(11, 1, 200, 2)])
@@ -2173,19 +2181,20 @@ mod tests {
             .with_time("2026-01-01T00:00:00Z");
         state
             .apply_single_commit(c2, "test:main")
+            .await
             .expect("replay must tolerate a backwards event time");
         assert_eq!(state.t(), 2);
     }
 
-    #[test]
-    fn test_apply_single_commit_rejects_non_monotonic_skip() {
+    #[tokio::test]
+    async fn test_apply_single_commit_rejects_non_monotonic_skip() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
         // Try to apply t=3 when current is t=0 (should be t=1)
         let commit = Commit::new(3, vec![make_flake(10, 1, 100, 3)])
             .with_id(make_test_commit_id("commit:3"));
-        let result = state.apply_single_commit(commit, "test:main");
+        let result = state.apply_single_commit(commit, "test:main").await;
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -2197,28 +2206,28 @@ mod tests {
         assert_eq!(state.t(), 0);
     }
 
-    #[test]
-    fn test_apply_single_commit_rejects_duplicate_t() {
+    #[tokio::test]
+    async fn test_apply_single_commit_rejects_duplicate_t() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
         // Apply t=1 successfully
         let c1 = Commit::new(1, vec![make_flake(10, 1, 100, 1)])
             .with_id(make_test_commit_id("commit:1"));
-        state.apply_single_commit(c1, "test:main").unwrap();
+        state.apply_single_commit(c1, "test:main").await.unwrap();
 
         // Try to apply t=1 again
         let c1_dup = Commit::new(1, vec![make_flake(11, 1, 200, 1)])
             .with_id(make_test_commit_id("commit:1-dup"));
-        let result = state.apply_single_commit(c1_dup, "test:main");
+        let result = state.apply_single_commit(c1_dup, "test:main").await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("expected t=2"));
         assert_eq!(state.t(), 1); // unchanged
     }
 
-    #[test]
-    fn test_apply_single_commit_updates_ns_record() {
+    #[tokio::test]
+    async fn test_apply_single_commit_updates_ns_record() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
@@ -2227,15 +2236,18 @@ mod tests {
 
         let commit = Commit::new(1, vec![make_flake(10, 1, 100, 1)])
             .with_id(make_test_commit_id("commit:1"));
-        state.apply_single_commit(commit, "test:main").unwrap();
+        state
+            .apply_single_commit(commit, "test:main")
+            .await
+            .unwrap();
 
         let record = state.ns_record.as_ref().unwrap();
         assert_eq!(record.commit_t, 1);
         assert_eq!(record.commit_head_id, Some(make_test_commit_id("commit:1")));
     }
 
-    #[test]
-    fn test_apply_single_commit_with_namespace_delta() {
+    #[tokio::test]
+    async fn test_apply_single_commit_with_namespace_delta() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
@@ -2251,7 +2263,10 @@ mod tests {
             .graph_delta
             .insert(3, "http://example.org/graph/test".to_string());
 
-        state.apply_single_commit(commit, "test:main").unwrap();
+        state
+            .apply_single_commit(commit, "test:main")
+            .await
+            .unwrap();
 
         // Namespace code should be in snapshot
         assert_eq!(
@@ -2330,8 +2345,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_apply_single_commit_populates_dict_novelty() {
+    #[tokio::test]
+    async fn test_apply_single_commit_populates_dict_novelty() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut state = LedgerState::new(snapshot, Novelty::new(0));
 
@@ -2350,7 +2365,10 @@ mod tests {
         );
 
         let commit = Commit::new(1, vec![flake]).with_id(make_test_commit_id("commit:1"));
-        state.apply_single_commit(commit, "test:main").unwrap();
+        state
+            .apply_single_commit(commit, "test:main")
+            .await
+            .unwrap();
 
         // dict_novelty should have the string
         assert!(state

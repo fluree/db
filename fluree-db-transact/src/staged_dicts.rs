@@ -171,31 +171,6 @@ pub fn store_without_dropped_graphs(
     }
 }
 
-/// Read the class tables of `g_ids` from `store`'s statistics store, when the
-/// index keeps them there, so dropping those graphs takes their tables out of
-/// the ledger-wide union ([`fluree_db_core::LedgerSnapshot::forget_graph_stats`]).
-/// Call before applying the drops; a table that cannot be read leaves the
-/// union as it was.
-pub async fn read_dropped_class_tables(
-    snapshot: &fluree_db_core::LedgerSnapshot,
-    store: &BinaryIndexStore,
-    g_ids: &[fluree_db_core::GraphId],
-) {
-    let spilled = snapshot
-        .stats
-        .as_ref()
-        .is_some_and(|s| s.class_placement.detail_in_store());
-    if !spilled || g_ids.is_empty() {
-        return;
-    }
-    if let Err(e) = store
-        .load_class_tables(g_ids, snapshot.stats_predicate_keys(), None)
-        .await
-    {
-        tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");
-    }
-}
-
 /// Make `state` read the graphs a drop took after its index's `max_t` from
 /// novelty alone, by swapping in a store without them
 /// ([`BinaryIndexStore::without_graphs`]) for the range provider and

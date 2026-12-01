@@ -170,8 +170,7 @@ impl Fluree {
         let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
             .map_err(|e| ApiError::internal(format!("failed to decode index root: {e}")))?;
         let tables = fluree_db_binary_index::read::class_tables::ClassTables::new(root.class_store);
-        crate::ledger_manager::attach_class_stats(snapshot, &tables, cs.as_ref(), root.index_t)
-            .await;
+        crate::ledger_manager::attach_class_stats(snapshot, &tables, &cs, root.index_t).await;
         Ok(())
     }
 

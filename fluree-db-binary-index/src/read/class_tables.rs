@@ -286,13 +286,36 @@ impl ClassTables {
     }
 }
 
-impl fluree_db_core::index_stats::ClassTableSource for ClassTables {
+/// [`ClassTables`] with the content store they are read from: the source a
+/// snapshot reads its class tables through
+/// (`LedgerSnapshot::set_class_table_source`).
+#[derive(Clone)]
+pub struct StoredClassTables {
+    tables: ClassTables,
+    cs: Arc<dyn ContentStore>,
+}
+
+impl StoredClassTables {
+    pub fn new(tables: ClassTables, cs: Arc<dyn ContentStore>) -> Self {
+        Self { tables, cs }
+    }
+}
+
+#[async_trait::async_trait]
+impl fluree_db_core::index_stats::ClassTableSource for StoredClassTables {
     fn class_table(
         &self,
         g_id: GraphId,
         keys: &HashMap<Sid, Sid>,
     ) -> Option<SharedList<ClassStatEntry>> {
-        self.cached(g_id, keys)
+        self.tables.cached(g_id, keys)
+    }
+
+    async fn read(&self, g_ids: &[GraphId], keys: &HashMap<Sid, Sid>) -> io::Result<()> {
+        self.tables
+            .load(self.cs.as_ref(), None, g_ids, keys)
+            .await
+            .map(|_| ())
     }
 }
 
