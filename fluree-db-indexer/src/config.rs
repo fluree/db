@@ -227,9 +227,10 @@ pub struct IndexerConfig {
     /// `{data_dir}/{name}/{branch}/tmp_import/{session}/`, and the dictionaries
     /// and leaves it builds under `{data_dir}/{name}/{branch}/index/{session}/`.
     /// It uploads them to the content store, which holds the index, and
-    /// removes both session directories when it ends. Nothing in here
-    /// outlives the build, so the directory need not be persistent. Over
-    /// encrypted storage the staged files are plaintext.
+    /// removes both session directories when it ends. A process killed
+    /// mid-build leaves its sessions behind; the ledger's next rebuild clears
+    /// them, so the directory need not be persistent and does not fill up.
+    /// Over encrypted storage the staged files are plaintext.
     ///
     /// If `None`, defaults to `{system_temp_dir}/fluree-index`.
     pub data_dir: Option<PathBuf>,

@@ -546,9 +546,10 @@ commit runs, dictionaries and leaves in plaintext under per-session
 directories, `{data_dir}/{ledger}/tmp_import/{session}` and
 `{data_dir}/{ledger}/index/{session}`. Those directories are removed on every
 exit — success, error, or a panic in the build task — so nothing outlives the
-build. Only a process killed mid-build leaves its session directories behind;
-nothing removes those automatically, so after a crash clear both
-`{data_dir}/{ledger}/tmp_import/` and `{data_dir}/{ledger}/index/`.
+build. Only a process killed mid-build leaves its session directories behind.
+The ledger's next rebuild clears them, as does an erasure purge of the ledger;
+to remove them sooner, clear both `{data_dir}/{ledger}/tmp_import/` and
+`{data_dir}/{ledger}/index/` while the server is stopped.
 
 `data_dir` defaults to `$TMPDIR/fluree-index`. On an encrypted deployment, set
 it to a directory on an encrypted volume:

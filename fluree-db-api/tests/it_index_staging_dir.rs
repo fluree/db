@@ -191,3 +191,31 @@ async fn a_bulk_import_stages_under_the_staging_dir() {
         .join("it/data-dir-import/main/import")
         .is_dir());
 }
+
+/// A rebuild first clears the sessions a crashed rebuild of the same ledger
+/// left under the staging directory.
+#[tokio::test]
+async fn a_rebuild_clears_a_crashed_rebuilds_sessions() {
+    let staging = tempfile::tempdir().expect("tempdir");
+    let fluree = FlureeBuilder::memory()
+        .with_index_staging_dir(staging.path())
+        .build_memory();
+    seed(&fluree, "it/data-dir-crash:main").await;
+    let ended = {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    };
+    let crashed = staging
+        .path()
+        .join("it/data-dir-crash/main/index")
+        .join(format!("{ended}-crashed"));
+    std::fs::create_dir_all(&crashed).unwrap();
+
+    fluree
+        .reindex("it/data-dir-crash:main", ReindexOptions::default())
+        .await
+        .expect("reindex");
+    assert!(!crashed.exists());
+}
