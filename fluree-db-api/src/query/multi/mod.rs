@@ -851,7 +851,7 @@ pub struct SparqlContextDirectives {
 impl SparqlContextDirectives {
     /// Translate eligible prefix definitions and an absolute base from the envelope.
     pub fn from_context(ctx: &JsonValue) -> Self {
-        let Ok(ctx) = fluree_graph_json_ld::parse_context(ctx) else {
+        let Some(ctx) = crate::query::helpers::parsed_saved_context(ctx, "SPARQL envelope") else {
             return Self::default();
         };
         let mut out = Self {

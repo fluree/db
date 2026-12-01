@@ -17,10 +17,12 @@ pub struct PrefixMap {
 }
 
 impl PrefixMap {
-    /// Use the prefix definitions in a JSON-LD context as output abbreviations.
-    /// Without a usable context, write full IRIs.
+    /// Use the prefix definitions in a JSON-LD context as output abbreviations,
+    /// leaving out entries the context cannot parse with. Without a usable
+    /// context, write full IRIs.
     pub fn from_context(ctx: &JsonValue) -> Self {
-        fluree_graph_json_ld::parse_context(ctx)
+        fluree_graph_json_ld::parse_context_skipping_invalid(ctx)
+            .0
             .map(|ctx| Self::from_map(ctx.into_prefixes().collect()))
             .unwrap_or_default()
     }

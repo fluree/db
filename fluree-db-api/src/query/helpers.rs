@@ -104,6 +104,23 @@ pub(crate) fn parse_sparql_to_ir(
     lower_sparql_ast(ast, snapshot, default_context, sparql, rdf_list_view)
 }
 
+/// A saved context with the entries it cannot parse with left out, each
+/// reported, so one bad entry does not cost a reader every other one.
+pub(crate) fn parsed_saved_context(
+    ctx: &JsonValue,
+    reader: &str,
+) -> Option<fluree_graph_json_ld::ParsedContext> {
+    let (parsed, skipped) = fluree_graph_json_ld::parse_context_skipping_invalid(ctx);
+    if !skipped.is_empty() {
+        tracing::warn!(
+            ?skipped,
+            reader,
+            "a saved @context has entries that do not parse; they are left out"
+        );
+    }
+    parsed
+}
+
 /// Inject default prefixes from the ledger's stored `@context`, but only when
 /// the query declares no `PREFIX` of its own. Any explicit `PREFIX` declaration
 /// (even `PREFIX : <>`) signals the user is managing their own prefix
@@ -113,9 +130,7 @@ pub(crate) fn inject_default_prefixes(
     default_context: Option<&JsonValue>,
 ) {
     if ast.prologue.prefixes.is_empty() {
-        if let Some(ctx) =
-            default_context.and_then(|ctx| fluree_graph_json_ld::parse_context(ctx).ok())
-        {
+        if let Some(ctx) = default_context.and_then(|ctx| parsed_saved_context(ctx, "SPARQL")) {
             for (short, iri) in ctx.into_prefixes() {
                 ast.prologue
                     .prefixes
@@ -930,6 +945,39 @@ pub(crate) fn extract_sparql_dataset_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One saved default-context entry the parser refuses costs SPARQL that
+    /// entry, not every saved prefix.
+    #[test]
+    fn a_bad_saved_entry_leaves_the_other_prefixes() {
+        for bad in [
+            serde_json::json!({"n": 5}),
+            serde_json::json!({"@import": "http://example.org/ctx"}),
+            serde_json::json!({"ids": {"@id": "http://example.org/ids", "@container": "@id"}}),
+            serde_json::json!({"a": "b:x", "b": "a:y"}),
+            serde_json::json!({"ex:k": {"@id": "http://example.org/k/", "@prefix": true}}),
+        ] {
+            let mut ctx = serde_json::json!({
+                "ex": "http://example.org/",
+                "ex2": "http://example.org/two/"
+            });
+            ctx.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            let mut ast =
+                parse_and_validate_sparql("SELECT ?o WHERE { ?s ?p ?o }", None).expect("parse");
+            inject_default_prefixes(&mut ast, Some(&ctx));
+            let mut prefixes: Vec<_> = ast
+                .prologue
+                .prefixes
+                .iter()
+                .map(|p| p.prefix.to_string())
+                .filter(|p| p.starts_with("ex"))
+                .collect();
+            prefixes.sort();
+            assert_eq!(prefixes, ["ex", "ex2"], "with {bad}");
+        }
+    }
 
     #[test]
     fn cypher_ast_cache_returns_shared_ast() {
