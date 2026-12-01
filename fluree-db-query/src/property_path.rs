@@ -1864,6 +1864,9 @@ impl Operator for PropertyPathOperator {
             .map(|c| vec![crate::plan_node::PlanChild::child(c)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.child.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
     }

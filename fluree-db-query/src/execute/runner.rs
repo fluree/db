@@ -330,6 +330,7 @@ pub async fn prepare_execution_with_config(
     // across .await via a thread-local guard (which would cause cross-request
     // trace contamination in tokio's multi-threaded runtime).
     async move {
+        let prepare_start = Instant::now();
         tracing::debug!("preparing query execution");
 
         // ---- reasoning_prep: schema hierarchy, reasoning modes, derived facts, ontology ----
@@ -708,6 +709,7 @@ pub async fn prepare_execution_with_config(
             _ => operator,
         };
 
+        let operator = crate::analyze::instrument_prepared(operator, prepare_start.elapsed());
         Ok(PreparedExecution {
             operator,
             derived_overlay: derived_outcome.overlay,

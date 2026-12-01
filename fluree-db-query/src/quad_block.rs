@@ -265,13 +265,16 @@ impl QuadBlockOperator {
         }
         let schema = joined.batch.schema_arc();
         let seed = BatchReplayOperator::new(Arc::clone(&schema), vec![joined.batch]);
-        let mut filtered = crate::execute::build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &shape.filters,
-            None,
-            None,
-            &self.planning,
-        )?;
+        let mut filtered = crate::analyze::adopt(
+            crate::execute::build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &shape.filters,
+                None,
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
         filtered.open(ctx).await?;
         let mut batches = Vec::new();
         let mut bytes = 0;
@@ -428,6 +431,9 @@ fn hash_join(
 impl Operator for QuadBlockOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         self.graph.plan_children()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.graph.children_mut()
     }
 
     fn schema(&self) -> &[VarId] {

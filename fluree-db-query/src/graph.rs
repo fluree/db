@@ -563,13 +563,16 @@ impl GraphOperator {
                 row,
             ),
         };
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &patterns_to_execute,
-            None,
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &patterns_to_execute,
+                None,
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
 
         if let Some(budget) = self.row_budget {
             inner.set_row_budget(budget);
@@ -668,13 +671,16 @@ impl GraphOperator {
         // graphs over a store the source scope does not read).
         let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
         let seed = BatchSeedOperator::from_batch(crossing.enter_batch(parent_batch)?);
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &rewrite_result.patterns,
-            None,
-            None,
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &rewrite_result.patterns,
+                None,
+                None,
+                &self.planning,
+            )?,
+            1,
+        );
         // Forward a downstream LIMIT budget so the inner scan early-terminates
         // instead of streaming the whole table out. Correctness
         // is bounded by the outer LIMIT; a per-parent-batch budget can over-read
@@ -848,6 +854,9 @@ fn probe_pattern(patterns: &[Pattern]) -> Option<&TriplePattern> {
 impl Operator for GraphOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

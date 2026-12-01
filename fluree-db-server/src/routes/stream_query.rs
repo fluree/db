@@ -123,6 +123,7 @@ async fn stream_query_connection_inner(
     let warn_headers;
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the streaming query endpoint")?;
     let (stream_plan, tracker) = if is_sparql_request(&headers, &credential, &params) {
         let sparql = resolve_sparql_text(&params, &credential)?;
         // Merge the `# PRAGMA` options into the headers (see `with_sparql_pragmas`).
@@ -293,6 +294,7 @@ async fn stream_query_inner(
     let mut warn_headers = HeaderMap::new();
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the streaming query endpoint")?;
     let (stream_plan, tracker) = if is_sparql_request(&headers, &credential, &params) {
         let sparql = resolve_sparql_text(&params, &credential)?;
         // Merge the `# PRAGMA` options into the headers (see `with_sparql_pragmas`).

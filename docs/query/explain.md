@@ -13,6 +13,10 @@ Explain plans show:
 - The original vs. optimized pattern order
 - Execution strategy hints for special fast paths such as fused property-join stars
 
+Explain plans the query without running it. To run it and see what each
+operator actually did, rows and time next to the planner's estimates, use
+[Explain Analyze](#explain-analyze).
+
 ## Requesting Explain Plans
 
 ### JSON-LD Query
@@ -239,7 +243,19 @@ Each node has:
 - `op`: the operator (e.g. `ProjectOperator`, `HashJoinOperator`,
   `PropertyJoinOperator`, `CyclicBgpOperator`, `NestedLoopJoinOperator`,
   `DatasetOperator`, a count or other fast-path operator).
-- `est-rows`: build-time cardinality estimate, when the operator exposes one.
+- `est-rows`: the operator's own build-time estimate, when it exposes one. It
+  is a local heuristic (a nested-loop join reports ten times its left input's),
+  not the planner's estimate for the step; that is `details.estimate`.
+- `details.estimate`, on the operator of each join step: the planner's running
+  estimate where it chose the step's physical join. `input-rows` is the rows
+  estimated to enter the step, the size a hash join is weighed against;
+  `pattern-rows` the step's pattern estimated with the variables bound before
+  it (rows per entering row, or absolute for the first step), as the physical
+  join choice reads it. Join ordering ranks on its own estimate, which can use
+  more than the pattern (a predicate a sibling filter pins, for one), so it
+  may differ; `output-rows` their product, which the next step enters
+  with. A step's `input-rows` equals the `output-rows` of the step it joins
+  onto.
 - `details`: operator-specific attributes (e.g. a scan's `pattern` and planned
   `index-hint`; a `PropertyJoinOperator`'s fused `predicates`).
 - `children`: child edges, each `{ "rel": ..., "node": { ... } }`.
@@ -333,8 +349,9 @@ Example — a same-subject star collapses to a single fused operator:
 finalized only at execution `open()` and are **not** reflected here: the
 multi-graph hash-join → nested-loop downgrade, whether a fast path takes its
 fallback, and the exact index permutation (SPOT/POST/OPST/PSOT) a scan chooses.
-Surfacing those requires actually running the query (a future `EXPLAIN ANALYZE`
-mode), which `EXPLAIN` deliberately does not do.
+[Explain Analyze](#explain-analyze) runs the query and shows which nodes
+executed (a `fallback` that did not run means its fast path answered) and what
+each operator reported once it opened.
 
 ### Whole-graph distinct object counts
 
@@ -391,6 +408,136 @@ FILTER (!STRSTARTS(STR(?stage), "Closed"))
 
 is using the fused two-pass star path rather than falling back to separate
 OPTIONAL and FILTER operators.
+
+## Explain Analyze
+
+`EXPLAIN ANALYZE` runs the query and reports the operator tree that
+executed, so an estimate can be compared with what actually happened. It is
+the tool for a slow query whose plan looks reasonable: it shows where the
+planner's row estimates first part from the real rows, and how much time each
+part of the tree took.
+
+The query runs in full; its results are counted and discarded. Measuring adds
+a cost for each operator tree built while the query runs, so a query whose
+operators rebuild an inner tree per row (a correlated `EXISTS` or `OPTIONAL`)
+takes longer analyzed than plain, and the times inside that tree include the
+cost. Compare times within one report rather than with an unanalyzed run.
+Request it with `analyze=true` on the ledger-scoped explain endpoint, for a
+SPARQL query without `FROM` clauses:
+
+```bash
+curl -X POST 'http://localhost:8090/v1/fluree/explain/mydb?analyze=true' \
+  -H "Content-Type: application/sparql-query" \
+  --data 'PREFIX ex: <http://example.org/ns/>
+SELECT ?s WHERE { ?s a ex:Person ; ex:age ?a FILTER(?a > 30) }'
+```
+
+From Rust, `Fluree::explain_analyze(&db, query, options)` takes SPARQL or
+JSON-LD.
+
+The response is an `analyze` object:
+
+- `query-ms`: the whole query call, results counted but not formatted.
+- `prepare-ms` and `prepares`: the time spent preparing the query
+  (reasoning preparation, rewrites and planning), and how many prepares ran.
+- `rows`: the rows the query returned.
+- `prepare-fast-paths`: fast-path decisions the planner made.
+- `roots`: the measured operator tree.
+
+Each node has:
+
+- `id`, `op` and `details`, as in the physical plan, with the planner's
+  `details.estimate` on each join step; `operator-est-rows` is the physical
+  plan's `est-rows`.
+- `edge`: how the node relates to its parent. `child` and `fallback` are as in
+  the physical plan; `runtime` is a tree the parent built while it ran, such
+  as a subquery's body or a correlated branch.
+- `instances`: how many times that tree was built. A tree rebuilt per input
+  row or batch accumulates into one node, described by its first build.
+- `executed`: whether the node was opened. An unexecuted `fallback` is a fast
+  path that answered.
+- `actual`: `rows`, `batches`, `opens`, `next-calls`, the count drains it
+  answered (`count-drains`, `grouped-count-drains`) and `inclusive-ms`
+  (`open`, `next`, `drain`, `total`). Counts are cumulative over every open
+  and every instance; `rows-per-open` divides them for a node opened more than
+  once. Times are **inclusive**: a parent's time includes the time it waits on
+  its children, so node times do not add up.
+- `runtime-details`: what the operator reported once it first opened, when
+  that differs from its planned `details`.
+- `fast-paths`: the fast-path decisions (`site`, `outcome`, `count`) made by
+  this node's calls.
+
+Example, for
+`SELECT ?s ?z WHERE { ?s ex:country ex:US . ?s ex:size ?z FILTER(?z > 2) }`
+over 60 subjects, half of them in the US (`actual.counts` and the per-phase
+times trimmed):
+
+```jsonc
+{
+  "analyze": {
+    "prepare-ms": 2.555,
+    "prepares": 1,
+    "query-ms": 5.817,
+    "rows": 17,
+    "prepare-fast-paths": [ { "site": "fused_chain", "outcome": "proceed", "count": 1 } ],
+    "roots": [ {
+      "id": 0, "op": "ProjectOperator", "edge": "child", "instances": 1, "executed": true,
+      "actual": { "rows": 17, "batches": 1, "opens": 1, "next-calls": 2,
+                  "inclusive-ms": { "total": 1.463 } },
+      "children": [ "…" ]
+    } ]
+  }
+}
+```
+
+The two nodes under the projection, flattened here:
+
+| `id` | `op` | step | `details.estimate.output-rows` | `actual.rows` | `inclusive-ms.total` |
+| ---- | ---- | ---- | ------------------------------: | ------------: | -------------------: |
+| 2 | `DatasetOperator` | `?s ex:country ex:US` | 20 | 30 | 0.841 |
+| 1 | `NestedLoopJoinOperator` | `?s ex:size ?z`, filter inside | 20 | 17 | 1.452 |
+
+### Finding a bad estimate
+
+Start at the deepest join step, where the chain starts, and work up the tree,
+comparing each step's `details.estimate.output-rows` with its `actual.rows`:
+
+1. The **first** step where they part by a large factor is where the plan's
+   picture went wrong. Steps above it inherit the error, so a later
+   divergence is often the same one carried forward. In the example, the
+   country check was estimated at 20 rows and produced 30.
+2. Check that step's `pattern-rows` against the data. Here the country check
+   is estimated at the property's average per distinct value (60 subjects
+   over 3 countries, so 20), and US holds half the subjects. An estimate
+   built from averages misses a skewed value.
+3. Look at the time. `inclusive-ms.total` includes the node's children, so the
+   time a step itself spent is its total minus its children's. A wrong
+   estimate that costs little time is not worth chasing.
+4. If the estimate decided the plan, look for its trace in `physical`: a
+   `hash-join-reason` such as `probe-too-small` (see
+   [The `physical` plan](#the-physical-plan)) or a start order that put the
+   misestimated step early.
+
+`rows-per-open` matters for a node under a nested-loop join or a subquery:
+its `rows` add up over every open, so compare the estimate with the rows per
+open instead.
+
+Analyze runs as `/query` would run the request: under the caller's verified
+identity, the server's query timeout, and the tighter of the
+`fluree-max-fuel` header and a `# PRAGMA max-fuel` in the query.
+
+Analyze is not available under a policy, a ledger's configured default policy
+included, since the measured rows would reveal what the policy hides from
+estimates. The other explain lanes (JSON-LD and Cypher over HTTP, `FROM`
+clauses, the connection-scoped endpoint) return `400` for `analyze=true`, as do
+the query endpoints. Work a search or vector operator builds while it runs is
+measured as part of that operator.
+
+The report is diagnostic output: its fields and their shape can change between
+releases.
+
+A query that is not analyzed runs its own operators: the instrumentation is
+chosen once, when the query is prepared.
 
 ## Indexes
 
