@@ -174,6 +174,7 @@ They require Docker and start LocalStack automatically.
 
 ```bash
 cargo test -p fluree-db-connection --features aws-testcontainers --test aws_testcontainers_test -- --nocapture
+cargo test -p fluree-db-api --features aws,aws-testcontainers --test it_storage_s3_testcontainers -- --nocapture
 ```
 
 ### Specific Crate

@@ -136,7 +136,7 @@ impl Fluree {
         // tracked. (The single-ledger fast path above delegates to `query`,
         // which charges the floor itself — so we only reach here, and charge
         // once, on the genuine multi-ledger/dataset path.)
-        let tracker = tracker_for_input_limits(&input, parsed_ast.as_ref());
+        let tracker = tracker_for_input_limits(&input, parsed_ast.as_ref(), &options);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
         // 1. Parse to common IR (using primary db for namespace resolution).
@@ -271,7 +271,7 @@ impl Fluree {
         // `max-fuel` is rejected before parse/plan; no-op when fuel isn't
         // tracked. (The single-ledger fast path above delegates to
         // `query_view_with_r2rml`, which charges the floor — so we charge once.)
-        let tracker = tracker_for_input_limits(&input, None);
+        let tracker = tracker_for_input_limits(&input, None, &options);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
         // 1. Parse to common IR (using primary db for namespace resolution).
@@ -843,6 +843,7 @@ impl Fluree {
             prepare_config = prepare_config.without_binary_scans();
         }
         let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
             .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
@@ -1053,6 +1054,7 @@ impl Fluree {
             prepare_config = prepare_config.without_binary_scans();
         }
         let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
             .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
@@ -1187,7 +1189,7 @@ fn reject_reasoning_in_history_mode(
     Ok(())
 }
 
-/// Refuse a query that reads lists as RDF (`rdf-lists`) over a dataset whose
+/// Refuse a query that reads lists as RDF cells (the Graph Store `GET`) over a dataset whose
 /// graphs are not one ledger at one time: the view reads the lists of the
 /// primary graph's ledger and time, which another ledger's subjects, or the
 /// same ledger at another time, do not hold.
@@ -1205,8 +1207,8 @@ fn reject_rdf_lists_beyond_one_snapshot(
             .all(same)
     {
         return Err(
-            "rdf-lists reads the lists of one ledger at one point in time; this \
-             dataset reads several ledgers or several points in time"
+            "reading lists as RDF cells reads the lists of one ledger at one point in \
+             time; this dataset reads several ledgers or several points in time"
                 .to_string(),
         );
     }

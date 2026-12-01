@@ -90,6 +90,27 @@ pub struct ConfiguredFulltextProperty {
 pub trait WarmCacheSource: std::fmt::Debug + Send + Sync {
     /// The shared read cache to seed on write, or `None` if unavailable.
     fn warm_cache(&self) -> Option<Arc<LeafletCache>>;
+
+    /// Offer the query server the root a build is about to publish as
+    /// `root_id`, so its install reads none of it back. The default
+    /// declines.
+    fn offer_index(
+        &self,
+        _ledger_id: &fluree_db_core::LedgerId,
+        _root_id: &fluree_db_core::ContentId,
+        _handoff: Arc<crate::IndexHandoff>,
+    ) {
+    }
+
+    /// Withdraw the offer of `root_id`, whose publish failed, so the query
+    /// server does not hold it until the next build. The default does
+    /// nothing, as the default offer holds nothing.
+    fn withdraw_index(
+        &self,
+        _ledger_id: &fluree_db_core::LedgerId,
+        _root_id: &fluree_db_core::ContentId,
+    ) {
+    }
 }
 
 /// Configuration for index building
@@ -221,16 +242,18 @@ pub struct IndexerConfig {
     /// Default: 256 MB.
     pub run_budget_bytes: usize,
 
-    /// Base directory for binary index artifacts.
+    /// Scratch directory a full rebuild stages in.
     ///
-    /// Ephemeral build artifacts (run files, dicts) are stored under:
-    /// `{data_dir}/{alias_path}/tmp_import/{session_id}/`
+    /// A rebuild writes sorted commit runs under
+    /// `{data_dir}/{name}/{branch}/tmp_import/{session}/`, and the dictionaries
+    /// and leaves it builds under `{data_dir}/{name}/{branch}/index/{session}/`.
+    /// It uploads them to the content store, which holds the index, and
+    /// removes both session directories when it ends. A process killed
+    /// mid-build leaves its sessions behind; the ledger's next rebuild clears
+    /// them, so the directory need not be persistent and does not fill up.
+    /// Over encrypted storage the staged files are plaintext.
     ///
-    /// Durable index files are stored under:
-    /// `{data_dir}/{alias_path}/index/`
-    ///
-    /// If `None`, defaults to `{system_temp_dir}/fluree-index`. For production
-    /// deployments, this should always be set to a persistent directory.
+    /// If `None`, defaults to `{system_temp_dir}/fluree-index`.
     pub data_dir: Option<PathBuf>,
 
     /// Whether incremental indexing is enabled.
@@ -312,6 +335,10 @@ pub struct IndexerConfig {
     /// [`DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS`].
     pub incremental_retype_max_subjects: usize,
 
+    /// When the statistics store's hot object is compacted into its base
+    /// segments, and how large those segments grow.
+    pub stats_compaction: StatsCompactionPolicy,
+
     /// Configured full-text properties for this indexing run.
     ///
     /// Caller-computed (typically by `fluree-db-api` resolving the ledger's
@@ -380,6 +407,12 @@ pub struct IndexerConfig {
     /// writes holds the asserted state at that `t` merged with them. Only the
     /// reasoning-index worker sets it.
     pub derived_facts: Option<Arc<Vec<u8>>>,
+    /// Exclusion between this worker's builds and releases and those of other
+    /// workers sharing its storage — see [`crate::fence`]. Required wherever
+    /// more than one worker writes one storage, as in a Raft cluster. `None`
+    /// (default): this worker's own locks are the only exclusion. Not build
+    /// output, so excluded from config identity.
+    pub fence: Option<Arc<dyn crate::fence::IndexFence>>,
 }
 
 /// Default run-sort budget: 256 MB.
@@ -416,6 +449,34 @@ pub const DEFAULT_LEAFLET_ROWS: usize = 25_000;
 /// import, rebuild, and incremental builds.
 pub const DEFAULT_LEAF_ROWS: usize = 250_000;
 
+/// When the statistics store's hot object is compacted into base segments.
+///
+/// Provisional values, sized on docgraphs at ~10 bytes an entry: a 5,000-entry
+/// hot object is ~50 KB, a 50,000-entry segment ~500 KB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsCompactionPolicy {
+    /// Above this many hot entries, a publish takes compaction steps.
+    pub hot_threshold_entries: usize,
+    /// Above this many, a publish keeps taking steps until it is under it:
+    /// a longer publish rather than an unbounded hot object.
+    pub hot_ceiling_entries: usize,
+    /// Steps a publish takes between the threshold and the ceiling.
+    pub normal_steps: usize,
+    /// Entries a base segment holds before it splits.
+    pub segment_target_entries: usize,
+}
+
+impl Default for StatsCompactionPolicy {
+    fn default() -> Self {
+        Self {
+            hot_threshold_entries: 5_000,
+            hot_ceiling_entries: 15_000,
+            normal_steps: 1,
+            segment_target_entries: 50_000,
+        }
+    }
+}
+
 impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
@@ -439,6 +500,7 @@ impl Default for IndexerConfig {
             leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
             history_suppression: Vec::new(),
             graph_placement: GraphPlacementIntent::default(),
@@ -447,6 +509,7 @@ impl Default for IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 }
@@ -480,6 +543,7 @@ impl IndexerConfig {
             leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
             history_suppression: Vec::new(),
             graph_placement: GraphPlacementIntent::default(),
@@ -488,6 +552,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -514,6 +579,7 @@ impl IndexerConfig {
             leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
             history_suppression: Vec::new(),
             graph_placement: GraphPlacementIntent::default(),
@@ -522,6 +588,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -548,6 +615,7 @@ impl IndexerConfig {
             leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
             history_suppression: Vec::new(),
             graph_placement: GraphPlacementIntent::default(),
@@ -556,6 +624,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -576,6 +645,13 @@ impl IndexerConfig {
     /// it unset (they can't reach the query server's cache).
     pub fn with_warm_cache_source(mut self, source: Arc<dyn WarmCacheSource>) -> Self {
         self.warm_cache_source = Some(source);
+        self
+    }
+
+    /// Exclude this worker's builds and releases against other workers on
+    /// the same storage through `fence`.
+    pub fn with_fence(mut self, fence: Arc<dyn crate::fence::IndexFence>) -> Self {
+        self.fence = Some(fence);
         self
     }
 
@@ -673,6 +749,12 @@ impl IndexerConfig {
     /// changes before incremental indexing defers to a full rebuild (#1266).
     pub fn with_incremental_retype_max_subjects(mut self, max_subjects: usize) -> Self {
         self.incremental_retype_max_subjects = max_subjects;
+        self
+    }
+
+    /// Builder method to set the statistics store's compaction policy.
+    pub fn with_stats_compaction(mut self, policy: StatsCompactionPolicy) -> Self {
+        self.stats_compaction = policy;
         self
     }
 }

@@ -80,6 +80,8 @@ Expression format for `filter`/`bind` supports either:
 - **Data expressions** like `["+", "?x", 1]`, `["and", [">=", "?age", 18], ["=", "?status", "pending"]]`
 - **S-expressions** like `"(+ ?x 1)"`
 
+**Reasoning:** a write does not evaluate reasoning. An update's `where` matches stored facts only, never facts that RDFS, OWL or datalog rules derive at query time. The reasoning keys a query accepts (`reasoning`, `rules`, `ontology`, `reasoningBudget`, `reasoningTime`, `reasoningFreshness`) are refused with a `400` rather than ignored: at the top level of an update, and in `opts` on any write (update, insert, upsert). Any value is refused, `"reasoning": "none"` included. A SPARQL update likewise refuses the `reasoning*` pragmas, whatever their value.
+
 ## Graph scoping (named graphs)
 
 JSON-LD update supports writing into **user-defined named graphs** (ingested via TriG or JSON-LD `@graph`) and scoping the update to a named graph.
@@ -559,25 +561,6 @@ No INSERT clause—just deletes.
   ]
 }
 ```
-
-## List Members Through Their Cells
-
-With `"opts": {"rdfLists": true}`, the `where` reads every list as RDF (an owner edge to a chain of `rdf:first`/`rdf:rest` cells), and `delete`/`insert` can replace a member through its cell, as `# PRAGMA rdf-lists: true` does for SPARQL UPDATE:
-
-```json
-{
-  "@context": { "ex": "http://example.org/", "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#" },
-  "opts": { "rdfLists": true },
-  "where": [
-    { "@id": "ex:alice", "ex:colors": "?cell" },
-    { "@id": "?cell", "rdf:first": "?old" }
-  ],
-  "delete": { "@id": "?cell", "rdf:first": "?old" },
-  "insert": { "@id": "?cell", "rdf:first": "navy" }
-}
-```
-
-This replaces the first member of `ex:alice`'s list in place, leaving the list's other members and the property's other lists as they are. Any other write naming a cell is refused with a `400`. That includes a cell left with no `rdf:first` or with two, an `rdf:rest` change, another property on a cell, and a cell used as a value or a property. A `delete` naming a value of the property deletes its plain value alone, since a list's members are its cells' `rdf:first`s, and a list in `delete` is refused, as is an upsert, which replaces a property's values and so the lists it holds. To insert, remove or reorder members, write the list again in an update without `rdfLists`. See [Editing a list through its cells](../query/sparql.md#editing-a-list-through-its-cells) for the rules.
 
 ## Complex Updates
 

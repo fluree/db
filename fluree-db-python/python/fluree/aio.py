@@ -183,10 +183,16 @@ class Connection:
         """Whether ``ledger`` exists (``ledger in conn`` for the sync API)."""
         return await _call(self._sync.__contains__, ledger)
 
-    async def create(self, ledger: str, *, source: str | os.PathLike[str] | None = None) -> Ledger:
+    async def create(
+        self,
+        ledger: str,
+        *,
+        source: str | os.PathLike[str] | None = None,
+        lists: Literal["compact", "rdf"] = "compact",
+    ) -> Ledger:
         """Create a ledger, optionally bulk-loading RDF files into it; see
         :meth:`fluree.Connection.create`."""
-        return Ledger(self, await _call(self._sync.create, ledger, source=source))
+        return Ledger(self, await _call(self._sync.create, ledger, source=source, lists=lists))
 
     async def ledger(self, ledger: str) -> Ledger:
         """An existing ledger; see :meth:`fluree.Connection.ledger`."""

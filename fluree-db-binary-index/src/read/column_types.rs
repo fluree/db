@@ -334,6 +334,38 @@ impl BinaryFilter {
             && self.g_id.is_none()
     }
 
+    /// The columns testing a row against this filter reads, which a cursor
+    /// decodes whatever its projection. Destructured whole, so a field added
+    /// to the filter must say what it reads.
+    pub fn columns(&self) -> ColumnSet {
+        let Self {
+            s_id: _,
+            p_id: _,
+            o_type: _,
+            o_key: _,
+            o_i,
+            g_id,
+        } = self;
+        let mut set = ColumnSet::EMPTY;
+        for col in [
+            ColumnId::SId,
+            ColumnId::PId,
+            ColumnId::OType,
+            ColumnId::OKey,
+        ] {
+            set.insert(col);
+        }
+        if o_i.is_some() {
+            set.insert(ColumnId::OI);
+        }
+        // The pooled tree holds many graphs: a graph filter reads each
+        // row's graph.
+        if g_id.is_some() {
+            set.insert(ColumnId::GId);
+        }
+        set
+    }
+
     /// Whether a row's graph passes this filter.
     #[inline]
     pub fn matches_graph(&self, g_id: fluree_db_core::GraphId) -> bool {

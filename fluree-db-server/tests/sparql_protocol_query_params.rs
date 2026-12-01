@@ -413,6 +413,168 @@ async fn explain_plans_the_bound_query() {
     assert!(plan.to_string().contains("s1"), "{plan}");
 }
 
+/// `analyze=true` runs the bound query and measures it: one row for `ex:s1`,
+/// three unbound. A route that dropped the binding would measure three.
+#[tokio::test]
+async fn explain_analyze_runs_the_bound_query() {
+    let (_tmp, app) = seeded_app().await;
+    let path = format!("/v1/fluree/explain/{LEDGER}?analyze=true");
+
+    let bound = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "{path}&{}",
+            bindings(&[("s", "<http://ex.org/s1>")])
+        ))
+        .header("content-type", "application/sparql-query")
+        .body(Body::from(BY_SUBJECT))
+        .unwrap();
+    let (status, report) = send(&app, bound).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["analyze"]["rows"], 1, "{report}");
+    assert_eq!(
+        report["analyze"]["roots"][0]["actual"]["rows"], 1,
+        "{report}"
+    );
+
+    let unbound = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/sparql-query")
+        .body(Body::from(BY_SUBJECT))
+        .unwrap();
+    let (status, report) = send(&app, unbound).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["analyze"]["rows"], 3, "{report}");
+}
+
+/// `POST {path}` with `body` as `content_type`, and `headers`.
+fn post_with(
+    path: &str,
+    content_type: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", content_type);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+/// Every request `analyze=true` does not run is refused with a reason, rather
+/// than planned only or answered: another lane, a dataset, a policy, another
+/// endpoint. A request it does run is capped by the `fluree-max-fuel` header
+/// as `/query` caps it.
+#[tokio::test]
+async fn explain_analyze_refuses_what_it_does_not_run() {
+    let (_tmp, app) = seeded_app().await;
+    let path = format!("/v1/fluree/explain/{LEDGER}?analyze=true");
+    let sparql = "application/sparql-query";
+    let from_ledger =
+        format!("PREFIX ex: <http://ex.org/> SELECT ?n FROM <{LEDGER}> WHERE {{ ?s ex:name ?n }}");
+    let with_identity = format!("# PRAGMA identity: <did:key:z6MkAnalyzeCaller>\n{BY_SUBJECT}");
+    let jsonld = r#"{"@context": {"ex": "http://ex.org/"}, "select": ["?n"],
+        "where": {"@id": "?s", "ex:name": "?n"}}"#;
+    let lanes = "without FROM clauses";
+    let policy = "not available under a policy";
+    let elsewhere = "it runs on a ledger's explain endpoint";
+    let cases: Vec<(&str, Request<Body>, &str)> = vec![
+        ("FROM", post_with(&path, sparql, &from_ledger, &[]), lanes),
+        (
+            "identity header",
+            post_with(
+                &path,
+                sparql,
+                BY_SUBJECT,
+                &[("fluree-identity", "did:key:z6MkAnalyzeCaller")],
+            ),
+            policy,
+        ),
+        (
+            "policy-class header",
+            post_with(
+                &path,
+                sparql,
+                BY_SUBJECT,
+                &[("fluree-policy-class", "http://ex.org/Rules")],
+            ),
+            policy,
+        ),
+        (
+            "identity pragma",
+            post_with(&path, sparql, &with_identity, &[]),
+            policy,
+        ),
+        (
+            "JSON-LD",
+            post_with(&path, "application/json", jsonld, &[]),
+            lanes,
+        ),
+        (
+            "Cypher",
+            post_with(&path, "application/cypher", "MATCH (n) RETURN n", &[]),
+            lanes,
+        ),
+        (
+            "connection explain",
+            post_with("/v1/fluree/explain?analyze=true", sparql, &from_ledger, &[]),
+            elsewhere,
+        ),
+        (
+            "ledger query",
+            post_with(
+                &format!("/v1/fluree/query/{LEDGER}?analyze=true"),
+                sparql,
+                BY_SUBJECT,
+                &[],
+            ),
+            elsewhere,
+        ),
+        (
+            "connection query",
+            post_with("/v1/fluree/query?analyze=true", sparql, &from_ledger, &[]),
+            elsewhere,
+        ),
+        (
+            "fuel header",
+            post_with(&path, sparql, BY_SUBJECT, &[("fluree-max-fuel", "1")]),
+            "Fuel limit exceeded",
+        ),
+    ];
+    for (name, request, reason) in cases {
+        let (status, body) = send(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert!(body.to_string().contains(reason), "{name}: {body}");
+    }
+
+    // A ledger whose config sets a default policy is read under it.
+    let config = format!(
+        r"@prefix f: <https://ns.flur.ee/db#> . @prefix ex: <http://ex.org/> .
+        GRAPH <urn:fluree:{LEDGER}#config> {{
+          <urn:cfg:main> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+          <urn:cfg:policy> f:defaultAllow false ; f:policyClass ex:Rules .
+        }}"
+    );
+    let (status, body) = send(
+        &app,
+        post_with(
+            &format!("/v1/fluree/upsert/{LEDGER}"),
+            "application/trig",
+            &config,
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "config: {body}");
+    let (status, body) = send(&app, post_with(&path, sparql, BY_SUBJECT, &[])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "default policy: {body}");
+    assert!(body.to_string().contains(policy), "default policy: {body}");
+}
+
 /// Each explain lane a `FROM` selects plans the bound query: the connection
 /// route at the head, the connection route's dataset lane (a time-travel
 /// `fluree-ledger` header), and the ledger route's connection lane.

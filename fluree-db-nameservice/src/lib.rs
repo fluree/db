@@ -188,6 +188,17 @@ pub struct NsRecord {
     /// Transaction time of latest index
     pub index_t: i64,
 
+    /// The revision of this branch's index head. It rises with every change
+    /// of the head (a publish, a replacement at the same `t`, a
+    /// compare-and-set, a reset, a cleared head) and may rise on a write that
+    /// leaves the head as it was. Readers order two heads of a branch by it
+    /// alone, since `index_t` can repeat (a replacement) or fall (a reset),
+    /// and take a later revision naming the root they hold as that head.
+    /// `0` when the head's revision is not known; such a head is ordered by
+    /// `index_t`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub index_seq: u64,
+
     /// Content identifier for the default JSON-LD context blob.
     #[serde(default)]
     pub default_context: Option<ContentId>,
@@ -242,7 +253,7 @@ pub(crate) fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
-fn is_zero_u64(v: &u64) -> bool {
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -258,6 +269,7 @@ impl NsRecord {
             commit_t: 0,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -269,6 +281,18 @@ impl NsRecord {
             erasure_generation: 0,
             config_version: Some(0),
         }
+    }
+
+    /// Point the index head at `id` at `t`, adding one to
+    /// [`Self::index_seq`] when that changes it. Whether it did.
+    pub fn set_index_head(&mut self, t: i64, id: Option<ContentId>) -> bool {
+        if self.index_t == t && self.index_head_id == id {
+            return false;
+        }
+        self.index_t = t;
+        self.index_head_id = id;
+        self.index_seq += 1;
+        true
     }
 
     /// What a write made from this record presents.
@@ -587,6 +611,26 @@ pub trait NameServiceLookup:
             .await?
             .unwrap_or(RefValue { id: None, t: 0 });
         Ok(Some(LedgerHeads { commit, index }))
+    }
+
+    /// The commit head of a ledger that has not been dropped, with the
+    /// ledger's canonical id. `None` for an unknown ledger, a retracted one,
+    /// and a graph source, on every backend: unlike [`RefLookup::get_ref`] and
+    /// [`heads`](Self::heads), it applies retraction uniformly, so a caller
+    /// deciding what may be read can rely on it.
+    ///
+    /// Prefer it over [`lookup`](Self::lookup) when the index head is not
+    /// needed. An object store keeps that in a second object, which this does
+    /// not read.
+    ///
+    /// The default reads the full record. Backends that can read less
+    /// override it, and wrappers must forward it.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        Ok(self
+            .lookup(ledger_id)
+            .await?
+            .filter(|record| !record.retracted)
+            .map(LiveHead::from))
     }
 }
 
@@ -1085,6 +1129,30 @@ pub struct RefValue {
 pub struct LedgerHeads {
     pub commit: RefValue,
     pub index: RefValue,
+}
+
+/// The commit head of a ledger that has not been dropped, as
+/// [`NameServiceLookup::live_head`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveHead {
+    /// The ledger's canonical id.
+    pub ledger_id: LedgerId,
+    /// The ledger the record belongs to ([`NsRecord::instance`]).
+    pub instance: Option<InstanceId>,
+    pub commit: RefValue,
+}
+
+impl From<NsRecord> for LiveHead {
+    fn from(record: NsRecord) -> Self {
+        Self {
+            instance: record.instance(),
+            ledger_id: record.ledger_id,
+            commit: RefValue {
+                id: record.commit_head_id,
+                t: record.commit_t,
+            },
+        }
+    }
 }
 
 impl LedgerHeads {
@@ -1783,6 +1851,10 @@ where
 
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         (**self).heads(ledger_id).await
+    }
+
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        (**self).live_head(ledger_id).await
     }
 }
 

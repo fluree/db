@@ -36,6 +36,12 @@ predicate IRI and explicit wrappers when that context term cannot represent
 them. Ordinary variable selections still return individual list members.
 See [lists inside subject expansions](../query/jsonld-query.md#select).
 
+**Some lists 4.x stored as triples stay triples.** A list written in a SPARQL
+update before 4.2.5, a list spelled out as `rdf:first`/`rdf:rest` triples, and
+the inner lists of a list of lists were stored as their cells. They read as
+before, but `ex:s ex:items ?o` binds a blank node rather than the members. See
+[Lists stored as triples](#lists-stored-as-triples) to convert them.
+
 ### For operators
 
 - **One ledger per name.** A name holds one ledger, with the branches created
@@ -119,6 +125,84 @@ See [lists inside subject expansions](../query/jsonld-query.md#select).
   and `fluree memory import memories.json` after; import now writes the `.ttl`
   files.
 
+### For ledger configuration
+
+**Configured policy and SHACL now hold against requests that would change
+them** ([details](../ledger-config/override-control.md#policy-fpolicydefaults)):
+
+- **A `f:policyDefaults` group with no `f:overrideControl`** meant
+  `f:OverrideAll` in 4.2. Now its `f:policyClass` and `f:defaultAllow` are the
+  policy a request gets. A request's identity still binds, and selects its own
+  classes where the config sets no `f:policyClass`; `default-allow: false`
+  still narrows. A request that sends a different `policy-class`, an inline
+  `policy`, `policy-values`, or `default-allow: true` over a configured deny is
+  refused with a 400 naming the option, where 4.2 applied it. This includes a
+  server's default policy class and a credential's selected classes when they
+  differ from the ledger's, and a governed Iceberg, SQL or Delta source whose
+  model ledger has policy defaults without a control.
+- **A graph source registered with `--default-allow` and no model ledger**
+  holds its registration the same way: a request policy option other than a
+  matching `default-allow`, or `default-allow: false`, is refused with a 400,
+  where 4.2 applied it. Register the source without `--default-allow` to let
+  requests choose, or with a model whose policy defaults name a control.
+- **A `f:policyDefaults` group with `f:OverrideNone`, or an
+  `f:IdentityRestricted` list that does not name the caller's verified
+  identity,** already held in 4.2, but by dropping the request's options and
+  answering under the configured policy. Those requests are now refused with
+  the same 400.
+- **A `f:shaclDefaults` group with no `f:overrideControl`** no longer lets
+  `opts.validationMode: "warn"` (or `# PRAGMA validation-mode: warn`) soften a
+  configured `reject`. Such a transaction is refused with a 400 naming
+  `validationMode`, where 4.2 applied it; under `f:OverrideNone`, or an
+  allow-list without the caller, 4.2 validated it in `reject` mode instead.
+  Inline shapes are still accepted.
+- Ledgers with no policy config, and reasoning, datalog, full-text and
+  transact groups, are unchanged.
+
+A caller that meant to use the ledger's configured policy keeps working by
+removing the refused option from its requests. An application that selects
+policy for its requests keeps doing so by delegating policy on the ledgers it
+configures, to every request or to its own verified identity. For a ledger
+named `mydb:main`, run this with `fluree update mydb:main` (or `POST
+/v1/fluree/update`). It finds the ledger's policy group, blank node or not, and
+names the control on it:
+
+```sparql
+PREFIX f: <https://ns.flur.ee/db#>
+
+INSERT {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?policy f:overrideControl f:OverrideAll .
+  }
+}
+WHERE {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?config a f:LedgerConfig ;
+            f:policyDefaults ?policy .
+  }
+}
+```
+
+To delegate only to the application's verified identity, name an allow-list
+instead:
+
+```sparql
+    ?policy f:overrideControl [
+      f:controlMode f:IdentityRestricted ;
+      f:allowedIdentities <did:key:z6Mk...>
+    ] .
+```
+
+A group that already names a control is refused a second one; change it with
+`DELETE`/`INSERT` as in [Updating config](../ledger-config/writing-config.md#updating-config).
+A per-graph policy group that names no control takes the ledger-wide one, so
+naming it once covers them.
+
+Delegating policy does not delegate SHACL. A deployment whose writers must be
+able to soften `reject` to `warn` for their own transactions names a control
+on `f:shaclDefaults` too: `f:IdentityRestricted` for the writers that need it,
+or `f:OverrideAll` for every writer.
+
 ### For API clients
 
 | Change | Where |
@@ -130,6 +214,13 @@ See [lists inside subject expansions](../query/jsonld-query.md#select).
 | Server-sent `ns-record` events carry the ledger's `instance` and `storage_root`; `ns-retracted` may carry `instance` | [Query peers](query-peers.md) |
 
 Every existing response field keeps its name and meaning.
+
+### For `fluree doc` users
+
+The document parser moves to a newer revision, so the first `fluree doc ingest`
+after the upgrade re-parses, re-embeds and re-extracts every document it had
+skipped as unchanged, billed like a first ingest on a hosted model. See
+[`fluree doc` re-ingests every document once](../reference/compatibility.md#fluree-doc-re-ingests-every-document-once-after-upgrading).
 
 ## What the first start does
 
@@ -247,7 +338,15 @@ see [A ledger a 4.2 process created on DynamoDB](#a-ledger-a-42-process-created-
 [Rolling upgrades](raft-clusters.md#rolling-upgrades)). The upgrade runs on the
 first leader elected on this release, through commands a 4.2 node cannot read,
 so finish upgrading the followers before an upgraded node leads: upgrade the
-leader last, as that procedure says.
+leader last, as that procedure says. Until that leader binds the ledgers, an
+upgraded follower answers `404` to queries for them, so send reads to the
+nodes not yet upgraded, and holds the writes it owns at the front of their
+queues, to commit once the ledgers are bound. Each voter owns about an equal
+share of the branches, so with one of three voters upgraded about a third of
+the branches hold their writes, and with two about two thirds, until an
+upgraded node leads. A client whose write waits
+longer than 60 seconds behind a follower's forward gets `504`; retry with the
+same `Idempotency-Key`.
 
 ## Deployments that cannot stop at once
 
@@ -372,6 +471,134 @@ The upgrade runs again. It binds each ledger it finds unbound, and lists a
 branch a 4.2 process added to an upgraded ledger; ledgers and branches this
 release created, and those already upgraded, are left as they are. Its log
 line names what it bound.
+
+### Lists stored as triples
+
+Most lists 4.x stored are lists here too and need nothing: a JSON-LD `@list`,
+a Turtle `( … )` in a transaction or a bulk import, and any flat list written
+by 4.2.5 or later. These were stored as their `rdf:first`/`rdf:rest` triples:
+
+- a list in a SPARQL update, or spelled out as `rdf:first`/`rdf:rest` triples,
+  written before 4.2.5, and a spelled-out list from a bulk import of any
+  release;
+- the inner lists of a list of lists, such as a Turtle or SPARQL
+  `( ( 1 2 ) 3 )`.
+
+They stay triples after the upgrade. A JSON-LD crawl returns each as a list,
+or as its cells where a cell holds other triples, and `rdf:rest*/rdf:first`
+walks reach their members.
+But `ex:s ex:items ?o` binds the list's first cell, a blank node, where a list
+stored as a list binds its members ([Lists](../concepts/lists.md)). Writing
+the same list of lists again stores a second one beside it (a flat list is
+restated), and upserting the property leaves the cells behind.
+
+An existing ledger cannot switch to storing every list as its triples. If you
+want RDF list semantics throughout, create a new ledger with
+`fluree create <ledger> --lists rdf` ([Ledgers of RDF lists](../concepts/lists.md#ledgers-of-rdf-lists))
+and load your data into it. Its default graph loads through transactions
+only: `fluree create --from` cannot create such a ledger yet.
+
+To store them as lists, convert them once, while nothing else writes to the
+properties that hold them. Each step is safe to repeat, and a query at a `t`
+before the conversion still reads the triples. Run the steps as an identity
+that sees every value: the upsert replaces a property with what the query
+returned. They read and write the default graph; repeat them for each named
+graph that holds such lists, naming it in the query and the upsert.
+
+1. **Find the properties that hold them.**
+
+   ```sparql
+   PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+   SELECT ?p (COUNT(DISTINCT ?s) AS ?subjects)
+   WHERE {
+     ?s ?p ?head .
+     ?head rdf:first ?first .
+     FILTER(isBlank(?head) && ?p NOT IN (rdf:first, rdf:rest))
+   }
+   GROUP BY ?p
+   ```
+
+2. **For each property, read its lists and upsert them back.** A JSON-LD
+   crawl reads stored cells as lists, and an upsert stores lists as lists.
+   Here for `ex:items`, saved as `lists-query.json`:
+
+   ```json
+   {
+     "@context": {
+       "ex": "http://example.org/",
+       "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+       "xsd": "http://www.w3.org/2001/XMLSchema#",
+       "cellOrMember": {"@path": "(rdf:rest|rdf:first)*"}
+     },
+     "selectDistinct": {"?s": ["@id", "ex:items"]},
+     "where": [
+       {"@id": "?s", "ex:items": "?head"},
+       {"@id": "?head", "rdf:first": "?first"},
+       ["filter", "(isBlank ?head)"],
+       ["not-exists",
+         {"@id": "?s", "ex:items": "?value"},
+         {"@id": "?value", "cellOrMember": "?cell"},
+         {"@id": "?cell", "rdf:first": "?cellFirst"},
+         {"@id": "?cell", "?q": "?other"},
+         ["filter", ["and", ["!=", "?q", ["iri", "rdf:first"]], ["!=", "?q", ["iri", "rdf:rest"]]]]
+       ]
+     ]
+   }
+   ```
+
+   The `not-exists` leaves out a subject whose list has a cell with triples
+   of its own, which cannot be stored as a list
+   ([What is stored as triples instead](../concepts/lists.md#what-is-stored-as-triples-instead)):
+   it stays as it is. Run the query, and upsert its result under the query's
+   prefixes:
+
+   ```bash
+   fluree query mydb -f lists-query.json --format typed-json > lists.json
+   jq '{"@context": {"ex": "http://example.org/", "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "xsd": "http://www.w3.org/2001/XMLSchema#"}, "@graph": .}' \
+     lists.json > lists-upsert.json
+   fluree upsert mydb -f lists-upsert.json
+   ```
+
+   `--format typed-json` writes each value with its datatype, so the upsert
+   stores it as it was. The default JSON output writes an `xsd:decimal` or a
+   large `xsd:integer` as a string and an `xsd:long` as a bare number, which
+   the upsert would store as an `xsd:string` and an `xsd:integer`.
+
+   The upsert replaces each subject's `ex:items` with the crawl's values,
+   which are all the values the property held, lists and others alike. For
+   many subjects, add `"limit": 1000` to the query and repeat until it returns
+   `[]`: a converted subject no longer matches.
+
+3. **Delete the cells nothing refers to any more**, with
+   `fluree update mydb -f delete-cells.ru`:
+
+   ```sparql
+   PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+   DELETE { ?cell rdf:first ?first ; rdf:rest ?rest }
+   WHERE {
+     ?head rdf:first ?headFirst .
+     FILTER(isBlank(?head))
+     FILTER NOT EXISTS { ?anything ?refersTo ?head }
+     FILTER NOT EXISTS {
+       ?head (rdf:rest|rdf:first)* ?c .
+       ?c rdf:first ?cFirst .
+       { ?c ?q ?other FILTER(?q NOT IN (rdf:first, rdf:rest)) }
+       UNION
+       { ?x ?q ?c . ?y ?r ?c . FILTER(!sameTerm(?x, ?y) || !sameTerm(?q, ?r)) }
+     }
+     ?head (rdf:rest|rdf:first)* ?cell .
+     ?cell rdf:first ?first ; rdf:rest ?rest .
+   }
+   ```
+
+   It keeps a list whose cells carry other triples or are named twice.
+
+Over HTTP, `/query` writes the default JSON, so send step 2's query to
+[`/multi-query`](../api/multi-query.md#over-http) as one alias's `query`, with
+the header `Fluree-Output-Format: typed-json`, and upsert that alias's entry
+in `results`. Send the others to [`/query`](../api/endpoints.md#post-query),
+[`/upsert`](../api/endpoints.md#post-upsert) and
+[`/update`](../api/endpoints.md#post-update).
 
 ## Rolling back
 

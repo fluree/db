@@ -34,16 +34,16 @@ use crate::migration::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, ns_context, parse_record, snapshot_index, IndexRef, NsFileV2, NsIndexFileV2,
-    NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, same_index,
+    snapshot_index, IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
     check_cas_expectation, deserialize_json, ref_values_match, serialize_json, AdminPublisher,
     CasResult, CommitPublisher, ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue,
     GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher,
-    LedgerHeads, NameServiceError, NsLookupResult, NsRecord, RefKind, RefLookup, RefPublisher,
-    RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
+    LedgerHeads, LiveHead, NameServiceError, NsLookupResult, NsRecord, RefKind, RefLookup,
+    RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
 };
 use async_trait::async_trait;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id, split_persisted_ledger_id};
@@ -497,9 +497,23 @@ impl FileNameService {
     /// identity from the file rather than the path: a path does not determine
     /// `name:branch` once names and branches may both contain `/`.
     async fn read_record_at(&self, relative: &str) -> Result<Option<NsRecord>> {
+        let index_address = format!("fluree:file://{NS_VERSION}/{relative}.index.json");
+        let Some((ledger_id, main)) = self.read_main_at(relative).await? else {
+            return Ok(None);
+        };
+
+        // Read index file (if exists)
+        let index_file: Option<NsIndexFileV2> = self.read_json_from_address(&index_address).await?;
+
+        main.into_record(ledger_id, index_file)
+    }
+
+    /// The main file at `ns@v3/{relative}.json`, without its index file, and
+    /// the ledger it names. `None` when there is none, or it is not a ledger's
+    /// main file.
+    async fn read_main_at(&self, relative: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
         use fluree_db_core::StorageRead;
         let main_address = format!("fluree:file://{NS_VERSION}/{relative}.json");
-        let index_address = format!("fluree:file://{NS_VERSION}/{relative}.index.json");
 
         // Read the main record bytes once.
         let main_bytes = match self.storage.read_bytes(&main_address).await {
@@ -535,10 +549,32 @@ impl FileNameService {
             return Ok(None);
         };
 
-        // Read index file (if exists)
-        let index_file: Option<NsIndexFileV2> = self.read_json_from_address(&index_address).await?;
+        Ok(Some((ledger_id, main)))
+    }
 
-        main.into_record(ledger_id, index_file)
+    /// The index head the main file of `ledger_name:branch` holds, which a
+    /// publish compares with until the index file holds the head.
+    async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
+        Ok(self
+            .read_main_at(&format!("{ledger_name}/{branch}"))
+            .await?
+            .and_then(|(_, main)| main.index))
+    }
+
+    /// The record of `ledger_name:branch` from its main file alone. Its index
+    /// head is the one the main file holds, which may be behind the index
+    /// file's.
+    async fn load_main_record(&self, ledger_name: &str, branch: &str) -> Result<Option<NsRecord>> {
+        let Some((ledger_id, main)) = self
+            .read_main_at(&format!("{ledger_name}/{branch}"))
+            .await?
+        else {
+            return Ok(None);
+        };
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .into_record(ledger_id, None)?
+            .filter(|r| r.name == ledger_name && r.branch == branch))
     }
 
     /// Head pointers only: same files and merge rule as `load_record`, minus
@@ -688,6 +724,15 @@ impl crate::NameServiceLookup for FileNameService {
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// The main file and the binding, read together: the main file holds the
+    /// commit head, and the binding says whether the record is live.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let record =
+            crate::lookup_resolved(self, &name, self.load_main_record(&name, &branch)).await?;
+        Ok(record.filter(|r| !r.retracted).map(LiveHead::from))
     }
 
     async fn branch_records(&self, ledger_name: &str) -> Result<Vec<NsRecord>> {
@@ -1030,6 +1075,9 @@ impl crate::BranchLifecycle for FileNameService {
                     return Ok(CasAction::Abort(()));
                 };
                 let mut file: NsIndexFileV2 = deserialize_json(data)?;
+                if !same_index(Some(&file.index), Some(&index)) {
+                    file.index_seq += 1;
+                }
                 file.index = index.clone();
                 Ok(CasAction::Write(serialize_json(&file)?))
             })
@@ -1242,6 +1290,7 @@ impl IndexPublisher for FileNameService {
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let address = Self::index_address(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             let outcome = self
                 .storage
@@ -1251,7 +1300,14 @@ impl IndexPublisher for FileNameService {
                     if !index_admits(existing.as_ref(), fence) {
                         return Ok(CasAction::Abort(Err(FenceRefused)));
                     }
-                    if existing.as_ref().is_some_and(|e| index_t <= e.index.t) {
+                    if !publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        false,
+                    ) {
                         return Ok(CasAction::Abort(Ok(())));
                     }
 
@@ -1261,6 +1317,7 @@ impl IndexPublisher for FileNameService {
                             cid: Some(cid_str.clone()),
                             t: index_t,
                         },
+                        index_seq: next_index_seq(existing.as_ref(), fence),
                         fence,
                         frozen: false,
                         extra: Default::default(),
@@ -1293,6 +1350,7 @@ impl AdminPublisher for FileNameService {
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let address = Self::index_address(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             let outcome = self
                 .storage
@@ -1302,8 +1360,15 @@ impl AdminPublisher for FileNameService {
                     if !index_admits(existing.as_ref(), fence) {
                         return Ok(CasAction::Abort(Err(FenceRefused)));
                     }
-                    // Allow equal
-                    let should_update = existing.as_ref().is_none_or(|e| index_t >= e.index.t);
+                    // Allow equal; the same root again changes nothing.
+                    let should_update = publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        true,
+                    );
 
                     if should_update {
                         let file = NsIndexFileV2 {
@@ -1312,6 +1377,7 @@ impl AdminPublisher for FileNameService {
                                 cid: Some(cid_str.clone()),
                                 t: index_t,
                             },
+                            index_seq: next_index_seq(existing.as_ref(), fence),
                             fence,
                             frozen: false,
                             extra: Default::default(),
@@ -1345,7 +1411,11 @@ impl AdminPublisher for FileNameService {
                 if !file.frozen {
                     return Ok(CasAction::Abort(false));
                 }
-                file.index = IndexRef { cid: None, t: 0 };
+                let cleared = IndexRef { cid: None, t: 0 };
+                if !same_index(Some(&file.index), Some(&cleared)) {
+                    file.index_seq += 1;
+                }
+                file.index = cleared;
                 Ok(CasAction::Write(serialize_json(&file)?))
             })
             .await?;
@@ -2036,6 +2106,7 @@ mod tests {
                     cid: Some(index.to_string()),
                     t: record.index_t,
                 },
+                index_seq: 0,
                 fence: None,
                 frozen: false,
                 extra: Default::default(),
@@ -2490,6 +2561,7 @@ mod tests {
         let stale = NsIndexFileV2 {
             context: ns_context(),
             index: IndexRef { cid: None, t: 0 },
+            index_seq: 0,
             fence: Some(Fence::generate()),
             frozen: false,
             extra: Default::default(),

@@ -650,6 +650,10 @@ async fn string_filter_comparisons_are_term_strict_on_every_lane() {
                 text(&["pfs", "pft"]),
             ),
             (
+                r#"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:pftp ?o FILTER(STRSTARTS(?o, "Hello")) }"#,
+                text(&["2"]),
+            ),
+            (
                 r#"SELECT ?s WHERE { ?s ex:pftp ?o FILTER(REGEX(?o, "^hello", "i")) }"#,
                 text(&["pfs", "pft"]),
             ),

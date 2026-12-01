@@ -134,6 +134,15 @@ Key properties:
   - bit 7 `HAS_TERM_DICT` — the triple-term dictionary section follows the optional sections above,
     before `graph_drops`.
 
+  Byte 7 is the second extended-flags byte (v5 only; zero in every earlier root):
+  - bit 0 `HAS_STATS_STORE` — the statistics store's references (hot object, base segments) end the root.
+    The store's objects are FSS2, whose entries can carry an exact integer summary (live integer count,
+    other-value count, sum) and a value-frequency state: unknown, an exact table of each distinct live
+    value's row count (at most a configured number of values), or declined until a full rebuild. The
+    stats section can carry the summaries and exact tables of its inline per-graph stats in tagged
+    tails (4 and 5).
+  - bit 1 `GRAPH_STATS_IN_STORE` — the per-graph property stats live in the store, not the stats section.
+
 At a high level the root contains:
 
 - **Inline small dictionaries** (embedded in the binary root):

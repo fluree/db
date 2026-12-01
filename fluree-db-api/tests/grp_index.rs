@@ -1,6 +1,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "it_client_installs_indexes.rs"]
+mod it_client_installs_indexes;
 #[path = "it_custom_datatype_limit.rs"]
 mod it_custom_datatype_limit;
 #[path = "it_delete_survives_index_build.rs"]
@@ -13,8 +15,12 @@ mod it_duration_index_roundtrip;
 mod it_fwd_pack_compaction;
 #[path = "it_index_halt.rs"]
 mod it_index_halt;
+#[path = "it_index_handoff.rs"]
+mod it_index_handoff;
 #[path = "it_index_root_reads.rs"]
 mod it_index_root_reads;
+#[path = "it_index_staging_dir.rs"]
+mod it_index_staging_dir;
 #[path = "it_index_sweep.rs"]
 mod it_index_sweep;
 #[path = "it_indexing_fuel.rs"]
@@ -39,6 +45,8 @@ mod it_notify_incremental;
 mod it_numbig_declared_datatype;
 #[path = "it_numbig_legacy_identity.rs"]
 mod it_numbig_legacy_identity;
+#[path = "it_pooled_graph_class_stats.rs"]
+mod it_pooled_graph_class_stats;
 #[path = "it_reasoning_reindex.rs"]
 mod it_reasoning_reindex;
 #[path = "it_reindex_class_stats.rs"]

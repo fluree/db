@@ -152,6 +152,7 @@ tempfile = "3.19"
 # it_import_low_fd: the re-exec'd child lowers RLIMIT_NOFILE on itself.
 libc = "0.2"
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
 fs2 = "0.4"
 # Used by import tests to produce .gz / .zst fixtures inline.
 flate2 = { workspace = true }
@@ -494,10 +495,35 @@ name = "it_xsd_double_fast_paths"
 path = "tests/it_xsd_double_fast_paths.rs"
 required-features = ["native"]
 
+[[test]]
+name = "it_xsd_float_bounds"
+path = "tests/it_xsd_float_bounds.rs"
+required-features = ["native"]
+
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
 name = "it_datetime_component_presence"
 path = "tests/it_datetime_component_presence.rs"
+
+[[test]]
+name = "it_integer_overflow_aggregates"
+path = "tests/it_integer_overflow_aggregates.rs"
+
+[[test]]
+name = "it_integer_summary_collection"
+path = "tests/it_integer_summary_collection.rs"
+
+[[test]]
+name = "it_integer_summary_queries"
+path = "tests/it_integer_summary_queries.rs"
+
+[[test]]
+name = "it_value_table_queries"
+path = "tests/it_value_table_queries.rs"
+
+[[test]]
+name = "it_integer_summary_init"
+path = "tests/it_integer_summary_init.rs"
 
 [[test]]
 name = "it_timezone_accessors"
@@ -755,7 +781,7 @@ required-features = ["iceberg"]
 [[test]]
 name = "it_storage_s3_testcontainers"
 path = "tests/it_storage_s3_testcontainers.rs"
-required-features = ["aws-testcontainers"]
+required-features = ["aws", "aws-testcontainers"]
 
 [[test]]
 name = "it_vended_credentials_testcontainers"
@@ -794,6 +820,10 @@ harness = false
 
 [[bench]]
 name = "query_hot_pooled_graphs"
+harness = false
+
+[[bench]]
+name = "format_node_iris"
 harness = false
 
 [[bench]]
@@ -933,6 +963,16 @@ harness = false
 name = "query_hot_grouped_projection"
 harness = false
 
+[[bench]]
+name = "query_string_prefix_count"
+harness = false
+required-features = ["native"]
+
+[[bench]]
+name = "query_numeric_range_count"
+harness = false
+required-features = ["native"]
+
 [[test]]
 name = "it_absent_subject_scan_narrowing"
 
@@ -976,12 +1016,35 @@ name = "it_batched_pair_join"
 path = "tests/it_batched_pair_join.rs"
 required-features = ["native"]
 
+# Standalone: captures fast-path stamps through a test tracing subscriber.
+[[test]]
+name = "it_explain_analyze"
+path = "tests/it_explain_analyze.rs"
+required-features = ["native"]
+
 # Standalone: directory-only aggregates over leaflets whose routing keys
 # history widened; toggles the process-global fast-path switch and the
 # parallel-walk threshold, and asserts routing via span capture.
 [[test]]
 name = "it_leaflet_live_edges"
 path = "tests/it_leaflet_live_edges.rs"
+required-features = ["native"]
+
+# Own binary: prefix block-count routing and the process-global fast-path switch.
+[[test]]
+name = "it_string_prefix_count"
+path = "tests/it_string_prefix_count.rs"
+required-features = ["native"]
+
+# Own binary: numeric metadata routing and the process-global fast-path switch.
+[[test]]
+name = "it_numeric_range_count"
+path = "tests/it_numeric_range_count.rs"
+required-features = ["native"]
+
+[[test]]
+name = "it_unchanged_predicate_novelty"
+path = "tests/it_unchanged_predicate_novelty.rs"
 required-features = ["native"]
 
 # Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill

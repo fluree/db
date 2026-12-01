@@ -20,8 +20,10 @@ use crate::ir::{
 };
 use crate::namespace::NamespaceRegistry;
 use fluree_db_core::dataset_ref::GraphIri;
+use fluree_db_core::list_index;
 use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::FlakeValue;
+use fluree_db_query::parse::options::REASONING_KEYS;
 use fluree_db_query::parse::{
     parse_where_with_counters, JsonLdParseCtx, JsonLdParsePolicy, PathAliasMap, UnresolvedQuery,
 };
@@ -122,32 +124,13 @@ fn parse_rooted(
             .and_then(fluree_db_core::ledger_config::ValidationMode::parse_opt);
     }
 
-    // Lists read and edited as RDF (`opts.rdfLists`), same precedence; a value
-    // that is not a boolean is refused rather than read as `false`.
-    if opts.rdf_lists.is_none() {
-        opts.rdf_lists = match json
-            .as_object()
-            .and_then(|m| m.get("opts"))
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get("rdfLists"))
-        {
-            None => None,
-            Some(Value::Bool(on)) => Some(*on),
-            Some(other) => {
-                return Err(TransactError::Parse(format!(
-                    "opts.rdfLists must be true or false, got {other}"
-                )))
-            }
-        };
-    }
-
     // The request's own constraints (`opts.shapes`, `opts.uniqueProperties`),
     // same precedence. Read here, where every surface parses a JSON
     // transaction (the server, the embedded API, the CLI), so none drops them
     // and leaves the caller believing its data was checked. Whether they
     // apply is decided at staging (override control, policy scope).
     read_body_constraints(json, &mut opts)?;
-    refuse_query_only_opts(json)?;
+    refuse_query_only_opts(json, txn_type)?;
 
     let reject_unmapped_terms = match opts.reject_unmapped_terms {
         Some(setting) => setting,
@@ -204,20 +187,48 @@ fn parse_rooted(
     Ok(txn)
 }
 
-/// Refuse a query option in a transaction's `opts`: `unionDefaultGraph`
-/// widens a query's default graph, and an update's `where` reads the default
-/// graph alone, so the option is refused rather than ignored, as a SPARQL
-/// update refuses the `union-default-graph` pragma.
-fn refuse_query_only_opts(json: &Value) -> Result<()> {
-    let union = json
-        .as_object()
-        .and_then(|m| m.get("opts"))
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("unionDefaultGraph"));
-    if union.is_some() {
+/// Refuse a query option in a transaction rather than ignore it, as a SPARQL
+/// update refuses the matching pragma.
+///
+/// - `opts.unionDefaultGraph` widens a query's default graph, and an update's
+///   `where` reads the default graph alone.
+/// - The reasoning keys a query reads ([`REASONING_KEYS`]: `reasoning`,
+///   `rules`, `ontology`, `reasoningBudget`, `reasoningTime`,
+///   `reasoningFreshness`) choose what a
+///   query derives, and a write evaluates no reasoning: an update's `where`
+///   matches stored facts only. Ignored, such a key made an update whose
+///   `where` names a derived fact match nothing and commit nothing, which
+///   reads exactly like "the rules derived nothing". The keys are refused in
+///   `opts` on every write, and at the top level of an update, whose
+///   top-level keys are the request's own; an insert's or upsert's top-level
+///   keys are its data. Any value is refused, `"reasoning": "none"`
+///   included, as the SPARQL pragma is and `opts.unionDefaultGraph` is even
+///   as `false`: should writes ever evaluate reasoning, accepting `none` then
+///   breaks no one, where refusing it later would.
+fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
+    let Some(body) = json.as_object() else {
+        return Ok(());
+    };
+    let opts = body.get("opts").and_then(Value::as_object);
+    if opts.is_some_and(|o| o.contains_key("unionDefaultGraph")) {
         return Err(TransactError::Parse(
             "opts.unionDefaultGraph applies to queries, not updates".to_string(),
         ));
+    }
+    let top_level = matches!(txn_type, TxnType::Update).then_some(body);
+    for (prefix, keys) in [("", top_level), ("opts.", opts)] {
+        let Some(keys) = keys else {
+            continue;
+        };
+        for &key in REASONING_KEYS {
+            if !keys.contains_key(key) {
+                continue;
+            }
+            return Err(TransactError::Parse(format!(
+                "`{prefix}{key}` applies to queries, not updates: a write does not \
+                 evaluate reasoning, so an update's where clause matches stored facts only"
+            )));
+        }
     }
     Ok(())
 }
@@ -337,6 +348,9 @@ pub fn parse_graph_insert(
     ledger_id: &str,
 ) -> Result<Txn> {
     if is_empty_document(json) {
+        // Nothing to parse, but the request's options still count: a query
+        // option here is refused, as it is on a document with nodes.
+        refuse_query_only_opts(json, TxnType::Insert)?;
         let mut txn = Txn::insert().with_opts(opts);
         if let GraphName::Iri(iri) = request_graph_name(graph)? {
             txn.write_graphs.insert(iri.as_str().to_string());
@@ -2096,6 +2110,7 @@ fn parse_expanded_object_with_ctx(
                         None,
                         None,
                         None,
+                        false,
                     );
                 } else {
                     return Err(TransactError::Parse(format!(
@@ -2132,6 +2147,7 @@ fn parse_expanded_object_with_ctx(
                 parsed_value.dtc,
                 parsed_value.list_index,
                 parsed_value.list_id,
+                parsed_value.list_nested,
             );
         }
     }
@@ -2230,6 +2246,7 @@ fn parse_reverse_properties(
                     None,
                     None,
                     None,
+                    false,
                 );
             }
         }
@@ -2304,6 +2321,8 @@ struct ParsedValue {
     list_index: Option<i32>,
     /// The `@list` this value is a member of (see [`TripleTemplate::list_id`]).
     list_id: Option<u32>,
+    /// Whether that list holds lists (see [`TripleTemplate::list_nested`]).
+    list_nested: bool,
 }
 
 impl ParsedValue {
@@ -2313,6 +2332,7 @@ impl ParsedValue {
             dtc: None,
             list_index: None,
             list_id: None,
+            list_nested: false,
         }
     }
 
@@ -2807,17 +2827,71 @@ fn parse_list_values_with_ctx(
         ))]);
     }
 
-    // Parse each item with its index
+    // Parse each item with its index; a list holding lists is a tree, each
+    // value a leaf carrying its shape (`fluree_db_core::list_index`).
     let list = ctx.blanks.issue_list();
-    let mut results = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let mut parsed = parse_single_list_item_with_ctx(item, scope, ctx, out)?;
-        parsed.list_index = Some(index as i32);
-        parsed.list_id = Some(list);
-        results.push(parsed);
+    let tree = parse_list_items_with_ctx(items, scope, ctx, out)?;
+    if !list_index::holds_list(&tree) {
+        let mut results = Vec::with_capacity(tree.len());
+        for (index, item) in tree.into_iter().enumerate() {
+            let list_index::Item::Value(mut parsed) = item else {
+                unreachable!("a list holding no list holds values")
+            };
+            parsed.list_index = Some(index as i32);
+            parsed.list_id = Some(list);
+            results.push(parsed);
+        }
+        return Ok(results);
     }
+    let nil = ctx.ns_registry.sid_for_iri(rdf::NIL);
+    let leaves = list_index::leaves(tree, || ParsedValue::new(TemplateTerm::Sid(nil.clone())))
+        .map_err(|limit| {
+            TransactError::Parse(match limit {
+                list_index::TreeLimit::Depth => format!(
+                    "a @list nests lists more than {} deep",
+                    list_index::MAX_DEPTH
+                ),
+                list_index::TreeLimit::Leaves => format!(
+                    "a @list holding lists holds more than {} values",
+                    list_index::MAX_LEAVES
+                ),
+            })
+        })?;
+    Ok(leaves
+        .into_iter()
+        .map(|(mut parsed, leaf)| {
+            parsed.list_index = Some(leaf.nested_position());
+            parsed.list_id = Some(list);
+            parsed.list_nested = true;
+            parsed
+        })
+        .collect())
+}
 
-    Ok(results)
+/// The items of a `@list` array, each `@list` among them a list of its own.
+fn parse_list_items_with_ctx(
+    items: &[Value],
+    scope: &GraphScope,
+    ctx: &mut TemplateParseCtx<'_>,
+    out: &mut Vec<TripleTemplate>,
+) -> Result<Vec<list_index::Item<ParsedValue>>> {
+    let mut tree = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_object().and_then(|o| o.get("@list")) {
+            Some(Value::Array(inner)) => tree.push(list_index::Item::List(
+                parse_list_items_with_ctx(inner, scope, ctx, out)?,
+            )),
+            Some(_) => {
+                return Err(TransactError::Parse(
+                    "@list must contain an array".to_string(),
+                ))
+            }
+            None => tree.push(list_index::Item::Value(parse_single_list_item_with_ctx(
+                item, scope, ctx, out,
+            )?)),
+        }
+    }
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -5071,6 +5145,184 @@ mod tests {
                 err.starts_with("Parse error: ") && err.contains(what),
                 "{opts}: {err}"
             );
+        }
+    }
+
+    /// A sample value for each reasoning key a query reads. Listing every key
+    /// of [`REASONING_KEYS`] is checked, so a key the query parser gains is
+    /// refused on a write and tested here before it ships.
+    fn reasoning_samples() -> Vec<(&'static str, Value)> {
+        let samples = vec![
+            ("reasoning", json!("datalog")),
+            (
+                "rules",
+                json!([{
+                    "@context": {"ex": "http://example.org/"},
+                    "where": {"@id": "?a", "@type": "ex:Account"},
+                    "insert": {"@id": "?a", "@type": "ex:Candidate"}
+                }]),
+            ),
+            ("ontology", json!({"@graph": []})),
+            ("reasoningBudget", json!({"maxFacts": 10})),
+            ("reasoningTime", json!("2026-01-01T00:00:00Z")),
+            ("reasoningFreshness", json!("exact")),
+        ];
+        let mut listed: Vec<&str> = samples.iter().map(|(key, _)| *key).collect();
+        let mut keys = REASONING_KEYS.to_vec();
+        listed.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(listed, keys, "list a sample for every reasoning key");
+        samples
+    }
+
+    /// The update the issue reports: its where names a fact only a rule
+    /// derives, so without reasoning it matches nothing.
+    fn derived_fact_update(extra: Value) -> Value {
+        let mut doc = json!({
+            "@context": {"ex": "http://example.org/"},
+            "where": {"@id": "?a", "@type": "ex:Candidate"},
+            "insert": {"@id": "?a", "ex:flagged": true}
+        });
+        doc.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        doc
+    }
+
+    fn assert_refused_as_reasoning(result: Result<Txn>, shown: &str, what: &str) {
+        let err = match result {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("{what}: a reasoning key on a write must be refused"),
+        };
+        assert!(
+            err.starts_with("Parse error: ")
+                && err.contains(&format!("`{shown}` applies to queries, not updates"))
+                && err.contains("does not evaluate reasoning"),
+            "{what}: {err}"
+        );
+    }
+
+    /// A write evaluates no reasoning, so every reasoning key a query reads is
+    /// refused on one rather than ignored: at the top level of an update and
+    /// in `opts` on an update, an insert and an upsert.
+    #[test]
+    fn writes_refuse_reasoning_keys() {
+        for (key, value) in reasoning_samples() {
+            let top = derived_fact_update(json!({ key: value.clone() }));
+            assert_refused_as_reasoning(parse_doc(&top, TxnType::Update), key, "update, top level");
+
+            let in_opts = derived_fact_update(json!({"opts": { key: value.clone() }}));
+            let shown = format!("opts.{key}");
+            assert_refused_as_reasoning(
+                parse_doc(&in_opts, TxnType::Update),
+                &shown,
+                "update, opts",
+            );
+
+            for txn_type in [TxnType::Insert, TxnType::Upsert] {
+                let data = json!({
+                    "@context": {"ex": "http://example.org/"},
+                    "opts": { key: value.clone() },
+                    "@id": "ex:a",
+                    "ex:p": 1
+                });
+                assert_refused_as_reasoning(
+                    parse_doc(&data, txn_type),
+                    &shown,
+                    &format!("{txn_type:?}, opts"),
+                );
+                let envelope = json!({
+                    "@context": {"ex": "http://example.org/"},
+                    "opts": { key: value.clone() },
+                    "@graph": [{"@id": "ex:a", "ex:p": 1}]
+                });
+                assert_refused_as_reasoning(
+                    parse_doc(&envelope, txn_type),
+                    &shown,
+                    &format!("{txn_type:?} envelope, opts"),
+                );
+            }
+
+            // Graph insert and graph sync parse through the same funnel, and
+            // check an empty document's options before skipping its parse.
+            let data = json!({
+                "@context": {"ex": "http://example.org/"},
+                "opts": { key: value.clone() },
+                "@id": "ex:a",
+                "ex:p": 1
+            });
+            let empty = json!({"opts": { key: value.clone() }, "@graph": []});
+            let target = GraphSel::Graph(G.to_string());
+            let mut ns = test_registry();
+            for (doc, what) in [(&data, "a node"), (&empty, "an empty @graph")] {
+                assert_refused_as_reasoning(
+                    parse_graph_insert(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph insert of {what}, opts"),
+                );
+                assert_refused_as_reasoning(
+                    parse_sync_transaction(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph sync of {what}, opts"),
+                );
+            }
+        }
+    }
+
+    /// A reasoning key is refused whatever its value: `"none"`, which asks for
+    /// what a write does anyway, and values a query reads as no request at all
+    /// (`null`) or as no mode (`["none"]`), as well as real modes. This
+    /// matches the SPARQL pragma, refused on an update whatever its value.
+    #[test]
+    fn writes_refuse_reasoning_whatever_its_value() {
+        for value in [
+            json!("none"),
+            json!("NONE"),
+            json!(null),
+            json!(["none"]),
+            json!("rdfs"),
+            json!(["rdfs", "owl2ql"]),
+            json!("not-a-mode"),
+            json!(true),
+        ] {
+            let top = derived_fact_update(json!({"reasoning": value.clone()}));
+            assert_refused_as_reasoning(
+                parse_doc(&top, TxnType::Update),
+                "reasoning",
+                &format!("update, top level, {value}"),
+            );
+            let in_opts = derived_fact_update(json!({"opts": {"reasoning": value.clone()}}));
+            assert_refused_as_reasoning(
+                parse_doc(&in_opts, TxnType::Update),
+                "opts.reasoning",
+                &format!("update, opts, {value}"),
+            );
+            let insert = json!({
+                "@context": {"ex": "http://example.org/"},
+                "opts": {"reasoning": value.clone()},
+                "@id": "ex:a",
+                "ex:p": 1
+            });
+            assert_refused_as_reasoning(
+                parse_doc(&insert, TxnType::Insert),
+                "opts.reasoning",
+                &format!("insert, opts, {value}"),
+            );
+        }
+    }
+
+    /// An insert's top-level keys are its data: a node's `reasoning` property
+    /// is a triple like any other, not a request for reasoning.
+    #[test]
+    fn an_insert_property_named_reasoning_is_data() {
+        for txn_type in [TxnType::Insert, TxnType::Upsert] {
+            let doc = json!({
+                "@context": {"reasoning": "http://example.org/reasoning"},
+                "@id": "http://example.org/a",
+                "reasoning": "datalog"
+            });
+            let txn = parse_doc(&doc, txn_type).expect("a property named reasoning");
+            assert_eq!(txn.insert_templates.len(), 1, "{txn_type:?}");
         }
     }
 

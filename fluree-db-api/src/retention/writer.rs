@@ -207,6 +207,9 @@ impl Fluree {
         control: Vec<TxnMetaEntry>,
         store: &dyn fluree_db_core::ContentStore,
     ) -> Result<fluree_db_transact::StagedCommit> {
+        // Under a data model this release does not know, it cannot tell
+        // that the retractions erase everything they should.
+        crate::tx::list_storage_for_write(&state).await?;
         if state.head_temporal.is_none() && state.head_commit_id.is_some() {
             state
                 .ensure_head_temporal(store)
@@ -216,7 +219,16 @@ impl Fluree {
         let reverse_graph: HashMap<Sid, fluree_db_core::GraphId> =
             state.snapshot.build_reverse_graph()?;
         let control_only = retractions.is_empty() && !control.is_empty();
+        // A nested list a removal takes values from keeps its other lists, as
+        // it does under a transaction's delete.
+        let mut retractions = retractions;
+        let repairs =
+            fluree_db_transact::lists::repair_trees(&state, &retractions, state.t() + 1).await?;
+        retractions.extend(repairs);
         let view = StagedLedger::new(state, retractions, &reverse_graph)?;
+        crate::config_guard::check_retention_lists(&view)
+            .await
+            .map_err(|e| TransactError::from(crate::tx::StagedWriteError::from(e)))?;
         let ns_registry = NamespaceRegistry::from_db(view.db());
         let mut txn_meta = vec![super::retention_control_marker()];
         txn_meta.extend(control);

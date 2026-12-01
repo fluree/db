@@ -20,6 +20,7 @@ use fluree_db_query::execute::{
 };
 use fluree_db_query::ir::{GraphName, Pattern};
 use fluree_db_query::r2rml::{R2rmlProvider, R2rmlTableProvider};
+use fluree_db_query::temporal_mode::DefaultGraphShape;
 use serde_json::Value as JsonValue;
 
 /// A query lowered for one view, before planning.
@@ -490,7 +491,7 @@ impl Fluree {
         // 0. Tracker for fuel limits only (no tracking overhead for non-tracked
         // calls). Charge the floor up front so a sub-floor `max-fuel` is
         // rejected before we spend parse/plan work; no-op when fuel isn't tracked.
-        let fuel_limit = input_fuel_limit(&input, sparql_ast.as_ref());
+        let fuel_limit = options.fuel_limit(input_fuel_limit(&input, sparql_ast.as_ref()));
         let tracker = limits_tracker(fuel_limit);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
@@ -956,7 +957,7 @@ impl Fluree {
                 tracker
             }
             None => {
-                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref());
+                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref(), &options);
                 &limits_only
             }
         };
@@ -1027,6 +1028,25 @@ impl Fluree {
         Ok(result)
     }
 
+    /// What an explain of `view` plans with: for a root view, the planner
+    /// stats execution reads and its semantic-elision gate, so the reported
+    /// plans are the ones that run. A governed view plans without statistics
+    /// (see `prepare_explain_view`).
+    async fn explain_scope<'a>(
+        &self,
+        view: &'a GraphDb,
+    ) -> Result<crate::explain::ExplainScope<'a>> {
+        let root = view.is_root();
+        let union_eligible = super::union_graph::may_read_union_default_graph(view);
+        Ok(crate::explain::ExplainScope {
+            allow_semantic_elision: root,
+            db: root.then(|| view.as_graph_db_ref()),
+            union_eligible,
+            union_by_default: union_eligible && self.reads_union_default_graph(view, None).await?,
+            union_view: union_eligible.then_some(view),
+        })
+    }
+
     /// Explain may show query structure, but a scoped caller must not learn
     /// unrestricted cardinalities.
     /// Keep the normal snapshot on the root path; only governed explains clone.
@@ -1048,7 +1068,7 @@ impl Fluree {
             &db.snapshot,
             query_json,
             db.default_context.as_ref(),
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1072,9 +1092,52 @@ impl Fluree {
             sparql,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
+    }
+
+    /// `EXPLAIN ANALYZE`: run the query as [`Self::query_with_options`] does
+    /// and report the operator tree that executed, each node with its
+    /// estimate, its actual rows, batches and calls, its inclusive elapsed
+    /// time, and the fast paths it took or declined (see
+    /// [`fluree_db_query::analyze`]). Inner trees an operator builds while it
+    /// runs, such as a subquery's body, are measured as they run.
+    ///
+    /// `query-ms` is the whole query call; `prepare-ms` the top-level
+    /// prepares in it. Results are counted and discarded, so formatting is
+    /// not measured. Root views only: under a policy the measured
+    /// cardinalities would reveal what the policy hides from estimates.
+    pub async fn explain_analyze(
+        &self,
+        db: &GraphDb,
+        q: impl Into<QueryInput<'_>>,
+        options: QueryExecutionOptions,
+    ) -> Result<JsonValue> {
+        let db = self.wrap_policy_defaults(db.clone()).await?;
+        if !db.is_root() {
+            return Err(ApiError::invalid_query(
+                "EXPLAIN ANALYZE is not available under a policy",
+            ));
+        }
+        let input = q.into();
+        let profile = fluree_db_query::analyze::QueryProfile::new();
+        let start = fluree_db_core::clock::Instant::now();
+        let result = profile
+            .scope(self.query_with_options(&db, input, options))
+            .await?;
+        let query_ms = start.elapsed().as_secs_f64() * 1e3;
+        let rows = result.row_count();
+        drop(result);
+        let mut report = profile.report();
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "query-ms".into(),
+                serde_json::json!((query_ms * 1e3).round() / 1e3),
+            );
+            obj.insert("rows".into(), serde_json::json!(rows));
+        }
+        Ok(serde_json::json!({ "analyze": report }))
     }
 
     /// Explain a Cypher query plan against a GraphDb.
@@ -1094,7 +1157,7 @@ impl Fluree {
             cypher,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1742,6 +1805,14 @@ impl Fluree {
         let Some(primary) = dataset.primary() else {
             return Ok(None);
         };
+        if executable.reasoning.modes.datalog {
+            let runtime = self
+                .runtime_dataset(dataset, executable.query.union_default_graph)
+                .await?;
+            if !rules_answered_by_an_index(DefaultGraphShape::of(Some(&runtime))) {
+                return Ok(None);
+            }
+        }
         let within_ledger = dataset
             .default
             .iter()
@@ -1795,6 +1866,12 @@ impl Fluree {
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<GraphDb>> {
+        if executable.reasoning.modes.datalog {
+            let union = super::union_default_dataset(db, executable);
+            if !rules_answered_by_an_index(DefaultGraphShape::of(union.as_ref())) {
+                return Ok(None);
+            }
+        }
         let Some(served) = self
             .reasoning_index_for(db, &executable.reasoning, !db.is_root())
             .await?
@@ -2013,7 +2090,7 @@ impl Fluree {
         // could disagree if M advances between awaits — that breaks
         // the resolver's per-request consistency contract.
         //
-        // Seeded from `db.cross_ledger_resolved_heads` so a preceding
+        // Seeded from `db.model_heads()` so a preceding
         // `wrap_policy` call's captures carry forward: policy and
         // reasoning/rules on the same M must agree on which
         // version of M they're enforcing, even though they enter
@@ -2021,7 +2098,7 @@ impl Fluree {
         let mut ctx = crate::cross_ledger::ResolveCtx::with_resolved_heads(
             &db.as_graph_db_ref().snapshot.ledger_id,
             self,
-            (**db.cross_ledger_resolved_heads()).clone(),
+            db.model_heads(),
         );
 
         // Cross-ledger `f:rulesSource`: when M is referenced via
@@ -2106,10 +2183,12 @@ impl Fluree {
     /// raised):
     /// - The view has no resolved config.
     /// - Reasoning defaults have no `f:schemaSource`.
-    /// - The effective query reasoning is **explicitly disabled**
-    ///   (`"reasoning": "none"`). Users who opt out of reasoning must not
-    ///   be exposed to errors from an otherwise-unrelated broken ontology
-    ///   import; the bundle is a reasoning-only concern.
+    /// - No reasoning mode is in effect, whether disabled
+    ///   (`"reasoning": "none"`) or never asked for. Execution reads the
+    ///   bundle only to reason, so a query that does not reason must not
+    ///   pay for it, nor be exposed to errors from an otherwise-unrelated
+    ///   broken ontology import. Inline `opts.ontology` axioms are still
+    ///   parsed, and refused if malformed, unless reasoning is disabled.
     ///
     /// Errors with [`ApiError::OntologyImport`] only when reasoning is
     /// actually engaged and an import can't be resolved locally, or when
@@ -2128,11 +2207,14 @@ impl Fluree {
         let db_ref = db.as_graph_db_ref();
 
         // 1. Resolve the configured `f:schemaSource` (if any) into a
-        //    bundle. Either branch — cross-ledger or local — may yield
+        //    bundle, if the query reasons. Either branch — cross-ledger or local — may yield
         //    None when the field isn't configured.
-        let configured_bundle = self
-            .resolve_configured_schema_bundle(db, &db_ref, ctx)
-            .await?;
+        let configured_bundle = if executable.reasoning.modes.has_any_enabled() {
+            self.resolve_configured_schema_bundle(db, &db_ref, ctx)
+                .await?
+        } else {
+            None
+        };
 
         // 2. Parse inline `opts.ontology` axioms (if any) into a
         //    bundle. Layered on top of `configured_bundle` so a
@@ -2321,8 +2403,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
@@ -2418,8 +2501,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| e.name_variables(vars))?;
@@ -2457,14 +2541,11 @@ impl Fluree {
 /// Some` (set by `load_view`); a native ledger reached with `.with_r2rml()`
 /// attached but no mapping stays `None` → unchanged.
 ///
-/// `from_graph_source` has the sparql_json formatter CURIE-compact raw
-/// graph-source `Binding::Iri` node references (F9). A virtual source also has
-/// no `t`: the genesis view's 0 is a placeholder, and advertising it would have
-/// a client (the MCP pagination protocol) pin the next page to `@t:0`, which a
-/// graph source refuses.
+/// A virtual source has no `t`: the genesis view's 0 is a placeholder, and
+/// advertising it would have a client (the MCP pagination protocol) pin the
+/// next page to `@t:0`, which a graph source refuses.
 fn mark_graph_source_result(result: &mut QueryResult, db: &GraphDb) {
-    result.from_graph_source = db.graph_source_id.is_some();
-    if result.from_graph_source {
+    if db.graph_source_id.is_some() {
         result.t = None;
     }
 }
@@ -3167,6 +3248,17 @@ mod graph_source_guard_tests {
         let rows: usize = result.batches.iter().map(fluree_db_query::Batch::len).sum();
         assert_eq!(rows, 2, "`edge+` from n1 reaches n2 and n3");
     }
+}
+
+/// Whether a reasoning index may answer a datalog program over a default graph
+/// of this shape. A query whose default graph the rules would not read whole
+/// (several graphs merged, or several named graphs and no default graph) runs
+/// its reasoning in the query instead, where a non-empty rule set is refused
+/// ([`refuse_unreadable_inputs`](fluree_db_query::datalog_rules::refuse_unreadable_inputs)).
+/// Served from an index, the same query would answer over one graph's rules
+/// while it was refused whenever the index was not ready.
+fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
+    shape.rules_read_it_whole()
 }
 
 /// Report in the tracker's reasoning slot that a reasoning index answered.

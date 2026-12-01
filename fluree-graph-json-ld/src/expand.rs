@@ -306,6 +306,13 @@ fn is_vector_type(type_val: Option<&TypeValue>) -> bool {
     )
 }
 
+/// Whether `entry`'s container is a list.
+fn has_list_container(entry: Option<&ContextEntry>) -> bool {
+    entry
+        .and_then(|e| e.container.as_ref())
+        .is_some_and(|containers| containers.contains(&Container::List))
+}
+
 /// Keep Fluree's unprefixed list/set shorthand unless the active context
 /// gives the key its own meaning.
 fn is_container_item(
@@ -328,10 +335,7 @@ fn is_container_item(
 
 /// Apply the list container after expansion, so a JSON document stays one member.
 fn apply_list_container(values: Vec<JsonValue>, entry: Option<&ContextEntry>) -> Vec<JsonValue> {
-    if entry
-        .and_then(|e| e.container.as_ref())
-        .is_some_and(|c| c.contains(&Container::List))
-    {
+    if has_list_container(entry) {
         let mut list = Map::new();
         list.insert("@list".into(), JsonValue::Array(values));
         vec![JsonValue::Object(list)]
@@ -469,9 +473,17 @@ fn parse_node_value(
                 let item_path = path.index(i);
 
                 if let JsonValue::Array(_) = item {
-                    return Err(JsonLdError::NestedSequence {
-                        idx: item_path.to_vec(),
-                    });
+                    // In a list container an array is a list of its own
+                    // (JSON-LD 1.1 lists of lists); elsewhere it is refused.
+                    if !has_list_container(entry) {
+                        return Err(JsonLdError::NestedSequence {
+                            idx: item_path.to_vec(),
+                        });
+                    }
+                    results.extend(parse_node_value(
+                        item, entry, context, nodes, &item_path, strict,
+                    )?);
+                    continue;
                 }
 
                 match item {
@@ -503,8 +515,17 @@ fn parse_node_value(
             if is_container_item(map, "@list", "list", context, entry) {
                 let list_val = map.get("@list").or_else(|| map.get("list")).unwrap();
                 let list_path = path.key("@list");
-                let expanded =
+                let mut expanded =
                     parse_node_value(list_val, entry, context, nodes, &list_path, strict)?;
+                // A list container wraps the array it expands in a list,
+                // which this object already is.
+                if has_list_container(entry) && list_val.is_array() {
+                    if let [JsonValue::Object(inner)] = expanded.as_slice() {
+                        if let Some(JsonValue::Array(items)) = inner.get("@list") {
+                            expanded = items.clone();
+                        }
+                    }
+                }
                 let mut obj = Map::new();
                 obj.insert("@list".to_string(), JsonValue::Array(expanded));
                 return Ok(vec![JsonValue::Object(obj)]);

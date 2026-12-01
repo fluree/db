@@ -1103,7 +1103,7 @@ enum ObjectProbeStep {
 /// propagates through the join.
 pub struct NestedLoopJoinOperator {
     /// Left (driving) operator
-    left: Box<dyn Operator>,
+    left: BoxedOperator,
     /// Right pattern template (will be instantiated per left row)
     right_pattern: TriplePattern,
     /// Schema from left operator
@@ -1240,6 +1240,8 @@ pub struct NestedLoopJoinOperator {
     /// this join (shape-eligible but rejected by cost/force), for `EXPLAIN`.
     /// `None` when no hash join was ever a candidate. Never read on the hot path.
     hj_decision: Option<crate::hash_join::HashJoinDecision>,
+    /// The planner's estimate for this step, for `EXPLAIN` only.
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl NestedLoopJoinOperator {
@@ -1301,7 +1303,7 @@ impl NestedLoopJoinOperator {
     /// * `inline_ops` - Inline operators evaluated on combined rows
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left: Box<dyn Operator>,
+        left: BoxedOperator,
         left_schema: Arc<[VarId]>,
         right_pattern: TriplePattern,
         object_bounds: Option<ObjectBounds>,
@@ -1490,6 +1492,7 @@ impl NestedLoopJoinOperator {
             union_probe: None,
             mode,
             hj_decision: None,
+            step_estimate: None,
         }
     }
 
@@ -1707,6 +1710,9 @@ impl Operator for NestedLoopJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.left.as_ref())]
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.left]
+    }
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert(
@@ -1720,7 +1726,14 @@ impl Operator for NestedLoopJoinOperator {
         if let Some(d) = &self.hj_decision {
             d.write_details(&mut m);
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut m);
+        }
         m
+    }
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.combined_schema)

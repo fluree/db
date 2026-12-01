@@ -55,7 +55,9 @@
 //! phases together will not be caught here — check it by reading.
 
 use crate::raft::staged_receipt::{AppliedReceipt, StagedReceiptMap};
-use crate::raft::state_machine::{self, Command, NameServiceState, RefKey, Response};
+use crate::raft::state_machine::{
+    self, Command, NameServiceState, NoOpCompletion, RefKey, Response, StagedHead,
+};
 use crate::raft::waiter::{AbortReason, WaiterMap};
 use crate::raft::TypeConfig;
 use fluree_db_api::LedgerManager;
@@ -492,14 +494,15 @@ fn waiter_resolution_for(cmd: &Command, response: &Response) -> Option<WaiterRes
             queue_id: *queue_id,
         }),
         (
-            Command::ApplyHead(args),
+            Command::ApplyHead(StagedHead { queue_id, .. })
+            | Command::CompleteNoOp(NoOpCompletion { queue_id, .. }),
             Response::HeadApplied {
                 commit_id,
                 commit_t,
                 ..
             },
         ) => Some(WaiterResolution::Applied {
-            queue_id: args.queue_id,
+            queue_id: *queue_id,
             commit_id: commit_id.clone(),
             commit_t: *commit_t,
         }),
@@ -1642,8 +1645,8 @@ mod tests {
         assert_eq!(applied, Some(log_id(1, 1)));
     }
 
-    /// A snapshot whose layout predates the membership index (V1/V2)
-    /// carries none; the membership in force when it was taken is applied
+    /// A 4.x snapshot ([`NameServiceStateV1`]'s layout) carries no
+    /// membership index; the membership in force when it was taken is applied
     /// as it loads, on install and on a restart, so every member agrees
     /// with one that replayed the membership entry instead.
     #[tokio::test]
@@ -1660,9 +1663,9 @@ mod tests {
             .unwrap();
         let mut builder = source.get_snapshot_builder().await;
         let snap = builder.build_snapshot().await.unwrap();
-        let v2 = source.shared_state().read().await.to_v2_snapshot();
+        let v1 = source.shared_state().read().await.to_v1_snapshot();
         assert_eq!(
-            NameServiceState::from_snapshot(&v2)
+            NameServiceState::from_snapshot(&v1)
                 .unwrap()
                 .membership_index,
             0,
@@ -1673,7 +1676,7 @@ mod tests {
         let mut target =
             StateMachineAdapter::new(Arc::clone(&target_storage), NameServiceObserver::new());
         target
-            .install_snapshot(&snap.meta, Box::new(std::io::Cursor::new(v2)))
+            .install_snapshot(&snap.meta, Box::new(std::io::Cursor::new(v1)))
             .await
             .unwrap();
         let installed = target.shared_state().read().await.clone();
