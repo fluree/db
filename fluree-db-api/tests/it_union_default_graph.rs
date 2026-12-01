@@ -758,3 +758,40 @@ async fn search_connection_path_reads_the_union() {
         strs(&["Alice", "Bob", "Carol"])
     );
 }
+
+/// A fused aggregate reads one graph's index, so execution declines it over a
+/// union default graph; EXPLAIN plans the union execution reads and declines
+/// it too, while one graph keeps it.
+#[tokio::test]
+async fn explain_plans_the_union_execution_reads() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let trig = format!(
+        r"
+        @prefix ex: <http://example.org/> .
+        ex:a ex:n 1 .
+        ex:b ex:n 2 .
+        GRAPH <{G1}> {{ ex:c ex:n 5 . }}
+        "
+    );
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "union/explain-sum:main").await)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let db = support::graphdb_from_ledger(&ledger);
+    let sum = "PREFIX ex: <http://example.org/>
+               SELECT (SUM(?o) AS ?total) WHERE { ?x ex:n ?o }";
+    for (union, total, fused) in [(false, "3", true), (true, "8", false)] {
+        let query = format!("# PRAGMA union-default-graph: {union}\n{sum}");
+        assert_eq!(sparql(&fluree, &ledger, &query).await, strs(&[total]));
+        let plan = fluree.explain_sparql(&db, &query).await.expect("explain");
+        let physical = plan["plan"]["physical"].to_string();
+        assert_eq!(
+            physical.contains("FastPath:"),
+            fused,
+            "union {union}: {physical}"
+        );
+    }
+}

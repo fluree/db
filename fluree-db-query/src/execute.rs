@@ -53,7 +53,9 @@ pub(crate) use where_plan::{analyze_property_join_plan, collect_inner_join_block
 pub use where_plan::{expand_edge_annotation_patterns, expand_edge_annotation_patterns_for};
 
 // Re-export operator tree builder and runner for custom execution pipelines
-pub use operator_tree::{build_operator_tree, fast_paths_disabled, set_fast_paths_disabled};
+pub use operator_tree::{
+    build_operator_tree, fast_paths_disabled, root_row_goal, set_fast_paths_disabled,
+};
 pub use reasoning_prep::{
     compute_derived_facts, compute_derived_facts_incremental, compute_derived_facts_uncached,
     explain_derived_facts, DerivedFactsOutcome,
