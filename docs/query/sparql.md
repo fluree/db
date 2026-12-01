@@ -288,8 +288,8 @@ SELECT (COUNT(*) AS ?n) WHERE { ex:s ex:items ?x }    # 3
 
 - A member that occurs twice in a list is a value twice.
 - A solution carries no position. A JSON-LD crawl, [export](../cli/export.md) and the Graph Store `GET` return each list in order.
-- A CONSTRUCT template triple that repeats a triple pattern of its WHERE (including one inside an OPTIONAL) writes the list entries it reads as the list, in order: `( … )` in Turtle, `{"@list": [...]}` in JSON-LD. DESCRIBE does too. A value stands for every entry holding it, so over the data above, `CONSTRUCT { ex:s ex:items ?x } WHERE { ex:s ex:items ?x FILTER(?x != ex:b) }` writes `ex:s ex:items ( ex:a ex:a )`, and a `LIMIT` keeping one `ex:a` writes both. A value the owner also holds outside the list is written beside it as well, so the output reads back as the data it came from.
-- A template that writes the values under another subject or property, or into a named graph, writes them as values. So does a default graph in which more than one graph holds a list on that subject and property.
+- A CONSTRUCT template triple that repeats a triple pattern of its WHERE (including one inside an OPTIONAL, a UNION branch, or a subquery that selects its variables) writes the list entries it reads as the list, in order: `( … )` in Turtle, `{"@list": [...]}` in JSON-LD. DESCRIBE does too. A value stands for every entry holding it, so over the data above, `CONSTRUCT { ex:s ex:items ?x } WHERE { ex:s ex:items ?x FILTER(?x != ex:b) }` writes `ex:s ex:items ( ex:a ex:a )`, and a `LIMIT` keeping one `ex:a` writes both. A value the owner also holds outside the list is written beside it as well, so the output reads back as the data it came from.
+- A template that writes the values under another subject or property, or into a named graph, writes them as values. So does one repeating a triple pattern inside a `GRAPH` block, which reads a named graph. So does a default graph in which more than one graph holds a list on that subject and property.
 - A list's `rdf:first`/`rdf:rest` cells are not triples SPARQL can match, so `ex:items/rdf:rest*/rdf:first` and a `( ?x ?y )` pattern find nothing for it.
 - A list stored as its triples (see [Writing lists](#writing-lists)) reads as those triples: `ex:s ex:items ?x` binds its head, a blank node.
 
@@ -398,8 +398,11 @@ WHERE {
 
 ### Parameters
 
-When Fluree is embedded (the Rust API and the Python package), a query or
-update can take parameters: values bound to variables by name. A parameter
+A query or update can take parameters: values bound to variables by name.
+Embedded Fluree (the Rust API and the Python package) takes them with the
+request; over HTTP, a query takes one `$name` request parameter per variable,
+the convention other SPARQL servers share (see the
+[query endpoint](../api/endpoints.md#post-query)). A parameter
 replaces its variable — written `?name` or `$name`, which SPARQL treats as the
 same variable — everywhere in the request before it is planned, so
 `SELECT ?person WHERE { ?person ex:name $name }` with `name = "Alice"` runs
@@ -415,6 +418,22 @@ subquery.
   remote `SERVICE`, whose body is sent to the endpoint as written.
 - `INSERT DATA` and `DELETE DATA` take no variables, so no parameters; use
   `INSERT { ... } WHERE { ... }`.
+
+Embedded, a value is written as in JSON-LD: a JSON string, number or boolean;
+`{"@id": iri}` for an IRI; `{"@value": v, "@type": datatype}` for a typed
+literal; or `{"@value": s, "@language": tag}`. Over HTTP, a value is one RDF
+term, as N-Triples or Turtle write it: `<http://example.org/le-guin>` for an
+IRI, `"Alice"`, `"chat"@fr`, `"5"^^<http://www.w3.org/2001/XMLSchema#int>`, or
+a bare `5`, `5.5`, `5e0`, `true` or `false`, which keep the datatype they would
+have written in the query. Either way IRIs are full IRIs: no prefix applies.
+
+```bash
+curl -G http://localhost:8090/v1/fluree/query/books:main \
+  --data-urlencode 'query=PREFIX ex: <http://example.org/>
+    SELECT ?book WHERE { ?book ex:author $author ; ex:year $year }' \
+  --data-urlencode '$author=<http://example.org/le-guin>' \
+  --data-urlencode '$year=1969'
+```
 
 ## Aggregation
 

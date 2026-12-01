@@ -286,8 +286,9 @@ triples built from different solutions collapse into one, so this is usually
 invisible. It becomes visible in three places:
 
 **Blank nodes in the template mint one blank node per solution.** A template
-blank node (`[ ... ]` or `_:b`) is fresh for every solution, so each solution
-produces distinct triples:
+blank node (`[ ... ]` or `_:b`, or in a JSON-LD `construct` template a node
+without an `@id`) is fresh for every solution, so each solution produces
+distinct triples:
 
 ```sparql
 PREFIX ex: <http://example.org/ns/>

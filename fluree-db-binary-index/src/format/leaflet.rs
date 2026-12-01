@@ -10,13 +10,13 @@
 //! |-------|-----------|-------------|----------|
 //! | POST  | `p_const` | `o_key, s_id, t` | `o_type` (when mixed), `o_i` |
 //! | PSOT  | `p_const` | `s_id, o_key, t` | `o_type` (when mixed), `o_i` |
-//! | SPOT  | (none)    | `s_id, p_id, o_key, t` | `o_type` (when mixed), `o_i` |
+//! | SPOT  | (none)    | `s_id, p_id, o_type, o_key, t` | `o_i` |
 //! | OPST  | `o_type_const` | `o_key, p_id, s_id, t` | `o_i` |
 //!
-//! When a leaflet has a single `o_type` value for all rows (common for
-//! predicate-homogeneous POST/PSOT leaflets), the `o_type` column is omitted
+//! When a POST or PSOT leaflet has a single `o_type` value for all rows
+//! (common for a single-datatype predicate), the `o_type` column is omitted
 //! and `o_type_const` is set in the directory entry. Readers use the constant
-//! instead of decoding a column block.
+//! instead of decoding a column block. OPST always hoists it; SPOT never does.
 
 use super::column_block::{
     encode_column_u16, encode_column_u32, encode_column_u64, ColumnBlockRef, ColumnId,
@@ -33,6 +33,58 @@ pub mod flags {
     pub const HAS_O_TYPE_COL: u32 = 1 << 1;
 }
 
+/// Longest [`LiveGroup`] of any order: POST's `p_id`, `o_type` and `o_key`.
+pub const LIVE_GROUP_MAX_LEN: usize = 14;
+
+/// Length of the group [`compute_lead_group_count`] counts, as a prefix of
+/// `order`'s ordered key: the subject in SPOT, predicate and subject in PSOT,
+/// predicate and object in POST, and the object in OPST.
+#[inline]
+pub fn live_group_len(order: RunSortOrder) -> usize {
+    match order {
+        RunSortOrder::Spot => 8,
+        RunSortOrder::Psot => 12,
+        RunSortOrder::Post => 14,
+        RunSortOrder::Opst => 10,
+    }
+}
+
+/// The group of one row: the leading [`live_group_len`] bytes of its ordered
+/// key.
+///
+/// A leaflet's routing keys can reach past its rows over the history it holds
+/// (see [`super::leaf::LeafletDirEntryV3::holds_history`]), so the group of a
+/// routing key is only a bound on its rows' groups.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LiveGroup {
+    len: u8,
+    bytes: [u8; LIVE_GROUP_MAX_LEN],
+}
+
+impl LiveGroup {
+    /// The group of the row whose ordered key of `order` is `key`.
+    #[inline]
+    pub fn of_key(order: RunSortOrder, key: &[u8]) -> Self {
+        Self::from_bytes(&key[..live_group_len(order)])
+    }
+
+    /// A group stored as `bytes`, at most [`LIVE_GROUP_MAX_LEN`] long.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut out = [0u8; LIVE_GROUP_MAX_LEN];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            len: bytes.len() as u8,
+            bytes: out,
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
 /// Result of encoding a single leaflet's column blocks.
 pub struct EncodedLeaflet {
     /// Number of rows in this leaflet.
@@ -47,7 +99,9 @@ pub struct EncodedLeaflet {
     pub p_const: Option<u32>,
     /// Constant `o_type` when all rows share the same type. Set for:
     /// - OPST (always, by segmentation design)
-    /// - POST/PSOT/SPOT (when single-type predicate or leaflet — optimization)
+    /// - POST/PSOT when the leaflet is single-typed
+    ///
+    /// Never set for SPOT.
     pub o_type_const: Option<u16>,
     /// Bitflags (HAS_O_I, HAS_O_TYPE_COL, etc.).
     pub flags: u32,

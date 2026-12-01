@@ -200,7 +200,7 @@ be accessed without scanning the entire file.
 [LeafletDirectory: leaflet_count × variable]
   row_count: u32
   lead_group_count: u32
-  first_key: [u8; 26]
+  first_key: [u8; 26]    routing keys: bound the rows AND the history
   last_key:  [u8; 26]
   p_const: u32           (u32::MAX = not present)
   o_type_const: u16      (u16::MAX = not present)
@@ -219,15 +219,30 @@ be accessed without scanning the entire file.
 Directory entries are variable-length because `column_count` varies with the sort
 order and which values were hoisted to constants.
 
-**Leaflet-boundary skip-decoding.** Because each entry carries `first_key` /
-`last_key` uncompressed, adjacent entries can be compared without touching the
-payload. If two adjacent entries share the same `(p_id, o_type, o_key)` prefix in
-POST order, the earlier leaflet is guaranteed to contain only that `(p, o)`
-combination — so fast-path COUNT and GROUP BY operators count rows straight from
+**Routing keys.** `first_key` / `last_key` are routing bounds. A leaflet's history
+can sort past its rows (a subject's last fact retracted, a fully retracted subject
+between two leaflets), and the writer widens the keys over it so that a time-travel
+read still reaches that history. So the keys bound every row the leaflet holds, but
+they need not be the keys of its first and last rows. They are safe for pruning ("no
+row outside `[first_key, last_key]`") and never safe as a value ("the leaflet's
+minimum is `first_key`") or as proof that a row exists.
+
+Because each entry carries the keys uncompressed, adjacent entries can be compared
+without touching the payload. If two adjacent entries' `first_key`s share the same
+`(p_id, o_type, o_key)` prefix in POST order, every row of the earlier leaflet has
+that `(p, o)` — so fast-path COUNT and GROUP BY operators count rows straight from
 `row_count` without decompressing any column block. `lead_group_count` similarly
-gives the number of distinct leading-key values per leaflet without a decode.
-This is what makes the directory-only aggregates in
-[Performance architecture](performance.md) `O(leaflets)` rather than `O(rows)`.
+gives the number of distinct groups per leaflet without a decode: the subject in
+SPOT, predicate and subject in PSOT, predicate and object in POST, and the object in
+OPST. Distinct groups over a run of leaflets are `Σ lead_group_count`, less one
+wherever a leaflet's first row shares its group with the previous leaflet's last
+row. Where neither leaflet holds history, the routing keys are those rows' keys, and
+no writer drops history, so the walk compares keys. Where a leaflet holds history and
+its routing group meets its neighbour's, the walk reads the group from the leaflet's
+lead column (`fluree-db-query/src/fast_lead_walk.rs`). A predicate's numeric minimum
+in POST is likewise its first leaflet's first row. This is what makes the
+directory-only aggregates in [Performance architecture](performance.md)
+`O(leaflets)` rather than `O(rows)`.
 
 **History locators.** The four `history_*` fields address a segment inside the
 leaf's [history sidecar](#history-sidecar-fhs1) — the leaf itself never contains
@@ -275,7 +290,7 @@ lead_group_count: u32          // distinct values of the leading sort key
 first_key: [u8; 26]            // ORDERED_KEY_V2_SIZE, order-specific routing key
 last_key:  [u8; 26]
 p_const:      Option<u32>      // POST/PSOT: the leaflet's constant predicate
-o_type_const: Option<u16>      // OPST always; other orders when single-typed
+o_type_const: Option<u16>      // OPST always; POST/PSOT when single-typed
 flags: u32                     // HAS_O_I | HAS_O_TYPE_COL
 column_refs: [ColumnBlockRef]  // one per column actually stored
 ```
@@ -285,7 +300,7 @@ column_refs: [ColumnBlockRef]  // one per column actually stored
 ```text
 col_id: u16          // SId=0, PId=1, OType=2, OKey=3, OI=4, T=5
 codec: u8            // currently always Zstd
-elem_width: u8       // 1, 2, 4, or 8 bytes
+elem_width: u8       // 2, 4, or 8 bytes, fixed per column
 offset: u32          // relative to leaflet payload start
 compressed_len: u32
 uncompressed_len: u32
@@ -298,8 +313,9 @@ entirely when its value is constant for the leaflet or absent for every row:
 
 - **POST / PSOT** leaflets are predicate-homogeneous, so `p_id` is hoisted to `p_const`.
 - **OPST** leaflets are type-homogeneous by segmentation design, so `o_type` is always
-  hoisted to `o_type_const`. Other orders hoist it too when the leaflet is single-typed
+  hoisted to `o_type_const`. POST and PSOT hoist it too when the leaflet is single-typed
   (common for a single-datatype predicate); `HAS_O_TYPE_COL` marks the mixed case.
+  SPOT always stores the `o_type` column.
 - **`o_i`** (list index) is only materialized when at least one row is a list member —
   `HAS_O_I`.
 
@@ -317,13 +333,14 @@ columns are stored densely. Constants are hoisted out of the block set entirely:
 
 | Order | Hoisted constant | Columns stored |
 |-------|------------------|----------------|
-| SPOT  | (none)           | `SId`, `PId`, `OKey`, `T` (+ `OType` when mixed, `OI` when present) |
+| SPOT  | (none)           | `SId`, `PId`, `OType`, `OKey`, `T` (+ `OI` when present) |
 | PSOT  | `p_const`        | `SId`, `OKey`, `T` (+ `OType` when mixed, `OI` when present) |
 | POST  | `p_const`        | `OKey`, `SId`, `T` (+ `OType` when mixed, `OI` when present) |
 | OPST  | `o_type_const`   | `OKey`, `PId`, `SId`, `T` (+ `OI` when present) |
 
-Element width per column is carried in `ColumnBlockRef.elem_width`, so a column narrows
-to the smallest type that fits its dictionary cardinality rather than paying a fixed width.
+Each column has a fixed element width, recorded in `ColumnBlockRef.elem_width`: 8 bytes
+for `SId` and `OKey`, 4 for `PId`, `T` and `OI`, and 2 for `OType`. Each block is then
+zstd-compressed.
 
 ## History sidecar (FHS1)
 
@@ -599,7 +616,7 @@ The `u16` big-endian prefix ensures that lexicographic byte comparisons match lo
 
 ## Integrity, caching, and lifecycle
 
-- Leaf and branch filenames (local) are derived from **SHA-256** content hashes; remote references use ContentId (CIDv1).
+- Every artifact is identified by a ContentId (CIDv1 over **SHA-256**) on every storage backend; storage paths use the hex digest.
 - Content-addressed artifacts are immutable; caches can key by ContentId.
 - `IndexRoot` (FIR6) provides a GC chain (`prev_index`) and an optional garbage manifest pointer to
   support retention-based cleanup of replaced artifacts.

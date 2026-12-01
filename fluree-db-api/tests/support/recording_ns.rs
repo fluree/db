@@ -3,10 +3,12 @@
 
 use async_trait::async_trait;
 use fluree_db_nameservice::{
-    ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads,
-    NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind, RefLookup,
-    RefValue, Result, StatusLookup, StatusValue,
+    ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads, LiveHead,
+    NameServiceError, NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, RefKind,
+    RefLookup, RefValue, Result, StatusLookup, StatusValue,
 };
+use futures::future::BoxFuture;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What a lookup asked about a record.
@@ -14,6 +16,8 @@ use std::sync::{Arc, Mutex};
 pub enum Asked {
     /// A read of a ledger's (or any resource's) own record or heads.
     Record,
+    /// A read of only a live ledger's commit head.
+    LiveHead,
     /// A probe for a graph-source record under the id.
     GraphSource,
 }
@@ -22,6 +26,17 @@ pub enum Asked {
 pub struct RecordingLookups {
     inner: Arc<dyn NameServicePublisher>,
     asked: Mutex<Vec<(Asked, String)>>,
+    failing: AtomicBool,
+    after_live_head: Mutex<Option<AfterLiveHead>>,
+}
+
+/// What to run once the head of the named ledger has been read.
+struct AfterLiveHead(String, BoxFuture<'static, ()>);
+
+impl std::fmt::Debug for AfterLiveHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AfterLiveHead").field(&self.0).finish()
+    }
 }
 
 impl RecordingLookups {
@@ -29,7 +44,24 @@ impl RecordingLookups {
         Self {
             inner,
             asked: Mutex::new(Vec::new()),
+            failing: AtomicBool::new(false),
+            after_live_head: Mutex::new(None),
         }
+    }
+
+    /// Run `then` to completion between the next read of `id`'s live head and
+    /// its answer, so the caller gets the head from before it.
+    pub fn after_next_live_head(
+        &self,
+        id: &str,
+        then: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        *self.after_live_head.lock().unwrap() = Some(AfterLiveHead(id.to_string(), Box::pin(then)));
+    }
+
+    /// Fail every full record lookup from now on, or stop failing them.
+    pub fn fail_lookups(&self, failing: bool) {
+        self.failing.store(failing, Ordering::Relaxed);
     }
 
     /// Whether any lookup named an id containing `needle`.
@@ -47,7 +79,7 @@ impl RecordingLookups {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(kind, _)| *kind == Asked::Record)
+            .filter(|(kind, _)| *kind != Asked::GraphSource)
             .map(|(_, id)| id.clone())
             .collect()
     }
@@ -105,6 +137,11 @@ impl ConfigLookup for RecordingLookups {
 impl NameServiceLookup for RecordingLookups {
     async fn lookup(&self, id: &str) -> Result<Option<NsRecord>> {
         self.record(Asked::Record, id);
+        // Other tasks run meanwhile, as they do while a remote one answers.
+        tokio::task::yield_now().await;
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(NameServiceError::storage("lookups are failing"));
+        }
         self.inner.lookup(id).await
     }
     async fn all_records(&self) -> Result<Vec<NsRecord>> {
@@ -116,5 +153,18 @@ impl NameServiceLookup for RecordingLookups {
     async fn heads(&self, id: &str) -> Result<Option<LedgerHeads>> {
         self.record(Asked::Record, id);
         self.inner.heads(id).await
+    }
+    async fn live_head(&self, id: &str) -> Result<Option<LiveHead>> {
+        self.record(Asked::LiveHead, id);
+        let head = self.inner.live_head(id).await;
+        let then = self
+            .after_live_head
+            .lock()
+            .unwrap()
+            .take_if(|AfterLiveHead(ledger, _)| ledger == id);
+        if let Some(AfterLiveHead(_, then)) = then {
+            then.await;
+        }
+        head
     }
 }

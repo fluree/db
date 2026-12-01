@@ -496,6 +496,26 @@ pub trait NameServiceLookup:
             .unwrap_or(RefValue { id: None, t: 0 });
         Ok(Some(LedgerHeads { commit, index }))
     }
+
+    /// The commit head of a ledger that has not been dropped, with the
+    /// ledger's canonical id. `None` for an unknown ledger, a retracted one,
+    /// and a graph source, on every backend: unlike [`RefLookup::get_ref`] and
+    /// [`heads`](Self::heads), it applies retraction uniformly, so a caller
+    /// deciding what may be read can rely on it.
+    ///
+    /// Prefer it over [`lookup`](Self::lookup) when the index head is not
+    /// needed. An object store keeps that in a second object, which this does
+    /// not read.
+    ///
+    /// The default reads the full record. Backends that can read less
+    /// override it, and wrappers must forward it.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        Ok(self
+            .lookup(ledger_id)
+            .await?
+            .filter(|record| !record.retracted)
+            .map(LiveHead::from))
+    }
 }
 
 /// Branch lifecycle writes — create, drop, and non-monotonic head reset.
@@ -973,6 +993,27 @@ pub struct RefValue {
 pub struct LedgerHeads {
     pub commit: RefValue,
     pub index: RefValue,
+}
+
+/// The commit head of a ledger that has not been dropped, as
+/// [`NameServiceLookup::live_head`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveHead {
+    /// The ledger's canonical id.
+    pub ledger_id: LedgerId,
+    pub commit: RefValue,
+}
+
+impl From<NsRecord> for LiveHead {
+    fn from(record: NsRecord) -> Self {
+        Self {
+            ledger_id: record.ledger_id,
+            commit: RefValue {
+                id: record.commit_head_id,
+                t: record.commit_t,
+            },
+        }
+    }
 }
 
 impl LedgerHeads {
@@ -1476,6 +1517,10 @@ where
 
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         (**self).heads(ledger_id).await
+    }
+
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        (**self).live_head(ledger_id).await
     }
 }
 
