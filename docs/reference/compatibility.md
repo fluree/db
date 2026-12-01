@@ -646,6 +646,12 @@ The leader used to build every index in a cluster, after every commit. Each memb
 
 A transaction forwarded to a node that had just stopped leading, or whose wait was cut off when a new leader's snapshot replaced the node's state, was answered `503` with `"@type": "err:system/InternalError"`. It is now `503` with `err:db/LeaderChanged` and a `Retry-After` header. Retry it with the same `Idempotency-Key`: the write may have committed. Clients that matched these by `err:system/InternalError` need the new type. See [Errors](../api/errors.md).
 
+#### A `[]` inside a SPARQL `EXISTS` is a node of its own (data integrity)
+
+An unlabeled blank node (`[]` or `[ … ]`) inside `EXISTS` or `NOT EXISTS` was read as the same node as the first one written outside it. In a query's `WHERE` such a query was refused. Elsewhere it ran and matched as if the two were one node: in a `SELECT` expression, `HAVING` or `ORDER BY`, and in an update's `WHERE`. So `INSERT { ?p ex:flag "works nowhere" } WHERE { ?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] } }` flagged everyone who did not work for the node they knew, including people who work somewhere. Each `[]` is now a node of its own, as SPARQL defines.
+
+An update of that shape run on an earlier release may have written or deleted the wrong triples. To check one, run its `WHERE` as a `SELECT` on this release: the rows it returns are the ones the update should have matched.
+
 ## Supported Data Formats
 
 ### JSON-LD

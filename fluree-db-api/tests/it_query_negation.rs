@@ -1510,3 +1510,58 @@ async fn unlabeled_blank_nodes_inside_exists_are_their_own() {
         );
     }
 }
+
+/// A SELECT expression is outside the WHERE the blank-node scope check walks,
+/// so a `[]` inside its EXISTS was lowered to the node of the first `[]` in the
+/// WHERE, and asked whether carol works for bob. It is a node of its own:
+/// carol works somewhere, alice and dave do not.
+#[tokio::test]
+async fn an_unlabeled_blank_node_in_a_select_expression_exists_is_its_own() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_knows_works_for(&fluree, "negation:exists-anon-select-expr").await;
+    let q = "PREFIX ex: <http://example.com/>\n\
+             SELECT ?p (EXISTS { ?p ex:worksFor [] } AS ?works) WHERE { ?p ex:knows [] }";
+    assert_eq!(
+        sparql_rows(&fluree, &ledger, q).await,
+        normalize_rows(&json!([
+            ["ex:alice", false],
+            ["ex:carol", true],
+            ["ex:dave", false]
+        ])),
+        "{q}"
+    );
+}
+
+/// An update's WHERE is outside the query-only scope check too, so the inner
+/// `[]` of its NOT EXISTS was the outer one's node and the update flagged
+/// carol, who works somewhere. It flags only those who work nowhere.
+#[tokio::test]
+async fn an_update_reads_an_unlabeled_blank_node_inside_not_exists_as_its_own() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:exists-anon-update";
+    fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
+    for update in [
+        "INSERT DATA { ex:alice ex:knows ex:bob . ex:bob ex:worksFor ex:acme . \
+         ex:carol ex:knows ex:bob ; ex:worksFor ex:globex . ex:dave ex:knows ex:erin . }",
+        "INSERT { ?p ex:flag \"works nowhere\" } \
+         WHERE { ?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] } }",
+    ] {
+        fluree
+            .graph(ledger_id)
+            .transact()
+            .sparql_update(&format!("PREFIX ex: <http://example.com/>\n{update}"))
+            .commit()
+            .await
+            .unwrap_or_else(|e| panic!("{update}: {e}"));
+    }
+    let ledger = fluree.ledger(ledger_id).await.expect("load ledger");
+    let q = "PREFIX ex: <http://example.com/>\nSELECT ?p WHERE { ?p ex:flag ?flag }";
+    assert_eq!(
+        sparql_rows(&fluree, &ledger, q).await,
+        normalize_rows(&json!([["ex:alice"], ["ex:dave"]])),
+        "{q}"
+    );
+}
