@@ -492,6 +492,12 @@ stored as a list binds its members ([Lists](../concepts/lists.md)). Writing
 the same list of lists again stores a second one beside it (a flat list is
 restated), and upserting the property leaves the cells behind.
 
+An existing ledger cannot switch to storing every list as its triples. If you
+want RDF list semantics throughout, create a new ledger with
+`fluree create <ledger> --lists rdf` ([Ledgers of RDF lists](../concepts/lists.md#ledgers-of-rdf-lists))
+and load your data into it. Its default graph loads through transactions
+only: `fluree create --from` cannot create such a ledger yet.
+
 To store them as lists, convert them once, while nothing else writes to the
 properties that hold them. Each step is safe to repeat, and a query at a `t`
 before the conversion still reads the triples. Run the steps as an identity
