@@ -3166,7 +3166,10 @@ impl LiteralEncoder {
 /// A decimal or double cell as the table holds it: a decimal at its column's
 /// scale, and `-0.0` kept. A ledger stores both normalized, but a database's
 /// `SUM` or `MIN` returns the table's form, so the scan lane must read that
-/// form too for the two lanes to build the same terms.
+/// form too for the two lanes to build the same terms. An `xsd:float` cell is
+/// read at single precision and held as a ledger holds a float, so a cell
+/// with more digits than a float keeps (a double column mapped as
+/// `xsd:float`) prints and joins as the float it names.
 fn table_number(text: &str, datatype: &str) -> Option<fluree_db_core::FlakeValue> {
     use fluree_db_core::FlakeValue;
     match datatype {
@@ -3174,7 +3177,9 @@ fn table_number(text: &str, datatype: &str) -> Option<fluree_db_core::FlakeValue
             .parse::<bigdecimal::BigDecimal>()
             .ok()
             .map(|d| FlakeValue::Decimal(Box::new(d))),
-        xsd::DOUBLE | xsd::FLOAT => fluree_graph_ir::parse_xsd_double(text).map(FlakeValue::Double),
+        xsd::DOUBLE => fluree_graph_ir::parse_xsd_double(text).map(FlakeValue::Double),
+        xsd::FLOAT => fluree_graph_ir::parse_xsd_float(text)
+            .map(|f| FlakeValue::Double(fluree_graph_ir::float_as_stored_double(f))),
         _ => None,
     }
 }
@@ -9274,5 +9279,29 @@ mod tests {
                 "topk: the main scan bypasses the cache each batch — a pruned subset is never cached"
             );
         }
+    }
+
+    /// A float cell is read at single precision and held as a ledger float,
+    /// keeping `-0.0`; a double cell keeps its precision.
+    #[test]
+    fn a_float_cell_is_held_as_a_ledger_float() {
+        use fluree_db_core::FlakeValue;
+        let stored = |f: f32| {
+            Some(FlakeValue::Double(fluree_graph_ir::float_as_stored_double(
+                f,
+            )))
+        };
+        assert_eq!(
+            table_number("0.1234567890123", xsd::FLOAT),
+            stored(0.123_456_79_f32)
+        );
+        let Some(FlakeValue::Double(neg_zero)) = table_number("-0.0", xsd::FLOAT) else {
+            panic!("a float cell reads as a double")
+        };
+        assert!(neg_zero == 0.0 && neg_zero.is_sign_negative());
+        assert_eq!(
+            table_number("0.1234567890123", xsd::DOUBLE),
+            Some(FlakeValue::Double(0.123_456_789_012_3))
+        );
     }
 }
