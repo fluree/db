@@ -927,6 +927,136 @@ async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
     );
 }
 
+/// Whether any class statistics reachable from `id`'s published root name
+/// `ex:Secret`: the root's own tables, or any class object it references.
+async fn class_stats_name_secret(fluree: &Fluree, id: &str) -> bool {
+    use fluree_db_binary_index::format::class_store::ClassObject;
+    use fluree_db_binary_index::IndexRoot;
+    use fluree_db_core::index_stats::ClassStatEntry;
+    use fluree_db_core::ContentStore as _;
+
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let names = |e: &ClassStatEntry| {
+        e.class_sid.name.as_ref() == "Secret"
+            || e.properties
+                .iter()
+                .flat_map(|p| &p.ref_classes)
+                .any(|r| r.class_sid.name.as_ref() == "Secret")
+    };
+    let stats = root.stats.as_ref().unwrap();
+    if stats
+        .classes
+        .iter()
+        .flatten()
+        .chain(stats.per_graph_classes().flat_map(|(_, c)| c))
+        .any(names)
+    {
+        return true;
+    }
+    for cid in root
+        .class_store
+        .iter()
+        .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
+    {
+        let object = ClassObject::decode(&content.get(cid).await.unwrap()).unwrap();
+        if object.records.iter().any(|r| names(&r.entry)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// With the class tables in the statistics store, erasing the one type
+/// naming a class leaves the class named by what an incremental build
+/// writes (a tombstone in the hot object) and by what it leaves (a base
+/// segment's copy, the union's included). The purge leaves nothing
+/// reachable from the published root naming it.
+#[tokio::test]
+async fn a_purge_leaves_no_class_object_naming_an_erased_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/class-store").await.unwrap();
+    let id = "t/class-store:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    let mut people: Vec<JsonValue> = (0..40)
+        .map(|i| json!({"@id": ex(&format!("d{i}")), "@type": ex("Doc"), ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), "@type": ex("Secret"), ex("n"): 99}));
+    // Described in its own right, the class's IRI outlives the type, so
+    // erasing the type rewrites no dictionary and could go leaf by leaf.
+    people.push(json!({"@id": ex("Secret"), ex("label"): "a class"}));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    let config = fluree_db_indexer::IndexerConfig::default().with_stats_compaction(
+        fluree_db_indexer::StatsCompactionPolicy {
+            class_detail_inline_bytes: 1,
+            class_union_inline_bytes: 1,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
+        },
+    );
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(class_stats_name_secret(&fluree, id).await, "indexed");
+
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let built = fluree_db_indexer::build_index_for_ledger(
+        fluree.branched_content_store(id).await.unwrap(),
+        fluree.nameservice(),
+        id,
+        config,
+    )
+    .await
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    fluree
+        .publisher()
+        .unwrap()
+        .publish_index_allow_equal_fenced(id, record.write_basis(), built.index_t, &built.root_id)
+        .await
+        .unwrap();
+    assert!(
+        class_stats_name_secret(&fluree, id).await,
+        "an incremental build leaves the class named"
+    );
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    purge(&fluree, id).await;
+    assert!(
+        !class_stats_name_secret(&fluree, id).await,
+        "nothing reachable from the root names the erased class"
+    );
+}
+
 /// Erasing leaf by leaf holds the branch against indexing, as a reindex
 /// does, so no build begun from the root being erased publishes over it:
 /// with the branch held by another maintenance operation, it refuses.

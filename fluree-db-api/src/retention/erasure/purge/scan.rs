@@ -253,8 +253,22 @@ impl Fluree {
                     }
                 }
             }
+            // Each class an erased type named that no surviving type names.
+            let erased_classes: Vec<fluree_db_core::Sid> = own
+                .iter()
+                .filter(|c| fluree_db_core::is_rdf_type(&c.flake.p))
+                .filter(|c| {
+                    !property_values_in_use.contains(&(c.flake.p.clone(), c.flake.o.clone()))
+                })
+                .filter_map(|c| match &c.flake.o {
+                    FlakeValue::Ref(class) => Some(class.clone()),
+                    _ => None,
+                })
+                .collect();
             if let Some(root_id) = record.index_head_id.as_ref() {
-                if counts_an_erased_value(content.as_ref(), root_id, &erased_keys).await? {
+                if counts_an_erased_value(content.as_ref(), root_id, &erased_keys).await?
+                    || names_an_erased_class(content.as_ref(), root_id, &erased_classes).await?
+                {
                     statistics.insert(record.ledger_id.to_string());
                 }
             }
@@ -282,6 +296,57 @@ impl Fluree {
             in_use: in_use.len(),
         })
     }
+}
+
+/// Whether the class statistics of the index at `root_id` still name one of
+/// `erased`, as a class or a reference target: in the root's own class
+/// tables, or in any class object the root reaches, a tombstone included.
+async fn names_an_erased_class(
+    content: &dyn ContentStore,
+    root_id: &ContentId,
+    erased: &[fluree_db_core::Sid],
+) -> Result<bool> {
+    use fluree_db_binary_index::format::class_store::ClassObject;
+    use fluree_db_core::index_stats::ClassStatEntry;
+    if erased.is_empty() {
+        return Ok(false);
+    }
+    let bytes = content.get(root_id).await?;
+    if !fluree_db_binary_index::format::index_root::is_current_format(&bytes) {
+        return Ok(false);
+    }
+    let root = IndexRoot::decode(&bytes)
+        .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
+    let names = |entry: &ClassStatEntry| {
+        erased.contains(&entry.class_sid)
+            || entry
+                .properties
+                .iter()
+                .flat_map(|p| &p.ref_classes)
+                .any(|r| erased.contains(&r.class_sid))
+    };
+    if let Some(stats) = &root.stats {
+        let inline = stats
+            .classes
+            .iter()
+            .flatten()
+            .chain(stats.per_graph_classes().flat_map(|(_, c)| c));
+        if inline.into_iter().any(&names) {
+            return Ok(true);
+        }
+    }
+    for cid in root
+        .class_store
+        .iter()
+        .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
+    {
+        let object = ClassObject::decode(&content.get(cid).await?)
+            .map_err(|e| ApiError::internal(format!("class object {cid}: {e}")))?;
+        if object.records.iter().any(|r| names(&r.entry)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the statistics store of the index at `root_id` may still count

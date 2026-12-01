@@ -132,10 +132,9 @@ impl Fluree {
             .iter()
             .map(|e| &e.record)
             .chain(&erasure.current);
-        if records
-            .into_iter()
-            .any(|r| !leafwise(&root, r) || counted_in_a_segment(&root, r))
-        {
+        if records.into_iter().any(|r| {
+            !leafwise(&root, r) || counted_in_a_segment(&root, r) || named_in_class_family(&root, r)
+        }) {
             return Ok(Erased::NeedsRebuild);
         }
         let built = match erasure.current.is_empty() {
@@ -275,6 +274,21 @@ fn counted_in_a_segment(root: &IndexRoot, event: &RunRecordV2) -> bool {
         .rposition(|s| s.first <= key)
         .or((!store.segments.is_empty()).then_some(0));
     owner.is_some_and(|i| key <= store.segments[i].last)
+}
+
+/// Whether `event` types its subject while `root` keeps its class tables
+/// in the statistics store's class family. Erasing it leaf by leaf writes
+/// the class's changed record, or a tombstone, to the hot object, both
+/// naming the class, and leaves a base segment's earlier copy as it was; a
+/// rebuild writes the family afresh from what is left.
+fn named_in_class_family(root: &IndexRoot, event: &RunRecordV2) -> bool {
+    root.class_store.is_some()
+        && root
+            .predicate_sids
+            .get(event.p_id as usize)
+            .is_some_and(|(ns, name)| {
+                fluree_db_core::is_rdf_type(&fluree_db_core::Sid::new(*ns, name))
+            })
 }
 
 /// Where `flake` is in an index.
