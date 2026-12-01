@@ -3020,7 +3020,7 @@ async fn execute_query(
             // source gets the explicit format error (matching the SPARQL
             // handler). A genuinely-missing ledger returns a clean NotFound
             // (404 + NotFound span) instead of being misreported by that path.
-            if state.fluree.resolve_graph_source(ledger_id).await?.is_some() {
+            if state.fluree.is_graph_source(ledger_id).await? {
                 if let Some(fmt) = delimited {
                     return Err(ServerError::not_acceptable(format!(
                         "{} format not supported for graph source queries",
@@ -3757,7 +3757,7 @@ async fn execute_sparql_ledger(
             // genuinely-missing ledger still propagates its not-found.
             if let Err(e) = load_ledger_or_missing(state, ledger_id, &span).await {
                 let is_not_found = matches!(&e, ServerError::Api(api) if api.is_not_found());
-                if !(is_not_found && state.fluree.resolve_graph_source(ledger_id).await?.is_some())
+                if !(is_not_found && state.fluree.is_graph_source(ledger_id).await?)
                 {
                     report_missing_ledger(&span, &e);
                     return Err(e);
@@ -3963,7 +3963,7 @@ async fn execute_sparql_ledger(
                 // registered source reports the JSON-only format errors before
                 // running via the R2RML-aware single-target path. A genuinely-
                 // missing ledger returns a clean NotFound.
-                if state.fluree.resolve_graph_source(ledger_id).await?.is_some() {
+                if state.fluree.is_graph_source(ledger_id).await? {
                     if wants_sparql_xml || graph_format.is_some() {
                         return Err(ServerError::not_acceptable(
                             "Only JSON output is supported for graph source queries".to_string(),

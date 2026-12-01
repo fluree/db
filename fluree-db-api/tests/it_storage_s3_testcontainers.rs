@@ -1,7 +1,7 @@
 //! S3 storage integration tests using testcontainers + LocalStack.
 //!
 //! Run (requires Docker):
-//!   cargo test -p fluree-db-api --features aws-testcontainers --test it_storage_s3_testcontainers -- --nocapture
+//!   cargo test -p fluree-db-api --features aws,aws-testcontainers --test it_storage_s3_testcontainers -- --nocapture
 
 #![cfg(feature = "aws-testcontainers")]
 
@@ -756,4 +756,84 @@ async fn s3_testcontainers_build_client_honours_aes256_key() {
         .await
         .expect("to_jsonld_async");
     assert_eq!(results, json!([["ex:alice", "Alice"], ["ex:bob", "Bob"]]));
+}
+
+/// A `build_client()` connection config: an S3 bucket plus `publisher`.
+#[cfg(feature = "native")]
+fn s3_connection_config(
+    bucket: &str,
+    endpoint: &str,
+    publisher: serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "@context": {
+            "@base": "https://ns.flur.ee/config/connection/",
+            "@vocab": "https://ns.flur.ee/system#"
+        },
+        "@graph": [
+            {
+                "@id": "storage",
+                "@type": "Storage",
+                "s3Bucket": bucket,
+                "s3Prefix": "live",
+                "s3Endpoint": endpoint,
+                "s3ForcePathStyle": true
+            },
+            publisher,
+            {
+                "@id": "connection",
+                "@type": "Connection",
+                "indexStorage": {"@id": "storage"},
+                "primaryPublisher": {"@id": "publisher"}
+            }
+        ]
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "native")]
+async fn s3_testcontainers_running_client_installs_new_index_dynamodb() {
+    let (_lock, _container, endpoint) = start_localstack("s3,dynamodb").await;
+    let sdk_config = sdk_config_for_localstack(&endpoint).await;
+    let (bucket, table) = ("fluree-live-index-dynamo", "fluree-live-index-ns");
+    ensure_bucket(&sdk_config, bucket).await;
+    ensure_dynamodb_table(&sdk_config, table).await;
+
+    let publisher = json!({
+        "@id": "publisher",
+        "@type": "Publisher",
+        "dynamodbTable": table,
+        "dynamodbEndpoint": endpoint
+    });
+    support::client_index_install::assert_running_client_installs_its_indexes(
+        fluree_db_api::FlureeBuilder::from_json_ld(&s3_connection_config(
+            bucket, &endpoint, publisher,
+        ))
+        .expect("config"),
+        "live-index-dynamo:main",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "native")]
+async fn s3_testcontainers_running_client_installs_new_index_s3_nameservice() {
+    let (_lock, _container, endpoint) = start_localstack("s3").await;
+    let sdk_config = sdk_config_for_localstack(&endpoint).await;
+    let bucket = "fluree-live-index-s3";
+    ensure_bucket(&sdk_config, bucket).await;
+
+    let publisher = json!({
+        "@id": "publisher",
+        "@type": "Publisher",
+        "storage": {"@id": "storage"}
+    });
+    support::client_index_install::assert_running_client_installs_its_indexes(
+        fluree_db_api::FlureeBuilder::from_json_ld(&s3_connection_config(
+            bucket, &endpoint, publisher,
+        ))
+        .expect("config"),
+        "live-index-s3:main",
+    )
+    .await;
 }
