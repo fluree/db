@@ -156,11 +156,41 @@ them** ([details](../ledger-config/override-control.md#policy-fpolicydefaults)):
 A caller that meant to use the ledger's configured policy keeps working by
 removing the refused option from its requests. An application that selects
 policy for its requests keeps doing so by delegating policy on the ledgers it
-configures, to every request or to its own verified identity:
+configures, to every request or to its own verified identity. For a ledger
+named `mydb:main`, run this with `fluree update mydb:main` (or `POST
+/v1/fluree/update`). It finds the ledger's policy group, blank node or not, and
+names the control on it:
 
-```trig
-<urn:config:policy> f:overrideControl f:OverrideAll .
+```sparql
+PREFIX f: <https://ns.flur.ee/db#>
+
+INSERT {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?policy f:overrideControl f:OverrideAll .
+  }
+}
+WHERE {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?config a f:LedgerConfig ;
+            f:policyDefaults ?policy .
+  }
+}
 ```
+
+To delegate only to the application's verified identity, name an allow-list
+instead:
+
+```sparql
+    ?policy f:overrideControl [
+      f:controlMode f:IdentityRestricted ;
+      f:allowedIdentities <did:key:z6Mk...>
+    ] .
+```
+
+A group that already names a control is refused a second one; change it with
+`DELETE`/`INSERT` as in [Updating config](../ledger-config/writing-config.md#updating-config).
+A per-graph policy group that names no control takes the ledger-wide one, so
+naming it once covers them.
 
 Delegating policy does not delegate SHACL. A deployment whose writers must be
 able to soften `reject` to `warn` for their own transactions names a control
