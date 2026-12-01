@@ -1052,3 +1052,47 @@ async fn a_graph_import_without_statistics_is_refused() {
     let after = root_of(&fluree, LEDGER).await;
     assert_eq!(after.class_store, before.class_store, "nothing published");
 }
+
+/// A graph import takes the caller's budgets: an import into a ledger
+/// keeping its tables inline moves them to the store past those.
+#[tokio::test]
+async fn a_graph_import_spills_class_tables_past_the_callers_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = twins(&dir.path().to_string_lossy()).await;
+    assert_eq!(
+        root_of(&fluree, INLINE)
+            .await
+            .stats
+            .unwrap()
+            .class_placement,
+        ClassPlacement::Inline
+    );
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        src.path().join("paper.ttl"),
+        "@prefix ex: <http://example.org/> . ex:p1 a ex:Paper ; ex:v 1 .\n",
+    )
+    .unwrap();
+    fluree
+        .import_into_graph(INLINE, "http://example.org/papers")
+        .import(src.path())
+        .stats_compaction(StatsCompactionPolicy {
+            class_detail_inline_bytes: 1,
+            class_union_inline_bytes: 1,
+            ..StatsCompactionPolicy::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+    let root = root_of(&fluree, INLINE).await;
+    assert_eq!(
+        root.stats.as_ref().unwrap().class_placement,
+        ClassPlacement::AllInStore
+    );
+    let (tables, union) = resolved(&fluree, INLINE, &root).await;
+    assert!(union
+        .iter()
+        .flatten()
+        .any(|c| c.class_sid.name.as_ref() == "Paper"));
+    assert!(tables.len() >= 3, "{tables:?}");
+}

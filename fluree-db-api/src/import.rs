@@ -7289,6 +7289,7 @@ where
                     total_commit_size,
                     total_asserts,
                     saw_list_meta: input.saw_list_meta,
+                    stats_compaction: config.stats_compaction,
                 },
             )
             .await?;

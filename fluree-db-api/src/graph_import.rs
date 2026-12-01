@@ -161,6 +161,8 @@ pub(crate) struct GraphBuild<'a> {
     pub total_commit_size: u64,
     pub total_asserts: u64,
     pub saw_list_meta: bool,
+    /// The import's statistics store policy, class budgets included.
+    pub stats_compaction: fluree_db_indexer::StatsCompactionPolicy,
 }
 
 /// The ledger's index after the import, written but not yet published.
@@ -352,7 +354,7 @@ pub(crate) async fn splice_graph_into_index(
         merged.flakes += stats.flakes;
         // A class family that keeps the per-graph tables takes the graph's
         // table; the root's tables otherwise.
-        let policy = fluree_db_indexer::StatsCompactionPolicy::default();
+        let policy = graph.stats_compaction;
         let stored_classes = match &root.class_store {
             Some(refs) if merged.class_placement.detail_in_store() => {
                 let classes = stats.classes.take().map(|c| c.to_vec()).unwrap_or_default();
