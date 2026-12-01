@@ -135,7 +135,20 @@ pub struct StatsView {
     /// Inner predicate SID -> live `rdf:reifies` links whose triple term has
     /// it. `None` when the stats carry no link counts.
     pub links: Option<HashMap<Sid, u64>>,
+    /// Predicate SID -> live rows per object value, ledger-wide, for the
+    /// predicates every graph of which holds a value table. Estimates only:
+    /// the tables are the published index's, and novelty is not netted
+    /// against them. Values that decode equal (`"1"^^xsd:int` and
+    /// `"1"^^xsd:integer`) share one count.
+    pub value_counts: Option<Arc<ValueCountsByPredicate>>,
+    /// Property SID -> the `rdf:type` facts per fact of the property
+    /// ([`TypesPerSubjectEdge`]). Empty unless the builder attaches the class
+    /// tables it is derived from; derived on first read.
+    pub types_per_subject_edge: TypesPerSubjectEdge,
 }
+
+/// See [`StatsView::value_counts`].
+pub type ValueCountsByPredicate = HashMap<Sid, HashMap<crate::value::FlakeValue, u64>>;
 
 /// Per-property statistics within a graph, keyed by numeric IDs.
 #[derive(Debug, Clone)]
@@ -169,6 +182,144 @@ pub struct PropertyStatData {
     pub ndv_values: u64,
     /// Estimated number of distinct subjects using this property (from HLL)
     pub ndv_subjects: u64,
+}
+
+/// A property's `rdf:type` facts per fact: its flakes counted once for each
+/// class their subject is an instance of, over its flakes. The average number
+/// of types of a subject reached through one of its edges, untyped subjects
+/// counting zero ([`derive_types_per_subject_edge`]). Read through whatever
+/// source the view's builder attaches; empty when none is.
+#[derive(Clone, Default)]
+pub struct TypesPerSubjectEdge(Option<Arc<dyn TypesPerSubjectEdgeSource>>);
+
+/// Where a [`TypesPerSubjectEdge`] reads its ratios: the live index root's,
+/// derived once there, or ratios already known.
+pub trait TypesPerSubjectEdgeSource: Send + Sync {
+    /// `property`'s ratio; `None` where it is unknown.
+    fn ratio(&self, property: &Sid) -> Option<f64>;
+}
+
+impl TypesPerSubjectEdgeSource for HashMap<Sid, f64> {
+    fn ratio(&self, property: &Sid) -> Option<f64> {
+        self.get(property).copied()
+    }
+}
+
+impl TypesPerSubjectEdge {
+    /// Ratios read from `source`.
+    pub fn from_source(source: Arc<dyn TypesPerSubjectEdgeSource>) -> Self {
+        Self(Some(source))
+    }
+
+    /// Ratios already known.
+    pub fn from_ratios(ratios: HashMap<Sid, f64>) -> Self {
+        Self(Some(Arc::new(ratios)))
+    }
+
+    /// `property`'s ratio; `None` where it is unknown.
+    pub fn get(&self, property: &Sid) -> Option<f64> {
+        self.0.as_deref()?.ratio(property)
+    }
+}
+
+impl std::fmt::Debug for TypesPerSubjectEdge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TypesPerSubjectEdge")
+            .field(&self.0.as_ref().map(|_| "attached"))
+            .finish()
+    }
+}
+
+/// [`TypesPerSubjectEdge`]'s ratios for `stats`, with `predicate_sids` naming
+/// each predicate id. A property with facts in a graph without a class table
+/// (class tracking off there, or a system graph whose classes a build leaves
+/// out) has no ratio: its subjects' types there are unknown. A graph without
+/// facts of the property changes nothing.
+///
+/// Read from the published ledger-wide tables, the union of every graph's
+/// class table over the property totals, so only graphs without a class table
+/// are visited; [`derive_types_per_subject_edge_by_graph`] when those tables
+/// are missing.
+pub fn derive_types_per_subject_edge(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    let (Some(classes), Some(properties), Some(graphs)) = (
+        stats.classes.as_deref(),
+        stats.properties.as_deref(),
+        stats.graphs.as_deref(),
+    ) else {
+        return derive_types_per_subject_edge_by_graph(stats, predicate_sids);
+    };
+    let untabled = untabled_properties(graphs, predicate_sids);
+    let mut typed: HashMap<&Sid, u64> = HashMap::new();
+    for usage in classes.iter().flat_map(|c| &c.properties) {
+        *typed.entry(&usage.property_sid).or_insert(0) +=
+            usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+    }
+    properties
+        .iter()
+        .filter(|p| p.count > 0)
+        .map(|p| (Sid::new(p.sid.0, &p.sid.1), p.count))
+        .filter(|(sid, _)| !untabled.contains(sid))
+        .map(|(sid, count)| {
+            let typed = typed.get(&sid).copied().unwrap_or(0);
+            (sid, typed as f64 / count as f64)
+        })
+        .collect()
+}
+
+/// [`derive_types_per_subject_edge`] graph by graph: each graph's class table
+/// against that graph's own count of the property, then pooled.
+pub fn derive_types_per_subject_edge_by_graph(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    types_per_subject_edge(stats, predicate_sids)
+}
+
+/// The properties with facts in a graph that has no class table.
+fn untabled_properties<'a>(
+    graphs: &[crate::index_stats::GraphStatsEntry],
+    predicate_sids: &'a [Sid],
+) -> std::collections::HashSet<&'a Sid> {
+    graphs
+        .iter()
+        .filter(|g| g.classes.is_none())
+        .flat_map(|g| g.properties.iter())
+        .filter(|p| p.count > 0)
+        .filter_map(|p| predicate_sids.get(p.p_id as usize))
+        .collect()
+}
+
+/// See [`derive_types_per_subject_edge_by_graph`].
+fn types_per_subject_edge(stats: &IndexStats, predicate_sids: &[Sid]) -> HashMap<Sid, f64> {
+    let mut typed: HashMap<&Sid, u64> = HashMap::new();
+    let mut facts: HashMap<&Sid, u64> = HashMap::new();
+    let graphs = stats.graphs.as_deref().unwrap_or_default();
+    let untabled = untabled_properties(graphs, predicate_sids);
+    for graph in graphs {
+        let Some(classes) = graph.classes.as_deref() else {
+            continue;
+        };
+        for p in graph.properties.iter().filter(|p| p.count > 0) {
+            if let Some(sid) = predicate_sids.get(p.p_id as usize) {
+                *facts.entry(sid).or_insert(0) += p.count;
+            }
+        }
+        for usage in classes.iter().flat_map(|c| &c.properties) {
+            *typed.entry(&usage.property_sid).or_insert(0) +=
+                usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+        }
+    }
+    facts
+        .into_iter()
+        .filter(|(sid, _)| !untabled.contains(sid))
+        .map(|(sid, count)| {
+            let typed = typed.get(sid).copied().unwrap_or(0);
+            (sid.clone(), typed as f64 / count as f64)
+        })
+        .collect()
 }
 
 impl StatsView {
@@ -348,6 +499,29 @@ impl StatsView {
         view
     }
 
+    /// Live rows of `p` whose object is `value`, when `p` has value tables
+    /// ([`Self::value_counts_of`]): zero for a value they do not hold. `None`
+    /// when `p` has none.
+    pub fn value_count(&self, p: &Sid, value: &crate::value::FlakeValue) -> Option<u64> {
+        let counts = self.value_counts_of(p)?;
+        Some(counts.get(value).copied().unwrap_or(0))
+    }
+
+    /// `p`'s value tables, unless novelty has grown `p` well past the rows
+    /// they count. The tables are the published index's, so a value written
+    /// in bulk since would read as no rows: past a quarter more rows than
+    /// they count, `p` is estimated without them.
+    pub fn value_counts_of(&self, p: &Sid) -> Option<&HashMap<crate::value::FlakeValue, u64>> {
+        let counts = self.value_counts.as_deref()?.get(p)?;
+        if let Some(property) = self.get_property(p) {
+            let tabled: u64 = counts.values().sum();
+            if property.count > tabled.saturating_add(tabled / 4) {
+                return None;
+            }
+        }
+        Some(counts)
+    }
+
     /// Live `rdf:reifies` links whose triple term has inner predicate `p`;
     /// `None` when the stats carry no link counts.
     pub fn link_count(&self, p: &Sid) -> Option<u64> {
@@ -494,6 +668,7 @@ mod tests {
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {
+            graph_classes: None,
             flakes: 1,
             size: 10,
             properties: Some(vec![PropertyStatEntry {
@@ -511,6 +686,122 @@ mod tests {
             historical_since_t: None,
             links: None,
         }
+    }
+
+    /// A property's flakes count once per class of their subject, graph by
+    /// graph against that graph's own count, an untyped subject's facts in the
+    /// denominator only. A graph without a class table leaves a property with
+    /// facts there unknown, and every other property as it was.
+    #[test]
+    fn types_per_subject_edge_reads_each_graphs_class_table() {
+        use crate::index_stats::{ClassPropertyUsage, GraphPropertyStatEntry, GraphStatsEntry};
+        let (p, q) = (Sid::new(1, "p"), Sid::new(1, "q"));
+        let usage = |property: &Sid, flakes: u64| ClassPropertyUsage {
+            property_sid: property.clone(),
+            datatypes: vec![(ValueTypeTag::JSON_LD_ID.as_u8(), flakes)],
+            langs: vec![],
+            ref_classes: vec![],
+        };
+        let class = |name: &str, usages: Vec<ClassPropertyUsage>| ClassStatEntry {
+            class_sid: Sid::new(1, name),
+            count: 1,
+            properties: usages,
+        };
+        let held = |p_id: u32, count: u64| GraphPropertyStatEntry {
+            p_id,
+            count,
+            ndv_values: 1,
+            ndv_subjects: 1,
+            last_modified_t: 1,
+            datatypes: vec![],
+            observed_datatypes: vec![],
+            historical_datatypes: vec![],
+            integers: None,
+            values: None,
+        };
+        let graph =
+            |g_id, props: Vec<GraphPropertyStatEntry>, classes: Option<Vec<ClassStatEntry>>| {
+                GraphStatsEntry {
+                    g_id,
+                    flakes: 1,
+                    size: 0,
+                    properties: props.into(),
+                    classes: classes.map(Into::into),
+                }
+            };
+        let sids: Arc<[Sid]> = Arc::from(vec![p.clone(), q.clone(), Sid::new(1, "r")]);
+        // Both derivations, the ledger-wide tables built as an index build
+        // does: the union of the class tables, the property counts summed.
+        let ratios = |graphs: Vec<GraphStatsEntry>| {
+            let mut totals: HashMap<u32, u64> = HashMap::new();
+            for prop in graphs.iter().flat_map(|g| g.properties.iter()) {
+                *totals.entry(prop.p_id).or_insert(0) += prop.count;
+            }
+            let mut stats = entry_with(vec![], vec![]);
+            stats.properties = Some(
+                totals
+                    .into_iter()
+                    .map(|(p_id, count)| {
+                        let sid = &sids[p_id as usize];
+                        PropertyStatEntry {
+                            sid: (sid.namespace_code, sid.name.to_string()),
+                            count,
+                            ndv_values: 1,
+                            ndv_subjects: 1,
+                            last_modified_t: 1,
+                            datatypes: vec![],
+                            observed_datatypes: vec![],
+                            historical_datatypes: vec![],
+                        }
+                    })
+                    .collect(),
+            );
+            stats.classes = crate::index_stats::union_per_graph_classes(&graphs);
+            stats.graphs = Some(graphs);
+            let wide = derive_types_per_subject_edge(&stats, &sids);
+            let by_graph = derive_types_per_subject_edge_by_graph(&stats, &sids);
+            assert_eq!(wide, by_graph, "the two derivations agree");
+            (wide.get(&p).copied(), wide.get(&q).copied())
+        };
+        // Graph 0: three `p` facts on a subject of A and B, one untyped, and
+        // one `q` fact on a B; graph 1: one `p` fact on an A.
+        let tabled = || {
+            vec![
+                graph(
+                    0,
+                    vec![held(0, 4), held(1, 1)],
+                    Some(vec![
+                        class("A", vec![usage(&p, 3)]),
+                        class("B", vec![usage(&p, 3), usage(&q, 1)]),
+                    ]),
+                ),
+                graph(
+                    1,
+                    vec![held(0, 1)],
+                    Some(vec![class("A", vec![usage(&p, 1)])]),
+                ),
+            ]
+        };
+        assert_eq!(ratios(tabled()), (Some(7.0 / 5.0), Some(1.0)));
+        let mut untabled_p = tabled();
+        untabled_p.push(graph(2, vec![held(0, 1)], None));
+        assert_eq!(
+            ratios(untabled_p),
+            (None, Some(1.0)),
+            "p has facts in an untabled graph"
+        );
+        let mut untabled_other = tabled();
+        untabled_other.push(graph(2, vec![held(2, 5)], None));
+        assert_eq!(
+            ratios(untabled_other),
+            (Some(7.0 / 5.0), Some(1.0)),
+            "only r has facts there"
+        );
+        assert_eq!(
+            TypesPerSubjectEdge::default().get(&p),
+            None,
+            "nothing attached"
+        );
     }
 
     /// The ref-only flag is a soundness licence for the equijoin-filter fold, so
@@ -549,6 +840,7 @@ mod tests {
     #[test]
     fn test_empty_stats() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
@@ -565,6 +857,7 @@ mod tests {
     #[test]
     fn test_property_lookup() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: Some(vec![PropertyStatEntry {
@@ -596,6 +889,7 @@ mod tests {
     fn test_class_lookup() {
         let class_sid = Sid::new(2, "Person");
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: None,

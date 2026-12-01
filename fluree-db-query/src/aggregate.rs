@@ -534,12 +534,18 @@ pub(crate) enum NumericValue {
 /// Promotion lattice (sticky upward):
 ///   Integer → Decimal → Double
 ///
-/// While in the `Integer`/`Decimal` states we accumulate exactly as `BigDecimal`.
-/// Once any `Double` input is seen we collapse to `f64` (per W3C XPath numeric
-/// promotion: xsd:double absorbs all other numeric types).
+/// While in the `Integer`/`Decimal` states we accumulate exactly: i64-range
+/// integers in an `i128` (spilling into the `BigDecimal` before it could
+/// overflow), everything else in the `BigDecimal`. Once any `Double` input is
+/// seen we collapse to `f64` (per W3C XPath numeric promotion: xsd:double
+/// absorbs all other numeric types).
+///
+/// The fused scalar-aggregate scans fold into this same accumulator, so every
+/// lane shares one fold and one finalize.
 #[derive(Debug)]
 pub(crate) struct NumericAcc {
     kind: NumKind,
+    int_sum: i128,
     big_sum: BigDecimal,
     dbl_sum: f64,
     count: u64,
@@ -556,6 +562,7 @@ impl NumericAcc {
     pub(crate) fn new() -> Self {
         Self {
             kind: NumKind::Integer,
+            int_sum: 0,
             big_sum: BigDecimal::zero(),
             dbl_sum: 0.0,
             count: 0,
@@ -573,6 +580,7 @@ impl NumericAcc {
             } else {
                 NumKind::Integer
             },
+            int_sum: 0,
             big_sum,
             dbl_sum: 0.0,
             count,
@@ -583,41 +591,69 @@ impl NumericAcc {
     pub(crate) fn from_double_total(dbl_sum: f64, count: u64) -> Self {
         Self {
             kind: NumKind::Double,
+            int_sum: 0,
             big_sum: BigDecimal::zero(),
             dbl_sum,
             count,
         }
     }
 
+    /// Add `rows` input values whose integer total is `total`: one row's
+    /// value, or a run of equal values folded at once by a fused scan (whose
+    /// inputs are all integers, so a run never meets the double state).
+    pub(crate) fn add_integer(&mut self, total: i128, rows: u64) {
+        self.count += rows;
+        if self.kind == NumKind::Double {
+            self.dbl_sum += total as f64;
+            return;
+        }
+        match self.int_sum.checked_add(total) {
+            Some(next) => self.int_sum = next,
+            None => {
+                self.big_sum += BigDecimal::from(self.int_sum);
+                self.int_sum = total;
+            }
+        }
+    }
+
     pub(crate) fn add(&mut self, v: NumericValue) {
-        self.count += 1;
         match v {
-            NumericValue::Long(n) => match self.kind {
-                NumKind::Double => self.dbl_sum += n as f64,
-                _ => self.big_sum += BigDecimal::from(n),
-            },
-            NumericValue::BigInt(b) => match self.kind {
-                NumKind::Double => self.dbl_sum += bigint_to_f64(&b),
-                _ => self.big_sum += BigDecimal::from(b),
-            },
-            NumericValue::Decimal(d) => match self.kind {
-                NumKind::Double => self.dbl_sum += d.to_f64().unwrap_or(0.0),
-                NumKind::Integer => {
-                    self.kind = NumKind::Decimal;
-                    self.big_sum += d;
+            NumericValue::Long(n) => self.add_integer(i128::from(n), 1),
+            NumericValue::BigInt(b) => {
+                self.count += 1;
+                match self.kind {
+                    NumKind::Double => self.dbl_sum += bigint_to_f64(&b),
+                    _ => self.big_sum += BigDecimal::from(b),
                 }
-                NumKind::Decimal => self.big_sum += d,
-            },
+            }
+            NumericValue::Decimal(d) => {
+                self.count += 1;
+                match self.kind {
+                    NumKind::Double => self.dbl_sum += d.to_f64().unwrap_or(0.0),
+                    NumKind::Integer => {
+                        self.kind = NumKind::Decimal;
+                        self.big_sum += d;
+                    }
+                    NumKind::Decimal => self.big_sum += d,
+                }
+            }
             NumericValue::Double(f) => {
+                self.count += 1;
                 if self.kind != NumKind::Double {
                     // Collapse exact accumulator into f64 once a double appears.
-                    self.dbl_sum = self.big_sum.to_f64().unwrap_or(0.0);
+                    self.dbl_sum = self.exact_total().to_f64().unwrap_or(0.0);
+                    self.int_sum = 0;
                     self.big_sum = BigDecimal::zero();
                     self.kind = NumKind::Double;
                 }
                 self.dbl_sum += f;
             }
         }
+    }
+
+    /// The exact (integer/decimal) total.
+    fn exact_total(&self) -> BigDecimal {
+        &self.big_sum + BigDecimal::from(self.int_sum)
     }
 
     /// Finalize as SPARQL SUM. The empty multiset sums to the additive identity
@@ -632,10 +668,14 @@ impl NumericAcc {
             return Binding::lit(FlakeValue::Long(0), xsd_integer());
         }
         match self.kind {
-            NumKind::Integer => integer_binding_from_bigdecimal(self.big_sum),
-            NumKind::Decimal => {
-                Binding::lit(FlakeValue::Decimal(Box::new(self.big_sum)), xsd_decimal())
-            }
+            NumKind::Integer => match i64::try_from(self.int_sum) {
+                Ok(n) if self.big_sum.is_zero() => Binding::lit(FlakeValue::Long(n), xsd_integer()),
+                _ => integer_binding_from_bigdecimal(self.exact_total()),
+            },
+            NumKind::Decimal => Binding::lit(
+                FlakeValue::Decimal(Box::new(self.exact_total())),
+                xsd_decimal(),
+            ),
             NumKind::Double => Binding::lit(FlakeValue::Double(self.dbl_sum), xsd_double()),
         }
     }
@@ -656,8 +696,8 @@ impl NumericAcc {
         }
         match self.kind {
             NumKind::Integer | NumKind::Decimal => {
-                let count_bd = BigDecimal::from(self.count as i64);
-                let avg = (self.big_sum / count_bd)
+                let count_bd = BigDecimal::from(self.count);
+                let avg = (self.exact_total() / count_bd)
                     .with_prec(AVG_DECIMAL_PRECISION)
                     .normalized();
                 Binding::lit(FlakeValue::Decimal(Box::new(avg)), xsd_decimal())
@@ -674,9 +714,7 @@ impl NumericAcc {
 /// inputs. Matches IEEE-754 decimal128 precision (34 digits) — well past
 /// xsd:double's ~17 digits of precision but small enough to keep output
 /// compact for typical financial / scientific aggregates.
-// Shared with the AVG fast path (fast_predicate_scalar_agg), whose integer
-// lane must produce byte-identical decimal output to finalize_avg.
-pub(crate) const AVG_DECIMAL_PRECISION: u64 = 34;
+const AVG_DECIMAL_PRECISION: u64 = 34;
 
 /// Best-effort `BigInt → f64`. Saturates at infinity for out-of-range values.
 fn bigint_to_f64(b: &BigInt) -> f64 {
@@ -1377,6 +1415,46 @@ mod tests {
         // integers returns xsd:decimal).
         assert_eq!(*val, FlakeValue::Decimal(Box::new(BigDecimal::from(20))));
         assert!(format!("{dtc:?}").contains("decimal"));
+    }
+
+    /// AVG divides by the full unsigned count: a count past i64::MAX must not
+    /// wrap negative.
+    #[test]
+    fn numeric_acc_avg_keeps_an_unsigned_count() {
+        let n = 1_u64 << 63;
+        let acc = NumericAcc::from_exact_total(BigDecimal::from(n), n, false);
+        assert_eq!(
+            acc.finalize_avg(),
+            Binding::lit(
+                FlakeValue::Decimal(Box::new(BigDecimal::from(1))),
+                xsd_decimal()
+            )
+        );
+    }
+
+    /// The i128 integer lane spills into the BigDecimal instead of overflowing,
+    /// and a double collapses the whole exact total, both halves included.
+    #[test]
+    fn numeric_acc_integer_lane_spills_and_collapses_exactly() {
+        let mut acc = NumericAcc::new();
+        acc.add_integer(i128::MAX, 1);
+        acc.add_integer(i128::MAX, 1);
+        acc.add(NumericValue::BigInt(BigInt::from(1)));
+        let expected = BigInt::from(i128::MAX) * 2 + 1;
+        assert_eq!(
+            acc.finalize_sum(),
+            Binding::lit(FlakeValue::BigInt(Box::new(expected)), xsd_integer())
+        );
+
+        let mut acc = NumericAcc::new();
+        acc.add_integer(i128::MAX, 1);
+        acc.add_integer(i128::MAX, 1);
+        acc.add(NumericValue::Double(0.5));
+        let collapsed: f64 = (BigInt::from(i128::MAX) * 2_u8).to_f64().unwrap() + 0.5;
+        assert_eq!(
+            acc.finalize_sum(),
+            Binding::lit(FlakeValue::Double(collapsed), xsd_double())
+        );
     }
 
     #[test]

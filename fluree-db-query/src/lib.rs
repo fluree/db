@@ -116,6 +116,7 @@ pub(crate) mod sid_iri;
 pub mod sort;
 pub mod sparql_results;
 pub(crate) mod stats_cache;
+pub use stats_cache::value_counts_for_root;
 pub mod stats_query;
 pub mod subquery;
 pub mod temporal_mode;
@@ -144,13 +145,14 @@ pub use distinct::DistinctOperator;
 pub use error::{QueryError, Result};
 pub use execute::{
     build_operator_tree, execute, expand_edge_annotation_patterns,
-    expand_edge_annotation_patterns_for, fast_paths_disabled, run_operator,
+    expand_edge_annotation_patterns_for, fast_paths_disabled, root_row_goal, run_operator,
     set_fast_paths_disabled, ContextConfig, ExecutableQuery,
 };
 pub use exists::ExistsOperator;
 pub use explain::{
-    explain_execution_hints, explain_patterns, ExecutionStrategyHint, ExplainPlan, FallbackReason,
-    OptimizationStatus, PatternDisplay, SelectivityInputs,
+    explain_execution_hints, explain_execution_hints_for_goal, explain_patterns,
+    explain_patterns_for_goal, explain_patterns_of_group, ExecutionStrategyHint, ExplainPlan,
+    FallbackReason, OptimizationStatus, PatternDisplay, SelectivityInputs,
 };
 pub use filter::FilterOperator;
 pub use geo_rewrite::rewrite_geo_patterns;
@@ -173,8 +175,8 @@ pub use operator::{BoxedOperator, Operator, OperatorState};
 pub use optional::OptionalOperator;
 pub use plan_node::{PlanEdge, PlanEdgeRel, PlanNode};
 pub use planner::{
-    extract_object_bounds_for_var, extract_range_constraints, is_property_join, PatternType,
-    RangeConstraint, RangeValue,
+    extract_object_bounds_for_var, extract_range_constraints, is_property_join,
+    seed_look_ahead_group, PatternType, RangeConstraint, RangeValue,
 };
 pub use policy::{QueryPolicyEnforcer, QueryPolicyExecutor};
 pub use project::ProjectOperator;
@@ -211,6 +213,18 @@ use execute::build_where_operators_seeded;
 pub fn planner_stats_view(db: GraphDbRef<'_>) -> Option<Arc<fluree_db_core::StatsView>> {
     let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
     stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), false)
+}
+
+/// The planner stats a query over `db` plans from, as execution reads them:
+/// the cached view with `allow_semantic_elision` as the query's planning
+/// context carries it. EXPLAIN plans from this so its orders are the ones
+/// that run.
+pub fn query_planner_stats_view(
+    db: GraphDbRef<'_>,
+    allow_semantic_elision: bool,
+) -> Option<Arc<fluree_db_core::StatsView>> {
+    let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
+    stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), allow_semantic_elision)
 }
 use fluree_db_core::GraphDbRef;
 use std::sync::Arc;

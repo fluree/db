@@ -1028,6 +1028,25 @@ impl Fluree {
         Ok(result)
     }
 
+    /// What an explain of `view` plans with: for a root view, the planner
+    /// stats execution reads and its semantic-elision gate, so the reported
+    /// plans are the ones that run. A governed view plans without statistics
+    /// (see `prepare_explain_view`).
+    async fn explain_scope<'a>(
+        &self,
+        view: &'a GraphDb,
+    ) -> Result<crate::explain::ExplainScope<'a>> {
+        let root = view.is_root();
+        let union_eligible = super::union_graph::may_read_union_default_graph(view);
+        Ok(crate::explain::ExplainScope {
+            allow_semantic_elision: root,
+            db: root.then(|| view.as_graph_db_ref()),
+            union_eligible,
+            union_by_default: union_eligible && self.reads_union_default_graph(view, None).await?,
+            union_view: union_eligible.then_some(view),
+        })
+    }
+
     /// Explain may show query structure, but a scoped caller must not learn
     /// unrestricted cardinalities.
     /// Keep the normal snapshot on the root path; only governed explains clone.
@@ -1049,7 +1068,7 @@ impl Fluree {
             &db.snapshot,
             query_json,
             db.default_context.as_ref(),
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1073,7 +1092,7 @@ impl Fluree {
             sparql,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1138,7 +1157,7 @@ impl Fluree {
             cypher,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }

@@ -1505,6 +1505,8 @@ pub(crate) fn stats_record_for_remapped_run_record(
         t: record.t as i64,
         op: record.op != 0,
         lang_id: record.lang_id,
+        integer: None,
+        o_type: None,
     }
 }
 

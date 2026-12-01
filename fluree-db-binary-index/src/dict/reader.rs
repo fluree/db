@@ -361,17 +361,19 @@ impl DictTreeReader {
         refs: &crate::format::wire_helpers::DictTreeRefs,
         leaflet_cache: Option<&Arc<LeafletCache>>,
     ) -> io::Result<Self> {
-        Self::load_refs(cs, refs, leaflet_cache).await
+        Self::load_refs(cs, refs, leaflet_cache, None).await
     }
 
     /// [`Self::from_refs`] for a reload: returns `prev` itself when it was
     /// built from the same branch cid, which is sound because branches are
     /// immutable content-addressed blobs — the same cid is the same bytes.
+    /// A new branch `written` holds is taken from there, not storage.
     pub async fn from_refs_reusing(
         cs: &Arc<dyn ContentStore>,
         refs: &crate::format::wire_helpers::DictTreeRefs,
         leaflet_cache: Option<&Arc<LeafletCache>>,
         prev: Option<&Arc<DictTreeReader>>,
+        written: Option<&crate::read::written::WrittenObjects>,
     ) -> io::Result<Arc<Self>> {
         if let Some(prev) = prev {
             let same_branch = prev.branch_cid.as_ref() == Some(&refs.branch);
@@ -384,7 +386,7 @@ impl DictTreeReader {
                 return Ok(Arc::clone(prev));
             }
         }
-        let reader = Self::load_refs(cs, refs, leaflet_cache).await?;
+        let reader = Self::load_refs(cs, refs, leaflet_cache, written).await?;
         Ok(Arc::new(reader))
     }
 
@@ -392,9 +394,9 @@ impl DictTreeReader {
         cs: &Arc<dyn ContentStore>,
         refs: &crate::format::wire_helpers::DictTreeRefs,
         leaflet_cache: Option<&Arc<LeafletCache>>,
+        written: Option<&crate::read::written::WrittenObjects>,
     ) -> io::Result<Self> {
-        let branch_bytes = cs
-            .get(&refs.branch)
+        let branch_bytes = crate::read::written::fetch(cs.as_ref(), written, &refs.branch)
             .await
             .map_err(|e| io::Error::other(format!("failed to load branch: {e}")))?;
         let branch = DictBranch::decode(&branch_bytes)?;
@@ -724,8 +726,35 @@ impl DictTreeReader {
         start_key: &[u8],
         end_key: &[u8],
     ) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        let mut results = Vec::new();
+        self.visit_range_leaves(start_key, end_key, |leaf| {
+            for (key, id) in leaf.scan_range(start_key, end_key) {
+                results.push((key.into_owned(), id));
+            }
+        })?;
+        Ok(results)
+    }
+
+    /// IDs whose keys are in `[start_key, end_key)`, in key order, without
+    /// retaining the keys. Prefix lookups need only these IDs; hashed keys
+    /// need not order them by value or by ID.
+    pub fn reverse_range_scan_ids(&self, start_key: &[u8], end_key: &[u8]) -> io::Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        self.visit_range_leaves(start_key, end_key, |leaf| {
+            leaf.visit_range_ids(start_key, end_key, |id| ids.push(id));
+        })?;
+        Ok(ids)
+    }
+
+    /// Load and visit each leaf that can intersect `[start_key, end_key)`.
+    fn visit_range_leaves(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        mut visit: impl FnMut(&ReverseLeaf<'_>),
+    ) -> io::Result<()> {
         if self.branch.leaves.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         // The first leaf that can hold a key >= start_key: leaves are sorted
@@ -735,8 +764,6 @@ impl DictTreeReader {
             .branch
             .leaves
             .partition_point(|leaf| leaf.last_key.as_slice() < start_key);
-
-        let mut results = Vec::new();
 
         for leaf_idx in start_leaf..self.branch.leaves.len() {
             let leaf_entry = &self.branch.leaves[leaf_idx];
@@ -749,12 +776,10 @@ impl DictTreeReader {
             let leaf_data = self.load_leaf(&leaf_entry.address)?;
             let leaf = ReverseLeaf::from_bytes(&leaf_data)?;
 
-            for (key, id) in leaf.scan_range(start_key, end_key) {
-                results.push((key.into_owned(), id));
-            }
+            visit(&leaf);
         }
 
-        Ok(results)
+        Ok(())
     }
 
     /// Residency-mode leaf load: no filesystem and no sync→async bridge —
@@ -1014,6 +1039,72 @@ mod tests {
         assert_eq!(got.len() as u64, 64 - got[0].1);
     }
 
+    /// ID scans retain key order (not ID order), cross leaf boundaries and
+    /// use half-open bounds, including a start in a gap between leaves.
+    #[test]
+    fn id_range_scans_cross_plain_and_front_coded_leaves() {
+        use crate::dict::reverse_leaf::LeafFormat;
+
+        for n in [0u64, 1, 128] {
+            let mut entries: Vec<_> = (0..n)
+                .map(|i| ReverseEntry {
+                    key: format!("{}{:04}", ["Co", "a", "é", "😀"][i as usize % 4], i * 2)
+                        .into_bytes(),
+                    id: u64::MAX - i,
+                })
+                .collect();
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
+            for format in [
+                LeafFormat::Plain,
+                LeafFormat::FrontCoded {
+                    ns_relative_ids: false,
+                },
+                LeafFormat::FrontCoded {
+                    ns_relative_ids: true,
+                },
+            ] {
+                let built =
+                    builder::build_reverse_tree_as(entries.clone(), 200, format, KeyScheme::Raw)
+                        .unwrap();
+                let mut ranges = vec![
+                    (vec![], vec![0xFF]),
+                    (b"Co".to_vec(), b"Cp".to_vec()),
+                    ("é".as_bytes().to_vec(), "ê".as_bytes().to_vec()),
+                    (b"a".to_vec(), b"a".to_vec()),
+                    (b"z".to_vec(), b"zz".to_vec()),
+                    (vec![0xFF], vec![0xFF, 0xFF]),
+                ];
+                if n > 1 {
+                    assert!(built.leaves.len() > 2);
+                    let mut gap = built.branch.leaves[0].last_key.clone();
+                    gap.push(0);
+                    assert!(gap < built.branch.leaves[1].first_key);
+                    ranges.push((gap, built.branch.leaves[2].first_key.clone()));
+                }
+                let leaves = built
+                    .branch
+                    .leaves
+                    .iter()
+                    .zip(&built.leaves)
+                    .map(|(entry, artifact)| (entry.address.clone(), artifact.bytes.clone()))
+                    .collect();
+                let reader = DictTreeReader::from_memory(built.branch, leaves);
+                for (start, end) in ranges {
+                    let expected: Vec<_> = entries
+                        .iter()
+                        .filter(|e| e.key >= start && e.key < end)
+                        .map(|e| e.id)
+                        .collect();
+                    assert_eq!(
+                        reader.reverse_range_scan_ids(&start, &end).unwrap(),
+                        expected,
+                        "{format:?}, {start:?}..{end:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Content store whose blobs live in files it hands out through
     /// `get_local`, counting how often it is asked — the probe a reader must
     /// not make while it is built.
@@ -1159,7 +1250,7 @@ mod tests {
         grown.extend(high.iter().cloned());
         let refs_v2 = stored_tree(&store, &grown).await;
 
-        let v1 = DictTreeReader::from_refs_reusing(&cs, &refs_v1, None, None)
+        let v1 = DictTreeReader::from_refs_reusing(&cs, &refs_v1, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1170,7 +1261,7 @@ mod tests {
         assert_eq!(v1.reverse_lookup(b"c").unwrap(), Some(2));
         assert_eq!(store.resolves.load(Ordering::Relaxed), 1);
 
-        let same = DictTreeReader::from_refs_reusing(&cs, &refs_v1, None, Some(&v1))
+        let same = DictTreeReader::from_refs_reusing(&cs, &refs_v1, None, Some(&v1), None)
             .await
             .unwrap();
         assert!(
@@ -1178,7 +1269,7 @@ mod tests {
             "an unchanged branch cid must hand back the previous reader"
         );
 
-        let v2 = DictTreeReader::from_refs_reusing(&cs, &refs_v2, None, Some(&v1))
+        let v2 = DictTreeReader::from_refs_reusing(&cs, &refs_v2, None, Some(&v1), None)
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(&v2, &v1));
