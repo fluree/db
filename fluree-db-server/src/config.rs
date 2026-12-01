@@ -553,8 +553,8 @@ pub struct ServerConfig {
     /// while it runs, and removes them when it ends. They are plaintext even
     /// when storage is encrypted, so put this directory on an encrypted volume
     /// in that case. Applies to every build this server runs: background
-    /// indexing, an admin reindex, and under Raft the leader's catch-up
-    /// sweeps.
+    /// indexing, an admin reindex, a bulk import (unless `FLUREE_IMPORT_DIR`
+    /// is set), and under Raft the leader's catch-up sweeps.
     #[arg(long, env = "FLUREE_INDEX_STAGING_DIR")]
     pub index_staging_dir: Option<std::path::PathBuf>,
 

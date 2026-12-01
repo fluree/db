@@ -155,3 +155,39 @@ async fn without_a_worker_the_configuration_keeps_the_staging_dir() {
     assert_eq!(config.data_dir.as_deref(), Some(staging.path()));
     assert!(config.ledger_config_provider.is_some());
 }
+
+/// A bulk import stages under the staging directory too, in an `import`
+/// directory of its own beside a rebuild's, unless `FLUREE_IMPORT_DIR` names
+/// another place. CI leaves that variable unset.
+#[tokio::test]
+async fn a_bulk_import_stages_under_the_staging_dir() {
+    assert!(
+        std::env::var_os("FLUREE_IMPORT_DIR").is_none(),
+        "FLUREE_IMPORT_DIR overrides the staging directory for imports"
+    );
+    let storage = tempfile::tempdir().expect("tempdir");
+    let staging = tempfile::tempdir().expect("tempdir");
+    let source = tempfile::tempdir().expect("tempdir");
+    let ttl = source.path().join("data.ttl");
+    std::fs::write(
+        &ttl,
+        "<http://example.org/alice> <http://example.org/name> \"Alice\" .\n",
+    )
+    .expect("write source");
+    let fluree = FlureeBuilder::file(storage.path().to_string_lossy().to_string())
+        .with_index_staging_dir(staging.path())
+        .build()
+        .expect("build");
+
+    fluree
+        .create("it/data-dir-import:main")
+        .import(&ttl)
+        .threads(1)
+        .execute()
+        .await
+        .expect("import");
+    assert!(staging
+        .path()
+        .join("it/data-dir-import/main/import")
+        .is_dir());
+}

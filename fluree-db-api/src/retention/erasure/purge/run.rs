@@ -733,7 +733,8 @@ impl Fluree {
                 .map_err(scratch)?;
             }
             for holder in &holders {
-                swept += crate::import::clear_import_residue(holder).map_err(scratch)?;
+                swept += crate::import::clear_import_residue(data_dir.as_deref(), holder)
+                    .map_err(scratch)?;
                 // The default spill directory, and the indexer's own.
                 swept += fluree_db_indexer::clear_rebuild_residue(None, holder).map_err(scratch)?;
                 if let Some(dir) = &data_dir {

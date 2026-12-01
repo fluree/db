@@ -549,18 +549,22 @@ it to a directory on an encrypted volume:
 
 - **Server:** `--index-staging-dir` (`FLUREE_INDEX_STAGING_DIR`, or
   `index_staging_dir` under `[server.indexing]` in the config file).
-  Background indexing, an admin reindex, and under Raft the leader's catch-up
-  sweeps all stage there.
+  Background indexing, an admin reindex, a bulk import, and under Raft the
+  leader's catch-up sweeps all stage there.
 - **Embedded:** `FlureeBuilder::with_index_staging_dir`, which also reaches
-  `Fluree::reindex` and `Fluree::build_index`. A `data_dir` in the
-  `IndexerConfig` given to `FlureeBuilder::with_indexer_config` does the same.
+  `Fluree::reindex`, `Fluree::build_index` and a bulk import. A `data_dir` in
+  the `IndexerConfig` given to `FlureeBuilder::with_indexer_config` does the
+  same.
 
 A build logs a warning when storage is encrypted and no directory is set.
 
-A bulk import stages the same kind of plaintext, but not under `data_dir`: it
-uses `$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`, or the directory
-named by `FLUREE_IMPORT_DIR`. For an encrypted deployment, point
-`FLUREE_IMPORT_DIR` at an encrypted volume too. Import removes its session
+A bulk import stages the same kind of plaintext, under
+`{data_dir}/{ledger}/import/{session}` when the instance has a staging
+directory, and otherwise under
+`$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`. `FLUREE_IMPORT_DIR`
+takes precedence over both: when it is set, imports stage under
+`{FLUREE_IMPORT_DIR}/{ledger}/tmp_import/{session}`, so on an encrypted
+deployment that directory must be on an encrypted volume too. Import removes its session
 directory when it finishes, on success or error, unless `cleanup_local_files`
 is turned off. Unlike a rebuild, an import that panics or is cancelled leaves
 its session directory behind
