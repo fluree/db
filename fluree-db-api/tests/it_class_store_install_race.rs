@@ -136,7 +136,7 @@ fn drop_during_install(data: &str, drop: &str) {
         let installing = handle.clone();
         let install = tokio::spawn(async move {
             installing
-                .apply_index_v2(&root_id, cs, None, installing.line())
+                .apply_index_v2(&root_id, 0, cs, None, installing.line())
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(30), at_lock)
