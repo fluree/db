@@ -496,12 +496,13 @@ are outside it by design:
   head commit and index root ids, default-context and config ids, and
   graph-source definitions including their configuration (for example a BM25
   index's query, or an Iceberg or R2RML source's settings). They hold no
-  flakes or commit data. Under Raft the same state is also in each node's Raft
-  log and snapshots under `--raft-storage-path`, which Fluree does not
-  encrypt. The log holds no transaction or commit data either: those are
-  written to the encrypted storage, and the log names them by content id. Put
-  that directory on an encrypted volume when those names and settings must be
-  protected at rest.
+  flakes or commit data.
+- **The Raft log and snapshots.** Under Raft the same state is also in each
+  node's Raft log and snapshots under `--raft-storage-path`, which Fluree does
+  not encrypt. Transactions and commits are written to the encrypted storage
+  and the log names them by content id, but the log and snapshots can still
+  hold values that came from writes. On an encrypted cluster, put
+  `--raft-storage-path` on an encrypted volume.
 - **Nothing else on local disk, once a build is done.** Readers of remote
   storage (S3, a peer's upstream) keep a read-through disk cache of index
   artifacts (`$TMPDIR/fluree_binary_cache` by default, or
