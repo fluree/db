@@ -455,6 +455,25 @@ fn parse_image(
 
 #[cfg(test)]
 mod tests {
+    /// Every `fluree-doc-*` pin in the workspace `Cargo.toml` names the
+    /// revision the parse cache is keyed on, so a bump that misses
+    /// `DOC_PARSE_REV` can't serve an older engine's cached parse as current.
+    #[test]
+    fn every_pin_is_the_parse_cache_revision() {
+        let pins: Vec<&str> = include_str!("../../Cargo.toml")
+            .lines()
+            .filter(|line| line.starts_with("fluree-doc-") && line.contains("fluree-doc-parse"))
+            .map(|line| {
+                let rev = line.split("rev = \"").nth(1).expect("a pinned rev");
+                &rev[..rev.find('"').expect("a closing quote")]
+            })
+            .collect();
+        assert!(!pins.is_empty(), "no fluree-doc-parse pins found");
+        for rev in pins {
+            assert_eq!(rev, super::DOC_PARSE_REV);
+        }
+    }
+
     use super::*;
     use crate::config::ModelEndpoint;
 
