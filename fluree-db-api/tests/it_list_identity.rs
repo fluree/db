@@ -764,12 +764,12 @@ async fn a_list_in_a_shacl_path_list_is_a_sequence() {
     turtle(
         &fluree,
         ledger,
-        r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+        r"@prefix sh: <http://www.w3.org/ns/shacl#> .
         ex:Alt sh:targetClass ex:AltThing ; sh:property [
             sh:path [ sh:alternativePath ((ex:a ex:b) ex:c) ] ; sh:maxCount 1 ] .
         ex:Seq sh:targetClass ex:SeqThing ;
             sh:property [ sh:path ((ex:a ex:b) ex:c) ; sh:maxCount 1 ] .
-        ex:m ex:b ex:n1, ex:n2 . ex:n1 ex:c 1 . ex:n2 ex:c 2 ."#,
+        ex:m ex:b ex:n1, ex:n2 . ex:n1 ex:c 1 . ex:n2 ex:c 2 .",
     )
     .await;
 
