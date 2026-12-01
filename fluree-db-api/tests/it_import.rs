@@ -4051,6 +4051,61 @@ async fn import_trig_blocks_named_by_the_ledger_address() {
     assert_eq!(registered, ["http://example.org/g1"]);
 }
 
+/// A bulk import folds an anonymous cell into its list only when it says
+/// nothing more, whichever order its triples are written in: one with a
+/// triple of its own stays a node, its triples kept.
+#[tokio::test]
+async fn import_folds_only_a_plain_anonymous_cell() {
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build file-backed Fluree");
+    let ttl = write_ttl(
+        data_dir.path(),
+        "cells.ttl",
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         ex:a ex:p ( [ rdf:first 1 ; rdf:rest rdf:nil ] 3 ) .\n\
+         ex:b ex:p ( [ rdf:first 1 ; rdf:rest rdf:nil ; ex:note 0 ] 3 ) .\n\
+         ex:c ex:p ( [ ex:note 0 ; rdf:first 1 ; rdf:rest rdf:nil ] 3 ) .\n\
+         ex:d ex:p ( [ ex:k 1 ] [ ex:k 2 ] ) .\n",
+    );
+    let id = "test/import-plain-cells:main";
+    fluree
+        .create(id)
+        .import(&ttl)
+        .execute()
+        .await
+        .expect("import");
+    let ledger = fluree.ledger(id).await.expect("load");
+    let run = |query: &'static str| {
+        let fluree = &fluree;
+        let ledger = &ledger;
+        async move {
+            support::query_sparql(fluree, ledger, query)
+                .await
+                .expect(query)
+                .to_jsonld(&ledger.snapshot)
+                .expect("to_jsonld")
+        }
+    };
+    let crawl = json!({"@context": {"ex": "http://example.org/"}, "select": {"ex:a": ["*"]}});
+    let out = support::query_jsonld_formatted(&fluree, &ledger, &crawl)
+        .await
+        .expect("crawl");
+    assert_eq!(out[0]["ex:p"], json!({"@list": [{"@list": [1]}, 3]}));
+    let kept = run("PREFIX ex: <http://example.org/>
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         SELECT ?s ?note WHERE { ?s ex:p ?c . ?c rdf:first 1 ; ex:note ?note } ORDER BY ?s")
+    .await;
+    assert_eq!(kept, json!([["ex:b", 0], ["ex:c", 0]]));
+    let nodes = run("PREFIX ex: <http://example.org/>
+         SELECT ?k WHERE { ex:d ex:p ?n . ?n ex:k ?k } ORDER BY ?k")
+    .await;
+    assert_eq!(nodes, json!([[1], [2]]));
+}
+
 /// Two lists on one property stay two lists through bulk import — in one
 /// chunk, and in two chunks parsed by different workers, which share the
 /// owners of the lists stored compactly.

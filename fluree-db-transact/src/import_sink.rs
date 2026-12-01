@@ -873,9 +873,12 @@ mod inner {
         /// outside their statement names: a nested `( … )`'s cells among
         /// them.
         anon: HashSet<Sid>,
-        /// The chunk's triples about an anonymous node, held until it ends
-        /// so a list's inner `( … )` is folded into it
-        /// ([`crate::lists::nest_lists`]).
+        /// By term id, whether the term is an anonymous node that may still
+        /// be a list's cell: checked per triple without hashing its subject.
+        anon_terms: Vec<bool>,
+        /// The chunk's `rdf:first` and `rdf:rest` triples about an anonymous
+        /// node, held until it ends so a list's inner `( … )` is folded into
+        /// it ([`crate::lists::nest_lists`]).
         held: Vec<Flake>,
         /// The owners whose list another chunk of the import has stored
         /// compactly, when not the spool context's.
@@ -962,6 +965,7 @@ mod inner {
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
                 anon: HashSet::new(),
+                anon_terms: Vec::new(),
                 held: Vec::new(),
                 list_owners: None,
                 pending_links: HashMap::new(),
@@ -996,6 +1000,7 @@ mod inner {
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
                 anon: HashSet::new(),
+                anon_terms: Vec::new(),
                 held: Vec::new(),
                 list_owners: None,
                 pending_links: HashMap::new(),
@@ -1303,7 +1308,7 @@ mod inner {
                 ),
             };
             if list_index.is_none() {
-                if self.names_anonymous(&flake) {
+                if self.holds_for_lists(subject, &flake) {
                     self.held.push(flake);
                 } else {
                     self.write_flake(&flake);
@@ -1329,16 +1334,37 @@ mod inner {
             self.lists[list].0.push(flake);
         }
 
-        /// Whether `flake` is about an anonymous node of this chunk, or names
-        /// one in a triple term.
-        fn names_anonymous(&self, flake: &Flake) -> bool {
-            if self.anon.is_empty() {
+        /// Whether `flake`, about `subject`, waits for the chunk's end to be
+        /// folded into a list: an `rdf:first` or `rdf:rest` of an anonymous
+        /// node of this chunk. Any other triple about one, or a triple term
+        /// naming one, rules it out as a cell, and is written straight away.
+        fn holds_for_lists(&mut self, subject: TermId, flake: &Flake) -> bool {
+            if let FlakeValue::TripleTerm(term) = &flake.o {
+                if !self.anon.is_empty() {
+                    self.anon.remove(&term.s);
+                    if let FlakeValue::Ref(o) = &term.o {
+                        self.anon.remove(o);
+                    }
+                }
+            }
+            let Some(anon) = self.anon_terms.get_mut(subject.index() as usize) else {
+                return false;
+            };
+            if !*anon {
                 return false;
             }
-            self.anon.contains(&flake.s)
-                || matches!(&flake.o, FlakeValue::TripleTerm(term)
-                    if self.anon.contains(&term.s)
-                        || matches!(&term.o, FlakeValue::Ref(o) if self.anon.contains(o)))
+            let p = &flake.p;
+            if p.namespace_code == fluree_vocab::namespaces::RDF
+                && matches!(
+                    p.name.as_ref(),
+                    fluree_vocab::predicates::RDF_FIRST | fluree_vocab::predicates::RDF_REST
+                )
+            {
+                return true;
+            }
+            *anon = false;
+            self.anon.remove(&flake.s);
+            false
         }
 
         /// Write `flake` to the commit, and to the spool once encoded.
@@ -1527,7 +1553,13 @@ mod inner {
                     );
                     let sid = self.skolemize(&label);
                     self.anon.insert(sid.clone());
-                    self.add_term(ResolvedTerm::Sid(sid))
+                    let id = self.add_term(ResolvedTerm::Sid(sid));
+                    let i = id.index() as usize;
+                    if self.anon_terms.len() <= i {
+                        self.anon_terms.resize(i + 1, false);
+                    }
+                    self.anon_terms[i] = true;
+                    id
                 }
             }
         }
