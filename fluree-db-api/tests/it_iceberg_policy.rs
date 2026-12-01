@@ -2315,7 +2315,7 @@ const REFUSED: &str = "refused";
 
 fn refusal_or(e: impl std::fmt::Display) -> String {
     let e = e.to_string();
-    if e.contains("refused: this ledger's f:policyDefaults") {
+    if e.contains("refused: the configured policy") {
         REFUSED.to_string()
     } else {
         e

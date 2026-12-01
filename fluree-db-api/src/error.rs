@@ -256,12 +256,14 @@ pub enum ApiError {
     #[error("Invalid configuration: {0}")]
     Config(String),
 
-    /// Request policy options that would change a ledger's configured policy
-    /// defaults (`f:policyDefaults`) where its `f:overrideControl` does not let
-    /// this request override them.
+    /// Policy options that would change the configured policy defaults (a
+    /// ledger's `f:policyDefaults`, or a graph source's registration) where
+    /// their `f:overrideControl` does not let this request override them. An
+    /// option may come from the caller, its credential, or the server's
+    /// default policy class, which all reach the gate as request options.
     #[error(
-        "request policy option{} {} refused: this ledger's f:policyDefaults {control}, \
-         so its configured policy holds for this request",
+        "policy option{} {} (from the request, its credential or the server's default) \
+         refused: the configured policy {control}, so it holds for this request",
         if .options.len() == 1 { "" } else { "s" },
         .options.join(", ")
     )]
@@ -269,7 +271,7 @@ pub enum ApiError {
         /// The refused options, by request name (`policy-class`, `policy`,
         /// `policy-values`, `default-allow`).
         options: Vec<&'static str>,
-        /// What the ledger's control is, as the reason.
+        /// What the configured control is, as the reason.
         control: &'static str,
     },
 
