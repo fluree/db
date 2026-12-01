@@ -518,11 +518,19 @@ comparing each step's `details.estimate.output-rows` with its `actual.rows`:
 its `rows` add up over every open, so compare the estimate with the rows per
 open instead.
 
-Analyze is not available under a policy, since the measured rows would reveal
-what the policy hides from estimates. The other explain lanes (JSON-LD and
-Cypher over HTTP, `FROM` clauses, the connection-scoped endpoint) return `400`
-for `analyze=true`. Work a search or vector operator builds while it runs is
+Analyze runs as `/query` would run the request: under the caller's verified
+identity, the server's query timeout, and the tighter of the
+`fluree-max-fuel` header and a `# PRAGMA max-fuel` in the query.
+
+Analyze is not available under a policy, a ledger's configured default policy
+included, since the measured rows would reveal what the policy hides from
+estimates. The other explain lanes (JSON-LD and Cypher over HTTP, `FROM`
+clauses, the connection-scoped endpoint) return `400` for `analyze=true`, as do
+the query endpoints. Work a search or vector operator builds while it runs is
 measured as part of that operator.
+
+The report is diagnostic output: its fields and their shape can change between
+releases.
 
 A query that is not analyzed runs its own operators: the instrumentation is
 chosen once, when the query is prepared.

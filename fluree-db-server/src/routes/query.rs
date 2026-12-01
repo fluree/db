@@ -344,6 +344,18 @@ impl SparqlParams {
         Ok(())
     }
 
+    /// Refuse `analyze=true` on an endpoint that does not run it, so it is
+    /// never a silent no-op: a plan or an answer read as the measured run.
+    pub(crate) fn refuse_analyze(&self, endpoint: &str) -> Result<()> {
+        if !self.analyze {
+            return Ok(());
+        }
+        Err(ServerError::bad_request(format!(
+            "`analyze=true` is not supported on {endpoint}; it runs on a ledger's explain \
+             endpoint (/v1/fluree/explain/<ledger>) for a SPARQL query without FROM clauses"
+        )))
+    }
+
     /// Whether the request names a dataset through protocol parameters.
     pub(crate) fn has_dataset(&self) -> bool {
         !self.default_graph_uri.is_empty() || !self.named_graph_uri.is_empty()
@@ -757,6 +769,7 @@ pub async fn query(
     // Detect input format before span creation so otel.name is set at open time
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else if headers.is_cypher_query() {
@@ -1182,6 +1195,7 @@ pub async fn query_ledger(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {
@@ -4335,6 +4349,7 @@ pub async fn explain(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the connection explain endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {
