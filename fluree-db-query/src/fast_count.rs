@@ -518,14 +518,12 @@ fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u6
 /// The NumBig o_types ([`OType::is_num_big`]) are numeric but equality-only,
 /// so they are excluded.
 ///
-/// Not `xsd:float`: its key orders the double it was written as, while a
-/// FILTER compares it rounded to single precision, so `"16777217"^^xsd:float`
-/// keys above `16777216` but compares equal to it. Storing a float as the
-/// double nearest its shortest decimal form does not end this either: that
-/// double is not the widened value FILTER compares (`"0.1"^^xsd:float`
-/// stores 0.1, FILTER compares 0.100000001…). Reading float keys again needs
-/// the bound mapped into the float domain first: the first float whose
-/// widened value passes, then that float's stored double as the key.
+/// Not `xsd:float`: its key orders the double nearest its shortest decimal
+/// form, while a FILTER compares the float widened from single precision,
+/// and the two differ (`"0.1"^^xsd:float` stores 0.1, FILTER compares
+/// 0.100000001…). Reading float keys again needs the bound mapped into the
+/// float domain first: the first float whose widened value passes, then that
+/// float's stored double as the key.
 pub(crate) fn otype_okey_order_comparable(ot: OType) -> bool {
     ot.is_integer() || ot == OType::XSD_DOUBLE || ot == OType::XSD_DECIMAL_INLINE
 }
