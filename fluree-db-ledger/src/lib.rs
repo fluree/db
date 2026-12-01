@@ -156,7 +156,8 @@ impl InstalledIndex {
     /// Whether the root `id` at `t` replaces this one: a newer index, or
     /// another root at the same `t` (a compaction, a reindex). Never the root
     /// this one replaced, which a record read before the replacement still
-    /// names: at an equal `t` nothing else orders the two.
+    /// names. For any other root at equal `t`, this assumes the caller
+    /// obtained the current published head: the IDs alone cannot order it.
     pub fn is_replaced_by(&self, t: i64, id: &ContentId) -> bool {
         match &self.id {
             Some(installed) if t == self.t => id != installed && self.replaced.as_ref() != Some(id),
