@@ -406,7 +406,10 @@ just logged:
   ledger's graph (`f:rulesSource` with `f:ledger`), the `t` that ledger was
   read at and its `commit_id` there, the graph a query's `rulesFrom` names
   (with the `t` its pin resolved to and the `commit_id` at that `t`), or this
-  ledger's own `f:rulesSource` graph at the query's `t`. `data`, on any materialization (OWL 2 RL as
+  ledger's own `f:rulesSource` graph at the query's `t`. A ledger's default
+  graph, which has no IRI of its own, is named by the `f:defaultGraph` IRI
+  (`https://ns.flur.ee/db#defaultGraph`) there, however the config or the
+  `rulesFrom` selected it. `data`, on any materialization (OWL 2 RL as
   well), names what the run reasoned over: the queried ledger (a dataset's
   primary one), the `t` it was read at, and the `commit_id` that produced
   that `t`. Together that is the record of a run:

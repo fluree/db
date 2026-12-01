@@ -356,6 +356,87 @@ async fn the_tally_names_the_rule_set_and_a_rules_source_graph() {
     );
 }
 
+/// An `f:rulesSource` naming the default graph, read by a query whose default
+/// graph is a named graph, is a graph the query does not read. The tally
+/// names it by the `f:defaultGraph` IRI, as it names another ledger's default
+/// graph: leaving `rules_source` out would read as "the rules are in the
+/// graph the query reads". A query over the default graph itself reads the
+/// rules where they are, and reports no source.
+#[tokio::test]
+async fn the_tally_names_the_default_graph_as_a_rules_source() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "rules-src/tally-default-graph:main";
+    let family_iri = "http://example.org/family";
+    let ledger = fluree
+        .insert(
+            genesis_ledger(&fluree, ledger_id),
+            &json!({
+                "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                "@id": "ex:grandparentRule",
+                "f:rule": {"@type": "@json", "@value": {
+                    "@context": {"ex": "http://example.org/"},
+                    "where":    {"@id": "?p", "ex:parent": {"ex:parent": "?g"}},
+                    "insert":   {"@id": "?p", "ex:grandparent": {"@id": "?g"}}
+                }}
+            }),
+        )
+        .await
+        .expect("store the rule in the default graph")
+        .ledger;
+    let cfg = config_iri(ledger_id);
+    let ledger = fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <{cfg}> {{
+                <urn:cfg:main>      rdf:type          f:LedgerConfig ;
+                                    f:datalogDefaults <urn:cfg:datalog> .
+                <urn:cfg:datalog>   f:datalogEnabled  true ;
+                                    f:rulesSource     <urn:cfg:rules-ref> .
+                <urn:cfg:rules-ref> rdf:type          f:GraphRef ;
+                                    f:graphSource     <urn:cfg:rules-src> .
+                <urn:cfg:rules-src> f:graphSelector   f:defaultGraph .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("f:rulesSource naming the default graph")
+        .ledger;
+    let family = |graph: &str| {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "insert": [
+                ["graph", graph, {"@id": "ex:alice", "ex:parent": {"@id": "ex:bob"}}],
+                ["graph", graph, {"@id": "ex:bob", "ex:parent": {"@id": "ex:charlie"}}]
+            ]
+        })
+    };
+    let ledger = fluree
+        .update(ledger, &family(family_iri))
+        .await
+        .expect("family data in a named graph")
+        .ledger;
+    insert_family_data(&fluree, ledger).await;
+
+    let named = grandparent_tally_from(&fluree, json!(format!("{ledger_id}#{family_iri}"))).await;
+    assert_eq!(
+        named.rules_fired.get("http://example.org/grandparentRule"),
+        Some(&1),
+        "the default graph's rule ran over the named graph: {:?}",
+        named.rules_fired
+    );
+    let source = named
+        .rules_source
+        .expect("rules read from a graph the query does not read are reported");
+    assert_eq!(source.ledger, ledger_id);
+    assert_eq!(source.graph, fluree_vocab::config_iris::DEFAULT_GRAPH);
+
+    let default = grandparent_tally_from(&fluree, json!(ledger_id)).await;
+    assert_eq!(default.rules_source, None);
+}
+
 /// The tracked `reasoning` block of a grandparent query whose `from` is
 /// `from` (a ledger address, or several for a dataset).
 async fn grandparent_tally_from(

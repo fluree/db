@@ -282,6 +282,56 @@ async fn rules_from_reads_the_rules_at_its_pin() {
     );
 }
 
+/// A `rulesFrom` naming a ledger's default graph (no graph, or `urn:default`)
+/// reports it by the `f:defaultGraph` IRI, as the tally names every default
+/// graph. Written after the `#`, that IRI names the default graph again, so
+/// the record replays as a `rulesFrom`.
+#[tokio::test]
+async fn rules_from_the_default_graph_names_it_in_the_tally() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/default-graph-rules:main",
+        "test/rules-from/default-graph-model:main",
+        "test/rules-from/default-graph-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    let receipt = fluree
+        .insert(
+            fluree.ledger(rules_id).await.expect("load R"),
+            &json!({"@context": {"ex": EX, "f": "https://ns.flur.ee/db#"}, "@graph": [
+                account_rule("ex:inDefault", "ex:DefaultGraphDerived")
+            ]}),
+        )
+        .await
+        .expect("a rule in R's default graph")
+        .receipt;
+
+    for address in [
+        rules_id.to_string(),
+        format!("{rules_id}#{}", fluree_db_core::DEFAULT_GRAPH_IRI),
+        format!("{rules_id}#{}", fluree_vocab::config_iris::DEFAULT_GRAPH),
+    ] {
+        let (rows, tally) = classes(&fluree, data_id, json!({"rulesFrom": address}))
+            .await
+            .unwrap_or_else(|e| panic!("{address}: {e:?}"));
+        assert!(
+            has(&rows, "ex:alice", "ex:DefaultGraphDerived"),
+            "{address}: {rows:?}"
+        );
+        assert_eq!(rule_ids(&tally), [format!("{EX}inDefault")], "{address}");
+        assert_eq!(
+            tally.rules_source,
+            Some(RulesSourceTally {
+                ledger: rules_id.to_string(),
+                graph: fluree_vocab::config_iris::DEFAULT_GRAPH.to_string(),
+                t: receipt.t,
+                commit_id: Some(receipt.commit_id.to_string()),
+            }),
+            "{address}"
+        );
+    }
+}
+
 /// The same ledger queried with and without `rulesFrom`, back to back and
 /// again with the reasoning cache warm: each query gets its own rules' facts
 /// and rule set. A `rulesFrom` that left the configured rules in what the

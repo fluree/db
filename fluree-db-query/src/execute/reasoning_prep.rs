@@ -478,6 +478,13 @@ pub async fn compute_derived_facts(
 /// reads: another ledger's graph at the `t` the request resolved it to, or
 /// this ledger's own `f:rulesSource` graph at the query's `t`. `None` when no
 /// datalog runs, or the rules live in the graph the query reads.
+///
+/// The default graph has no IRI of its own. Rules read from it by a query
+/// over a named graph are named by the `f:defaultGraph` selector IRI
+/// ([`fluree_vocab::config_iris::DEFAULT_GRAPH`]), as another ledger's
+/// default graph is named (an `f:rulesSource` selecting it, or a `rulesFrom`
+/// naming no graph): leaving the source out would say the rules are in the
+/// graph the query reads.
 pub fn rules_source_tally(
     config: &ReasoningConfig,
     db: GraphDbRef<'_>,
@@ -494,13 +501,14 @@ pub fn rules_source_tally(
         });
     }
     let g_id = config.rules_source_g_id.filter(|g| *g != db.g_id)?;
+    let graph = if g_id == fluree_db_core::DEFAULT_GRAPH_ID {
+        fluree_vocab::config_iris::DEFAULT_GRAPH
+    } else {
+        db.snapshot.graph_registry.iri_for_graph_id(g_id)?
+    };
     Some(fluree_db_core::RulesSourceTally {
         ledger: db.snapshot.ledger_id.to_string(),
-        graph: db
-            .snapshot
-            .graph_registry
-            .iri_for_graph_id(g_id)?
-            .to_string(),
+        graph: graph.to_string(),
         t: db.t,
         commit_id: None,
     })

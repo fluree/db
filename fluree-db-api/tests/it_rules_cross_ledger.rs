@@ -213,6 +213,26 @@ async fn cross_ledger_rules_with_default_graph_selector() {
         results.contains(&json!("ex:charlie")),
         "expected charlie derived via cross-ledger f:defaultGraph; got: {results:?}"
     );
+
+    // The run record names M's default graph by the `f:defaultGraph` IRI, as
+    // it names a local default graph.
+    let tally = view
+        .query(&fluree)
+        .jsonld(&json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": "?g",
+            "where":  {"@id": "ex:alice", "ex:grandparent": "?g"},
+            "reasoning": "datalog",
+            "opts": {"meta": true}
+        }))
+        .execute_tracked()
+        .await
+        .expect("tracked query")
+        .reasoning
+        .expect("a reasoning query reports its reasoning");
+    let source = tally.rules_source.expect("rules source reported");
+    assert_eq!(source.ledger, model_id);
+    assert_eq!(source.graph, fluree_vocab::config_iris::DEFAULT_GRAPH);
 }
 
 /// Defense-in-depth: `RulesArtifactWire::imported_rules` must

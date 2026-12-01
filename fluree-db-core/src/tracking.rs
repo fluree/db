@@ -727,7 +727,10 @@ pub struct ReasoningDataTally {
 pub struct RulesSourceTally {
     /// The ledger the rules were read from.
     pub ledger: String,
-    /// The graph of that ledger holding them.
+    /// The graph of that ledger holding them: its IRI, or the `f:defaultGraph`
+    /// selector IRI (`https://ns.flur.ee/db#defaultGraph`,
+    /// [`fluree_vocab::config_iris::DEFAULT_GRAPH`]) for the default graph.
+    /// Always present.
     pub graph: String,
     /// The `t` of that ledger they were read at.
     pub t: i64,
