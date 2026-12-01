@@ -46,6 +46,7 @@ fn indexer_config() -> IndexerConfig {
             hot_ceiling_entries: 4,
             normal_steps: 1,
             segment_target_entries: 3,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
         })
 }
 
@@ -703,6 +704,7 @@ async fn a_graph_recreated_at_its_drop_survives_compaction_and_restart() {
         hot_ceiling_entries: 40,
         normal_steps: 1,
         segment_target_entries: 3,
+        ..fluree_db_indexer::StatsCompactionPolicy::default()
     });
     let (fluree, storage, nameservice, local) = setup_with_nameservice(config.clone());
     local
@@ -864,6 +866,7 @@ async fn per_graph_stats_leave_the_root_with_the_first_base_segment() {
         hot_ceiling_entries: 60,
         normal_steps: 1,
         segment_target_entries: 10,
+        ..fluree_db_indexer::StatsCompactionPolicy::default()
     });
     let (fluree, storage, _, local) = setup_with_nameservice(config);
     local
@@ -1244,6 +1247,7 @@ async fn drops_clears_and_retractions_keep_the_store_exact_under_lazy_compaction
         hot_ceiling_entries: 16,
         normal_steps: 1,
         segment_target_entries: 4,
+        ..fluree_db_indexer::StatsCompactionPolicy::default()
     });
     let mut drops_past_segments = 0;
     for seed in 1..=3 {

@@ -59,6 +59,7 @@ fn indexer_config() -> IndexerConfig {
             hot_ceiling_entries: 4,
             normal_steps: 1,
             segment_target_entries: 3,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
         })
 }
 

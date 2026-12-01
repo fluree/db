@@ -334,6 +334,17 @@ pub(crate) async fn splice_graph_into_index(
     if graph.saw_list_meta {
         root.has_list_meta = Some(true);
     }
+    if root
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store())
+    {
+        return Err(ImportError::Upload(
+            "graph import into a ledger whose class tables are in the statistics store \
+             needs a reindex first"
+                .into(),
+        ));
+    }
     if let Some(stats) = stats {
         // The graph's entries go to the statistics store's hot object, and
         // move the ledger-wide aggregates as any new entries do; its class

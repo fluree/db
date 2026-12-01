@@ -864,6 +864,7 @@ async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
             hot_ceiling_entries: 40,
             normal_steps: 1,
             segment_target_entries: 4,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
         },
     );
     fluree

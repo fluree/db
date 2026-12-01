@@ -7566,6 +7566,19 @@ where
             stats.distribute_total_size_by_flakes(total_commit_size);
             stats
         });
+        // Class tables past the root's budget go to the statistics store.
+        let mut stats_v6 = stats_v6;
+        let class_store = match stats_v6.as_mut() {
+            Some(stats) => fluree_db_indexer::stats::place_class_tables(
+                content_store.as_ref(),
+                stats,
+                &fluree_db_indexer::StatsCompactionPolicy::default(),
+            )
+            .await
+            .map_err(|e| ImportError::Upload(e.to_string()))?
+            .map(|(refs, _)| refs),
+            None => None,
+        };
 
         // Build CLI import summary before IndexRoot consumes predicate_sids_v6.
         let summary = if summary_agg_props.is_empty() && summary_class_counts.is_empty() {
@@ -7662,7 +7675,7 @@ where
             decimal_encoding: IMPORT_DECIMAL_ENCODING,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool,
-            class_store: None,
+            class_store,
         };
 
         // Encode and upload FIR6 root.

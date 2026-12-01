@@ -12,6 +12,7 @@
 
 pub mod class_property;
 pub mod class_stats;
+pub(crate) mod class_store_io;
 pub mod hashing;
 pub mod id_hook;
 pub mod integer_collector;
@@ -81,6 +82,7 @@ pub fn integer_summary_min_values() -> u64 {
 pub fn value_counts_cap() -> usize {
     thresholds().value_counts_cap
 }
+pub use class_store_io::place_class_tables;
 pub use store_io::{
     add_segments_to_hot, encode_stats_segments, finalized_graph_stats, inline_graph_stats,
     put_build_store, put_encoded_segments, served_graph_stats, EncodedSegment,
