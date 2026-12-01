@@ -20,6 +20,7 @@ use fluree_db_core::ns_encoding::{
 };
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::o_type_registry::OTypeRegistry;
+use fluree_db_core::stats_view::ValueCountsByPredicate;
 use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::{
     ContentBytes, ContentId, ContentStore, FlakeMeta, FlakeValue, PrefixTrie, RuntimeSmallDicts,
@@ -510,6 +511,9 @@ pub struct BinaryIndexStore {
     /// The root's statistics store summaries, once a reader loads them for
     /// the per-graph stats; the next root's load reuses its segments.
     stats_view: std::sync::OnceLock<Arc<super::stats_store_view::StatsStoreView>>,
+    /// The root's value tables decoded to values, with the root they were
+    /// decoded for. See [`Self::decoded_value_counts`].
+    value_counts: std::sync::OnceLock<(ContentId, Option<Arc<ValueCountsByPredicate>>)>,
 }
 
 /// One predicate's compactly stored lists in a graph's index: the lists,
@@ -601,6 +605,7 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
@@ -894,7 +899,27 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            value_counts: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The value tables of `root`, decoded by `decode` once for this store:
+    /// a store is one root, so each root decodes once however many ledgers
+    /// the process serves. A store asked for another root decodes without
+    /// keeping the result.
+    pub fn decoded_value_counts(
+        &self,
+        root: &ContentId,
+        decode: impl FnOnce() -> Option<Arc<ValueCountsByPredicate>>,
+    ) -> Option<Arc<ValueCountsByPredicate>> {
+        let mut decode = Some(decode);
+        let (cached_root, counts) = self
+            .value_counts
+            .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()));
+        if cached_root == root {
+            return counts.clone();
+        }
+        decode.and_then(|decode| decode())
     }
 
     // ── Public accessors ───────────────────────────────────────────
@@ -1071,6 +1096,8 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: self.stats_view.clone(),
+            // Decoded from the snapshot's stats, which a drop changes.
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
@@ -5697,6 +5724,28 @@ impl super::leaf_access::RangeReadFetcher for LocalSourceFetcher {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A store decodes its root's value tables once, and another root's
+    /// each time without keeping them.
+    #[test]
+    fn value_tables_decode_once_for_the_stores_root() {
+        use fluree_db_core::ContentKind;
+        let store = BinaryIndexStore::empty();
+        let root = ContentId::new(ContentKind::IndexRoot, b"root-a");
+        let other = ContentId::new(ContentKind::IndexRoot, b"root-b");
+        let decodes = std::sync::atomic::AtomicUsize::new(0);
+        let decode = || {
+            decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Arc::new(ValueCountsByPredicate::new()))
+        };
+        let first = store.decoded_value_counts(&root, decode).unwrap();
+        let again = store.decoded_value_counts(&root, decode).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        store.decoded_value_counts(&other, decode).unwrap();
+        store.decoded_value_counts(&other, decode).unwrap();
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
 
     /// A lazy arena of `shards`, each a shard of capacity `capacity`, over
     /// files in `dir`.

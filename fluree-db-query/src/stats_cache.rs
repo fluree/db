@@ -349,14 +349,14 @@ impl StorelessStatsCache {
 }
 
 /// The value tables of `db`'s index root, decoded through `store` into
-/// [`StatsView::value_counts`]: once per root, since a view is rebuilt on
+/// [`StatsView::value_counts`]: once per root, held by the root's store
+/// ([`BinaryIndexStore::decoded_value_counts`]), since a view is rebuilt on
 /// every commit but the tables change only with the root. `None` when the
-/// root has no tables or no id to cache them by.
+/// root has no tables or no id to hold them by.
 pub fn value_counts_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-    static DECODED: DecodedValueCounts = DecodedValueCounts::new();
     let stats = snapshot.stats.as_deref()?;
     let graphs = stats.graphs.as_deref()?;
     if !graphs
@@ -366,12 +366,7 @@ pub fn value_counts_for_root(
         return None;
     }
     let root = snapshot.index_root_id()?;
-    let mut key = Xxh3::new();
-    key.update(b"value-counts\0");
-    key.update(snapshot.ledger_id.as_str().as_bytes());
-    key.update(&[0]);
-    key.update(root.as_cid().hash().digest());
-    DECODED.get_or_build(key.digest128(), || decode_value_counts(graphs, store))
+    store.decoded_value_counts(root, || Some(decode_value_counts(graphs, store)))
 }
 
 /// Each predicate's tables, merged across its graphs, decoded to values. A
@@ -413,43 +408,6 @@ fn decode_value_counts(
             .filter_map(|(p_id, counts)| Some((sids.get(p_id as usize)?.clone(), counts?)))
             .collect(),
     )
-}
-
-/// A few roots' decoded value tables, most recent last.
-struct DecodedValueCounts {
-    slots: parking_lot::Mutex<
-        Vec<(
-            u128,
-            Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
-        )>,
-    >,
-}
-
-impl DecodedValueCounts {
-    const CAPACITY: usize = 16;
-
-    const fn new() -> Self {
-        Self {
-            slots: parking_lot::Mutex::new(Vec::new()),
-        }
-    }
-
-    fn get_or_build(
-        &self,
-        key: u128,
-        build: impl FnOnce() -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
-    ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-        if let Some((_, counts)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
-            return Some(Arc::clone(counts));
-        }
-        let counts = build();
-        let mut slots = self.slots.lock();
-        if slots.len() >= Self::CAPACITY {
-            slots.remove(0);
-        }
-        slots.push((key, Arc::clone(&counts)));
-        Some(counts)
-    }
 }
 
 #[cfg(test)]
