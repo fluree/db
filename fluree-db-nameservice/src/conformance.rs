@@ -1393,6 +1393,41 @@ pub async fn every_index_head_change_raises_its_seq<S: crate::NameServicePublish
     );
 }
 
+/// A publish below a mirrored record's index head changes nothing: the
+/// head the record reads stays, and so does its revision.
+pub async fn a_publish_below_a_mirrored_head_changes_nothing<
+    S: crate::NameServicePublisher + LifecycleStore,
+>(
+    store: &S,
+) {
+    use fluree_db_core::ContentKind;
+    let origin = crate::memory::MemoryNameService::new();
+    let mut sent = lifecycle::create_ledger(&origin, &id("mydb"))
+        .await
+        .unwrap();
+    sent.commit_head_id = Some(cid(ContentKind::Commit, "c7"));
+    sent.commit_t = 7;
+    sent.index_head_id = Some(cid(ContentKind::IndexRoot, "i5"));
+    sent.index_t = 5;
+    lifecycle::mirror_record(store, &sent).await.unwrap();
+    let mirrored = store.lookup("mydb:main").await.unwrap().unwrap();
+    let older = cid(ContentKind::IndexRoot, "i3");
+
+    store
+        .publish_index_fenced("mydb:main", mirrored.write_basis(), 3, &older)
+        .await
+        .unwrap();
+    store
+        .publish_index_allow_equal_fenced("mydb:main", mirrored.write_basis(), 3, &older)
+        .await
+        .unwrap();
+    let after = store.lookup("mydb:main").await.unwrap().unwrap();
+    assert_eq!(
+        (after.index_head_id, after.index_t, after.index_seq),
+        (sent.index_head_id, 5, mirrored.index_seq)
+    );
+}
+
 fn assert_fenced<T: std::fmt::Debug>(result: crate::Result<T>, write: &str) {
     match result {
         Err(NameServiceError::Fenced(_)) => {}
@@ -2685,6 +2720,7 @@ where
     a_ledger_drop_takes_a_legacy_branch_with_it(&make().await).await;
     live_head_agrees_with_lookup(&make().await).await;
     every_index_head_change_raises_its_seq(&make().await).await;
+    a_publish_below_a_mirrored_head_changes_nothing(&make().await).await;
 }
 
 /// The writes a purge makes, which the backends it runs on support (file,
@@ -2761,6 +2797,7 @@ macro_rules! lifecycle_conformance_tests {
             a_ledger_drop_takes_a_legacy_branch_with_it,
             live_head_agrees_with_lookup,
             every_index_head_change_raises_its_seq,
+            a_publish_below_a_mirrored_head_changes_nothing,
         );
     };
     (@cases $make:expr; $($case:ident),* $(,)?) => {

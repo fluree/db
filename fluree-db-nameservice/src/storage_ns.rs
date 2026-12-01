@@ -23,8 +23,8 @@ use crate::binding::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, next_index_seq, ns_context, parse_record, IndexRef, NsFileV2, NsIndexFileV2,
-    NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, IndexRef, NsFileV2,
+    NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -319,6 +319,21 @@ where
     }
 
     /// Read and parse a JSON file from storage
+    /// The index head the main file of `ledger_name:branch` holds, which a
+    /// publish compares with until the index file holds the head.
+    async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
+        let key = self.ns_key(ledger_name, branch);
+        match self.storage.read_bytes(&key).await {
+            Ok(bytes) if crate::ns_format::is_ledger_main_record(&bytes) => {
+                Ok(parse_record::<NsFileV2>(&bytes, &key)?.index)
+            }
+            Ok(_) | Err(CoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(NameServiceError::storage(format!(
+                "Failed to read {key}: {e}"
+            ))),
+        }
+    }
+
     async fn read_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
         match self.storage.read_bytes(key).await {
             Ok(bytes) => Ok(Some(parse_record(&bytes, key)?)),
@@ -1152,17 +1167,23 @@ where
             let key = self.index_key(&ledger_name, &branch);
 
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             self.cas_update_fenced::<NsIndexFileV2, _, _>(
                 ledger_id,
                 &key,
                 move |current| index_admits(current, fence),
                 move |existing| {
-                    // Only update if strictly newer
-                    if let Some(ref file) = existing {
-                        if index_t <= file.index.t {
-                            return None;
-                        }
+                    // Only update if strictly newer than the head the record reads.
+                    if !publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        false,
+                    ) {
+                        return None;
                     }
 
                     Some(NsIndexFileV2 {
@@ -1201,6 +1222,7 @@ where
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let index_key = self.index_key(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             self.cas_update_fenced::<NsIndexFileV2, _, _>(
                 ledger_id,
@@ -1208,14 +1230,14 @@ where
                 move |current| index_admits(current, fence),
                 move |existing| {
                     // Allow equal; the same root again changes nothing.
-                    let should_update = match &existing {
-                        Some(file) => {
-                            index_t > file.index.t
-                                || (index_t == file.index.t
-                                    && file.index.cid.as_deref() != Some(cid_str.as_str()))
-                        }
-                        None => true,
-                    };
+                    let should_update = publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        true,
+                    );
 
                     if should_update {
                         Some(NsIndexFileV2 {

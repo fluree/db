@@ -324,6 +324,33 @@ pub(crate) fn index_file_wins(file: &NsIndexFileV2, inline_t: i64) -> bool {
     file.index_seq > 0 || file.index.t >= inline_t
 }
 
+/// Whether publishing `cid` at `t` under `fence` moves the index head a
+/// record reads, from the index file `existing` and the main file's `inline`
+/// head (see [`index_file_wins`]): a later `t`, or, when `allow_equal`,
+/// another root at the same `t`. Compared with the index file alone, a
+/// publish below the main file's head (a mirrored or created record's)
+/// would count, and the counted file would then hold the older head.
+pub(crate) fn publish_moves_head(
+    existing: Option<&NsIndexFileV2>,
+    fence: Option<crate::Fence>,
+    inline: Option<&IndexRef>,
+    t: i64,
+    cid: &str,
+    allow_equal: bool,
+) -> bool {
+    let head = match (existing.filter(|e| e.fence == fence), inline) {
+        (Some(file), Some(inline)) if !index_file_wins(file, inline.t) => Some(inline),
+        (Some(file), _) => Some(&file.index),
+        (None, inline) => inline,
+    };
+    match head {
+        None => true,
+        Some(head) => {
+            t > head.t || (allow_equal && t == head.t && head.cid.as_deref() != Some(cid))
+        }
+    }
+}
+
 /// Whether two index heads name the same root at the same `t`.
 pub(crate) fn same_index(a: Option<&IndexRef>, b: Option<&IndexRef>) -> bool {
     match (a, b) {

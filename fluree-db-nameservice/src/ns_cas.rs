@@ -307,9 +307,10 @@ where
             let Some(mut file) = existing.filter(|file| file.admits(fence)) else {
                 return Ok(CasAction::Abort(Err(FenceRefused)));
             };
-            let current = match file.index.to_ref() {
-                separate if separate.t >= inline.t => separate,
-                _ => inline.clone(),
+            let current = if crate::ns_format::index_file_wins(&file, inline.t) {
+                file.index.to_ref()
+            } else {
+                inline.clone()
             };
             if let Some(conflict) = crate::check_cas_expectation(
                 &expected,

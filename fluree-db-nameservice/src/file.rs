@@ -34,8 +34,8 @@ use crate::migration::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, next_index_seq, ns_context, parse_record, snapshot_index, IndexRef, NsFileV2,
-    NsIndexFileV2, NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, snapshot_index,
+    IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -550,6 +550,15 @@ impl FileNameService {
         };
 
         Ok(Some((ledger_id, main)))
+    }
+
+    /// The index head the main file of `ledger_name:branch` holds, which a
+    /// publish compares with until the index file holds the head.
+    async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
+        Ok(self
+            .read_main_at(&format!("{ledger_name}/{branch}"))
+            .await?
+            .and_then(|(_, main)| main.index))
     }
 
     /// The record of `ledger_name:branch` from its main file alone. Its index
@@ -1281,6 +1290,7 @@ impl IndexPublisher for FileNameService {
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let address = Self::index_address(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             let outcome = self
                 .storage
@@ -1290,7 +1300,14 @@ impl IndexPublisher for FileNameService {
                     if !index_admits(existing.as_ref(), fence) {
                         return Ok(CasAction::Abort(Err(FenceRefused)));
                     }
-                    if existing.as_ref().is_some_and(|e| index_t <= e.index.t) {
+                    if !publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        false,
+                    ) {
                         return Ok(CasAction::Abort(Ok(())));
                     }
 
@@ -1333,6 +1350,7 @@ impl AdminPublisher for FileNameService {
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let address = Self::index_address(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             let outcome = self
                 .storage
@@ -1343,11 +1361,14 @@ impl AdminPublisher for FileNameService {
                         return Ok(CasAction::Abort(Err(FenceRefused)));
                     }
                     // Allow equal; the same root again changes nothing.
-                    let should_update = existing.as_ref().is_none_or(|e| {
-                        index_t > e.index.t
-                            || (index_t == e.index.t
-                                && e.index.cid.as_deref() != Some(cid_str.as_str()))
-                    });
+                    let should_update = publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        true,
+                    );
 
                     if should_update {
                         let file = NsIndexFileV2 {
