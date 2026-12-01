@@ -854,6 +854,8 @@ fn assemble_fast_stats_inner(
         stats.graphs = indexed.graphs.clone();
         stats.graph_classes = indexed.graph_classes.clone();
         stats.classes = match class_detail {
+            // The union the store keeps, moved by novelty: `StoreClasses::finish`.
+            ClassDetail::Full if store_classes.is_some() => None,
             ClassDetail::Full => {
                 debug_assert!(
                     track_class_data,
@@ -3426,6 +3428,11 @@ mod tests {
         let mut loaded = stored.clone();
         let base_table = inline.graphs.as_ref().unwrap()[0].classes.clone().unwrap();
         loaded.put_graph_classes(0, base_table);
+        // Per-graph property stats left unread too (an unreadable store at
+        // install): the union still moves, and the graphs stay unknown.
+        let mut unfilled = stored.clone();
+        unfilled.graphs = None;
+        unfilled.mark_graphs_in_store();
         let snapshot = LedgerSnapshot::genesis("test:main");
         let fast = |indexed: &IndexStats| {
             assemble_fast_stats(indexed, &snapshot, &novelty, 3, Some(&lookup))
@@ -3444,15 +3451,18 @@ mod tests {
                 .as_ref()
                 .map(|c| c.to_vec())
         };
-        for (inline, stored, loaded) in [
-            (fast(&inline), fast(&stored), fast(&loaded)),
+        for (inline, stored, loaded, unfilled) in [
+            (fast(&inline), fast(&stored), fast(&loaded), fast(&unfilled)),
             (
                 full(inline.clone()).await,
                 full(stored.clone()).await,
                 full(loaded.clone()).await,
+                full(unfilled.clone()).await,
             ),
         ] {
             assert!(inline.classes.is_some());
+            assert_eq!(unfilled.classes, inline.classes);
+            assert!(unfilled.graphs_unfilled());
             assert_eq!(stored.classes, inline.classes);
             assert_eq!(
                 graph_classes(&stored),
