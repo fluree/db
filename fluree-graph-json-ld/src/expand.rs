@@ -170,8 +170,17 @@ pub(crate) fn check_mapped_term(written: &str, expanded: &str) -> Result<()> {
         return Ok(());
     }
     if !fluree_vocab::iri::is_absolute_iri(expanded) {
-        return Err(JsonLdError::UnmappedTerm {
-            term: written.into(),
+        // A term mapped to an unmapped IRI (a `@reverse` naming one, say):
+        // the IRI is what needs defining.
+        return Err(if written == expanded {
+            JsonLdError::UnmappedTerm {
+                term: written.into(),
+            }
+        } else {
+            JsonLdError::UnmappedTermIri {
+                term: written.into(),
+                iri: expanded.into(),
+            }
         });
     }
     iri::validate_absolute(expanded)

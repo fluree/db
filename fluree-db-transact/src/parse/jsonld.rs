@@ -3151,6 +3151,15 @@ mod tests {
                 "{err}"
             );
         }
+        // A reverse term over an unmapped IRI: the error names the IRI.
+        let reverse = json!({"@context":{"rev":{"@reverse":"typo"}},
+            "@id":"urn:s","rev":{"@id":"urn:o"}});
+        let err = parse(&reverse, TxnType::Insert, opts()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("JSON-LD term 'rev' maps to 'typo', which is unmapped"),
+            "{err}"
+        );
         let ok = json!({"@context":{"foo":null,"data":{"@id":"urn:ex:data","@type":"@json"}},
             "@id":"urn:ex:s","foo":1,"data":{"unmapped":1}});
         parse(&ok, TxnType::Insert, opts()).unwrap();

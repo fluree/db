@@ -22,6 +22,12 @@ pub enum JsonLdError {
     )]
     UnmappedTerm { term: String },
 
+    #[error(
+        "JSON-LD term '{term}' maps to '{iri}', which is unmapped: define '{iri}' in @context, \
+         set @vocab, or use an absolute IRI"
+    )]
+    UnmappedTermIri { term: String, iri: String },
+
     #[error("Invalid IRI mapping for term '{term}'")]
     InvalidIriMapping { term: String, context: JsonValue },
 
