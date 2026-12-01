@@ -120,7 +120,7 @@ const HASH_JOIN_MEDIUM_BUILD_MAX: f64 = 250_000.0;
 const HASH_JOIN_AUTO_NARROW_BUILD_SCHEMA: usize = 2;
 /// Largest requested prefix for preferring startup latency over a hash build.
 /// Matches the minimum batched probe window.
-const ROW_GOAL_MAX: usize = crate::operator::flush::MIN_FLUSH;
+pub(crate) const ROW_GOAL_MAX: usize = crate::operator::flush::MIN_FLUSH;
 /// Small builds still use the throughput cost model. Keep this tied to the
 /// first expansion of the probe window rather than a separate tuning value.
 const ROW_GOAL_MIN_BUILD: usize = ROW_GOAL_MAX * crate::operator::flush::FLUSH_GROWTH;

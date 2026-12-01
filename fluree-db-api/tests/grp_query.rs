@@ -79,6 +79,8 @@ mod it_query_vocab_id_compaction;
 mod it_query_wildcard_system_facts;
 #[path = "it_reserved_graph_contract.rs"]
 mod it_reserved_graph_contract;
+#[path = "it_seed_lookahead.rs"]
+mod it_seed_lookahead;
 #[path = "it_service_cross_ledger_iri.rs"]
 mod it_service_cross_ledger_iri;
 #[path = "it_union_fact_identity.rs"]

@@ -8,8 +8,8 @@ use crate::format::iri::IriCompactor;
 use crate::query::helpers::{parse_jsonld_query, parse_sparql_to_ir};
 use fluree_db_core::{is_rdf_type, StatsView};
 use fluree_db_query::{
-    expand_edge_annotation_patterns_for, explain_execution_hints, parse_query, ExplainPlan,
-    OptimizationStatus, Pattern, Query, Ref, Term, TriplePattern, VarId, VarRegistry,
+    expand_edge_annotation_patterns_for, explain_execution_hints_for_goal, parse_query,
+    ExplainPlan, OptimizationStatus, Pattern, Query, Ref, Term, TriplePattern, VarId, VarRegistry,
 };
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::HashSet;
@@ -402,12 +402,55 @@ fn plan_patterns_to_json(
 }
 
 /// What an explain knows of the view it plans for, beyond its snapshot.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct ExplainScope {
-    /// The executor's semantic-elision gate for the view (root policy).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ExplainScope<'a> {
+    /// The executor's semantic-elision gate for the view (root policy), before
+    /// the query's own union default graph closes it.
     pub allow_semantic_elision: bool,
-    /// The index's decoded value tables, as execution's planner reads them.
-    pub value_counts: Option<std::sync::Arc<fluree_db_core::stats_view::ValueCountsByPredicate>>,
+    /// The view, for the planner stats execution reads
+    /// ([`fluree_db_query::query_planner_stats_view`]). `None` plans from the
+    /// snapshot's own indexed stats, as the snapshot-only entry points and a
+    /// governed view (whose snapshot carries none) do.
+    pub db: Option<fluree_db_core::GraphDbRef<'a>>,
+    /// Whether a query on the view can read a union default graph at all.
+    pub union_eligible: bool,
+    /// Whether it does when the query does not say (the view's or the
+    /// ledger's setting).
+    pub union_by_default: bool,
+    /// The view, for the union default graph a query reads
+    /// ([`crate::view::union_default_graph_of`]); `None` where
+    /// no union is possible.
+    pub union_view: Option<&'a crate::GraphDb>,
+}
+
+impl ExplainScope<'_> {
+    /// Execution's semantic-elision gate for a query that asks for
+    /// `requested_union` (its own union-default-graph switch): root policy, and
+    /// no union default graph, which reads past the default graph's stats. The
+    /// query's switch decides, then the view's or ledger's default, and only
+    /// where a union is possible at all.
+    fn allows_semantic_elision(&self, requested_union: Option<bool>) -> bool {
+        self.allow_semantic_elision && !self.reads_union(requested_union)
+    }
+
+    /// Whether a query that asks for `requested_union` reads a union default
+    /// graph: its own switch, then the view's or ledger's default, where a
+    /// union is possible at all.
+    fn reads_union(&self, requested_union: Option<bool>) -> bool {
+        self.union_eligible && requested_union.unwrap_or(self.union_by_default)
+    }
+
+    /// The union default graph such a query reads, which execution plans
+    /// over as a dataset (`execute_view_read`).
+    fn union_dataset(
+        &self,
+        requested_union: Option<bool>,
+    ) -> Option<fluree_db_query::dataset::DataSet<'_>> {
+        if !self.reads_union(requested_union) {
+            return None;
+        }
+        self.union_view.map(crate::view::union_default_graph_of)
+    }
 }
 
 /// Shared explain logic operating on an already-parsed query.
@@ -425,7 +468,7 @@ fn explain_from_parsed(
     parsed: &Query,
     query_echo: JsonValue,
     where_clause: Option<JsonValue>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let compactor = IriCompactor::new(snapshot.shared_namespaces(), &parsed.context);
 
@@ -434,6 +477,15 @@ fn explain_from_parsed(
     // stats lookups (which are SID-keyed) work for explain/optimization parity.
     let normalize_ref = |r: &Ref| -> Ref { normalize_ref_snap(snapshot, r) };
     let normalize_term = |t: &Term| -> Term { normalize_term_snap(snapshot, t) };
+
+    /// Whether `patterns` are one group of triples alone, as execution
+    /// reorders them in one list: the root's, or a lone subquery's.
+    fn one_triple_group(patterns: &[Pattern]) -> bool {
+        match patterns {
+            [Pattern::Subquery(sq)] => one_triple_group(&sq.patterns),
+            _ => patterns.iter().all(|p| matches!(p, Pattern::Triple(_))),
+        }
+    }
 
     fn collect_triples_in_order(
         out: &mut Vec<TriplePattern>,
@@ -499,16 +551,24 @@ fn explain_from_parsed(
         &normalize_term,
     );
 
-    let stats_view = snapshot.stats.as_ref().map(|stats| {
-        let mut view = StatsView::from_db_stats_with_namespaces(stats, snapshot);
-        view.value_counts = scope.value_counts.clone();
-        view
+    let allow_semantic_elision = scope.allows_semantic_elision(parsed.union_default_graph);
+    let execution_stats = scope
+        .db
+        .and_then(|db| fluree_db_query::query_planner_stats_view(db, allow_semantic_elision));
+    let stats_view: Option<std::sync::Arc<StatsView>> = execution_stats.or_else(|| {
+        snapshot.stats.as_ref().map(|stats| {
+            std::sync::Arc::new(StatsView::from_db_stats_with_namespaces(stats, snapshot))
+        })
     });
     let stats_available = stats_view
-        .as_ref()
+        .as_deref()
         .map(fluree_db_core::StatsView::has_property_stats)
         .unwrap_or(false);
-    let execution_hints = explain_execution_hints(&expanded_patterns, stats_view.as_ref());
+    // The goal execution plans the root for, so every view below shows the
+    // order that runs (a small LIMIT keeps the greedy start).
+    let row_goal = fluree_db_query::root_row_goal(parsed, stats_view.as_deref());
+    let execution_hints =
+        explain_execution_hints_for_goal(&expanded_patterns, stats_view.as_deref(), row_goal);
 
     // Compound-aware logical plan: the join order `planner::reorder_patterns`
     // produces (the same routine execution uses), rendered with user-facing
@@ -521,10 +581,11 @@ fn explain_from_parsed(
             .cloned()
             .map(|p| normalize_pattern(snapshot, p))
             .collect();
-        let ordered = fluree_db_query::planner::reorder_patterns(
+        let ordered = fluree_db_query::planner::reorder_patterns_for_goal(
             &normalized,
-            stats_view.as_ref(),
-            &HashSet::new(),
+            stats_view.as_deref(),
+            &fluree_db_query::planner::SeedVars::default(),
+            row_goal,
         );
         // Thread the evolving bound-var set through the ordered plan so each node's
         // estimate is context-aware (a bound-subject scan, not a full predicate scan).
@@ -534,7 +595,7 @@ fn explain_from_parsed(
             ordered
                 .iter()
                 .map(|p| {
-                    let n = logical_node(p, vars, &compactor, stats_view.as_ref(), &pins, &bound);
+                    let n = logical_node(p, vars, &compactor, stats_view.as_deref(), &pins, &bound);
                     bound.extend(p.produced_vars());
                     n
                 })
@@ -550,11 +611,13 @@ fn explain_from_parsed(
     // build error (e.g. an unbound select var the executor would reject) is
     // surfaced in-band rather than failing the whole explain.
     let physical_value = {
-        // One ledger's own default graph, as the query runs over it.
+        // One ledger's default graph, or the union of its graphs, as the
+        // query runs over it.
+        let union = scope.union_dataset(parsed.union_default_graph);
         let planning = fluree_db_query::PlanningContext::current()
-            .with_dataset_scope(None)
-            .with_semantic_elision(scope.allow_semantic_elision);
-        let stats_arc = stats_view.clone().map(std::sync::Arc::new);
+            .with_dataset_scope(union.as_ref())
+            .with_semantic_elision(allow_semantic_elision);
+        let stats_arc = stats_view.clone();
         match fluree_db_query::build_operator_tree(parsed, stats_arc, &planning) {
             Ok(op) => serde_json::to_value(op.describe()).unwrap_or(JsonValue::Null),
             Err(e) => json!({ "error": e.name_variables(vars).to_string() }),
@@ -577,7 +640,12 @@ fn explain_from_parsed(
         }));
     }
 
-    let explain = fluree_db_query::explain_patterns(&triples_in_order, stats_view.as_ref());
+    let explain = fluree_db_query::explain_patterns_of_group(
+        &triples_in_order,
+        stats_view.as_deref(),
+        row_goal,
+        one_triple_group(&expanded_patterns),
+    );
     let (original, optimized) =
         plan_patterns_to_json(&explain, &triples_in_order, vars, &compactor);
 
@@ -650,7 +718,7 @@ pub(crate) fn explain_jsonld_for_view(
     snapshot: &fluree_db_core::LedgerSnapshot,
     query_json: &JsonValue,
     default_context: Option<&JsonValue>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) = parse_jsonld_query(query_json, snapshot, default_context, None)?;
 
@@ -706,7 +774,7 @@ pub(crate) fn explain_cypher_for_view(
     cypher: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_cypher::ParamMap>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) = crate::query::helpers::parse_cypher_to_ir(
         cypher,
@@ -743,10 +811,44 @@ pub(crate) fn explain_sparql_for_view(
     sparql: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_sparql::ParamMap>,
-    scope: &ExplainScope,
+    scope: &ExplainScope<'_>,
 ) -> Result<JsonValue> {
     let (vars, parsed) =
         parse_sparql_to_ir(None, sparql, snapshot, default_context, params, false)?;
 
     explain_from_parsed(snapshot, &vars, &parsed, json!(sparql), None, scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExplainScope;
+
+    /// The gate execution applies (`execute_view_read`): root policy and no
+    /// union default graph, the query's own switch first, then the view's or
+    /// ledger's default, and a union only where one is possible.
+    #[test]
+    fn explain_elides_only_where_execution_does() {
+        let scope = |root, union_eligible, union_by_default| ExplainScope {
+            allow_semantic_elision: root,
+            db: None,
+            union_eligible,
+            union_by_default,
+            union_view: None,
+        };
+        for (root, eligible, by_default, requested, allows) in [
+            (true, false, false, None, true),
+            (true, true, false, None, true),
+            (true, true, false, Some(true), false),
+            (true, true, true, None, false),
+            (true, true, true, Some(false), true),
+            (true, false, true, Some(true), true),
+            (false, false, false, None, false),
+        ] {
+            assert_eq!(
+                scope(root, eligible, by_default).allows_semantic_elision(requested),
+                allows,
+                "root {root}, union possible {eligible}, by default {by_default}, requested {requested:?}"
+            );
+        }
+    }
 }

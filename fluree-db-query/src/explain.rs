@@ -15,7 +15,9 @@
 //! and the fast-path routing.
 
 use crate::ir::triple::{Ref, Term, TriplePattern};
-use crate::planner::{classify_pattern, estimate_triple_row_count, PatternType};
+use crate::planner::{
+    classify_pattern, estimate_triple_row_count, reorder_patterns_for_goal, PatternType, SeedVars,
+};
 use crate::var_registry::VarId;
 use crate::{
     execute::{
@@ -110,8 +112,33 @@ pub struct ExecutionStrategyHint {
 /// Generate an explanation of pattern optimization
 ///
 /// Analyzes the input patterns and shows how they would be reordered
-/// based on selectivity scores.
+/// based on selectivity scores, for a plan that reads every row.
 pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -> ExplainPlan {
+    explain_patterns_for_goal(patterns, stats, None)
+}
+
+/// [`explain_patterns`] for a plan that needs `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_patterns_for_goal(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+) -> ExplainPlan {
+    explain_patterns_of_group(patterns, stats, row_goal, true)
+}
+
+/// [`explain_patterns_for_goal`] for triples collected from a query whose
+/// patterns are `one_group` or not: exactly one group's, all triples, which
+/// execution reorders as one list. Triples gathered from several groups, or
+/// from a group with other patterns beside them, are never ordered as one
+/// list, and execution's seed look-ahead does not run on such a group: they
+/// get the greedy order.
+pub fn explain_patterns_of_group(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+    one_group: bool,
+) -> ExplainPlan {
     // Check both property and class stats
     let statistics_available = stats
         .map(|s| s.has_property_stats() || s.has_class_stats())
@@ -131,7 +158,12 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
         patterns.to_vec()
     } else {
         let wrapped: Vec<Pattern> = patterns.iter().cloned().map(Pattern::Triple).collect();
-        reorder_patterns(&wrapped, stats, &HashSet::new())
+        let order = if one_group {
+            reorder_patterns_for_goal(&wrapped, stats, &SeedVars::default(), row_goal)
+        } else {
+            crate::planner::reorder_patterns_greedy(&wrapped, stats, &SeedVars::default())
+        };
+        order
             .into_iter()
             .filter_map(|p| match p {
                 Pattern::Triple(tp) => Some(tp),
@@ -164,11 +196,22 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
     }
 }
 
+/// Execution-strategy hints over the order planned for every row.
 pub fn explain_execution_hints(
     patterns: &[Pattern],
     stats: Option<&StatsView>,
 ) -> Vec<ExecutionStrategyHint> {
-    let reordered = crate::planner::reorder_patterns(patterns, stats, &HashSet::new());
+    explain_execution_hints_for_goal(patterns, stats, None)
+}
+
+/// [`explain_execution_hints`] over the order planned for `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_execution_hints_for_goal(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+) -> Vec<ExecutionStrategyHint> {
+    let reordered = reorder_patterns_for_goal(patterns, stats, &SeedVars::default(), row_goal);
     let mut hints = Vec::new();
     let mut i = 0usize;
     while i < reordered.len() {

@@ -193,6 +193,12 @@ fn stats_view_for_db_in(
         let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
         view.value_counts =
             binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
+        if let Some(source) =
+            binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
+        {
+            view.types_per_subject_edge =
+                fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
+        }
         // Per-(class, predicate) coverage counts may be consulted for semantic
         // elision of redundant `rdf:type` filters — but only when they are
         // exact for the current state. The query stats cache cannot resolve the
@@ -414,6 +420,92 @@ impl RecentRoots {
         }
         slots.push((key, Arc::clone(&counts)));
         counts
+    }
+}
+
+/// Types per subject edge for `snapshot`'s index root, read from its
+/// published class tables, since a novelty merge keeps class counts only (an
+/// estimate as of the publish, like the value tables). Derived on the first
+/// read, then shared by every view of the root; `None` without stats or a
+/// root id.
+///
+/// Each view holds its root's cell, so the derivation lives as long as a view
+/// that reads it, and a view outliving its store (a historical read loads a
+/// store of its own each time) still has its ratios; the cell keeps the stats
+/// and predicate table only until it derives. A drop after the index leaves
+/// the ledger-wide tables counting the dropped graphs, so a snapshot carrying
+/// one derives graph by graph, in a cell of its own drops.
+fn types_per_subject_edge_for_root(
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    store: &Arc<BinaryIndexStore>,
+) -> Option<Arc<RootTypesPerSubjectEdge>> {
+    // Weak: a cell lives as long as a view holding it, so live entries are
+    // bounded by live views and need no cap of their own.
+    static CELLS: parking_lot::Mutex<Vec<(u128, std::sync::Weak<RootTypesPerSubjectEdge>)>> =
+        parking_lot::Mutex::new(Vec::new());
+    let stats = snapshot.stats.as_ref()?;
+    let root = snapshot.index_root_id()?;
+    let mut key = Xxh3::new();
+    key.update(b"types-per-subject-edge\0");
+    key.update(snapshot.ledger_id.as_str().as_bytes());
+    key.update(&[0]);
+    key.update(root.as_cid().hash().digest());
+    let mut by_graph = false;
+    for (g_id, drop) in snapshot.graph_registry.graph_drops() {
+        if drop.floor > snapshot.t {
+            by_graph = true;
+            key.update(&g_id.to_le_bytes());
+            key.update(&drop.floor.to_le_bytes());
+        }
+    }
+    let key = key.digest128();
+
+    let mut cells = CELLS.lock();
+    if let Some(cell) = cells
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, cell)| cell.upgrade())
+    {
+        return Some(cell);
+    }
+    let cell = Arc::new(RootTypesPerSubjectEdge {
+        ratios: std::sync::OnceLock::new(),
+        inputs: parking_lot::Mutex::new(Some((Arc::clone(stats), Arc::clone(store.p_sid_table())))),
+        by_graph,
+    });
+    cells.retain(|(k, cell)| *k != key && cell.strong_count() > 0);
+    cells.push((key, Arc::downgrade(&cell)));
+    Some(cell)
+}
+
+/// See [`types_per_subject_edge_for_root`].
+struct RootTypesPerSubjectEdge {
+    ratios: std::sync::OnceLock<HashMap<fluree_db_core::Sid, f64>>,
+    inputs: parking_lot::Mutex<Option<RatioInputs>>,
+    by_graph: bool,
+}
+
+/// What a derivation reads: the root's stats and its predicate table.
+type RatioInputs = (Arc<IndexStats>, Arc<[fluree_db_core::Sid]>);
+
+impl fluree_db_core::stats_view::TypesPerSubjectEdgeSource for RootTypesPerSubjectEdge {
+    fn ratio(&self, property: &fluree_db_core::Sid) -> Option<f64> {
+        use fluree_db_core::stats_view::{
+            derive_types_per_subject_edge, derive_types_per_subject_edge_by_graph,
+        };
+        let ratios = self.ratios.get_or_init(|| {
+            let (stats, sids) = self
+                .inputs
+                .lock()
+                .take()
+                .expect("inputs are held until the one derivation");
+            if self.by_graph {
+                derive_types_per_subject_edge_by_graph(&stats, &sids)
+            } else {
+                derive_types_per_subject_edge(&stats, &sids)
+            }
+        });
+        ratios.get(property).copied()
     }
 }
 

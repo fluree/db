@@ -2257,15 +2257,10 @@ pub fn fast_paths_disabled() -> bool {
         || *ENV.get_or_init(|| std::env::var_os("FLUREE_DISABLE_QUERY_FAST_PATHS").is_some())
 }
 
-/// Build the complete operator tree for a query
-///
-/// Constructs operators in the order:
-/// WHERE patterns → GROUP BY → Aggregates → HAVING → ORDER BY → PROJECT → DISTINCT → OFFSET → LIMIT
-pub fn build_operator_tree(
-    query: &Query,
-    stats: Option<Arc<StatsView>>,
-    planning: &PlanningContext,
-) -> Result<BoxedOperator> {
+/// The row goal planning takes at a query root: the rows a small, unordered
+/// prefix needs ([`PlanningContext::row_goal`]). Explain computes it the same
+/// way, so the order it reports is the one execution plans.
+pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> {
     // A small, unordered prefix benefits from streaming joins even when
     // DISTINCT or FILTER prevents forwarding a source row budget. Restrict
     // this startup hint to a simple join block; aggregates, sorting and
@@ -2294,16 +2289,28 @@ pub fn build_operator_tree(
     // When every projected variable has a known domain and its estimated product
     // is smaller than the goal, retain throughput planning. Sketch estimates only
     // change the plan: they never bound how many rows execution may produce.
-    let row_goal = row_goal.filter(|&goal| {
+    row_goal.filter(|&goal| {
         if !query.output.is_distinct() {
             return true;
         }
-        let (Some(stats), Some(vars)) = (stats.as_deref(), query.output.projected_vars()) else {
+        let (Some(stats), Some(vars)) = (stats, query.output.projected_vars()) else {
             return true;
         };
         crate::planner::estimate_projected_distinct_rows(&query.patterns, &vars, stats)
             .is_none_or(|rows| rows >= goal as f64)
-    });
+    })
+}
+
+/// Build the complete operator tree for a query
+///
+/// Constructs operators in the order:
+/// WHERE patterns → GROUP BY → Aggregates → HAVING → ORDER BY → PROJECT → DISTINCT → OFFSET → LIMIT
+pub fn build_operator_tree(
+    query: &Query,
+    stats: Option<Arc<StatsView>>,
+    planning: &PlanningContext,
+) -> Result<BoxedOperator> {
+    let row_goal = root_row_goal(query, stats.as_deref());
     // A graph-source scan may emit rows in any order (as its file reads finish)
     // only when nothing in the query takes a prefix of an answer: a page cut
     // from an unordered answer must hold the same rows on every execution.

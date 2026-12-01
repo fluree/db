@@ -19,7 +19,7 @@ use fluree_db_binary_index::{
     BinaryGraphView, BinaryIndexStore, CachedOverlaySegment, ColumnBatch, ColumnProjection,
     LeafletCache, OverlayOp,
 };
-use fluree_db_core::o_type::{DecodeKind, OType};
+use fluree_db_core::o_type::OType;
 use fluree_db_core::range::range_with_overlay_tracked;
 use fluree_db_core::range::resolve_current_flakes;
 use fluree_db_core::subject_id::SubjectId;
@@ -427,8 +427,11 @@ impl EncodedPreFilter {
                 !(is_ref && s_id == o_key)
             }
             EncodedPreFilter::ObjectStringPrefix { id_ranges } => {
+                // The types `STRSTARTS` reads: a plain or language-tagged
+                // string. Other string-keyed types (`xsd:anyURI`,
+                // `xsd:token`, ...) share the dictionary but are no match.
                 let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::StringDict {
+                if ot != OType::XSD_STRING && !ot.is_lang_string() {
                     return false;
                 }
                 let Ok(str_id) = u32::try_from(o_key) else {
@@ -3060,9 +3063,15 @@ impl Operator for BinaryScanOperator {
                 //   back to the full base scan + overlay merge + post-filter.
                 //
                 // The post-filter below stays as the correctness backstop.
+                // The extent probe skips history-only leaflets. It proves
+                // the live type, not the types an older snapshot or event
+                // range may restore from those leaflets.
                 let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
                     || has_numeric_bound(&bounds.upper))
                     && ctx.overlay_free_single_graph()
+                    && ctx.to_t >= store_ref.max_t()
+                    && !ctx.is_history_range()
+                    && !self.mode.is_history()
                 {
                     crate::fast_count::predicate_uniform_o_type(store_ref, self.g_id, p_id)
                         .map(OType::from_u16)
