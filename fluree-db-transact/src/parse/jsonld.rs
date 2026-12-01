@@ -371,6 +371,9 @@ pub fn parse_graph_insert(
     ledger_id: &str,
 ) -> Result<Txn> {
     if is_empty_document(json) {
+        // Nothing to parse, but the request's options still count: a query
+        // option here is refused, as it is on a document with nodes.
+        refuse_query_only_opts(json, TxnType::Insert)?;
         let mut txn = Txn::insert().with_opts(opts);
         if let GraphName::Iri(iri) = request_graph_name(graph)? {
             txn.write_graphs.insert(iri.as_str().to_string());
@@ -4747,25 +4750,29 @@ mod tests {
                 );
             }
 
-            // Graph insert and graph sync parse through the same funnel.
+            // Graph insert and graph sync parse through the same funnel, and
+            // check an empty document's options before skipping its parse.
             let data = json!({
                 "@context": {"ex": "http://example.org/"},
                 "opts": { key: value.clone() },
                 "@id": "ex:a",
                 "ex:p": 1
             });
+            let empty = json!({"opts": { key: value.clone() }, "@graph": []});
             let target = GraphSel::Graph(G.to_string());
             let mut ns = test_registry();
-            assert_refused_as_reasoning(
-                parse_graph_insert(&data, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
-                &shown,
-                "graph insert, opts",
-            );
-            assert_refused_as_reasoning(
-                parse_sync_transaction(&data, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
-                &shown,
-                "graph sync, opts",
-            );
+            for (doc, what) in [(&data, "a node"), (&empty, "an empty @graph")] {
+                assert_refused_as_reasoning(
+                    parse_graph_insert(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph insert of {what}, opts"),
+                );
+                assert_refused_as_reasoning(
+                    parse_sync_transaction(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph sync of {what}, opts"),
+                );
+            }
         }
     }
 
