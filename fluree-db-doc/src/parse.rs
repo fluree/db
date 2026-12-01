@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// The pinned `fluree-doc-parse` revision (see the workspace `Cargo.toml`).
 /// Part of every parse-cache fingerprint: bump it with the pin so cached
 /// output from an older engine is never served as current.
-pub const DOC_PARSE_REV: &str = "fab977fddd13a0a0db9a1a97a86a97af03f53a28";
+pub const DOC_PARSE_REV: &str = "03a60762cb2297db01593630c74dd7ba209321f4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
