@@ -506,20 +506,13 @@ fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u6
     }
 }
 
-/// The predicate's global `(min_o_type, min_o_key, max_o_type, max_o_key)` in POST
-/// order — the extent of its rows. Read straight from the branch manifest
-/// (`LeafEntry.first_key`/`last_key` are decoded `RunRecordV2`), opening only the
-/// ≤2 boundary leaves whose manifest key belongs to an adjacent predicate (so their
-/// per-leaflet directory must be consulted for this predicate's first/last key).
-/// Returns `None` if there are no leaves (an empty predicate — the caller's total is
-/// 0) or, defensively, if a boundary leaf yields no matching leaflet.
 /// o_types whose `o_key` order equals numeric order, so a `?o <cmp> K` scan can
 /// compare encoded keys directly:
 /// - **all inline integer subtypes** (`is_integer`): every inline integer is
 ///   `encode_i64`-ordered; values that overflow `i64` carry a NumBig arena
 ///   o_type instead, so an integer-subtype o_type guarantees an inline,
 ///   order-preserving key.
-/// - **`xsd:double` / `xsd:float`**: `encode_f64` is total-order.
+/// - **`xsd:double`**: `encode_f64` is total-order.
 /// - **inline decimals** (`XSD_DECIMAL_INLINE`): order-preserving base-10 float.
 ///
 /// The NumBig o_types ([`OType::is_num_big`]) are numeric but equality-only,
@@ -527,7 +520,12 @@ fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u6
 ///
 /// Not `xsd:float`: its key orders the double it was written as, while a
 /// FILTER compares it rounded to single precision, so `"16777217"^^xsd:float`
-/// keys above `16777216` but compares equal to it.
+/// keys above `16777216` but compares equal to it. Storing a float as the
+/// double nearest its shortest decimal form does not end this either: that
+/// double is not the widened value FILTER compares (`"0.1"^^xsd:float`
+/// stores 0.1, FILTER compares 0.100000001…). Reading float keys again needs
+/// the bound mapped into the float domain first: the first float whose
+/// widened value passes, then that float's stored double as the key.
 pub(crate) fn otype_okey_order_comparable(ot: OType) -> bool {
     ot.is_integer() || ot == OType::XSD_DOUBLE || ot == OType::XSD_DECIMAL_INLINE
 }
@@ -563,6 +561,13 @@ pub(crate) fn predicate_uniform_o_type(
     }
 }
 
+/// The predicate's global `(min_o_type, min_o_key, max_o_type, max_o_key)` in POST
+/// order — the extent of its rows. Read straight from the branch manifest
+/// (`LeafEntry.first_key`/`last_key` are decoded `RunRecordV2`), opening only the
+/// ≤2 boundary leaves whose manifest key belongs to an adjacent predicate (so their
+/// per-leaflet directory must be consulted for this predicate's first/last key).
+/// Returns `None` if there are no leaves (an empty predicate — the caller's total is
+/// 0) or, defensively, if a boundary leaf yields no matching leaflet.
 fn predicate_post_global_extent(
     store: &BinaryIndexStore,
     p_id: u32,
