@@ -6,7 +6,7 @@
 //! so they are defined once here to ensure consistency.
 
 use crate::{
-    is_zero, parse_default_context_value, ConfigPayload, ConfigValue, LedgerHeads,
+    is_zero, parse_default_context_value, ConfigPayload, ConfigValue, LedgerHeads, LiveHead,
     NameServiceError, RefValue, Result, StatusPayload, StatusValue,
 };
 use fluree_db_core::{ContentId, LedgerId};
@@ -291,6 +291,23 @@ pub(crate) fn persisted_ledger_id(name: &str, branch: &str, record: &str) -> Opt
             );
         })
         .ok()
+}
+
+impl NsFileV2 {
+    /// The commit head this record holds, as the ledger `ledger_id`, or `None`
+    /// when the ledger is retracted.
+    pub(crate) fn live_head(&self, ledger_id: LedgerId) -> Option<LiveHead> {
+        (self.status != "retracted").then(|| LiveHead {
+            ledger_id,
+            commit: RefValue {
+                id: self
+                    .commit_cid
+                    .as_deref()
+                    .and_then(|s| s.parse::<ContentId>().ok()),
+                t: self.t,
+            },
+        })
+    }
 }
 
 #[cfg(test)]

@@ -1456,6 +1456,13 @@ fn lower_construct_template<E: IriEncoder>(
         .filter_map(|r| r.reifier.as_var())
         .filter(|&v| vars.try_name(v).is_some_and(|n| n.starts_with("?__ann")))
         .collect();
+    // So is a template node without an `@id`.
+    out.bnode_vars.extend(
+        template
+            .blank_nodes
+            .iter()
+            .filter_map(|name| vars.get(name)),
+    );
     Ok(out)
 }
 

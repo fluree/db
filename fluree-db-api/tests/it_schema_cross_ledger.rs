@@ -304,3 +304,50 @@ async fn dataset_follow_owl_imports_fails_closed() {
         "error should name the unsupported flag: {msg}"
     );
 }
+
+/// A query that does not reason does not resolve `f:schemaSource`, so one
+/// whose model ledger does not exist leaves it answering, in JSON-LD and
+/// SPARQL. A query that reasons still fails.
+#[tokio::test]
+async fn an_unresolvable_schema_source_fails_only_a_query_that_reasons() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "it/schema-unresolvable/data:main";
+    seed_data(
+        &fluree,
+        data_id,
+        "it/schema-unresolvable/no-such-model:main",
+        "f:defaultGraph",
+        "",
+    )
+    .await;
+    let db = fluree.db(data_id).await.expect("D");
+    let managers = |reasoning: Option<&str>| {
+        let mut query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": "?x",
+            "where": {"@id": "?x", "@type": "ex:Manager"}
+        });
+        if let Some(mode) = reasoning {
+            query["reasoning"] = json!(mode);
+        }
+        query
+    };
+
+    for reasoning in [None, Some("none")] {
+        let rows = fluree
+            .query(&db, &managers(reasoning))
+            .await
+            .unwrap_or_else(|e| panic!("reasoning {reasoning:?}: {e}"));
+        assert_eq!(rows.row_count(), 1, "reasoning {reasoning:?}");
+    }
+    let sparql = "SELECT ?x WHERE { ?x a <http://example.org/Manager> }";
+    let rows = fluree.query(&db, sparql).await.expect("SPARQL");
+    assert_eq!(rows.row_count(), 1, "SPARQL");
+
+    let refused = fluree.query(&db, &managers(Some("rdfs"))).await;
+    assert!(
+        matches!(refused, Err(ApiError::CrossLedger(_))),
+        "a reasoning query must fail: {:?}",
+        refused.map(|r| r.row_count())
+    );
+}

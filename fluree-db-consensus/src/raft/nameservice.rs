@@ -64,6 +64,7 @@ use axum::routing::post;
 use axum::Router;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id, split_persisted_ledger_id};
 use fluree_db_core::{ContentId, LedgerId};
+use fluree_db_indexer::fence::{BuildTicket, FenceArbiter};
 use fluree_db_nameservice::{
     AdminPublisher, BranchLifecycle, CasResult, CommitPublisher, ConfigCasResult, ConfigLookup,
     ConfigPublisher, ConfigValue, GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord,
@@ -100,6 +101,9 @@ pub struct RaftNameService {
     /// `ForwardToLeader`). When unset, `publish_commit` behaves as it
     /// did before distributed workers — assumes leader-only callers.
     forwarding: Option<ForwardingConfig>,
+    /// The arbiter a ticketed index publish is checked against while this
+    /// member leads: see [`crate::raft::index_fence`].
+    fence_arbiter: Option<Arc<FenceArbiter>>,
 }
 
 /// Per-node forwarding configuration for [`RaftNameService`]. Held as
@@ -128,7 +132,16 @@ impl RaftNameService {
             raft,
             staged_receipts: None,
             forwarding: None,
+            fence_arbiter: None,
         }
+    }
+
+    /// Check ticketed index publishes against `arbiter` while this member
+    /// leads. The [`RaftIndexFence`](crate::raft::index_fence::RaftIndexFence)
+    /// that issues the tickets holds the same arbiter.
+    pub fn with_fence_arbiter(mut self, arbiter: Arc<FenceArbiter>) -> Self {
+        self.fence_arbiter = Some(arbiter);
+        self
     }
 
     /// Wire the [`StagedReceiptMap`] this nameservice peeks for
@@ -357,68 +370,308 @@ impl IndexPublisher for RaftNameService {
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let cmd = build_advance_index_command(ledger_id, index_t, index_id)?;
-        match self.raft.client_write(cmd).await {
-            Ok(resp) => map_advance_index_response(resp.data),
-            // A stepped-down leader's straggling publish call. The
-            // new leader will run its own build; nothing for us to
-            // do except not propagate the error. This swallow is
-            // specific to the background indexer's re-run story —
-            // the one-shot `publish_index_allow_equal` below
-            // surfaces the same condition as an error instead.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => Ok(()),
-            // ChangeMembershipError can't surface here — this
-            // command isn't a membership change. Treat as
-            // unreachable but report rather than panic.
-            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e))) => {
-                Err(NameServiceError::storage(format!(
-                    "unexpected ChangeMembershipError on AdvanceIndexHead: {e}"
-                )))
-            }
-            Err(RaftError::Fatal(f)) => Err(NameServiceError::storage(format!(
-                "raft fatal during AdvanceIndexHead: {f}"
-            ))),
-        }
+        self.publish_index_head(IndexHeadPublish {
+            ledger_id: ledger_id.to_string(),
+            index_t,
+            index_id: index_id.clone(),
+            rewrite: false,
+            ticket: None,
+        })
+        .await
     }
 }
 
 #[async_trait]
 impl AdminPublisher for RaftNameService {
+    /// One-shot admin publishes (a reindex, import's final publish, the
+    /// CLI index command) take the same path as the background indexer's.
     async fn publish_index_allow_equal(
         &self,
         ledger_id: &str,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let cmd = build_rewrite_index_command(ledger_id, index_t, index_id)?;
-        match self.raft.client_write(cmd).await {
-            Ok(resp) => map_advance_index_response(resp.data),
-            // Unlike `publish_index`, no swallow here: this trait's
-            // callers are one-shot admin operations (import's final
-            // publish, the CLI index command) with no re-run story —
-            // returning Ok would report success with no index head
-            // published. Not-leader at submission and step-down
-            // mid-propose arrive as the same error, so the outcome
-            // is unresolved: the caller retries against the current
-            // leader.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                Err(NameServiceError::propose_unresolved(
-                    "RewriteIndexHead forwarded to leader (this node is not the leader, or \
-                     stepped down mid-propose); retry against the current leader"
-                        .to_string(),
-                ))
+        self.publish_index_head(IndexHeadPublish {
+            ledger_id: ledger_id.to_string(),
+            index_t,
+            index_id: index_id.clone(),
+            rewrite: true,
+            ticket: None,
+        })
+        .await
+    }
+}
+
+impl RaftNameService {
+    /// Publish an index this member built. A member that does not lead
+    /// sends it to the leader's [`APPLY_INDEX_HEAD_PATH`], as a commit
+    /// worker sends its staged commit, so each branch's owner can index
+    /// it. A leader that steps down between the check and the propose
+    /// hands it on the same way.
+    async fn publish_index_head(&self, args: IndexHeadPublish) -> Result<()> {
+        self.index_head_publish_outcome(args)
+            .await
+            .and_then(index_head_outcome)
+    }
+
+    /// [`Self::publish_index_head`], answering with the leader's outcome
+    /// itself; `Err` when no leader could be asked.
+    pub(crate) async fn index_head_publish_outcome(
+        &self,
+        args: IndexHeadPublish,
+    ) -> Result<std::result::Result<(), ApplyIndexHeadError>> {
+        if let Some(forwarding) = &self.forwarding {
+            if !self.is_local_leader(forwarding.id).await {
+                return self.publish_index_head_via_leader(&args, forwarding).await;
             }
-            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e))) => {
-                Err(NameServiceError::storage(format!(
-                    "unexpected ChangeMembershipError on RewriteIndexHead: {e}"
-                )))
-            }
-            // A fatal raft error can strike after the entry was
-            // appended; it may still replicate and commit.
-            Err(RaftError::Fatal(f)) => Err(NameServiceError::propose_unresolved(format!(
-                "raft fatal during RewriteIndexHead: {f}"
-            ))),
         }
+        match self.apply_index_head(args.clone()).await {
+            Err(ApplyIndexHeadError::NotLeader { .. }) if self.forwarding.is_some() => {
+                let forwarding = self.forwarding.as_ref().expect("checked by the guard");
+                self.publish_index_head_via_leader(&args, forwarding).await
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Handle the cross-node index-head RPC on the leader, or a publish
+    /// this member makes while it leads: propose `AdvanceIndexHead`, or
+    /// `RewriteIndexHead` for an admin rebuild.
+    pub async fn apply_index_head(
+        &self,
+        args: IndexHeadPublish,
+    ) -> std::result::Result<(), ApplyIndexHeadError> {
+        let IndexHeadPublish {
+            ledger_id,
+            index_t,
+            index_id,
+            rewrite,
+            ticket,
+        } = args;
+        // A ticketed build publishes only if no window opened on its ledger
+        // since the ticket, and windows wait for it until it has applied.
+        let _admitted = match ticket {
+            Some(ticket) => Some(self.admit_ticketed_publish(&ledger_id, ticket)?),
+            None => None,
+        };
+        let cmd = if rewrite {
+            build_rewrite_index_command(&ledger_id, index_t, &index_id)
+        } else {
+            build_advance_index_command(&ledger_id, index_t, &index_id)
+        }
+        .map_err(|e| ApplyIndexHeadError::Rejected(e.to_string()))?;
+        let resp = self
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(map_propose_error::<ApplyIndexHeadError>)?;
+        map_advance_index_response(resp.data).map_err(|e| match e {
+            NameServiceError::NotFound(id) => ApplyIndexHeadError::LedgerNotFound(id),
+            NameServiceError::Retracted(id) => ApplyIndexHeadError::LedgerRetracted(id),
+            other => ApplyIndexHeadError::Rejected(other.to_string()),
+        })
+    }
+
+    fn admit_ticketed_publish(
+        &self,
+        ledger_id: &str,
+        ticket: BuildTicket,
+    ) -> std::result::Result<fluree_db_indexer::fence::PublishGuard<'_>, ApplyIndexHeadError> {
+        let arbiter = self.fence_arbiter.as_ref().ok_or_else(|| {
+            ApplyIndexHeadError::Fenced("this member arbitrates no index fence".to_string())
+        })?;
+        let metrics = self.raft.metrics().borrow().clone();
+        let leads = self
+            .forwarding
+            .as_ref()
+            .is_none_or(|f| metrics.current_leader == Some(f.id));
+        if !leads {
+            return Err(ApplyIndexHeadError::NotLeader {
+                leader: metrics.current_leader,
+            });
+        }
+        let ledger_name = split_ledger_id(ledger_id)
+            .map(|(name, _)| name)
+            .map_err(|e| ApplyIndexHeadError::Rejected(e.to_string()))?;
+        arbiter
+            .begin_publish(metrics.current_term, &ledger_name, ticket)
+            .map_err(ApplyIndexHeadError::Fenced)
+    }
+
+    async fn publish_index_head_via_leader(
+        &self,
+        args: &IndexHeadPublish,
+        forwarding: &ForwardingConfig,
+    ) -> Result<std::result::Result<(), ApplyIndexHeadError>> {
+        let leader_url = self.lookup_leader_raft_url().await.ok_or_else(|| {
+            NameServiceError::propose_unresolved(
+                "no leader is known to publish the index through; retry once one is elected"
+                    .to_string(),
+            )
+        })?;
+        let target = format!(
+            "{}{}",
+            leader_url.trim_end_matches('/'),
+            APPLY_INDEX_HEAD_PATH
+        );
+        let body = postcard::to_allocvec(args)
+            .map_err(|e| NameServiceError::storage(format!("encode IndexHeadPublish: {e}")))?;
+        // A request that reached the leader may have proposed the head
+        // before its answer was lost.
+        let resp = forwarding
+            .http_client
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+            .body(body)
+            .timeout(forwarding.request_timeout)
+            .send()
+            .await
+            .map_err(|e| {
+                NameServiceError::propose_unresolved(format!(
+                    "{APPLY_INDEX_HEAD_PATH} on the leader: {e}"
+                ))
+            })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(NameServiceError::storage(format!(
+                "the leader runs a release without {APPLY_INDEX_HEAD_PATH}, so only its own \
+                 indexer publishes indexes until it is upgraded"
+            )));
+        }
+        if !status.is_success() {
+            return Err(NameServiceError::storage(format!(
+                "{APPLY_INDEX_HEAD_PATH} on the leader returned HTTP {status}"
+            )));
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            NameServiceError::propose_unresolved(format!(
+                "{APPLY_INDEX_HEAD_PATH} response body: {e}"
+            ))
+        })?;
+        postcard::from_bytes(&bytes).map_err(|e| {
+            NameServiceError::storage(format!("decode {APPLY_INDEX_HEAD_PATH} response: {e}"))
+        })
+    }
+}
+
+/// The trait-surface result of an index-head propose, wherever it ran.
+pub(crate) fn index_head_outcome(
+    outcome: std::result::Result<(), ApplyIndexHeadError>,
+) -> Result<()> {
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(ApplyIndexHeadError::LedgerNotFound(id)) => Err(NameServiceError::not_found(id)),
+        Err(ApplyIndexHeadError::LedgerRetracted(id)) => Err(NameServiceError::Retracted(id)),
+        Err(ApplyIndexHeadError::Rejected(msg) | ApplyIndexHeadError::Fenced(msg)) => {
+            Err(NameServiceError::storage(msg))
+        }
+        // Not-leader at submission and step-down mid-propose arrive as
+        // the same error, and a fatal can strike after the entry was
+        // appended: the head may still land.
+        Err(e @ (ApplyIndexHeadError::NotLeader { .. } | ApplyIndexHeadError::RaftPropose(_))) => {
+            Err(NameServiceError::propose_unresolved(format!(
+                "index head publish unresolved: {e}"
+            )))
+        }
+    }
+}
+
+/// Path under [`apply_index_head_router`]'s root for the cross-node
+/// index-head RPC: a member that does not lead publishes the indexes it
+/// builds here.
+pub const APPLY_INDEX_HEAD_PATH: &str = "/apply_index_head";
+
+/// Body cap for [`APPLY_INDEX_HEAD_PATH`]: a ledger id, a content id, a
+/// `t` and a flag.
+const APPLY_INDEX_HEAD_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// An index a member built, for the leader to publish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexHeadPublish {
+    /// `name:branch`.
+    pub ledger_id: String,
+    pub index_t: i64,
+    pub index_id: ContentId,
+    /// An admin rebuild (`RewriteIndexHead`), which may publish the
+    /// current index's `t` again, rather than an advance.
+    pub rewrite: bool,
+    /// The build's index fence ticket: see [`crate::raft::index_fence`].
+    pub ticket: Option<BuildTicket>,
+}
+
+/// How the leader answered an [`IndexHeadPublish`]. Sent over the wire.
+#[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum ApplyIndexHeadError {
+    #[error("not the leader; current leader: {leader:?}")]
+    NotLeader { leader: Option<NodeId> },
+    #[error("raft propose failed: {0}")]
+    RaftPropose(String),
+    #[error("ledger not found: {0}")]
+    LedgerNotFound(String),
+    #[error("ledger retracted: {0}")]
+    LedgerRetracted(String),
+    /// The state machine refused the head, e.g. one past the commit head.
+    #[error("{0}")]
+    Rejected(String),
+    /// The index fence refused a ticketed build: a window opened on its
+    /// ledger since the build began.
+    #[error("index publish refused: {0}")]
+    Fenced(String),
+}
+
+impl FromRaftWriteError for ApplyIndexHeadError {
+    fn not_leader(leader: Option<NodeId>) -> Self {
+        Self::NotLeader { leader }
+    }
+    fn raft_propose(msg: String) -> Self {
+        Self::RaftPropose(msg)
+    }
+}
+
+/// Axum router exposing the cross-node index-head RPC under
+/// [`APPLY_INDEX_HEAD_PATH`], mounted beside `apply_staged_commit` with
+/// the same intra-cluster trust posture and no auth layer.
+pub fn apply_index_head_router(ns: Arc<RaftNameService>) -> Router {
+    Router::new()
+        .route(
+            APPLY_INDEX_HEAD_PATH,
+            post(handle_apply_index_head)
+                .layer(DefaultBodyLimit::max(APPLY_INDEX_HEAD_MAX_BODY_BYTES)),
+        )
+        .with_state(ns)
+}
+
+/// HTTP handler for [`APPLY_INDEX_HEAD_PATH`]: decodes a postcard
+/// [`IndexHeadPublish`] and answers a postcard
+/// `Result<(), ApplyIndexHeadError>` with HTTP 200. HTTP statuses are
+/// reserved for transport failures.
+async fn handle_apply_index_head(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let args: IndexHeadPublish = match postcard::from_bytes(&body) {
+        Ok(args) => args,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on IndexHeadPublish: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let outcome = ns.apply_index_head(args).await;
+    match postcard::to_allocvec(&outcome) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("postcard encode error on {APPLY_INDEX_HEAD_PATH} response: {e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -1155,6 +1408,51 @@ impl CommitPublisher for RaftNameService {
 impl RaftNameService {
     async fn is_local_leader(&self, id: NodeId) -> bool {
         self.raft.current_leader().await == Some(id)
+    }
+
+    /// POST a postcard `body` to `path` on the leader's Raft listener and
+    /// return the answer's body. `Ok(None)` when the leader does not serve
+    /// `path`: it runs an earlier release.
+    pub(crate) async fn post_to_leader(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let forwarding = self
+            .forwarding
+            .as_ref()
+            .ok_or_else(|| "this member does not forward to the leader".to_string())?;
+        let leader_url = self
+            .lookup_leader_raft_url()
+            .await
+            .ok_or_else(|| "no leader is known".to_string())?;
+        let target = format!("{}{}", leader_url.trim_end_matches('/'), path);
+        let resp = forwarding
+            .http_client
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("{path} on the leader: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!("{path} on the leader returned HTTP {status}"));
+        }
+        resp.bytes()
+            .await
+            .map(|b| Some(b.to_vec()))
+            .map_err(|e| format!("{path} response body: {e}"))
+    }
+
+    /// The per-request timeout for calls to the leader.
+    pub(crate) fn leader_request_timeout(&self) -> Option<std::time::Duration> {
+        self.forwarding.as_ref().map(|f| f.request_timeout)
     }
 
     /// In-process propose path — used on the leader and as the
@@ -3047,29 +3345,84 @@ mod tests {
     }
 
     /// The stub raft is never initialized, so it has no leader and
-    /// `client_write` returns `ForwardToLeader` — exactly the
-    /// condition whose handling deliberately differs between the
-    /// two index publishers. The background indexer's `publish_index`
-    /// swallows it (the new leader runs its own build); the one-shot
-    /// admin `publish_index_allow_equal` must surface it, or import
-    /// and the CLI report success with no index head published.
+    /// `client_write` returns `ForwardToLeader`. With nowhere to send
+    /// the head, neither publisher reports success: the background
+    /// indexer's waiters would be told an index landed that no record
+    /// names, and import and the CLI would report one published.
     #[tokio::test]
-    async fn publish_index_swallows_not_leader() {
+    async fn an_index_publish_without_a_leader_is_unresolved() {
         let ns = RaftNameService::new(view(&fresh_state()), stub_raft().await);
-        assert!(ns.publish_index("test/db:main", 1, &cid(1)).await.is_ok());
+        for err in [
+            ns.publish_index("test/db:main", 1, &cid(1)).await,
+            ns.publish_index_allow_equal("test/db:main", 1, &cid(1))
+                .await,
+        ]
+        .map(|outcome| outcome.expect_err("a not-leader publish must not report success"))
+        {
+            assert!(
+                matches!(err, NameServiceError::ProposeUnresolved(_)),
+                "expected ProposeUnresolved, got {err:?}"
+            );
+        }
     }
 
-    #[tokio::test]
-    async fn publish_index_allow_equal_surfaces_not_leader() {
-        let ns = RaftNameService::new(view(&fresh_state()), stub_raft().await);
-        let err = ns
-            .publish_index_allow_equal("test/db:main", 1, &cid(1))
-            .await
-            .expect_err("not-leader admin publish must not report success");
-        assert!(
-            matches!(err, NameServiceError::ProposeUnresolved(_)),
-            "expected ProposeUnresolved, got {err:?}"
+    #[test]
+    fn index_head_outcomes_keep_their_nameservice_meaning() {
+        assert!(index_head_outcome(Ok(())).is_ok());
+        let cases = [
+            (
+                ApplyIndexHeadError::LedgerNotFound("gone/db".into()),
+                "NotFound",
+            ),
+            (
+                ApplyIndexHeadError::LedgerRetracted("gone/db:main".into()),
+                "Retracted",
+            ),
+            (
+                ApplyIndexHeadError::Rejected("index_t=9 > commit_t=3".into()),
+                "Storage",
+            ),
+            (
+                ApplyIndexHeadError::NotLeader { leader: Some(2) },
+                "ProposeUnresolved",
+            ),
+            (
+                ApplyIndexHeadError::RaftPropose("fatal".into()),
+                "ProposeUnresolved",
+            ),
+        ];
+        for (wire, expected) in cases {
+            let err = index_head_outcome(Err(wire)).expect_err("an error stays an error");
+            assert!(
+                format!("{err:?}").starts_with(expected),
+                "expected {expected}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_head_publish_round_trips_postcard() {
+        let publish = IndexHeadPublish {
+            ledger_id: "test/db:main".into(),
+            index_t: 7,
+            index_id: cid(7),
+            rewrite: true,
+            ticket: None,
+        };
+        let bytes = postcard::to_allocvec(&publish).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<IndexHeadPublish>(&bytes).unwrap(),
+            publish
         );
+        let refused: std::result::Result<(), ApplyIndexHeadError> =
+            Err(ApplyIndexHeadError::NotLeader { leader: Some(3) });
+        let bytes = postcard::to_allocvec(&refused).unwrap();
+        let decoded: std::result::Result<(), ApplyIndexHeadError> =
+            postcard::from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            decoded,
+            Err(ApplyIndexHeadError::NotLeader { leader: Some(3) })
+        ));
     }
 
     #[tokio::test]

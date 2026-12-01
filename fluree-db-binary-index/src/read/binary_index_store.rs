@@ -1386,7 +1386,21 @@ impl BinaryIndexStore {
 
         let touch_count = self.note_remote_leaf_open(leaf_cid);
 
-        if let Some(dir) = self.remote_leaf_metadata.read().get(leaf_cid).cloned() {
+        // A directory-only open (`open_leaf_dir`) caches the directory in the
+        // leaflet cache, keyed by the leaf's content id: it is the directory a
+        // second fetch would return.
+        let known_dir = self
+            .remote_leaf_metadata
+            .read()
+            .get(leaf_cid)
+            .cloned()
+            .or_else(|| {
+                self.leaflet_cache
+                    .as_ref()
+                    .and_then(|cache| cache.get_leaf_dir(leaf_id))
+                    .map(|dir| (*dir).clone())
+            });
+        if let Some(dir) = known_dir {
             if touch_count >= HOT_REMOTE_LEAF_PROMOTION_TOUCHES {
                 tracing::debug!(
                     leaf = %leaf_cid,
@@ -7084,6 +7098,43 @@ pub(crate) mod tests {
             .expect("full open");
         assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().entries[0].row_count, dir.entries[0].row_count);
+        assert_eq!(handle.dir().payload_base, dir.payload_base);
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    /// A ranged open of a remote leaf whose directory a directory-only open
+    /// already fetched reuses it: opening the leaf fetches nothing more.
+    #[test]
+    fn ranged_open_reuses_a_directory_the_dir_open_fetched() {
+        let store = CountingContentStore::new();
+        let leaf_bytes = build_test_leaf_bytes();
+        let leaf_cid = run_sync_on_runtime({
+            let store = store.clone();
+            async move {
+                store
+                    .put(ContentKind::IndexLeaf, &leaf_bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        })
+        .expect("store leaf bytes");
+        let cache_dir = temp_cache_dir();
+        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
+
+        let dir = binary_store.open_leaf_dir(&leaf_cid).expect("dir open");
+        let after_dir = store.range_calls();
+        let handle = binary_store
+            .open_leaf_handle_ranged(&leaf_cid)
+            .expect("ranged open");
+        assert_eq!(
+            store.range_calls(),
+            after_dir,
+            "the directory is not fetched again"
+        );
+        assert_eq!(store.get_calls(), 0);
+        assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().payload_base, dir.payload_base);
 
         let _ = std::fs::remove_dir_all(cache_dir);
