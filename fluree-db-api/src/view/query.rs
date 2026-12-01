@@ -1625,14 +1625,6 @@ impl Fluree {
         Ok(())
     }
 
-    /// Build an ExecutableQuery with optional reasoning override.
-    ///
-    /// Also enforces config-graph datalog restrictions: if config disables
-    /// datalog and the query can't override, the datalog flag and/or
-    /// query-time rules are stripped. When reasoning config declares an
-    /// `f:schemaSource` (with optional `owl:imports` closure), the resolved
-    /// schema bundle is attached to `options.schema_bundle` so the runner
-    /// can layer it as a `SchemaBundleOverlay` at prep time.
     /// Plan and execute one round against a given fuel tracker, returning the
     /// batches plus the plan/exec timings.
     ///
@@ -1728,7 +1720,7 @@ impl Fluree {
     /// datalog where `f:datalogEnabled false` applies. A mode the config's
     /// own defaults supply is not the query's doing and is not refused.
     ///
-    /// `strip_query_rules` is true when a non-root view policy applies —
+    /// `under_view_policy` is true when a non-root view policy applies —
     /// `!db.is_root()` for a single view, `dataset.any_non_root_policy()`
     /// for a dataset. A query that supplies rules there, or names a
     /// `rulesFrom`, is refused; config-sourced rules attach afterwards
@@ -1747,7 +1739,7 @@ impl Fluree {
         &self,
         db: &GraphDb,
         executable: &mut ExecutableQuery,
-        strip_query_rules: bool,
+        under_view_policy: bool,
         server_identity: Option<&VerifiedIdentity>,
     ) -> Result<GraphDb> {
         let completed = self.complete_config_defaults(db, server_identity).await?;
@@ -1880,7 +1872,7 @@ impl Fluree {
         //
         // A `rulesFrom` is the same grant: the caller picks the rules, here
         // by naming where they are stored.
-        if strip_query_rules {
+        if under_view_policy {
             if let Some(rules) = CallerRules::of(&executable.reasoning.modes) {
                 return Err(query_time_rules_under_policy(rules));
             }
@@ -1984,7 +1976,7 @@ impl Fluree {
     /// `f:rulesSource`, dispatch through the cross-ledger resolver
     /// and attach M's rules, with the ledger, graph and `t` they were
     /// read at, as `executable.reasoning.imported_rules`. They are not
-    /// query-time rules: the policy gate that strips caller-supplied
+    /// query-time rules: the policy gate that refuses caller-supplied
     /// rules does not apply to them, and they parse as stored rules.
     /// Short-circuits when:
     /// - the view has no resolved config,
