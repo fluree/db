@@ -392,8 +392,12 @@ fn instrument(
         .collect();
     // A repeat instance measures into the node its first one described.
     let planned = first.then(|| op.plan_details());
-    #[cfg(debug_assertions)]
-    let op_name = op.op_name();
+    // Named for the assertion below, which a release build still compiles.
+    let op_name = if cfg!(debug_assertions) {
+        op.op_name()
+    } else {
+        String::new()
+    };
     for (i, child) in op.children_mut().into_iter().enumerate() {
         let addr = operator_addr(child.as_ref());
         let rel = rels.iter().find(|(a, _)| *a == addr).map(|(_, rel)| *rel);
