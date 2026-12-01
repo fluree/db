@@ -186,6 +186,37 @@ fn products() -> Vec<Product> {
             vec![id],
         ));
     }
+    // The rare anchor's products the capped walk leaves to the subject
+    // probes, which test each value against the window as FILTER would: a
+    // float at single precision (100099.999 rounds to 100100, on the strict
+    // upper bound), values no numeric comparison matches, and numerics just
+    // inside the bound.
+    let typed = |value: &str, iri: &str| json!({"@value": value, "@type": iri});
+    for (id, n1) in [
+        ("rare_float_at_upper", numeric("100099.999", "float")),
+        ("rare_short_in", numeric("150", "short")),
+        (
+            "rare_decimal_in",
+            numeric("100099.9999999999999", "decimal"),
+        ),
+        ("rare_double_in", numeric("100099.99", "double")),
+        ("rare_bool", json!(true)),
+        ("rare_text", json!("150")),
+        ("rare_lang", json!({"@value": "150", "@language": "en"})),
+        ("rare_date", numeric("2024-01-01", "date")),
+        ("rare_duration", numeric("P1Y", "duration")),
+        ("rare_custom", typed("150", "http://example.org/ns/units")),
+        ("rare_ref", json!({"@id": "ex:R1"})),
+    ] {
+        out.push(p(id, vec!["f_rare"], vec![n1], vec![json!(500)], vec![id]));
+    }
+    out.push(p(
+        "rare_float_n2_at_upper",
+        vec!["f_rare"],
+        vec![json!(150)],
+        vec![numeric("100499.999", "float")],
+        vec!["rare_float_n2_at_upper"],
+    ));
     for (id, value) in [
         ("big_in", "9223372036854776001"),
         ("big_out", "9223372036854776120"),
@@ -268,7 +299,12 @@ fn numeric_value(v: &JsonValue) -> Option<BigDecimal> {
         return Some(n.into());
     }
     let lexical = v.get("@value")?.as_str()?;
-    if v.get("@type")?.as_str()?.ends_with("#float") {
+    let datatype = v.get("@type")?.as_str()?;
+    // A literal of another datatype is no number, however it reads.
+    if !datatype.starts_with("http://www.w3.org/2001/XMLSchema#") {
+        return None;
+    }
+    if datatype.ends_with("#float") {
         let single: f32 = lexical.parse().ok()?;
         return BigDecimal::try_from(single).ok();
     }
@@ -573,6 +609,7 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         let mut labels: Vec<String> = products
             .iter()
             .filter(|p| p.features.contains(&"f_rare") && p.id != "R")
+            .filter(|p| in_range(&p.n1, 100, 100_000) && in_range(&p.n2, 500, 100_000))
             .flat_map(|p| p.labels.iter().cloned())
             .collect();
         labels.sort();
