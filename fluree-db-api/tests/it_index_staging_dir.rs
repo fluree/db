@@ -1,5 +1,5 @@
-//! An instance's index builds stage under its indexer data directory, set by
-//! `FlureeBuilder::with_indexer_data_dir` (the server's `--indexer-data-dir`)
+//! An instance's index builds stage under its index staging directory, set by
+//! `FlureeBuilder::with_index_staging_dir` (the server's `--index-staging-dir`)
 //! or by the `data_dir` of `with_indexer_config`: the background worker's
 //! builds, a reindex and `build_index`, with or without background indexing.
 //!
@@ -35,9 +35,9 @@ fn staged_under(data_dir: &Path, name: &str) -> bool {
 async fn reindex_stages_under_the_builders_data_dir() {
     let staging = tempfile::tempdir().expect("tempdir");
     let fluree = FlureeBuilder::memory()
-        .with_indexer_data_dir(staging.path())
+        .with_index_staging_dir(staging.path())
         .build_memory();
-    assert_eq!(fluree.indexer_data_dir(), Some(staging.path()));
+    assert_eq!(fluree.index_staging_dir(), Some(staging.path()));
     seed(&fluree, "it/data-dir-reindex:main").await;
 
     fluree
@@ -52,7 +52,7 @@ async fn the_data_dir_outlives_without_indexing() {
     let storage = tempfile::tempdir().expect("tempdir");
     let staging = tempfile::tempdir().expect("tempdir");
     let fluree = FlureeBuilder::file(storage.path().to_string_lossy().to_string())
-        .with_indexer_data_dir(staging.path())
+        .with_index_staging_dir(staging.path())
         .without_indexing()
         .build()
         .expect("build");
@@ -86,7 +86,7 @@ async fn a_data_dir_in_the_indexer_config_reaches_a_reindex() {
 async fn build_index_stages_under_the_data_dir() {
     let staging = tempfile::tempdir().expect("tempdir");
     let fluree = FlureeBuilder::memory()
-        .with_indexer_data_dir(staging.path())
+        .with_index_staging_dir(staging.path())
         .build_memory();
     seed(&fluree, "it/data-dir-build:main").await;
 
@@ -103,7 +103,7 @@ async fn the_background_worker_stages_under_the_builders_data_dir() {
     let storage = tempfile::tempdir().expect("tempdir");
     let staging = tempfile::tempdir().expect("tempdir");
     let fluree = FlureeBuilder::file(storage.path().to_string_lossy().to_string())
-        .with_indexer_data_dir(staging.path())
+        .with_index_staging_dir(staging.path())
         .build()
         .expect("build");
     seed(&fluree, "it/data-dir-worker:main").await;

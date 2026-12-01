@@ -892,7 +892,7 @@ impl FlureeServerBuilder {
                 //
                 // Its GC keeps what the operator asked for, as the owners'
                 // does: a sweep's build collects behind theirs, and its builds
-                // stage where the node's do (`--indexer-data-dir`). The rest
+                // stage where the node's do (`--index-staging-dir`). The rest
                 // of `IndexerConfig` is still defaulted here:
                 // `run_budget_bytes` and the fulltext / attachment /
                 // warm-cache providers that `build_direct_fluree` assembles
@@ -915,7 +915,7 @@ impl FlureeServerBuilder {
                 // The sweeps' builds and collector passes are excluded against
                 // every member's worker, this process's own included.
                 indexer_config = indexer_config.with_fence(integration.index_fence());
-                let indexer_config = state_inner.fluree.apply_indexer_data_dir(indexer_config);
+                let indexer_config = state_inner.fluree.apply_index_staging_dir(indexer_config);
                 let rotation_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_options = state_inner.config.housekeeping_options();

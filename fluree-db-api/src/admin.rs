@@ -2942,7 +2942,7 @@ impl crate::Fluree {
         config.history_suppression = self
             .suppressed_history_for_index(ledger_id.as_str())
             .await?;
-        Ok(self.apply_indexer_data_dir(config))
+        Ok(self.apply_index_staging_dir(config))
     }
 
     /// Full offline reindex from commit history

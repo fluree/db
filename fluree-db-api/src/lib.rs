@@ -1635,8 +1635,8 @@ pub(crate) fn warn_if_staging_plaintext(
     if encrypted && config.data_dir.is_none() {
         tracing::warn!(
             "encrypted storage: index build staging defaults to the system temp directory; \
-             set the indexer data directory (the server's --indexer-data-dir, or \
-             FlureeBuilder::with_indexer_data_dir) to a directory on an encrypted volume"
+             set the index staging directory (the server's --index-staging-dir, or \
+             FlureeBuilder::with_index_staging_dir) to a directory on an encrypted volume"
         );
     }
 }
@@ -1779,10 +1779,10 @@ pub struct FlureeBuilder {
     /// [`with_indexer_config`]: FlureeBuilder::with_indexer_config
     indexer_config_user_set: bool,
     /// Where this instance's index builds stage; see
-    /// [`FlureeBuilder::with_indexer_data_dir`]. Kept apart from
+    /// [`FlureeBuilder::with_index_staging_dir`]. Kept apart from
     /// `indexing_config`, which `without_indexing` drops, because a reindex
     /// runs with background indexing off too.
-    indexer_data_dir: Option<std::path::PathBuf>,
+    index_staging_dir: Option<std::path::PathBuf>,
     /// Open the storage as a reader of a root another process writes.
     /// See [`FlureeBuilder::read_only`].
     read_only: bool,
@@ -1905,8 +1905,8 @@ struct RuntimeParts {
     /// background indexer's warm-on-write cache source. Filled in
     /// `finalize_with_backend` after `LedgerManager` is constructed.
     ledger_manager_cell: indexer_warm_cache::LedgerManagerCell,
-    /// See [`FlureeBuilder::with_indexer_data_dir`].
-    indexer_data_dir: Option<std::path::PathBuf>,
+    /// See [`FlureeBuilder::with_index_staging_dir`].
+    index_staging_dir: Option<std::path::PathBuf>,
 }
 
 /// Spawn a background task that subscribes to `event_bus` and refreshes
@@ -2088,7 +2088,7 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_unlocked: false,
             indexer_config_user_set: false,
-            indexer_data_dir: None,
+            index_staging_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             index_fence: None,
             read_only: false,
@@ -2121,7 +2121,7 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_unlocked: false,
             indexer_config_user_set: false,
-            indexer_data_dir: None,
+            index_staging_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             index_fence: None,
             read_only: false,
@@ -2210,7 +2210,7 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_unlocked: false,
             indexer_config_user_set: false,
-            indexer_data_dir: None,
+            index_staging_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             index_fence: None,
             read_only: false,
@@ -2468,7 +2468,7 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_unlocked: false,
             indexer_config_user_set: false,
-            indexer_data_dir: None,
+            index_staging_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             index_fence: None,
             read_only: false,
@@ -2753,7 +2753,7 @@ impl FlureeBuilder {
     /// from the ledger data and, on many Linux hosts, tmpfs — build
     /// artifacts staged in RAM, fast until a large build isn't. Set it
     /// when build staging should land on a specific disk. A `data_dir` set
-    /// here is also [`with_indexer_data_dir`]'s, so every build the instance
+    /// here is also [`with_index_staging_dir`]'s, so every build the instance
     /// runs stages there, not only the background worker's.
     /// `incremental_max_commits` is two-sided rather than bigger-is-better:
     /// a commit gap above it falls back to a full rebuild, but larger
@@ -2774,14 +2774,14 @@ impl FlureeBuilder {
     /// [`build`]: FlureeBuilder::build
     /// [`build_memory`]: FlureeBuilder::build_memory
     /// [`build_with`]: FlureeBuilder::build_with
-    /// [`with_indexer_data_dir`]: FlureeBuilder::with_indexer_data_dir
+    /// [`with_index_staging_dir`]: FlureeBuilder::with_index_staging_dir
     pub fn with_indexer_config(mut self, indexer_config: IndexerConfig) -> Self {
         let index_config = self
             .indexing_config
             .map(|c| c.index_config)
             .unwrap_or_else(server_defaults::default_index_config);
         if let Some(dir) = &indexer_config.data_dir {
-            self.indexer_data_dir = Some(dir.clone());
+            self.index_staging_dir = Some(dir.clone());
         }
         self.indexing_config = Some(IndexingBuilderConfig {
             indexer_config,
@@ -2801,13 +2801,13 @@ impl FlureeBuilder {
     /// the instance runs stages here: the background worker's,
     /// [`Fluree::reindex`], [`Fluree::build_index`], and a rebuild after an
     /// erasure purge. A worker the embedder starts itself takes it through
-    /// [`Fluree::apply_indexer_data_dir`].
+    /// [`Fluree::apply_index_staging_dir`].
     ///
     /// Unlike the rest of the indexer configuration, it survives
     /// [`without_indexing`](Self::without_indexing): a reindex runs without
     /// a background worker too.
-    pub fn with_indexer_data_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
-        self.indexer_data_dir = Some(dir.into());
+    pub fn with_index_staging_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.index_staging_dir = Some(dir.into());
         self
     }
 
@@ -3152,7 +3152,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3298,7 +3298,7 @@ impl FlureeBuilder {
                 indexing_mode: tx::IndexingMode::Disabled,
                 index_config,
                 ledger_manager_cell: Self::new_ledger_manager_cell(),
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3426,7 +3426,7 @@ impl FlureeBuilder {
                 indexing_mode: tx::IndexingMode::Disabled,
                 index_config,
                 ledger_manager_cell: Self::new_ledger_manager_cell(),
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3504,7 +3504,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3566,7 +3566,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3651,7 +3651,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3814,8 +3814,8 @@ impl FlureeBuilder {
                 .clone()
                 .with_ledger_config_provider(provider)
                 .with_warm_cache_source(warm_cache_source);
-            if self.indexer_data_dir.is_some() {
-                indexer_config.data_dir.clone_from(&self.indexer_data_dir);
+            if self.index_staging_dir.is_some() {
+                indexer_config.data_dir.clone_from(&self.index_staging_dir);
             }
             warn_if_staging_plaintext(backend, &indexer_config);
             if let Some(fence) = &self.index_fence {
@@ -3864,7 +3864,7 @@ impl FlureeBuilder {
             indexing_mode,
             index_config,
             ledger_manager_cell,
-            indexer_data_dir,
+            index_staging_dir,
         } = parts;
         let (backend, nameservice) = apply_remote_mounts(backend, nameservice, remote_mounts);
         let backend = with_artifact_cache(backend, ledger_cache_config.as_ref());
@@ -3914,7 +3914,7 @@ impl FlureeBuilder {
             result_cache,
             indexing_mode,
             index_config,
-            indexer_data_dir,
+            index_staging_dir,
             r2rml_cache: std::sync::Arc::new(graph_source::R2rmlCache::with_defaults()),
             event_bus,
             ledger_manager,
@@ -4043,7 +4043,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -4162,7 +4162,7 @@ impl FlureeBuilder {
                     indexing_mode,
                     index_config,
                     ledger_manager_cell,
-                    indexer_data_dir: self.indexer_data_dir,
+                    index_staging_dir: self.index_staging_dir,
                 },
                 self.remote_connections,
                 self.remote_mounts,
@@ -4245,7 +4245,7 @@ impl FlureeBuilder {
                 indexing_mode,
                 index_config,
                 ledger_manager_cell,
-                indexer_data_dir: self.indexer_data_dir,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -4319,9 +4319,9 @@ pub struct Fluree {
     /// Set from `FlureeBuilder::with_indexing_thresholds()` for builder paths,
     /// or derived from `ConnectionConfig::defaults.indexing` for JSON-LD paths.
     index_config: IndexConfig,
-    /// Where builds stage, from [`FlureeBuilder::with_indexer_data_dir`];
-    /// read through [`Fluree::indexer_data_dir`].
-    indexer_data_dir: Option<std::path::PathBuf>,
+    /// Where builds stage, from [`FlureeBuilder::with_index_staging_dir`];
+    /// read through [`Fluree::index_staging_dir`].
+    index_staging_dir: Option<std::path::PathBuf>,
     /// R2RML cache for compiled mappings and table metadata
     r2rml_cache: std::sync::Arc<graph_source::R2rmlCache>,
     /// In-process event bus for ledger/graph-source change notifications.
@@ -4435,7 +4435,7 @@ impl Fluree {
             result_cache,
             indexing_mode: tx::IndexingMode::Disabled,
             index_config: server_defaults::default_index_config(),
-            indexer_data_dir: None,
+            index_staging_dir: None,
             r2rml_cache: std::sync::Arc::new(graph_source::R2rmlCache::with_defaults()),
             event_bus,
             ledger_manager: None,
@@ -4498,26 +4498,26 @@ impl Fluree {
     }
 
     /// Where this instance's index builds stage: the builder's
-    /// [`with_indexer_data_dir`](FlureeBuilder::with_indexer_data_dir), else
+    /// [`with_index_staging_dir`](FlureeBuilder::with_index_staging_dir), else
     /// the background worker's `data_dir`. `None` stages under
     /// `{system temp dir}/fluree-index`.
-    pub fn indexer_data_dir(&self) -> Option<&std::path::Path> {
-        self.indexer_data_dir
+    pub fn index_staging_dir(&self) -> Option<&std::path::Path> {
+        self.index_staging_dir
             .as_deref()
             .or_else(|| self.indexer_handle().and_then(IndexerHandle::data_dir))
     }
 
-    /// `config` with [`Self::indexer_data_dir`] filled in, unless it names a
+    /// `config` with [`Self::index_staging_dir`] filled in, unless it names a
     /// directory of its own, for a build or a worker the embedder runs itself,
     /// such as a Raft leader's. Warns when that staging is plaintext beside
     /// encrypted storage.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn apply_indexer_data_dir(
+    pub fn apply_index_staging_dir(
         &self,
         mut config: fluree_db_indexer::IndexerConfig,
     ) -> fluree_db_indexer::IndexerConfig {
         if config.data_dir.is_none() {
-            config.data_dir = self.indexer_data_dir().map(std::path::Path::to_path_buf);
+            config.data_dir = self.index_staging_dir().map(std::path::Path::to_path_buf);
         }
         warn_if_staging_plaintext(&self.backend, &config);
         config
@@ -4795,7 +4795,7 @@ impl Fluree {
         config.history_suppression = self
             .suppressed_history_for_index(fluree_db_core::LedgerId::parse(ledger_id)?.as_str())
             .await?;
-        let config = self.apply_indexer_data_dir(config);
+        let config = self.apply_index_staging_dir(config);
         let content_store = self.branched_content_store(ledger_id).await?;
         let built = fluree_db_indexer::build_index_for_ledger(
             content_store,

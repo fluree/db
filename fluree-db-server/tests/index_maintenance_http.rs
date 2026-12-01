@@ -118,18 +118,18 @@ async fn index_route_builds_then_compacts_the_pooled_delta() {
     assert!(status.is_client_error(), "{status}");
 }
 
-/// `--indexer-data-dir` reaches the builds the server runs: a full rebuild
+/// `--index-staging-dir` reaches the builds the server runs: a full rebuild
 /// leaves `{dir}/{name}/{branch}/tmp_import` behind once it has removed its
 /// session directory.
 #[tokio::test]
-async fn index_and_reindex_stage_under_the_indexer_data_dir() {
+async fn index_and_reindex_stage_under_the_index_staging_dir() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let staging = tempfile::tempdir().expect("tempdir");
     let cfg = ServerConfig {
         cors_enabled: false,
         indexing_enabled: false,
         storage_path: Some(tmp.path().to_path_buf()),
-        indexer_data_dir: Some(staging.path().to_path_buf()),
+        index_staging_dir: Some(staging.path().to_path_buf()),
         ..Default::default()
     };
     let telemetry = TelemetryConfig::with_server_config(&cfg);

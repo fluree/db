@@ -547,11 +547,11 @@ nothing removes those automatically, so after a crash clear both
 `data_dir` defaults to `$TMPDIR/fluree-index`. On an encrypted deployment, set
 it to a directory on an encrypted volume:
 
-- **Server:** `--indexer-data-dir` (`FLUREE_INDEXER_DATA_DIR`, or
-  `indexer_data_dir` under `[server.indexing]` in the config file). Background
-  indexing, an admin reindex, and under Raft the leader's builds all stage
-  there.
-- **Embedded:** `FlureeBuilder::with_indexer_data_dir`, which also reaches
+- **Server:** `--index-staging-dir` (`FLUREE_INDEX_STAGING_DIR`, or
+  `index_staging_dir` under `[server.indexing]` in the config file).
+  Background indexing, an admin reindex, and under Raft the leader's catch-up
+  sweeps all stage there.
+- **Embedded:** `FlureeBuilder::with_index_staging_dir`, which also reaches
   `Fluree::reindex` and `Fluree::build_index`. A `data_dir` in the
   `IndexerConfig` given to `FlureeBuilder::with_indexer_config` does the same.
 
