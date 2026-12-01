@@ -160,3 +160,63 @@ async fn a_retype_in_a_pooled_graph_moves_its_property_counts() {
         .unwrap();
     assert_eq!(class_table(&fluree, g_id).await, expected, "rebuilt");
 }
+
+/// A view policy denying a class covers the properties its class table
+/// credits to that class. A property added to an already typed subject of a
+/// pooled graph stays covered once an incremental build counts it, as before
+/// indexing and after a full rebuild.
+#[tokio::test]
+async fn a_class_deny_policy_keeps_covering_a_property_added_in_a_pooled_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .without_ledger_caching()
+        .build()
+        .unwrap();
+    fluree.create_ledger(LEDGER).await.unwrap();
+    update(
+        &fluree,
+        "INSERT DATA { GRAPH ex:g { ex:alice a ex:Employee ; ex:name \"A\" . } }",
+    )
+    .await;
+    fluree
+        .reindex(LEDGER, ReindexOptions::default())
+        .await
+        .unwrap();
+    update(
+        &fluree,
+        "INSERT DATA { GRAPH ex:g { ex:alice ex:salary 100 . } }",
+    )
+    .await;
+
+    let salaries = || async {
+        let query = serde_json::json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": format!("{LEDGER}#http://example.org/g"),
+            "opts": {
+                "policy": [{
+                    "@id": "ex:hideEmployees",
+                    "f:required": true,
+                    "f:onClass": [{"@id": "http://example.org/Employee"}],
+                    "f:action": [{"@id": "f:view"}],
+                    "f:allow": false
+                }],
+                "default-allow": true
+            },
+            "select": ["?s", "?sal"],
+            "where": {"@id": "?s", "ex:salary": "?sal"}
+        });
+        let result = fluree.query_connection(&query).await.unwrap();
+        let ledger = fluree.ledger(LEDGER).await.unwrap();
+        result.to_jsonld(&ledger.snapshot).unwrap()
+    };
+    let hidden = serde_json::json!([]);
+    assert_eq!(salaries().await, hidden, "before indexing");
+    index(&fluree).await;
+    assert_eq!(salaries().await, hidden, "after the incremental build");
+    fluree
+        .reindex(LEDGER, ReindexOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(salaries().await, hidden, "after a full rebuild");
+}
