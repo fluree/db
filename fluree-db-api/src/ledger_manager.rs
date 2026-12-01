@@ -529,6 +529,32 @@ impl LedgerHandle {
         *self.inner.index_offer.lock() = Some((root_id, handoff));
     }
 
+    /// Whether the handle holds a build's offered root
+    /// ([`LedgerManager::offer_index`]) that no install has taken yet.
+    pub fn holds_index_offer(&self) -> bool {
+        self.inner.index_offer.lock().is_some()
+    }
+
+    /// Drop the offer of `root_id`, if it is the one held.
+    fn withdraw_index_offer(&self, root_id: &ContentId) {
+        let mut offer = self.inner.index_offer.lock();
+        if offer.as_ref().is_some_and(|(id, _)| id == root_id) {
+            *offer = None;
+        }
+    }
+
+    /// Drop an offer for a root no newer than `index_t`, once the handle
+    /// installs a root that far: nothing installs it after that.
+    fn drop_index_offers_through(&self, index_t: i64) {
+        let mut offer = self.inner.index_offer.lock();
+        if offer
+            .as_ref()
+            .is_some_and(|(_, handoff)| handoff.root.index_t <= index_t)
+        {
+            *offer = None;
+        }
+    }
+
     /// The root offered as `index_id`, if it was.
     fn take_index_offer(
         &self,
@@ -956,6 +982,9 @@ impl LedgerHandle {
                 (root, None)
             }
         };
+        // Another root this far (a catch-up, another node's root) leaves an
+        // offer nothing will install.
+        self.drop_index_offers_through(root.index_t);
         let root_us = root_started.elapsed().as_micros() as u64;
         let load_started = Instant::now();
 
@@ -1828,6 +1857,19 @@ impl LedgerManager {
         };
         drop(entries);
         handle.offer_index(root_id.clone(), handoff);
+    }
+
+    /// Withdraw the offer of `root_id` for `ledger_id` ([`Self::offer_index`]),
+    /// whose publish failed.
+    pub fn withdraw_index(&self, ledger_id: &LedgerId, root_id: &ContentId) {
+        let Ok(entries) = self.entries.try_read() else {
+            return;
+        };
+        if let Some(LoadState::Ready(handle) | LoadState::Reloading { handle, .. }) =
+            entries.get(ledger_id)
+        {
+            handle.withdraw_index_offer(root_id);
+        }
     }
 
     /// Get the shared leaflet cache (if configured).

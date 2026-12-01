@@ -48,4 +48,14 @@ impl fluree_db_indexer::WarmCacheSource for LedgerManagerWarmCache {
             manager.offer_index(ledger_id, root_id, handoff);
         }
     }
+
+    fn withdraw_index(
+        &self,
+        ledger_id: &fluree_db_core::LedgerId,
+        root_id: &fluree_db_core::ContentId,
+    ) {
+        if let Some(manager) = self.manager.get() {
+            manager.withdraw_index(ledger_id, root_id);
+        }
+    }
 }

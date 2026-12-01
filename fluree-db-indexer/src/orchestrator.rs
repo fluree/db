@@ -2652,6 +2652,7 @@ impl BackgroundIndexerWorker {
                     }
                 }
                 // Try to publish
+                let mut offered = false;
                 let published = match crate::refuse_build_off_the_line(
                     self.nameservice.as_ref(),
                     content_store.as_ref(),
@@ -2668,6 +2669,7 @@ impl BackgroundIndexerWorker {
                                 &index_result.root_id,
                                 handoff,
                             );
+                            offered = true;
                         }
                         match ticket.as_mut().and_then(TicketGuard::take) {
                             Some((fence, ticket)) => {
@@ -2691,6 +2693,9 @@ impl BackgroundIndexerWorker {
                     }
                     Err(e) => Err(e),
                 };
+                if let (true, Err(_), Some(colocated)) = (offered, &published, &colocated) {
+                    colocated.withdraw_index(&index_result.ledger_id, &index_result.root_id);
+                }
                 if let Err(crate::error::IndexerError::FenceRefused(reason)) = &published {
                     // Not a failure of the build: it may name a blob the
                     // release removed. Discarded, and built again.

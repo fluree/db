@@ -101,6 +101,16 @@ pub trait WarmCacheSource: std::fmt::Debug + Send + Sync {
         _handoff: Arc<crate::IndexHandoff>,
     ) {
     }
+
+    /// Withdraw the offer of `root_id`, whose publish failed, so the query
+    /// server does not hold it until the next build. The default does
+    /// nothing, as the default offer holds nothing.
+    fn withdraw_index(
+        &self,
+        _ledger_id: &fluree_db_core::LedgerId,
+        _root_id: &fluree_db_core::ContentId,
+    ) {
+    }
 }
 
 /// Configuration for index building
