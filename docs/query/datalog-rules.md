@@ -306,7 +306,9 @@ SELECT ?a FROM <data:main@commit:bafy…> WHERE { ?a a ex:Candidate }
   as rules are added. Prefer `@commit:`, which names one state even if the
   ledger is rebuilt under the same name; `@t:` reads the commit at that `t`.
   A pin past the rules ledger's head is refused (400), as reading the ledger
-  there is.
+  there is. That head is the one the ledger has published: where servers
+  share a storage, a pin at a commit another server has just made reads it,
+  though this server's copy of the rules ledger is behind.
 - **The graph.** Without `#<graph IRI>`, the rules ledger's default graph is
   read. `#txn-meta` and `#config` hold no rules and are refused (400). The
   graph IRI is written in full, as in a `from` address.

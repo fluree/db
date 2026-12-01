@@ -461,6 +461,32 @@ pub(crate) async fn resolve_time_spec(
     }
 }
 
+/// Whether commits after `head_t` can change what `spec` resolves to, given
+/// `resolved`, what [`resolve_time_spec`] made of it against a state of the
+/// ledger at `head_t` (a cached copy that may be behind the ledger's
+/// published head).
+///
+/// The history up to `head_t` is fixed, and commit times never decrease, so
+/// a `t` at or before `head_t` (as given, or the `t` of a commit the state
+/// holds) and a time some commit up to `head_t` comes after stand. A `t`
+/// past it, a commit the state does not hold, and a time at or after its last
+/// commit can each name a later commit. Any other error is the spec's own (a
+/// malformed one, an ambiguous commit prefix, a time before the first
+/// commit) and stands too.
+pub(crate) fn later_commits_can_change(
+    spec: &crate::TimeSpec,
+    resolved: &Result<i64>,
+    head_t: i64,
+) -> bool {
+    use crate::TimeSpec;
+    match (spec, resolved) {
+        (TimeSpec::Latest | TimeSpec::AtTime(_) | TimeSpec::AtRecorded(_), Ok(t)) => *t >= head_t,
+        (_, Ok(t)) => *t > head_t,
+        (TimeSpec::AtCommit(_), Err(ApiError::CommitNotFound(_))) => true,
+        (_, Err(_)) => false,
+    }
+}
+
 /// Parse an ISO-8601 timestamp to epoch milliseconds, ceiling sub-ms
 /// precision to avoid truncation off-by-one (commit-timestamp flakes store
 /// epoch milliseconds).
@@ -502,6 +528,42 @@ mod tests {
         assert!(commit_prefix_valid(&"a".repeat(64)).is_ok());
         // Too long
         assert!(commit_prefix_valid(&"a".repeat(65)).is_err());
+    }
+
+    /// What a spec resolved to against a state at t=5: a `t` or commit at or
+    /// before the head stands, as does a time some commit there comes after;
+    /// a `t` past the head, a commit not found and a time at or after the
+    /// head's commit can name a later commit.
+    #[test]
+    fn later_commits_can_change_what_names_the_head_or_past_it() {
+        use super::later_commits_can_change;
+        use crate::error::ApiError;
+        use crate::TimeSpec;
+        let commit = || TimeSpec::AtCommit("abc123".into());
+        let time = || TimeSpec::AtTime("2024-01-01T00:00:00Z".into());
+        let recorded = || TimeSpec::AtRecorded("2024-01-01T00:00:00Z".into());
+        let not_found = || Err(ApiError::CommitNotFound("abc123".into()));
+        let malformed = || Err(ApiError::invalid_query("malformed"));
+        for (spec, resolved, can_change) in [
+            (TimeSpec::AtT(3), Ok(3), false),
+            (TimeSpec::AtT(5), Ok(5), false),
+            (TimeSpec::AtT(6), Ok(6), true),
+            (commit(), Ok(5), false),
+            (commit(), not_found(), true),
+            (commit(), malformed(), false),
+            (time(), Ok(4), false),
+            (time(), Ok(5), true),
+            (time(), malformed(), false),
+            (recorded(), Ok(4), false),
+            (recorded(), Ok(5), true),
+            (TimeSpec::Latest, Ok(5), true),
+        ] {
+            assert_eq!(
+                later_commits_can_change(&spec, &resolved, 5),
+                can_change,
+                "{spec:?} resolved to {resolved:?}"
+            );
+        }
     }
 
     fn commit_prefix_valid(prefix: &str) -> std::result::Result<(), &'static str> {

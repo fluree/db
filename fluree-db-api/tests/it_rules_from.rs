@@ -184,6 +184,36 @@ async fn classes(
     Ok((rows, tally))
 }
 
+/// [`classes`] through SPARQL, with `rules_from` in its `rules-from` pragma.
+async fn sparql_classes(
+    fluree: &Fluree,
+    data_id: &str,
+    rules_from: &str,
+) -> Result<(Vec<Value>, ReasoningTally), TrackedErrorResponse> {
+    let sparql = format!(
+        "# PRAGMA rules-from: {rules_from}\n\
+         # PRAGMA meta: true\n\
+         PREFIX ex: <http://example.org/>\n\
+         SELECT ?a ?c WHERE {{ ?a a ?c }}"
+    );
+    let view = fluree.db(data_id).await.expect("load D");
+    let response = view.query(fluree).sparql(&sparql).execute_tracked().await?;
+    let rows = normalize_sparql_bindings(&response.result)
+        .iter()
+        .map(|b| {
+            let short = |v: &str| {
+                let iri = b[v]["value"].as_str().expect("an IRI");
+                json!(iri.replacen(EX, "ex:", 1))
+            };
+            json!([short("a"), short("c")])
+        })
+        .collect();
+    let tally = response
+        .reasoning
+        .expect("a reasoning query reports its reasoning");
+    Ok((rows, tally))
+}
+
 fn has(rows: &[Value], subject: &str, class: &str) -> bool {
     rows.contains(&json!([subject, class]))
 }
@@ -540,32 +570,14 @@ async fn rules_from_pragma_reads_the_rules_at_its_pin() {
     let pinned = ledgers(&fluree, rules_id, model_id, data_id).await;
     store_rules(&fluree, rules_id, RULES_GRAPH, vec![rule_r3()], false).await;
 
-    let sparql = format!(
-        "# PRAGMA rules-from: {rules_id}@commit:{}#{RULES_GRAPH}\n\
-         # PRAGMA meta: true\n\
-         PREFIX ex: <http://example.org/>\n\
-         SELECT ?a ?c WHERE {{ ?a a ?c }}",
-        pinned.commit_id
-    );
-    let view = fluree.db(data_id).await.expect("load D");
-    let response = view
-        .query(&fluree)
-        .sparql(&sparql)
-        .execute_tracked()
-        .await
-        .expect("SPARQL rulesFrom");
-    let rows: Vec<Value> = normalize_sparql_bindings(&response.result)
-        .iter()
-        .map(|b| {
-            let short = |v: &str| {
-                let iri = b[v]["value"].as_str().expect("an IRI");
-                json!(iri.replacen(EX, "ex:", 1))
-            };
-            json!([short("a"), short("c")])
-        })
-        .collect();
+    let (rows, tally) = sparql_classes(
+        &fluree,
+        data_id,
+        &format!("{rules_id}@commit:{}#{RULES_GRAPH}", pinned.commit_id),
+    )
+    .await
+    .expect("SPARQL rulesFrom");
     assert_ran_pinned_rules(&rows, "SPARQL");
-    let tally = response.reasoning.expect("reasoning reported");
     assert_eq!(
         tally.rules_source,
         Some(RulesSourceTally {
@@ -729,6 +741,179 @@ async fn what_rules_from_names_has_to_exist() {
         assert_eq!(err.status, 400, "{what}: {}", err.error);
         assert!(err.error.contains(&needle), "{what}: {}", err.error);
     }
+}
+
+/// The `t` of `fluree`'s cached copy of `ledger`, cached now if it is not.
+async fn cached_t(fluree: &Fluree, ledger: &str) -> i64 {
+    fluree
+        .ledger_cached(ledger)
+        .await
+        .expect("a cached ledger")
+        .snapshot()
+        .await
+        .t
+}
+
+/// Two instances share one storage and nameservice. The reader caches R; the
+/// writer then commits `ex:r3` to it. A pin past the reader's copy, at the
+/// writer's commit, reads R as published, by `t` and by commit, on both
+/// surfaces, and a pin past the published head is still refused. A pin the
+/// copy holds is answered from it, reading no more of the nameservice than
+/// the live head every pin reads to find its ledger. Unpinned, `rulesFrom`
+/// and a configured `f:rulesSource` read the published head as well.
+#[tokio::test]
+async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
+    use crate::support::recording_ns::{Asked, RecordingLookups};
+    use fluree_db_api::NameServiceMode;
+    use std::sync::Arc;
+
+    let storage = fluree_db_core::MemoryStorage::new();
+    let names = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let writer = FlureeBuilder::memory()
+        .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone()));
+    let recording = Arc::new(RecordingLookups::new(names));
+    let reader =
+        FlureeBuilder::memory().build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/published-rules:main",
+        "test/rules-from/published-model:main",
+        "test/rules-from/published-data:main",
+    );
+    let first = ledgers(&writer, rules_id, model_id, data_id).await;
+    assert_eq!(cached_t(&reader, rules_id).await, first.t);
+    let (rows, _) = classes(&reader, data_id, json!({"reasoning": "datalog"}))
+        .await
+        .expect("configured rules, caching M");
+    assert!(has(&rows, "ex:alice", "ex:ConfiguredDerived"), "{rows:?}");
+
+    let second = store_rules(&writer, rules_id, RULES_GRAPH, vec![rule_r3()], false).await;
+    let model_head = store_rules(
+        &writer,
+        model_id,
+        CONFIGURED_GRAPH,
+        vec![account_rule("ex:configuredLater", "ex:ConfiguredLater")],
+        false,
+    )
+    .await;
+    assert_eq!(
+        cached_t(&reader, rules_id).await,
+        first.t,
+        "the reader's copy of R is behind the writer's commit"
+    );
+
+    let published = RulesSourceTally {
+        ledger: rules_id.to_string(),
+        graph: RULES_GRAPH.to_string(),
+        t: second.t,
+        commit_id: Some(second.commit_id.to_string()),
+    };
+    let by_t = format!("{rules_id}@t:{}#{RULES_GRAPH}", second.t);
+    let by_commit = format!("{rules_id}@commit:{}#{RULES_GRAPH}", second.commit_id);
+    // A time after the writer's commit: the copy's head is the last commit
+    // it holds before that time, but not the last one there is.
+    let by_time = format!(
+        "{rules_id}@time:{}#{RULES_GRAPH}",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    for (rules_from, what) in [
+        (by_t.as_str(), "pinned by t"),
+        (by_commit.as_str(), "pinned by commit"),
+        (by_time.as_str(), "pinned by time"),
+    ] {
+        let (rows, tally) = classes(&reader, data_id, json!({"rulesFrom": rules_from}))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {} {}", e.status, e.error));
+        assert!(has(&rows, "ex:alice", "ex:Candidate"), "{what}: {rows:?}");
+        assert_eq!(tally.rules_source.as_ref(), Some(&published), "{what}");
+        let (rows, tally) = sparql_classes(&reader, data_id, rules_from)
+            .await
+            .unwrap_or_else(|e| panic!("SPARQL, {what}: {} {}", e.status, e.error));
+        assert!(has(&rows, "ex:alice", "ex:Candidate"), "SPARQL, {what}");
+        assert_eq!(
+            tally.rules_source.as_ref(),
+            Some(&published),
+            "SPARQL, {what}"
+        );
+    }
+
+    let (rows, tally) = classes(
+        &reader,
+        data_id,
+        json!({"rulesFrom": format!("{rules_id}#{RULES_GRAPH}")}),
+    )
+    .await
+    .expect("unpinned");
+    assert!(has(&rows, "ex:alice", "ex:Candidate"), "unpinned: {rows:?}");
+    assert_eq!(tally.rules_source.as_ref(), Some(&published), "unpinned");
+    let (rows, tally) = classes(&reader, data_id, json!({"reasoning": "datalog"}))
+        .await
+        .expect("configured rules");
+    assert!(has(&rows, "ex:alice", "ex:ConfiguredLater"), "{rows:?}");
+    assert_eq!(
+        tally.rules_source.map(|s| (s.t, s.commit_id)),
+        Some((model_head.t, Some(model_head.commit_id.to_string()))),
+        "the configured source at M's published head"
+    );
+
+    // Past the published head, or at a commit R does not hold at all:
+    // refused, the first naming the published head.
+    let err = classes(
+        &reader,
+        data_id,
+        json!({"rulesFrom": format!("{rules_id}@t:{}#{RULES_GRAPH}", second.t + 1)}),
+    )
+    .await
+    .expect_err("a pin past the published head");
+    assert_eq!(err.status, 400, "{}", err.error);
+    assert!(
+        err.error.contains(&format!(
+            "Target t={} is beyond current head t={} for '{rules_id}'",
+            second.t + 1,
+            second.t
+        )),
+        "{}",
+        err.error
+    );
+    let err = classes(
+        &reader,
+        data_id,
+        json!({"rulesFrom": format!(
+            "{rules_id}@commit:{}#{RULES_GRAPH}",
+            model_head.commit_id
+        )}),
+    )
+    .await
+    .expect_err("a commit of another ledger");
+    assert_eq!(err.status, 404, "{}", err.error);
+
+    // At the copy's own `t`, the copy answers: of R's nameservice entry the
+    // pin reads only the live head. A pin past the copy reads R's record to
+    // load R as published, so the recording would show it.
+    assert_eq!(cached_t(&reader, rules_id).await, first.t, "still behind");
+    let reads_of_r = |from: usize| -> Vec<Asked> {
+        recording.asked()[from..]
+            .iter()
+            .filter(|(_, id)| id == rules_id)
+            .map(|(asked, _)| *asked)
+            .collect()
+    };
+    let before = recording.asked().len();
+    let (rows, tally) = classes(
+        &reader,
+        data_id,
+        json!({"rulesFrom": format!("{rules_id}@t:{}#{RULES_GRAPH}", first.t)}),
+    )
+    .await
+    .expect("a pin the copy holds");
+    assert_ran_pinned_rules(&rows, "a pin the copy holds");
+    assert_eq!(tally.rules_source.map(|s| s.t), Some(first.t));
+    assert_eq!(reads_of_r(before), [Asked::LiveHead]);
+    let before = recording.asked().len();
+    classes(&reader, data_id, json!({"rulesFrom": by_t}))
+        .await
+        .expect("a pin past the copy");
+    let past = reads_of_r(before);
+    assert!(past.contains(&Asked::Record), "{past:?}");
 }
 
 /// `rulesFrom` lets a caller choose the rules a run reasons with, so it is

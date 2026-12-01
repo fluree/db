@@ -137,8 +137,9 @@ pub async fn resolve_graph_ref(
 /// system graph is refused, and the read is memoized and cached under the
 /// head it resolved to. An unpinned read takes the request's head of that
 /// ledger ([`capture_model_head`]), so policy, its schema and the rules read
-/// one version of it. A pinned read resolves its own head ([`pinned_head`])
-/// and neither reads nor sets the request's.
+/// one version of it. A pinned read resolves its own head ([`pinned_head`]),
+/// against the ledger as published where this instance's copy of it is
+/// behind, and neither reads nor sets the request's.
 ///
 /// What it names is the request's, not the config's, so a ledger or graph
 /// that is not there is reported as the same mistake in a query's own `from`
@@ -158,17 +159,17 @@ pub(crate) async fn resolve_rules_from(
             (id, head, true)
         }
         Some(spec) => {
-            let id = live_model_ledger_id(model, graph_iri, ctx)
+            let published = live_model_head(model, graph_iri, ctx)
                 .await
                 .map_err(rules_from_error)?;
             // Before the pin reads the ledger's storage.
-            reject_if_reserved_graph(&id, graph_iri).map_err(rules_from_error)?;
-            let head = pinned_head(ctx, &id, spec).await?;
+            reject_if_reserved_graph(&published.ledger_id, graph_iri).map_err(rules_from_error)?;
+            let head = pinned_head(ctx, &published, spec).await?;
             // Without a commit the key names a `t` alone, which a later
             // rebase can give other contents: read it, but don't keep it
             // past this request.
             let cacheable = head.commit_id.is_some();
-            (id, head, cacheable)
+            (published.ledger_id, head, cacheable)
         }
     };
     resolve_at(
@@ -213,25 +214,56 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
     }
 }
 
-/// The head a pin names on a model ledger: the `t` it resolves to against
-/// the ledger's current state (`@t:` as given, `@commit:` its commit's `t`,
-/// `@time:` / `@recorded:` the last commit at or before that time), and the
-/// commit at that `t`. A `t` past the head is refused, as reading a ledger
-/// there is. The commit is left out, rather than guessed, where the history
-/// does not name one commit at that `t` (a rebased ledger can hold two).
+/// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
+/// given, `@commit:` its commit's `t`, `@time:` / `@recorded:` the last
+/// commit at or before that time), and the commit at that `t`.
+///
+/// The pin resolves against this instance's cached copy of the ledger. That
+/// copy is behind `published`, the head the nameservice holds, once another
+/// instance sharing the storage commits to the ledger. A pin the copy
+/// answers for good (a `t` it holds, a commit it holds, a time before its
+/// last commit) is answered from it. One later commits can change (a `t`
+/// past its head, a commit it does not hold, a time at or after its last
+/// commit) is resolved against the ledger as published, loaded from
+/// storage, when that is past the copy: such a pin is refused only when the
+/// published ledger does not hold it either. `published` is the head the
+/// caller read to find the ledger, so this reads no more of the nameservice
+/// to decide, and nothing at all for a pin the copy answers.
 async fn pinned_head(
     ctx: &ResolveCtx<'_>,
-    canonical_ledger_id: &LedgerId,
+    published: &fluree_db_nameservice::LiveHead,
     spec: &TimeSpec,
 ) -> crate::error::Result<ModelHead> {
-    let handle = ctx
-        .fluree
-        .ledger_cached(canonical_ledger_id.as_str())
-        .await?;
-    let view = handle.snapshot().await;
-    let (head_t, head_commit) = (view.t, view.head_commit_id.clone());
-    let state = view.to_ledger_state();
-    let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
+    let id = &published.ledger_id;
+    let handle = ctx.fluree.ledger_cached(id.as_str()).await?;
+    let cached = handle.snapshot().await.to_ledger_state();
+    let t = crate::time_resolve::resolve_time_spec(&cached, spec).await;
+    if published.commit.t > cached.t()
+        && crate::time_resolve::later_commits_can_change(spec, &t, cached.t())
+    {
+        tracing::debug!(
+            ledger = %id,
+            cached_t = cached.t(),
+            published_t = published.commit.t,
+            "rulesFrom pin past the cached copy; resolving it against the published ledger"
+        );
+        let state = ctx.fluree.load_ledger_uncached(id.as_str()).await?;
+        let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
+        return head_at(&state, id, t).await;
+    }
+    head_at(&cached, id, t?).await
+}
+
+/// The head at `t` of the ledger `state` holds at its head: a `t` past that
+/// head is refused, as reading a ledger there is. The commit is left out,
+/// rather than guessed, where the history does not name one commit at that
+/// `t` (a rebased ledger can hold two).
+async fn head_at(
+    state: &crate::LedgerState,
+    canonical_ledger_id: &LedgerId,
+    t: i64,
+) -> crate::error::Result<ModelHead> {
+    let head_t = state.t();
     if t > head_t {
         return Err(crate::error::ApiError::Ledger(
             fluree_db_ledger::LedgerError::future_time(canonical_ledger_id.as_str(), t, head_t),
@@ -246,7 +278,7 @@ async fn pinned_head(
     if t == head_t {
         return Ok(ModelHead {
             t,
-            commit_id: head_commit,
+            commit_id: state.head_commit_id.clone(),
         });
     }
     let commit_id =
@@ -365,21 +397,12 @@ pub(crate) async fn capture_model_head(
     Ok((live.ledger_id, head))
 }
 
-/// The canonical id of the model ledger `model` names, checked in the
-/// nameservice as [`capture_model_head`] checks it, for a read pinned to a
-/// head of its own: the request's head of the model is neither read nor
-/// captured.
-async fn live_model_ledger_id(
-    model: &str,
-    graph_iri: &str,
-    ctx: &ResolveCtx<'_>,
-) -> Result<LedgerId, CrossLedgerError> {
-    Ok(live_model_head(model, graph_iri, ctx).await?.ledger_id)
-}
-
 /// The nameservice's live head of the model ledger `model` names: one read,
 /// refused as missing when the ledger is unknown, retracted or a graph
-/// source.
+/// source. [`capture_model_head`] keeps it as the request's head of the
+/// model; a pinned `rulesFrom` takes the canonical id from it, and the head
+/// only to resolve a pin its cached copy of the ledger cannot
+/// ([`pinned_head`]), neither reading nor setting the request's head.
 async fn live_model_head(
     model: &str,
     graph_iri: &str,
