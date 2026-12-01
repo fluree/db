@@ -201,13 +201,20 @@ impl QueryProfile {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn node(&self, parent: Option<NodeId>, slot: u32, edge: Edge, op: &dyn Operator) -> NodeId {
+    /// The node `op` measures into, and whether `op` is its first instance.
+    fn node(
+        &self,
+        parent: Option<NodeId>,
+        slot: u32,
+        edge: Edge,
+        op: &dyn Operator,
+    ) -> (NodeId, bool) {
         let name = op.op_name();
         let mut reg = self.lock();
         let key = (parent, slot, edge, name);
         if let Some(&id) = reg.index.get(&key) {
             reg.nodes[id.0 as usize].instances += 1;
-            return id;
+            return (id, false);
         }
         let id = NodeId(reg.nodes.len() as u32);
         reg.nodes.push(NodeRecord {
@@ -222,7 +229,7 @@ impl QueryProfile {
             fast_paths: BTreeMap::new(),
         });
         reg.index.insert(key, id);
-        id
+        (id, true)
     }
 
     fn merge(&self, id: NodeId, stats: &NodeStats, runtime_details: Option<Map<String, Value>>) {
@@ -374,9 +381,10 @@ fn instrument(
     if op.is_profiled() {
         return op;
     }
-    let id = profile.node(parent, slot, edge, op.as_ref());
+    let (id, first) = profile.node(parent, slot, edge, op.as_ref());
     let rels: Vec<PlanEdgeRel> = op.plan_children().iter().map(|c| c.rel).collect();
-    let planned = op.plan_details();
+    // A repeat instance measures into the node its first one described.
+    let planned = first.then(|| op.plan_details());
     for (i, child) in op.children_mut().into_iter().enumerate() {
         let edge = Edge::Planned(rels.get(i).copied().unwrap_or(PlanEdgeRel::Child));
         let taken = std::mem::replace(child, Box::new(crate::seed::EmptyOperator::new()));
@@ -485,7 +493,9 @@ struct ProfiledOperator {
     inner: BoxedOperator,
     id: NodeId,
     profile: Arc<QueryProfile>,
-    planned: Map<String, Value>,
+    /// What the operator planned, kept by its node's first instance only:
+    /// a repeat instance reports into the node that one described.
+    planned: Option<Map<String, Value>>,
     runtime_details: Option<Map<String, Value>>,
     stats: NodeStats,
 }
@@ -501,8 +511,11 @@ impl ProfiledOperator {
     /// What the operator reports once it has decided at `open()`, when that
     /// differs from what it planned.
     fn capture_runtime_details(&mut self) {
+        let Some(planned) = self.planned.take() else {
+            return;
+        };
         let now = self.inner.plan_details();
-        if now != self.planned {
+        if now != planned {
             self.runtime_details = Some(now);
         }
     }
