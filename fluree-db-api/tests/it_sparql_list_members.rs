@@ -643,23 +643,33 @@ async fn construct_writes_the_lists_a_union_or_subquery_reads() {
             );
         }
 
-        let query = json!({
-            "@context": {"ex": "http://example.org/"},
-            "where": [["union", {"@id": "?s", "ex:nums": "?o"}, {"@id": "?s", "ex:name": "?o"}]],
-            "construct": [{"@id": "?s", "ex:nums": "?o"}]
-        });
-        let result = support::query_jsonld(&fluree, &ledger, &query)
-            .await
-            .expect("construct");
-        let graph = result.to_construct(&ledger.snapshot).expect("jsonld");
-        assert_eq!(
-            graph["@graph"],
-            json!([
-                {"@id": "ex:s", "ex:nums": {"@list": [3, 1, 3]}},
-                {"@id": "ex:t", "ex:nums": ["t"]}
-            ]),
-            "indexed {indexed}: {graph}"
-        );
+        let ctx = json!({"ex": "http://example.org/"});
+        for reads_nums in [
+            json!({"@id": "?s", "ex:nums": "?o"}),
+            json!([["query", {
+                "@context": ctx,
+                "select": ["?s", "?o"],
+                "where": {"@id": "?s", "ex:nums": "?o"}
+            }]]),
+        ] {
+            let query = json!({
+                "@context": ctx,
+                "where": [["union", reads_nums, {"@id": "?s", "ex:name": "?o"}]],
+                "construct": [{"@id": "?s", "ex:nums": "?o"}]
+            });
+            let result = support::query_jsonld(&fluree, &ledger, &query)
+                .await
+                .expect("construct");
+            let graph = result.to_construct(&ledger.snapshot).expect("jsonld");
+            assert_eq!(
+                graph["@graph"],
+                json!([
+                    {"@id": "ex:s", "ex:nums": {"@list": [3, 1, 3]}},
+                    {"@id": "ex:t", "ex:nums": ["t"]}
+                ]),
+                "indexed {indexed}: {query}: {graph}"
+            );
+        }
     }
 }
 
