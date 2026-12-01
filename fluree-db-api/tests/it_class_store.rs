@@ -711,6 +711,92 @@ async fn a_pushed_or_pulled_drop_leaves_the_union() {
     }
 }
 
+/// The labels Cypher's `db.labels()` lists for `ledger`'s head.
+async fn labels(fluree: &Fluree, ledger: &str) -> fluree_db_api::Result<Vec<String>> {
+    let db = fluree.db(ledger).await?;
+    let rows = fluree
+        .query_cypher(&db, "CALL db.labels()")
+        .await?
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await?;
+    Ok(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_str().unwrap().to_string())
+        .collect())
+}
+
+/// A union the index keeps in its store that cannot be read when the ledger
+/// loads stays unknown: `db.labels()` refuses rather than listing none. A
+/// later query reads it again once storage has it.
+#[tokio::test]
+async fn an_unreadable_union_is_read_again_once_storage_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = twins(&dir.path().to_string_lossy()).await;
+    let want = labels(&fluree, INLINE).await.unwrap();
+    assert!(!want.is_empty());
+    assert_eq!(labels(&fluree, LEDGER).await.unwrap(), want);
+
+    let root = root_of(&fluree, LEDGER).await;
+    let cs = fluree.branched_content_store(LEDGER).await.unwrap();
+    let mut union_objects = Vec::new();
+    for cid in root.class_store.as_ref().unwrap().cids() {
+        let object = ClassObject::decode(&cs.get(cid).await.unwrap()).unwrap();
+        if object.records.iter().any(|r| r.g_id == UNION_GRAPH) {
+            union_objects.push(cid.address_digest());
+        }
+    }
+    assert!(!union_objects.is_empty());
+    drop(fluree);
+    let mut moved = Vec::new();
+    let mut pending = vec![dir.path().to_path_buf()];
+    while let Some(at) = pending.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                pending.push(path);
+            } else if union_objects.iter().any(|cid| name.contains(cid.as_str())) {
+                let aside = path.with_extension("aside");
+                std::fs::rename(&path, &aside).unwrap();
+                moved.push((path, aside));
+            }
+        }
+    }
+    assert_eq!(moved.len(), union_objects.len(), "{union_objects:?}");
+
+    let cold = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    let refused = labels(&cold, LEDGER).await;
+    assert!(refused.is_err(), "{refused:?}");
+    // A GraphQL schema derived meanwhile has no types, and is not kept.
+    #[cfg(feature = "graphql")]
+    {
+        let typeless = fluree_db_api::graphql::schema_sdl(&cold.db(LEDGER).await.unwrap()).await;
+        assert!(
+            typeless
+                .as_ref()
+                .map_or(true, |sdl| !sdl.contains("type A")),
+            "{typeless:?}"
+        );
+    }
+
+    for (path, aside) in moved {
+        std::fs::rename(aside, path).unwrap();
+    }
+    assert_eq!(labels(&cold, LEDGER).await.unwrap(), want);
+    #[cfg(feature = "graphql")]
+    {
+        let sdl = fluree_db_api::graphql::schema_sdl(&cold.db(LEDGER).await.unwrap())
+            .await
+            .unwrap();
+        assert!(sdl.contains("type A"), "{sdl}");
+    }
+}
+
 /// A view as of an earlier `t` reads the class stats an index keeps in its
 /// store as the head does: the union filled, and a graph dropped after the
 /// index taken out of it.

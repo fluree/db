@@ -439,6 +439,24 @@ impl LedgerSnapshot {
         })
     }
 
+    /// Read the ledger-wide class union this snapshot is still missing
+    /// ([`Self::needs_class_union`]) through its class-table source, for
+    /// [`Self::fill_class_union`]. `None` when it is not missing, or cannot
+    /// be read (logged).
+    pub async fn read_class_union(&self) -> Option<Vec<crate::index_stats::ClassStatEntry>> {
+        use crate::index_stats::CLASS_UNION_GRAPH;
+        if !self.needs_class_union() {
+            return None;
+        }
+        let source = self.class_tables.as_ref()?;
+        let keys = &self.stats_predicate_keys;
+        if let Err(e) = source.read(&[CLASS_UNION_GRAPH], keys).await {
+            tracing::warn!(error = %e, "class union still unreadable");
+            return None;
+        }
+        Some(source.class_table(CLASS_UNION_GRAPH, keys)?.to_vec())
+    }
+
     /// Fill the ledger-wide class union read from the index's statistics
     /// store, keyed by [`Self::stats_predicate_keys`] as the rest of the
     /// stats were.

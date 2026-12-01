@@ -784,7 +784,13 @@ impl LedgerHandle {
     pub async fn snapshot(&self) -> LedgerView {
         self.touch();
         self.compact_if_needed().await;
-        let state = self.inner.state.read().await;
+        let mut state = self.inner.state.read().await;
+        if state.snapshot.needs_class_union() {
+            let missing = Arc::clone(&state.snapshot);
+            drop(state);
+            self.fill_missing_class_union(&missing).await;
+            state = self.inner.state.read().await;
+        }
         let binary_store = self.inner.binary_store.read().await.clone();
         let mut snap = LedgerView::from_state(&state);
         snap.binary_store = binary_store;
@@ -794,6 +800,19 @@ impl LedgerHandle {
         );
         snap
         // Locks released here
+    }
+
+    /// Read again the class union `snapshot`, the cached head's, is missing:
+    /// the install could not read it (a storage error then), and it would
+    /// otherwise stay unknown until the next index.
+    async fn fill_missing_class_union(&self, snapshot: &LedgerSnapshot) {
+        let Some(union) = snapshot.read_class_union().await else {
+            return;
+        };
+        let mut state = self.inner.state.write().await;
+        if state.snapshot.index_root_id() == snapshot.index_root_id() {
+            Arc::make_mut(&mut state.snapshot).fill_class_union(union);
+        }
     }
 
     /// The cached head's graph names, for resolving a request's dataset
