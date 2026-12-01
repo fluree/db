@@ -3487,6 +3487,129 @@ async fn an_unversioned_install_drops_the_previous_revision() {
     );
 }
 
+/// A branch whose revision count went back, as when an earlier writer drops
+/// it or a nameservice is restored from a copy, is ordered by `t`: a reader
+/// cached at a higher revision takes the current head through `notify`, and
+/// a reload or `follow` of it returns.
+#[tokio::test]
+async fn a_count_that_went_back_leaves_t_to_order_heads() {
+    use fluree_db_api::{NotifyResult, NsNotify, ReindexOptions};
+    use std::time::Duration;
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-count-back:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let advance = |value: u32| {
+        let writer = &writer;
+        async move {
+            sparql_update(
+                writer,
+                ledger_id,
+                &format!(
+                    "PREFIX ex: <http://example.org/>
+                     INSERT DATA {{ GRAPH ex:g2 {{ ex:z ex:val {value} . }} }}"
+                ),
+            )
+            .await;
+            index_and_reload(writer, ledger_id).await;
+        }
+    };
+    writer
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .unwrap();
+    advance(20).await;
+    advance(30).await;
+    let cached = lookup().await;
+    let (notified, reloaded, followed) = (connect(), connect(), connect());
+    for reader in [&notified, &reloaded, &followed] {
+        reader.ledger_cached(ledger_id).await.unwrap();
+    }
+
+    // Drop the count from every nameservice file, as an earlier writer
+    // leaves it: the next publish counts from 1 again.
+    fn strip_index_seq(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                strip_index_seq(&path);
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if let Some(obj) = json.as_object_mut() {
+                    if obj.remove("f:indexSeq").is_some() {
+                        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    strip_index_seq(db_dir.path());
+    advance(40).await;
+    let current = lookup().await;
+    assert!(
+        current.index_seq > 0 && current.index_seq < cached.index_seq,
+        "the count went back: {} after {}",
+        current.index_seq,
+        cached.index_seq
+    );
+    assert!(current.index_t > cached.index_t);
+
+    notified
+        .ledger_manager()
+        .unwrap()
+        .notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(current.clone()),
+        })
+        .await
+        .unwrap();
+    let state = cached_state(&notified, ledger_id).await;
+    assert_eq!(
+        (state.head_index_id.clone(), state.t()),
+        (current.index_head_id.clone(), current.commit_t)
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reloaded.ledger_manager().unwrap().reload(&id),
+    )
+    .await
+    .expect("a reload returns")
+    .unwrap();
+    assert_eq!(
+        cached_state(&reloaded, ledger_id).await.head_index_id,
+        current.index_head_id
+    );
+
+    let followed_result = tokio::time::timeout(
+        Duration::from_secs(10),
+        followed.ledger_manager().unwrap().follow(current.clone()),
+    )
+    .await
+    .expect("a follow returns")
+    .unwrap();
+    assert_ne!(followed_result, NotifyResult::Current);
+    assert_eq!(
+        cached_state(&followed, ledger_id).await.head_index_id,
+        current.index_head_id
+    );
+}
+
 /// A root published again at a later revision is the later head: a reader
 /// holding it from before takes the later revision, and a delayed record of
 /// the head between them does not take it back.

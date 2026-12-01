@@ -2679,7 +2679,10 @@ impl LedgerManager {
         // the cache's commits (a reset): see `moved_back` below.
         let mut confirmed_behind: Option<u64> = None;
         let result = loop {
-            let index_before_load = handle.inner.state.read().await.head_index_id.clone();
+            let (index_before_load, seq_before_load) = {
+                let state = handle.inner.state.read().await;
+                (state.head_index_id.clone(), state.installed_index().seq)
+            };
             let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
             {
                 Ok(loaded) => loaded,
@@ -2717,15 +2720,17 @@ impl LedgerManager {
                 .is_some_and(|record| other_activation(cached.ns_record.as_ref(), record));
             let installed = &cached.head_index_id;
             // Revisions order the cached and loaded index heads, even when
-            // a root became the head again: past the load's, the cache moved
-            // on during it (an ID compare cannot see that); behind it, the
-            // nameservice moved the branch, perhaps back (a reset).
+            // a root became the head again: past the load's, and moved since
+            // the load began, the cache moved on during it (an ID compare
+            // cannot see that); behind it, the nameservice moved the branch,
+            // perhaps back (a reset). A cache past the load that did not move
+            // means the branch's count went back: `t` decides, as unrevisioned.
             let (cached_seq, loaded_seq) = (
                 cached.installed_index().seq,
                 new_state.installed_index().seq,
             );
             let counted = !replaced && cached_seq > 0 && loaded_seq > 0;
-            let outpaced = counted && cached_seq > loaded_seq;
+            let outpaced = counted && cached_seq > loaded_seq && cached_seq != seq_before_load;
             let moved_back = counted && loaded_seq > cached_seq;
             if outpaced
                 || (installed != &index_before_load && installed != &new_state.head_index_id)
@@ -3294,6 +3299,27 @@ impl LedgerManager {
             let local_index = state.installed_index();
             let other_activation = other_activation(state.ns_record.as_ref(), &record);
             drop(state);
+            // A lower revision naming another head at a later `t` is the one
+            // case revisions cannot order: it predates a reset, or the
+            // branch's count went back (an earlier writer, a restored
+            // nameservice). Read the current head; if that is it, the count
+            // went back, so forget the cached revision and let `t` decide.
+            let unordered = record.index_seq > 0
+                && local_index.seq > record.index_seq
+                && record.index_head_id != local_index.id
+                && record.index_t > local_index.t;
+            if unordered && provided {
+                continue;
+            }
+            if unordered && !other_activation {
+                handle
+                    .inner
+                    .state
+                    .write()
+                    .await
+                    .forget_index_revision(local_index.id.as_ref());
+                continue;
+            }
             // A prefetched head at this t can predate several replacements.
             // Their counts order them; without one, only the installed root
             // and its immediate predecessor can be recognized locally. Then

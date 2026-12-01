@@ -1194,6 +1194,23 @@ impl LedgerState {
     /// held: a head published again (A, then B, then A, or a cleared index
     /// cleared again) must not be taken for its earlier revision, or B would
     /// read as newer. Whether it did.
+    /// Forget the revision of the installed head `id`, so `t` orders it, as
+    /// for a head without one. For a branch whose count went back: the
+    /// nameservice's current head is then at a lower revision than the cached
+    /// one. `false` if `id` is no longer the installed head.
+    pub fn forget_index_revision(&mut self, id: Option<&ContentId>) -> bool {
+        if self.head_index_id.as_ref() != id {
+            return false;
+        }
+        match self.ns_record {
+            Some(ref mut record) if record.index_seq > 0 => {
+                record.index_seq = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn note_index_revision(&mut self, id: Option<&ContentId>, seq: u64) -> bool {
         if self.head_index_id.as_ref() != id {
             return false;
