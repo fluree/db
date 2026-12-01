@@ -495,6 +495,11 @@ name = "it_xsd_double_fast_paths"
 path = "tests/it_xsd_double_fast_paths.rs"
 required-features = ["native"]
 
+[[test]]
+name = "it_xsd_float_bounds"
+path = "tests/it_xsd_float_bounds.rs"
+required-features = ["native"]
+
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
 name = "it_datetime_component_presence"
