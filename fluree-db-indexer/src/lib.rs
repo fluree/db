@@ -55,7 +55,8 @@ pub use config::{
 pub use drop::collect_ledger_cids;
 pub use error::{IndexerError, Result};
 pub use fence::{
-    FenceArbiter, FenceError, HeldWindow, IndexFence, LocalIndexFence, WindowKind, WindowLease,
+    FenceArbiter, FenceError, HeldWindow, IndexFence, LocalIndexFence, PublishPermit, WindowKind,
+    WindowLease,
 };
 pub use gc::{
     clean_garbage, current_sibling_heads, execute_sweep, execute_sweep_while, nested_namespaces,
@@ -67,9 +68,9 @@ pub use gc::{
 };
 pub use orchestrator::{
     current_index_request_correlation, with_index_request_correlation, BackgroundIndexerWorker,
-    BuildDirectives, BuildObserver, BuildTicket, GcGuard, Housekeeping, Housekeepings,
-    IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation, IndexStatusSnapshot,
-    IndexerHandle, IndexerOrchestrator, MaintenanceGuard, ReleaseWindow,
+    BuildDirectives, BuildObserver, BuildTicket, ExternalBuild, GcGuard, Housekeeping,
+    Housekeepings, IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation,
+    IndexStatusSnapshot, IndexerHandle, IndexerOrchestrator, MaintenanceGuard, ReleaseWindow,
 };
 #[cfg(feature = "embedded-orchestrator")]
 pub use orchestrator::{

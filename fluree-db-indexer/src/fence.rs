@@ -120,6 +120,25 @@ pub trait IndexFence: Send + Sync + std::fmt::Debug {
         -> Result<bool, FenceError>;
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease);
+
+    /// Admit a ticketed build that publishes some other way than
+    /// [`publish_index`](Self::publish_index), such as a reasoning index's
+    /// generation. Hold the permit until that publish has applied: windows
+    /// wait for it. Refused as `publish_index` would refuse.
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError>;
+}
+
+/// An admitted publish in progress; see [`IndexFence::admit_publish`].
+pub struct PublishPermit(#[allow(dead_code)] OwnedPublishGuard);
+
+impl std::fmt::Debug for PublishPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishPermit").finish_non_exhaustive()
+    }
 }
 
 // =============================================================================
@@ -466,6 +485,23 @@ impl Drop for PublishGuard<'_> {
     }
 }
 
+/// [`PublishGuard`] holding its arbiter.
+pub struct OwnedPublishGuard {
+    arbiter: Arc<FenceArbiter>,
+    ledger_name: String,
+}
+
+impl Drop for OwnedPublishGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.arbiter.state.lock() {
+            if let Some(ledger) = state.ledgers.get_mut(&self.ledger_name) {
+                ledger.publishing = ledger.publishing.saturating_sub(1);
+            }
+        }
+        self.arbiter.changed.notify_waiters();
+    }
+}
+
 struct WaitingGuard<'a> {
     arbiter: &'a FenceArbiter,
     ledger_name: String,
@@ -564,6 +600,28 @@ impl FenceArbiter {
         ledger_name: &str,
         ticket: BuildTicket,
     ) -> Result<PublishGuard<'_>, String> {
+        self.admit(term, ledger_name, ticket)?;
+        Ok(PublishGuard {
+            arbiter: self,
+            ledger_name: ledger_name.to_string(),
+        })
+    }
+
+    /// [`Self::begin_publish`], for a guard that outlives the borrow.
+    pub fn begin_publish_owned(
+        self: &Arc<Self>,
+        term: u64,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, String> {
+        self.admit(term, ledger_name, ticket)?;
+        Ok(PublishPermit(OwnedPublishGuard {
+            arbiter: Arc::clone(self),
+            ledger_name: ledger_name.to_string(),
+        }))
+    }
+
+    fn admit(&self, term: u64, ledger_name: &str, ticket: BuildTicket) -> Result<(), String> {
         let now = Instant::now();
         let mut state = self.lock();
         self.enter_term(&mut state, term, now);
@@ -585,10 +643,7 @@ impl FenceArbiter {
             ));
         }
         ledger.publishing += 1;
-        Ok(PublishGuard {
-            arbiter: self,
-            ledger_name: ledger_name.to_string(),
-        })
+        Ok(())
     }
 
     /// Open a window whose holder confirmed, at `confirmed_at`, that this
@@ -691,7 +746,7 @@ impl FenceArbiter {
 /// An [`IndexFence`] for workers in one process that share a storage: the
 /// arbiter is local, and its term never changes.
 pub struct LocalIndexFence {
-    arbiter: FenceArbiter,
+    arbiter: Arc<FenceArbiter>,
     publisher: Arc<dyn fluree_db_nameservice::IndexPublisher>,
 }
 
@@ -712,7 +767,10 @@ impl LocalIndexFence {
         publisher: Arc<dyn fluree_db_nameservice::IndexPublisher>,
         arbiter: FenceArbiter,
     ) -> Self {
-        Self { arbiter, publisher }
+        Self {
+            arbiter: Arc::new(arbiter),
+            publisher,
+        }
     }
 }
 
@@ -772,6 +830,16 @@ impl IndexFence for LocalIndexFence {
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease) {
         self.arbiter.close_window(Self::TERM, ledger_name, lease);
+    }
+
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError> {
+        self.arbiter
+            .begin_publish_owned(Self::TERM, ledger_name, ticket)
+            .map_err(FenceError::Refused)
     }
 }
 

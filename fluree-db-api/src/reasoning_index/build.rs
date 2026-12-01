@@ -927,13 +927,20 @@ impl Fluree {
                 })
             }
         }
-        let _build = match &self.indexing_mode {
+        // Under a fence the build also holds every other worker's releases
+        // off, and its publish is admitted below.
+        let mut build = match &self.indexing_mode {
             crate::IndexingMode::Background(handle) => {
-                match handle.begin_build(&record.ledger_id) {
-                    Some(ticket) => Some(ticket),
-                    None => {
+                match handle.begin_external_build(&record.ledger_id).await {
+                    Ok(Some(build)) => Some(build),
+                    Ok(None) => {
                         return Ok(RefreshOutcome::Deferred {
                             reason: "a collector pass of the ledger is releasing files".into(),
+                        })
+                    }
+                    Err(e) => {
+                        return Ok(RefreshOutcome::Deferred {
+                            reason: format!("the index fence is unavailable: {e}"),
                         })
                     }
                 }
@@ -1140,6 +1147,19 @@ impl Fluree {
                 seam.resume.notified().await;
             }
         }
+        // Held across the publish, which a window then waits for; refused
+        // when one overtook the build, whose files may name a released blob.
+        let _admitted = match build.as_mut() {
+            Some(build) => match build.admit_publish().await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    return Ok(RefreshOutcome::Deferred {
+                        reason: format!("not published: {e}"),
+                    })
+                }
+            },
+            None => None,
+        };
         match self
             .publish_generation(
                 ledger_id,

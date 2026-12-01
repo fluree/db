@@ -24,7 +24,7 @@ use axum::routing::post;
 use axum::Router;
 use fluree_db_core::ContentId;
 use fluree_db_indexer::fence::{
-    BuildTicket, FenceArbiter, FenceError, IndexFence, WindowKind, WindowLease,
+    BuildTicket, FenceArbiter, FenceError, IndexFence, PublishPermit, WindowKind, WindowLease,
 };
 use openraft::Raft;
 use serde::{Deserialize, Serialize};
@@ -327,6 +327,22 @@ impl IndexFence for RaftIndexFence {
             FenceResponse::Renewed(renewed) => Ok(renewed),
             other => Err(unexpected(other)),
         }
+    }
+
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError> {
+        // Only the leader builds what publishes this way.
+        let Some(term) = self.leading_term() else {
+            return Err(FenceError::Unavailable(
+                "only the leader admits a publish outside apply_index_head".to_string(),
+            ));
+        };
+        self.arbiter
+            .begin_publish_owned(term, ledger_name, ticket)
+            .map_err(FenceError::Refused)
     }
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease) {

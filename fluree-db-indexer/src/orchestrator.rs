@@ -689,6 +689,36 @@ impl Drop for TicketGuard {
     }
 }
 
+/// A build outside the worker, registered here and, under a fence, with
+/// every worker on the storage: see [`IndexerHandle::begin_external_build`].
+pub struct ExternalBuild {
+    _local: BuildTicket,
+    fenced: Option<TicketGuard>,
+}
+
+impl ExternalBuild {
+    /// Admit the build's publish, which it holds the permit across. `None`
+    /// without a fence; `Err` when a window overtook the build, which is
+    /// then not published.
+    pub async fn admit_publish(
+        &mut self,
+    ) -> std::result::Result<Option<crate::fence::PublishPermit>, FenceError> {
+        let Some(guard) = self.fenced.as_mut() else {
+            return Ok(None);
+        };
+        let ledger_name = guard.ledger_name.clone();
+        let Some((fence, ticket)) = guard.take() else {
+            return Err(FenceError::Refused(
+                "the publish was already admitted".to_string(),
+            ));
+        };
+        fence
+            .admit_publish(ledger_name.as_str(), ticket)
+            .await
+            .map(Some)
+    }
+}
+
 /// [`crate::publish_index_result`] through the fence, with the build's ticket.
 async fn publish_fenced(
     store: &dyn fluree_db_core::ContentStore,
@@ -1611,6 +1641,38 @@ impl IndexerHandle {
     /// open; the caller retries later.
     pub fn begin_build(&self, ledger_id: &LedgerId) -> Option<BuildTicket> {
         try_begin_build(&self.trigger.gc_locks, ledger_id)
+    }
+
+    /// [`Self::begin_build`], also excluded against other workers on the
+    /// storage through the fence, when there is one: the build takes a
+    /// ticket, and [`ExternalBuild::admit_publish`] admits its publish.
+    /// `Ok(None)` while a window is open here or elsewhere; `Err` when the
+    /// fence cannot be reached. Either way the caller retries later.
+    pub async fn begin_external_build(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> std::result::Result<Option<ExternalBuild>, FenceError> {
+        let Some(local) = try_begin_build(&self.trigger.gc_locks, ledger_id) else {
+            return Ok(None);
+        };
+        let fenced = match &self.trigger.gc_locks.fence {
+            None => None,
+            Some(fence) => {
+                let ledger_name = ledger_name_of(ledger_id);
+                match fence.begin_build(ledger_name.as_str()).await? {
+                    Some(ticket) => Some(TicketGuard {
+                        fence: Arc::clone(fence),
+                        ledger_name,
+                        ticket: Some(ticket),
+                    }),
+                    None => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(ExternalBuild {
+            _local: local,
+            fenced,
+        }))
     }
 
     /// Hold `ledger_name`'s collector passes off until the guard drops,
