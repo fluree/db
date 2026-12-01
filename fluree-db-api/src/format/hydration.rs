@@ -2667,6 +2667,15 @@ impl<'a> HydrationFormatter<'a> {
                 {
                     continue;
                 }
+                // A member the crawl has fetched whole, and whose triples hold
+                // no `rdf:first`, heads no chain: skip the read.
+                if cache
+                    .subject_flakes
+                    .get(head)
+                    .is_some_and(|fetched| !fetched.iter().any(|f| f.p == first))
+                {
+                    continue;
+                }
                 let chain = fluree_db_core::rdf_list::plain_chain_members(self.db, head)
                     .await
                     .map_err(|e| {
