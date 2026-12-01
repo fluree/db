@@ -938,7 +938,8 @@ impl LedgerHandle {
         }
     }
 
-    /// Apply a v2 binary index root to this handle.
+    /// Apply a v2 binary index root to this handle. At the installed index
+    /// time the caller must confirm an unfamiliar root against the nameservice.
     ///
     /// All I/O (root read, BinaryIndexStore load) happens outside any lock.
     /// The state lock is held while the snapshot is applied — novelty trim
@@ -2534,6 +2535,31 @@ impl LedgerManager {
             .await
     }
 
+    async fn load_for_reload(
+        &self,
+        ledger_id: &LedgerId,
+        handle: &LedgerHandle,
+    ) -> Result<(LedgerState, Option<Arc<BinaryIndexStore>>)> {
+        let (mut state, root) = LedgerState::load_decoding_root(
+            &self.nameservice_mode,
+            ledger_id,
+            &self.backend,
+            decode_index_root,
+        )
+        .await?;
+        let prev_store = handle.inner.binary_store.read().await.clone();
+        let store = load_and_attach_binary_store(
+            &self.backend,
+            self.nameservice_mode.reader(),
+            &mut state,
+            self.config.leaflet_cache.clone(),
+            prev_store.as_deref(),
+            root,
+        )
+        .await?;
+        Ok((state, store))
+    }
+
     async fn reload_installing(&self, ledger_id: &LedgerId, install: Install) -> Result<()> {
         // Normalize ledger_id to match cache key format
         let canonical_alias = ledger_id.clone();
@@ -2623,104 +2649,95 @@ impl LedgerManager {
             armed: true,
         };
 
-        // We're the reload leader. Build the replacement state + binary
-        // store WITHOUT holding the handle `state` lock, so concurrent
-        // queries (snapshot() -> state.lock()) are not blocked behind the
-        // reload's nameservice/S3/index I/O. The lock is taken only for
-        // the brief coherent swap below. The `entries` lock is likewise
-        // not held over any of this and is acquired after the swap, so
-        // the two locks never overlap (avoids the entries↔state ordering
-        // hazard with `current_t`).
-        let loaded = LedgerState::load_decoding_root(
-            &self.nameservice_mode,
-            ledger_id,
-            &self.backend,
-            decode_index_root,
-        )
-        .await
-        .map_err(ApiError::from);
-        let result = 'load: {
-            match loaded {
-                Ok((mut new_state, root)) => {
-                    // Attempt to load binary index store (v2 only) — still off-lock.
-                    // Artifacts shared with the store being replaced are
-                    // carried over; the slot is read on its own (no
-                    // `state` lock held), which keeps the lock order.
-                    let prev_store = handle.inner.binary_store.read().await.clone();
-                    let new_binary_store = match load_and_attach_binary_store(
-                        &self.backend,
-                        self.nameservice_mode.reader(),
-                        &mut new_state,
-                        self.config.leaflet_cache.clone(),
-                        prev_store.as_deref(),
-                        root,
-                    )
-                    .await
-                    {
-                        Ok(store) => store,
-                        Err(e) => {
-                            // Keep serving the state and store the handle
-                            // has rather than swap in one without a store.
-                            tracing::warn!(
-                                ledger_id = %ledger_id,
-                                error = %e,
-                                "Failed to load binary store during reload; keeping the previous state"
-                            );
-                            break 'load Err(e);
-                        }
-                    };
-
-                    // Brief coherent swap. Lock order: state -> binary_store;
-                    // acquire both before mutating so there is no `.await`
-                    // between the two assignments (no incoherent
-                    // state/binary_store window on cancellation, and readers
-                    // blocked on `state` never observe a half-applied swap).
-                    let mut write_guard = handle.lock_for_write().await;
-                    // Compare total `t()` (novelty included), not `index_t()`:
-                    // this is deliberately novelty-protective. If the reloaded
-                    // state carries a newer persisted index but an older total
-                    // `t` than the in-memory state, we skip the swap and keep
-                    // the fresher novelty — transiently forgoing the newer
-                    // index, which the next reload picks up. Never clobber a
-                    // newer in-memory commit to adopt a newer index. A state
-                    // of another activation is replaced whatever its t: its
-                    // commits can no longer be published.
-                    let replaced = new_state.ns_record.as_ref().is_some_and(|record| {
-                        other_activation(write_guard.state().ns_record.as_ref(), record)
-                    });
-                    if install == Install::Always
-                        || replaced
-                        || new_state.t() >= write_guard.state().t()
-                    {
-                        let mut bs_guard = handle.inner.binary_store.write().await;
-                        write_guard.replace(new_state);
-                        handle.inner.line.store(Line::fresh(), Ordering::Release);
-                        *bs_guard = new_binary_store;
-                        // Out-of-band swap: any resolved-config entry may
-                        // have been cached against a state this swap just
-                        // replaced — including a detached-commit
-                        // placeholder whose marker (0) a reloaded state
-                        // can legitimately share. See `config_cache_clear`.
-                        // Taking the config lock while holding `state` is
-                        // safe: no path acquires `state` while holding the
-                        // config lock.
-                        handle.config_cache_clear().await;
-                    } else {
-                        // A concurrent commit advanced the in-memory state
-                        // past the reloaded storage HEAD (a txn took the
-                        // still-valid handle via get_or_load's Reloading
-                        // fast path while we loaded). Keep the fresher
-                        // in-memory state rather than clobber the commit.
-                        tracing::debug!(
-                            ledger_id = %ledger_id,
-                            "reload: in-memory state newer than reloaded storage; skipping swap"
-                        );
-                    }
-                    Ok(())
-                    // state (and binary_store) guards dropped here, before `entries`.
+        // Load outside the handle and manager locks. A refresh can still
+        // install a root in the meantime, even at the same index_t.
+        let result = loop {
+            let index_before_load = handle.inner.state.read().await.head_index_id.clone();
+            let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
+            {
+                Ok(loaded) => loaded,
+                Err(error)
+                    if handle.inner.state.read().await.head_index_id != index_before_load =>
+                {
+                    // The load can fail if GC collected the superseded root.
+                    tracing::debug!(
+                        %ledger_id,
+                        %error,
+                        "reload: a concurrent install replaced the root this load read; retrying"
+                    );
+                    continue;
                 }
-                Err(e) => Err(e),
+                Err(error) => {
+                    tracing::warn!(
+                        %ledger_id,
+                        %error,
+                        "Failed to load the ledger during reload; keeping the previous state"
+                    );
+                    break Err(error);
+                }
+            };
+
+            // Brief coherent swap. Lock order: state -> binary_store;
+            // acquire both before mutating so there is no `.await`
+            // between the two assignments (no incoherent
+            // state/binary_store window on cancellation, and readers
+            // blocked on `state` never observe a half-applied swap).
+            let mut write_guard = handle.lock_for_write().await;
+            let cached = write_guard.state();
+            let replaced = new_state
+                .ns_record
+                .as_ref()
+                .is_some_and(|record| other_activation(cached.ns_record.as_ref(), record));
+            let installed = &cached.head_index_id;
+            if installed != &index_before_load && installed != &new_state.head_index_id {
+                // Ordinary publishes can outpace a reload. Once the cached
+                // index and commits cover this load, there is no work to retry.
+                if install == Install::UnlessBehind
+                    && !replaced
+                    && cached.index_t() > new_state.index_t()
+                    && cached.t() >= new_state.t()
+                {
+                    break Ok(());
+                }
+                // A refresh installed another root during the load. Both can
+                // have the same t; retry from the nameservice before swapping.
+                continue;
             }
+            // Compare total `t()` (novelty included), not `index_t()`:
+            // this is deliberately novelty-protective. If the reloaded
+            // state carries a newer persisted index but an older total
+            // `t` than the in-memory state, we skip the swap and keep
+            // the fresher novelty — transiently forgoing the newer
+            // index, which the next reload picks up. Never clobber a
+            // newer in-memory commit to adopt a newer index. A state
+            // of another activation is replaced whatever its t: its
+            // commits can no longer be published.
+            if install == Install::Always || replaced || new_state.t() >= cached.t() {
+                let mut bs_guard = handle.inner.binary_store.write().await;
+                write_guard.replace(new_state);
+                handle.inner.line.store(Line::fresh(), Ordering::Release);
+                *bs_guard = new_binary_store;
+                // Out-of-band swap: any resolved-config entry may
+                // have been cached against a state this swap just
+                // replaced — including a detached-commit
+                // placeholder whose marker (0) a reloaded state
+                // can legitimately share. See `config_cache_clear`.
+                // Taking the config lock while holding `state` is
+                // safe: no path acquires `state` while holding the
+                // config lock.
+                handle.config_cache_clear().await;
+            } else {
+                // A concurrent commit advanced the in-memory state
+                // past the reloaded storage HEAD (a txn took the
+                // still-valid handle via get_or_load's Reloading
+                // fast path while we loaded). Keep the fresher
+                // in-memory state rather than clobber the commit.
+                tracing::debug!(
+                    ledger_id = %ledger_id,
+                    "reload: in-memory state newer than reloaded storage; skipping swap"
+                );
+            }
+            break Ok(());
         };
 
         // Publish under a brief `entries` lock — no `.await` between the
@@ -3183,48 +3200,54 @@ impl LedgerManager {
         input: NsNotify,
         planned_on: Line,
     ) -> Result<NotifyResult> {
-        // Get fresh record from nameservice if not provided
-        let ns_record = match input.record {
-            Some(r) => r,
-            None => match self
-                .nameservice_mode
-                .reader()
-                .lookup(&input.ledger_id)
-                .await?
+        let mut prefetched = input.record;
+        let (ns_record, local_t, plan) = loop {
+            let provided = prefetched.is_some();
+            let record = match prefetched.take() {
+                Some(record) => record,
+                None => match self.current_record(&input.ledger_id).await? {
+                    Some(record) => record,
+                    None => {
+                        self.disconnect(&input.ledger_id).await;
+                        return Ok(NotifyResult::Evicted);
+                    }
+                },
+            };
+            let state = handle.inner.state.read().await;
+            let local_t = state.t();
+            let local_index = state.installed_index();
+            let other_activation = other_activation(state.ns_record.as_ref(), &record);
+            drop(state);
+            // A prefetched head at this t can predate several replacements.
+            // Only the installed root and its immediate predecessor can be
+            // recognized locally. Read the current head under catch_up
+            // before opening an unfamiliar root, which GC may have removed.
+            if provided
+                && local_index.t == record.index_t
+                && record
+                    .index_head_id
+                    .as_ref()
+                    .is_some_and(|id| local_index.is_replaced_by(record.index_t, id))
             {
-                Some(r) => r,
-                // Dropped, or being dropped: the cached state must not go on
-                // answering for it.
-                None => {
-                    self.disconnect(&input.ledger_id).await;
-                    return Ok(NotifyResult::Evicted);
-                }
-            },
+                continue;
+            }
+
+            let plan = if other_activation {
+                UpdatePlan::Reload
+            } else {
+                UpdatePlan::plan(local_t, &local_index, &record)
+            };
+            tracing::debug!(
+                alias = %input.ledger_id,
+                local_t,
+                local_index_t = local_index.t,
+                ns_commit_t = record.commit_t,
+                ns_index_t = record.index_t,
+                ?plan,
+                "notify: computed update plan"
+            );
+            break (record, local_t, plan);
         };
-
-        // Heads are only comparable within one activation. A record from a
-        // ledger created under the name since, or from this one restored
-        // after a drop, may sit at a lower t than the cached state.
-        if handle.is_other_activation(&ns_record).await {
-            self.reload(&input.ledger_id).await?;
-            return Ok(NotifyResult::Reloaded);
-        }
-
-        // Get local state metrics for planning
-        let (local_t, local_index) = handle.state_metrics().await;
-
-        // Plan the update action
-        let plan = UpdatePlan::plan(local_t, &local_index, &ns_record);
-
-        tracing::debug!(
-            alias = %input.ledger_id,
-            local_t = local_t,
-            local_index_t = local_index.t,
-            ns_commit_t = ns_record.commit_t,
-            ns_index_t = ns_record.index_t,
-            ?plan,
-            "notify: computed update plan"
-        );
 
         // Build a branch-aware content store once for any plan variant that
         // walks the commit chain or loads index blobs. For non-branched
