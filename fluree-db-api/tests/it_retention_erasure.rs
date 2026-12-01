@@ -2573,6 +2573,60 @@ async fn a_purge_removes_staging_files_crashed_writes_left() {
     );
 }
 
+/// A crashed rebuild's spill under the instance's staging directory, not
+/// the default one, is removed too, with background indexing off.
+#[tokio::test]
+async fn a_purge_removes_a_crashed_rebuilds_spill_under_the_staging_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .with_index_staging_dir(scratch.path())
+        .without_indexing()
+        .with_erasure(ErasureConfig {
+            prover: Arc::new(NativeProver::default()),
+            verifier: Arc::new(Verifier::accepting_dev_receipts()),
+            retry_ms: 10,
+        })
+        .build()
+        .unwrap();
+    let id = ledger(&fluree, "it/purge-staging-dir").await;
+    insert(
+        &fluree,
+        &id,
+        json!({"@context": ctx(), "@id": "ex:alice", "ex:email": "a@secret"}),
+    )
+    .await;
+    fluree
+        .erase_occurrences(&id, email("alice", "a@secret"), None)
+        .await
+        .expect("erase");
+    reindex(&fluree, &id).await;
+    assert_eq!(fluree.run_erasure_pass(&id).await.unwrap().published, 1);
+    let ended = {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    };
+    let session = scratch
+        .path()
+        .join("it/purge-staging-dir/main/tmp_import")
+        .join(format!("{ended}-crashed"));
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("run.bin"), b"a@secret").unwrap();
+
+    let report = fluree
+        .run_purge_pass(&id, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(report.purged, 1, "{report:?}");
+    assert!(!session.exists());
+    assert_eq!(
+        files_holding(scratch.path(), "a@secret"),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
 /// Another process's write-ahead log under the storage may hold the erased
 /// bytes, beyond this process's checkpoint, and an open after it stops
 /// replays it: the purge stops and says why.

@@ -714,10 +714,7 @@ impl Fluree {
         }
         // Scratch outside the storage: what crashed imports and rebuilds of
         // the holders, and crashed proving steps, left.
-        let data_dir = match &self.indexing_mode {
-            IndexingMode::Background(handle) => handle.data_dir().map(std::path::Path::to_path_buf),
-            IndexingMode::Disabled => None,
-        };
+        let data_dir = self.index_staging_dir().map(std::path::Path::to_path_buf);
         let holders = plan.rebuild.clone();
         let prover = self
             .erasure_runtime()?
@@ -736,7 +733,8 @@ impl Fluree {
                 .map_err(scratch)?;
             }
             for holder in &holders {
-                swept += crate::import::clear_import_residue(holder).map_err(scratch)?;
+                swept += crate::import::clear_import_residue(data_dir.as_deref(), holder)
+                    .map_err(scratch)?;
                 // The default spill directory, and the indexer's own.
                 swept += fluree_db_indexer::clear_rebuild_residue(None, holder).map_err(scratch)?;
                 if let Some(dir) = &data_dir {

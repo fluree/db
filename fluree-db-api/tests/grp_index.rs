@@ -17,6 +17,8 @@ mod it_fwd_pack_compaction;
 mod it_index_halt;
 #[path = "it_index_root_reads.rs"]
 mod it_index_root_reads;
+#[path = "it_index_staging_dir.rs"]
+mod it_index_staging_dir;
 #[path = "it_index_sweep.rs"]
 mod it_index_sweep;
 #[path = "it_indexing_fuel.rs"]

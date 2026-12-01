@@ -885,35 +885,18 @@ impl FlureeServerBuilder {
                 // an earlier release. It is not subscribed to commits, which
                 // would build after every one whatever the threshold.
                 //
-                // The node-scope workers have their sweeps delegated here, so
-                // the operator's catch-up interval has to reach THIS config
-                // or the flag governs nothing in a raft deployment, including
-                // `0`, the documented off switch.
-                //
-                // Its GC keeps what the operator asked for, as the owners'
-                // does: a sweep's build collects behind theirs. The rest of
-                // `IndexerConfig` is still defaulted here: `data_dir`,
-                // `run_budget_bytes` and the fulltext / attachment /
-                // warm-cache providers that `build_direct_fluree` assembles
-                // for the node-scope worker do not reach the leader-scope
-                // one.
-                let mut indexer_config = fluree_db_indexer::IndexerConfig::default()
-                    .with_catchup_interval(std::time::Duration::from_secs(
-                        state_inner.config.indexer_catchup_interval_secs,
-                    ));
-                if let Some(max_old) = state_inner.config.gc_max_old_indexes {
-                    indexer_config = indexer_config.with_gc_max_old_indexes(max_old);
-                }
-                if let Some(min_time) = state_inner.config.gc_min_time_mins {
-                    indexer_config = indexer_config.with_gc_min_time_mins(min_time);
-                }
-                if state_inner.config.gc_hard_max_old_indexes.is_some() {
-                    indexer_config = indexer_config
-                        .with_gc_hard_max_old_indexes(state_inner.config.gc_hard_max_old_indexes);
-                }
-                // The sweeps' builds and collector passes are excluded against
-                // every member's worker, this process's own included.
-                indexer_config = indexer_config.with_fence(integration.index_fence());
+                // It runs with the node-scope worker's configuration (the
+                // catch-up interval, GC retention, staging directory, run
+                // budget, and the ledger-config and warm-cache providers),
+                // so a setting the operator gives reaches both. The node's
+                // sweeps are delegated here, so this one turns them back on.
+                // Its builds and collector passes are excluded against every
+                // member's worker, this process's own included.
+                let indexer_config = state_inner
+                    .fluree
+                    .worker_indexer_config()
+                    .with_catchup_sweeps(true)
+                    .with_fence(integration.index_fence());
                 let rotation_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_options = state_inner.config.housekeeping_options();
