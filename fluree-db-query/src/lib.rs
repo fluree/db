@@ -175,8 +175,8 @@ pub use operator::{BoxedOperator, Operator, OperatorState};
 pub use optional::OptionalOperator;
 pub use plan_node::{PlanEdge, PlanEdgeRel, PlanNode};
 pub use planner::{
-    extract_object_bounds_for_var, extract_range_constraints, is_property_join, PatternType,
-    RangeConstraint, RangeValue,
+    extract_object_bounds_for_var, extract_range_constraints, is_property_join,
+    seed_look_ahead_group, PatternType, RangeConstraint, RangeValue,
 };
 pub use policy::{QueryPolicyEnforcer, QueryPolicyExecutor};
 pub use project::ProjectOperator;

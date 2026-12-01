@@ -200,9 +200,9 @@ impl Envelope {
 
 /// A value of the probed predicate as the semi-join keeps it: inline numerics
 /// stay raw so the row check is a comparison, anything else keeps its binding
-/// for the expression path. An `xsd:float` is stored as the double it was
-/// written as but compares at single precision, so it takes the expression
-/// path too.
+/// for the expression path. An `xsd:float` is stored as the double nearest
+/// its shortest decimal form but compares widened from single precision, so
+/// it takes the expression path too.
 #[derive(Clone, Debug)]
 enum WalkValue {
     Int(i64),

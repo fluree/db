@@ -610,12 +610,10 @@ fn temporal_kind(value: &FlakeValue) -> Option<usize> {
 
 /// A stored `xsd:float` as a FILTER compares it: rounded to single precision,
 /// then compared as that double, against a bound kept at full precision. A
-/// float is stored as the double it was written as, so without this
-/// `"16777217"^^xsd:float` would pass `> 16777216`, which it equals as a
-/// float. Rounding recovers the float however it is stored (as written, or
-/// as the double nearest its shortest decimal form), so this stays needed
-/// either way. `None` for any other value; `is_float` is the row's datatype
-/// test.
+/// float is stored as the double nearest its shortest decimal form, which is
+/// not that widened value: `"0.3"^^xsd:float` is stored as 0.3, but FILTER
+/// compares 0.300000011920…, so without this it would fail `> 0.3`. `None`
+/// for any other value; `is_float` is the row's datatype test.
 #[inline]
 fn stored_float(value: &FlakeValue, is_float: impl FnOnce() -> bool) -> Option<FlakeValue> {
     match value {

@@ -744,7 +744,8 @@ where
                     .finish()
                     .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
-                // Extract rdf:type edges into .types sidecar (for ClassBitsetTable).
+                // Extract rdf:type events into .types sidecar (for ClassBitsetTable),
+                // retractions too, which building the membership nets.
                 // Records are already global IDs, so sidecar entries are global too.
                 let ref_id = fluree_db_core::value_id::ObjKind::REF_ID.as_u8();
                 let types_path = commits_dir.join(format!("chunk_{ci:05}.types"));
@@ -753,14 +754,11 @@ where
                         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
                     let mut bw = std::io::BufWriter::new(file);
                     for record in records.iter() {
-                        if record.p_id == rdf_type_p_id && record.o_kind == ref_id && record.op == 1
-                        {
-                            std::io::Write::write_all(&mut bw, &record.g_id.to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                            std::io::Write::write_all(&mut bw, &record.s_id.as_u64().to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                            std::io::Write::write_all(&mut bw, &record.o_key.to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+                        if record.p_id == rdf_type_p_id && record.o_kind == ref_id {
+                            crate::run_index::build::build_from_commits::write_type_event(
+                                &mut bw, record,
+                            )
+                            .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
                         }
                     }
                     std::io::Write::flush(&mut bw)

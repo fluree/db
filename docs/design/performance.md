@@ -286,8 +286,10 @@ Greedy placement keeps planning cost small relative to execution, even for large
 WHERE clauses. Plan quality therefore depends primarily on the estimator rather
 than on search.
 
-One exception revisits the start. For a group of 3 to 8 connected triples and
-nothing else, with nothing bound on entry and statistics for every predicate,
+One exception revisits the start. For a group of 3 to 8 connected triples with
+only FILTERs beside them, none of which bounds a triple's object (execution
+moves a bounded triple to the front itself), with nothing bound on entry and
+statistics for every predicate,
 the planner completes the greedy order from up to three other starting triples
 anchored by a constant subject or object, and sums each order's estimated step
 rows. A start estimated at no more than half of the greedy one's total replaces

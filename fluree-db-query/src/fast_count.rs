@@ -517,14 +517,12 @@ fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u6
 /// The NumBig o_types ([`OType::is_num_big`]) are numeric but equality-only,
 /// so they are excluded.
 ///
-/// Not `xsd:float`: its key orders the double it was written as, while a
-/// FILTER compares it rounded to single precision, so `"16777217"^^xsd:float`
-/// keys above `16777216` but compares equal to it. Storing a float as the
-/// double nearest its shortest decimal form does not end this either: that
-/// double is not the widened value FILTER compares (`"0.1"^^xsd:float`
-/// stores 0.1, FILTER compares 0.100000001…). Reading float keys again needs
-/// the bound mapped into the float domain first: the first float whose
-/// widened value passes, then that float's stored double as the key.
+/// Not `xsd:float`: its key orders the double nearest its shortest decimal
+/// form, while a FILTER compares the float widened from single precision,
+/// and the two differ (`"0.1"^^xsd:float` stores 0.1, FILTER compares
+/// 0.100000001…). Reading float keys again needs the bound mapped into the
+/// float domain first: the first float whose widened value passes, then that
+/// float's stored double as the key.
 pub(crate) fn otype_okey_order_comparable(ot: OType) -> bool {
     ot.is_integer() || ot == OType::XSD_DOUBLE || ot == OType::XSD_DECIMAL_INLINE
 }
@@ -545,15 +543,31 @@ fn otype_unsupported_numeric(raw: u16) -> bool {
 /// order-preserving numeric type (any inline integer subtype, double/float, or
 /// inline decimal — see [`otype_okey_order_comparable`]) means every value
 /// shares that type with no arena spill and no other types, which is the base
-/// precondition for narrowing a numeric range scan by `o_key`. The caller must
-/// also require current-state reads at or after the index time and no overlay:
-/// history-only leaflets are skipped, and novelty can add a cross-type value.
+/// precondition for narrowing a numeric range scan by `o_key`.
+///
+/// `replay_to` is the read's `t` when it is below the index's. The extent
+/// describes live rows, and history newer than the read can restore a type
+/// they no longer hold, so a leaflet the read replays declines. The caller
+/// must still require no overlay, since novelty can add a cross-type value.
 pub(crate) fn predicate_uniform_o_type(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    replay_to: Option<i64>,
 ) -> Option<u16> {
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
+    if replay_to.is_some() {
+        for leaf in leaves {
+            let dir = store.open_leaf_dir(&leaf.leaf_cid).ok()?;
+            if dir
+                .entries
+                .iter()
+                .any(|e| e.p_const == Some(p_id) && e.replays_history(replay_to))
+            {
+                return None;
+            }
+        }
+    }
     match predicate_post_global_extent(store, p_id, leaves).ok()? {
         Some((min_ot, _, max_ot, _)) if min_ot == max_ot => Some(min_ot),
         _ => None,

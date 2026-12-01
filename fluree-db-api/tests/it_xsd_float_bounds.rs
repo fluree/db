@@ -1,9 +1,10 @@
 //! A stored `xsd:float` compares as FILTER compares it on every path: rounded
 //! to single precision, then compared with the bound at full precision. A
-//! float is stored as the double it was written as, so `"16777217"^^xsd:float`
-//! keys above `16777216` though it equals it as a float. Each comparison is
-//! checked against its generic form, `IF(true, comparison, false)`, which no
-//! fast path or pushdown reads, on novelty and on the index.
+//! float is stored as the double nearest its shortest decimal form, so
+//! `"0.3"^^xsd:float` keys at 0.3 while FILTER compares 0.300000011920…, which
+//! is above `0.3`. Each comparison is checked against its generic form,
+//! `IF(true, comparison, false)`, which no fast path or pushdown reads, on
+//! novelty and on the index.
 
 #![cfg(feature = "native")]
 
@@ -13,23 +14,32 @@ use serde_json::{json, Value};
 const LEDGER: &str = "float-bounds:main";
 const PREFIXES: &str = "PREFIX ex: <http://example.org/>\n";
 
-/// `ex:a` holds 16777216 and `ex:b` 16777217, both `xsd:float`: equal at
-/// single precision.
+/// All `xsd:float`. `ex:a` holds 16777216 and `ex:b` 16777217, equal at
+/// single precision. `ex:c` holds 0.3 and `ex:d` 0.1, each a little above
+/// that decimal at single precision.
 const DATA: &str = "@prefix ex: <http://example.org/> .\n\
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
     ex:a ex:x \"16777216\"^^xsd:float .\n\
-    ex:b ex:x \"16777217\"^^xsd:float .\n";
+    ex:b ex:x \"16777217\"^^xsd:float .\n\
+    ex:c ex:x \"0.3\"^^xsd:float .\n\
+    ex:d ex:x \"0.1\"^^xsd:float .\n";
 
-/// `(comparison, expected subjects)`: both values are 16777216 as floats.
+/// `(comparison, expected subjects)`.
 const CASES: &[(&str, &[&str])] = &[
-    ("< 16777217", &["a", "b"]),
-    ("<= 16777216", &["a", "b"]),
+    ("< 16777217", &["a", "b", "c", "d"]),
+    ("<= 16777216", &["a", "b", "c", "d"]),
     ("> 16777216", &[]),
     (">= 16777217", &[]),
     ("= 16777216", &["a", "b"]),
     ("= 16777217", &[]),
-    ("!= 16777216", &[]),
-    ("!= 16777217", &["a", "b"]),
+    ("!= 16777216", &["c", "d"]),
+    ("!= 16777217", &["a", "b", "c", "d"]),
+    ("> 0.3", &["a", "b", "c"]),
+    ("< 0.3", &["d"]),
+    ("= 0.3e0", &[]),
+    ("> 0.1e0", &["a", "b", "c", "d"]),
+    ("= 0.1e0", &[]),
+    ("<= 0.1e0", &[]),
 ];
 
 fn sparql_select(filter: &str) -> String {

@@ -3063,19 +3063,20 @@ impl Operator for BinaryScanOperator {
                 //   back to the full base scan + overlay merge + post-filter.
                 //
                 // The post-filter below stays as the correctness backstop.
-                // The extent probe skips history-only leaflets. It proves
-                // the live type, not the types an older snapshot or event
-                // range may restore from those leaflets.
+                // A history read emits every event, including types no live
+                // row holds, so only a snapshot read is narrowed.
                 let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
                     || has_numeric_bound(&bounds.upper))
                     && ctx.overlay_free_single_graph()
-                    && ctx.to_t >= store_ref.max_t()
                     && !ctx.is_history_range()
                     && !self.mode.is_history()
                 {
-                    crate::fast_count::predicate_uniform_o_type(store_ref, self.g_id, p_id)
-                        .map(OType::from_u16)
-                        .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
+                    let replay_to = (ctx.to_t < store_ref.max_t()).then_some(ctx.to_t);
+                    crate::fast_count::predicate_uniform_o_type(
+                        store_ref, self.g_id, p_id, replay_to,
+                    )
+                    .map(OType::from_u16)
+                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
                 } else {
                     None
                 };

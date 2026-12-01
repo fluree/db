@@ -170,9 +170,8 @@ fn products() -> Vec<Product> {
             vec![id],
         ));
     }
-    // Stored as the doubles they were written as, compared by a FILTER at
-    // single precision: the two edge values pass the window as doubles but
-    // equal its strict bounds as floats.
+    // Compared by a FILTER at single precision: the two edge values are
+    // inside the window as written but round to its strict bounds as floats.
     for (id, value) in [
         ("float_in", "150.25"),
         ("float_at_upper", "219.999999"),

@@ -47,6 +47,8 @@ mod it_notify_incremental;
 mod it_numbig_declared_datatype;
 #[path = "it_numbig_legacy_identity.rs"]
 mod it_numbig_legacy_identity;
+#[path = "it_pooled_graph_class_stats.rs"]
+mod it_pooled_graph_class_stats;
 #[path = "it_reasoning_reindex.rs"]
 mod it_reasoning_reindex;
 #[path = "it_reindex_class_stats.rs"]

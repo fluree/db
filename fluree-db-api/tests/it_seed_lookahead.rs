@@ -6,7 +6,9 @@
 #![cfg(feature = "native")]
 
 use crate::support::{graphdb_from_ledger, start_background_indexer_local};
-use fluree_db_api::{tx::IndexingMode, CommitOpts, FlureeBuilder, IndexConfig, LedgerState};
+use fluree_db_api::{
+    tx::IndexingMode, CommitOpts, FlureeBuilder, IndexConfig, LedgerState, QueryInput,
+};
 use fluree_db_transact::TxnOpts;
 use serde_json::json;
 
@@ -244,21 +246,53 @@ async fn explain_reports_the_start_execution_plans_for_q1() {
                 "the physical plan starts at {physical}, expected the reviewers' country GB"
             );
             // EXPLAIN's flat order starts where the run did: at the
-            // reviewers in GB, and, with a FILTER beside the triples (which
-            // keeps the look-ahead off in execution), at the greedy start.
-            let filtered = sparql.replace(
-                "?reviewer ex:country ex:GB . }",
-                "?reviewer ex:country ex:GB . FILTER(?reviewer != ex:nobody) }",
+            // reviewers in GB, with a FILTER beside the triples too, and at
+            // the greedy start once a BIND sits beside them (which keeps the
+            // look-ahead off in execution).
+            let beside = |p: &str| {
+                sparql.replace(
+                    "?reviewer ex:country ex:GB . }",
+                    &format!("?reviewer ex:country ex:GB . {p} }}"),
+                )
+            };
+            let mut queries: Vec<(QueryInput<'_>, &str)> = Vec::new();
+            let (plain, filtered, bound) = (
+                sparql.to_string(),
+                beside("FILTER(?reviewer != ex:nobody)"),
+                beside("BIND(1 AS ?one)"),
             );
-            for (q, start) in [(sparql.to_string(), "GB"), (filtered, "ProductType")] {
-                let plan = fluree.explain_sparql(&db, &q).await.expect("explain_sparql");
+            queries.push((plain.as_str().into(), "GB"));
+            queries.push((filtered.as_str().into(), "GB"));
+            queries.push((bound.as_str().into(), "ProductType"));
+            // JSON-LD's twin of the FILTER shape, as the root's group.
+            let jsonld = json!({
+                "@context": {"ex": "http://example.org/"},
+                "select": ["?productType", "?review"],
+                "where": [
+                    {"@id": "?productType", "@type": "ex:ProductType"},
+                    {"@id": "?product", "@type": "?productType"},
+                    {"@id": "?product", "ex:producer": "?producer"},
+                    {"@id": "?producer", "ex:country": {"@id": "ex:JP"}},
+                    {"@id": "?review", "ex:reviewFor": "?product"},
+                    {"@id": "?review", "ex:reviewer": "?reviewer"},
+                    {"@id": "?reviewer", "ex:country": {"@id": "ex:GB"}},
+                    ["filter", "(bound ?reviewer)"]
+                ]
+            });
+            queries.push((QueryInput::from(&jsonld), "GB"));
+            for (q, start) in queries {
+                let plan = match &q {
+                    QueryInput::Sparql(text) => fluree.explain_sparql(&db, text).await,
+                    QueryInput::JsonLd(json) => fluree.explain(&db, json).await,
+                }
+                .expect("explain");
                 let analyzed = fluree
-                    .explain_analyze(&db, q.as_str(), fluree_db_api::QueryExecutionOptions::default())
+                    .explain_analyze(&db, q, fluree_db_api::QueryExecutionOptions::default())
                     .await
                     .expect("explain_analyze");
                 let ran = analyzed_start(&analyzed).expect("an analyzed start");
                 let flat = &plan["plan"]["optimized"][0]["pattern"]["object"];
-                assert!(ran.ends_with(&format!(":{start}>")), "ran from {ran}, expected {start}");
+                assert!(ran.ends_with(&format!("{start}>")), "ran from {ran}, expected {start}");
                 assert_eq!(flat, &json!(format!("ex:{start}")), "EXPLAIN's flat start, the run's {ran}");
             }
         })

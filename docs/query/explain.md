@@ -88,8 +88,9 @@ further deferred patterns to be placed immediately (cascading placement).
 
 For a short chain the cheapest first pattern is not always the cheapest
 plan: a small class whose members fan out can cost more than a larger but
-selective start. When a group is 3 to 8 connected triples and nothing else
-(no FILTER, BIND, VALUES, OPTIONAL or subquery beside them), nothing is bound
+selective start. When a group is 3 to 8 connected triples with at most
+FILTERs beside them (no BIND, VALUES, OPTIONAL or subquery, and no FILTER
+that bounds a triple's object, such as `FILTER(?price < 100)`), nothing is bound
 on entry, and every predicate has statistics, the planner also completes the
 order from each of a few other starting triples anchored by a constant
 subject or object, and estimates the rows every step produces. It takes

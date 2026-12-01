@@ -2303,43 +2303,35 @@ const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 /// The greedy order picks its first triple by the smallest estimate alone,
 /// blind to what that start costs the steps after it: a small class whose
 /// members fan out can lose to a larger but selective start. For a short,
-/// connected group of plain triples with nothing bound on entry, complete
-/// the greedy order from each of the cheapest anchored starting triples
-/// ([`anchored`]), today's among them, and keep the order whose steps are
-/// estimated to produce the fewest rows in all ([`chain_rows`]), when that
-/// is at most half of today's ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise
-/// today's order stands.
+/// connected group of triples, FILTERs at most beside them
+/// ([`seed_look_ahead_group`]), with nothing
+/// bound on entry, complete the greedy order from each of the cheapest
+/// anchored starting triples ([`anchored`]), today's among them, and keep the
+/// order whose steps are estimated to produce the fewest rows in all
+/// ([`chain_rows`]), when that is at most half of today's
+/// ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
 ///
 /// Each candidate completes from the query's own order without it, so the
-/// greedy tie-breaks read the written positions, as they do for today's.
+/// greedy tie-breaks read the written positions, as they do for today's, and
+/// the FILTERs land where the greedy places them.
 fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
-    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&patterns.len()) {
-        return greedy;
-    }
-    let triples: Option<Vec<&TriplePattern>> = patterns
-        .iter()
-        .map(|p| match p {
-            Pattern::Triple(tp) => Some(tp),
-            _ => None,
-        })
-        .collect();
-    let Some(triples) = triples else {
+    let Some(triples) = look_ahead_triples(patterns) else {
         return greedy;
     };
-    if !connected(&triples) || !triples.iter().all(|tp| has_stats(tp, stats)) {
+    let tps: Vec<&TriplePattern> = triples.iter().map(|&(_, tp)| tp).collect();
+    if !connected(&tps) || !tps.iter().all(|tp| has_stats(tp, stats)) {
         return greedy;
     }
     let today = chain_rows(&greedy, stats);
-    let today_start = match greedy.first() {
-        Some(Pattern::Triple(tp)) => Some(tp),
+    let today_start = greedy.iter().find_map(|p| match p {
+        Pattern::Triple(tp) => Some(tp),
         _ => None,
-    };
+    });
     let none = HashSet::new();
     let mut starts: Vec<(f64, usize)> = triples
         .iter()
-        .enumerate()
-        .filter(|&(_, tp)| Some(*tp) != today_start && anchored(tp))
-        .map(|(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
+        .filter(|&&(_, tp)| Some(tp) != today_start && anchored(tp))
+        .map(|&(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
         .collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut best: Option<(f64, Vec<Pattern>)> = None;
@@ -2362,6 +2354,46 @@ fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView
         }
     }
     best.map_or(greedy, |(_, order)| order)
+}
+
+/// Whether the seed look-ahead may reorder a group of `patterns`: 3 to 8
+/// triples with only FILTERs beside them. Execution and EXPLAIN both ask
+/// this, so EXPLAIN looks ahead exactly where execution does. Whether the
+/// look-ahead then changes the start rests on the statistics.
+pub fn seed_look_ahead_group(patterns: &[Pattern]) -> bool {
+    look_ahead_triples(patterns).is_some()
+}
+
+/// The triples of a [`seed_look_ahead_group`], each with its position in
+/// `patterns`.
+///
+/// A FILTER the greedy order places once its variables are bound, and the
+/// chain's estimate leaves out, for every candidate alike. Not one that
+/// bounds a triple's object: execution pushes that into the scan and moves
+/// the bounded triple to the front when its bounded estimate is no larger
+/// than the first triple's, which would undo a start the look-ahead chose.
+/// A BIND binds a variable later triples can join on, so the chain would not
+/// start with nothing bound.
+fn look_ahead_triples(patterns: &[Pattern]) -> Option<Vec<(usize, &TriplePattern)>> {
+    let mut triples = Vec::new();
+    let mut filters = Vec::new();
+    for (i, p) in patterns.iter().enumerate() {
+        match p {
+            Pattern::Triple(tp) => triples.push((i, tp)),
+            Pattern::Filter(expr) => filters.push(expr),
+            _ => return None,
+        }
+    }
+    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len()) {
+        return None;
+    }
+    let bounds_an_object = filters.iter().any(|expr| {
+        triples
+            .iter()
+            .filter_map(|(_, tp)| tp.o.as_var())
+            .any(|o| extract_object_bounds_for_var(expr, o).is_some())
+    });
+    (!bounds_an_object).then_some(triples)
 }
 
 /// Whether `tp` is anchored by a constant subject or object, so its own
@@ -4415,6 +4447,53 @@ mod tests {
         ] {
             let q = bsbm_q1(pair.0, pair.1);
             assert_eq!(seed_start(&q, &stats), start, "{pair:?}");
+        }
+    }
+
+    /// A FILTER beside the triples keeps the look-ahead's start: the greedy
+    /// order places it, and Q1 with a no-op FILTER ran 4.5x slower from the
+    /// greedy start. A FILTER bounding a triple's object does not, since
+    /// execution moves the bounded triple to the front, and neither does a
+    /// BIND, which binds a variable before the chain starts.
+    #[test]
+    fn seed_look_ahead_admits_a_filter_that_bounds_no_object() {
+        use crate::ir::Expression;
+        use fluree_db_core::FlakeValue;
+        let stats = bsbm_q1_stats();
+        let (producer, reviewer) = (VarId(2), VarId(4));
+        let with = |p: Pattern| {
+            let mut q = bsbm_q1("JP", "GB");
+            q.insert(5, p);
+            q
+        };
+        let nobody = Expression::Const(FlakeValue::Ref(Sid::new(100, "nobody")));
+        let no_op = Pattern::Filter(Expression::ne(Expression::Var(reviewer), nobody));
+        assert_eq!(seed_start(&with(no_op), &stats), "country GB");
+
+        let greedy = reorder_greedy(&bsbm_q1("JP", "GB"), Some(&stats), &SeedVars::default());
+        let Pattern::Triple(greedy_start) = &greedy[0] else {
+            panic!("{greedy:?}")
+        };
+        let range = Pattern::Filter(Expression::gt(
+            Expression::Var(producer),
+            Expression::Const(FlakeValue::Long(5)),
+        ));
+        let bind = Pattern::Bind {
+            var: VarId(9),
+            expr: Expression::Const(FlakeValue::Long(1)),
+        };
+        for (shape, p) in [("range FILTER", range), ("BIND", bind)] {
+            let q = with(p);
+            let order = look_ahead_seed(
+                &q,
+                reorder_greedy(&q, Some(&stats), &SeedVars::default()),
+                &stats,
+            );
+            let start = order.iter().find_map(|p| match p {
+                Pattern::Triple(tp) => Some(tp),
+                _ => None,
+            });
+            assert_eq!(start, Some(greedy_start), "{shape}");
         }
     }
 
