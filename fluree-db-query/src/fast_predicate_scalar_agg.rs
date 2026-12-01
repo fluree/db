@@ -235,6 +235,9 @@ fn integer_summary_answer(
     };
     let store = member.store();
     // At or above the index (novelty corrects it), its stats this root's.
+    // The last check is unreached today: every view takes its snapshot and
+    // store from one ledger state, which swaps them together (see
+    // `exact_value_table`).
     if store.is_pooled(member.g_id())
         || ctx.to_t < store.max_t()
         || ctx.active_snapshot.t != store.max_t()
