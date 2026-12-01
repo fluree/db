@@ -297,10 +297,6 @@ impl IncrementalRootBuilder {
         self.root.sketch_ref = cid;
     }
 
-    /// Replace the statistics store references.
-    ///
-    /// **GC note**: records every object the old references held that the
-    /// new ones do not, and a legacy sketch, which the store replaces.
     /// Point the new root at its class family, retiring every object of the
     /// base's that `refs` no longer names.
     pub fn set_class_store(&mut self, refs: Option<fluree_db_binary_index::ClassStoreRefs>) {
@@ -315,6 +311,10 @@ impl IncrementalRootBuilder {
         self.root.class_store = refs;
     }
 
+    /// Replace the statistics store references.
+    ///
+    /// **GC note**: records every object the old references held that the
+    /// new ones do not, and a legacy sketch, which the store replaces.
     pub fn set_stats_store(&mut self, refs: Option<StatsStoreRefs>) {
         let kept: HashSet<ContentId> = refs
             .iter()
