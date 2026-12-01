@@ -1539,6 +1539,28 @@ mod tests {
     }
 
     #[test]
+    fn an_aliased_direction_joins_the_language() {
+        let doc = json!({"@context":{
+            "@vocab":"urn:ex:", "v":"@value", "l":"@language", "dir":"@direction"
+        }, "a":{"v":"x","l":"ar","dir":"rtl"}, "b":{"@value":"y","@language":"he","dir":"rtl"}});
+        let result = crate::expand_checked(&doc).unwrap();
+        assert_eq!(
+            result["urn:ex:a"],
+            json!([{"@value":"x","@language":"ar--rtl"}])
+        );
+        assert_eq!(
+            result["urn:ex:b"],
+            json!([{"@value":"y","@language":"he--rtl"}])
+        );
+        let twice = json!({"@context":{"dir":"@direction"},
+            "urn:ex:p":{"@value":"x","@language":"ar","dir":"rtl","@direction":"ltr"}});
+        assert!(matches!(
+            crate::expand_checked(&twice),
+            Err(JsonLdError::InvalidKeywordValue { .. })
+        ));
+    }
+
+    #[test]
     fn none_type_mapping_preserves_native_values_and_language_defaults() {
         let definition =
             json!({"@language":"ar","@direction":"rtl","p":{"@id":"urn:ex:p","@type":"@none"}});

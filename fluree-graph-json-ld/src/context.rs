@@ -288,7 +288,8 @@ pub struct ParsedContext {
     /// opaque schemes in node IRIs. Transactions pass their compact-IRI
     /// policy to the expander directly.
     pub check_datatype_prefixes: bool,
-    /// True if this context or a parent declared a value or language alias.
+    /// True if this context or a parent declared a value, language or
+    /// direction alias.
     pub has_literal_aliases: bool,
     /// Term definitions (string keys map to entries)
     pub terms: HashMap<String, ContextEntry>,
@@ -332,6 +333,7 @@ impl ParsedContext {
             let keyword = match self.get(key).and_then(|term| term.id.as_deref()) {
                 Some("@value") => "@value",
                 Some("@language") => "@language",
+                Some("@direction") => "@direction",
                 _ => continue,
             };
             let result = canonical.get_or_insert_with(|| map.clone());
@@ -652,8 +654,10 @@ fn parse_context_map(
     }
     for key in map.keys().filter(|key| !key.starts_with('@')) {
         if let Some(entry) = result.terms.get(key) {
-            result.has_literal_aliases |=
-                matches!(entry.id.as_deref(), Some("@value" | "@language"));
+            result.has_literal_aliases |= matches!(
+                entry.id.as_deref(),
+                Some("@value" | "@language" | "@direction")
+            );
 
             // Track if this entry defines @id
             if entry.id.as_deref() == Some("@id") {
