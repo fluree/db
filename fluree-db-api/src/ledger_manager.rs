@@ -2661,6 +2661,10 @@ impl LedgerManager {
 
         // Load outside the handle and manager locks. A refresh can still
         // install a root in the meantime, even at the same index_t.
+        //
+        // The index revision of a load the nameservice confirmed is behind
+        // the cache's commits (a reset): see `moved_back` below.
+        let mut confirmed_behind: Option<u64> = None;
         let result = loop {
             let index_before_load = handle.inner.state.read().await.head_index_id.clone();
             let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
@@ -2726,6 +2730,23 @@ impl LedgerManager {
                 // have the same t; retry from the nameservice before swapping.
                 continue;
             }
+            // A later index revision behind the cache's commits is a reset
+            // only if the branch's commits are behind too: a commit made
+            // through the handle during the load is newer than the load,
+            // not undone. Confirm against the nameservice, then load again.
+            if moved_back && new_state.t() < cached.t() && confirmed_behind != Some(loaded_seq) {
+                let cached_t = cached.t();
+                drop(write_guard);
+                match self.current_record(ledger_id).await {
+                    Ok(record) => {
+                        confirmed_behind = record
+                            .filter(|record| record.commit_t < cached_t)
+                            .map(|record| record.index_seq);
+                        continue;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
             // Compare total `t()` (novelty included), not `index_t()`:
             // this is deliberately novelty-protective. If the reloaded
             // state carries a newer persisted index but an older total
@@ -2734,8 +2755,13 @@ impl LedgerManager {
             // index, which the next reload picks up. Never clobber a
             // newer in-memory commit to adopt a newer index. A state
             // of another activation is replaced whatever its t: its
-            // commits can no longer be published.
-            if install == Install::Always || replaced || moved_back || new_state.t() >= cached.t() {
+            // commits can no longer be published. One the nameservice
+            // moved back (a reset) is installed though it is behind.
+            if install == Install::Always
+                || replaced
+                || (moved_back && confirmed_behind == Some(loaded_seq))
+                || new_state.t() >= cached.t()
+            {
                 let mut bs_guard = handle.inner.binary_store.write().await;
                 write_guard.replace(new_state);
                 handle.inner.line.store(Line::fresh(), Ordering::Release);

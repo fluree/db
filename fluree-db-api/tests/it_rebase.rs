@@ -1775,6 +1775,72 @@ async fn race_reload_with_reindex(collect_old_roots: bool) {
     assert_eq!(handle.state_metrics().await.1.id, Some(latest.root_id));
 }
 
+/// A reload that read a later index revision with earlier commits does not
+/// drop a commit the cache took during the load: the revision says the index
+/// moved, not that the commits were reset, and the nameservice holds the
+/// cache's commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reload_keeps_a_commit_the_cache_took_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "keep:main";
+    let insert = |name: &'static str| {
+        let writer = &writer;
+        async move {
+            let ledger = writer.ledger(ledger_id).await.unwrap();
+            writer
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": name}),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    writer.create_ledger(ledger_id).await.unwrap();
+    insert("alice").await;
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let record = || async {
+        writer
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let at_first = record().await;
+
+    let (peer, lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+    // Another root at the same commit: a later index revision.
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    lookup
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reload = {
+        let manager = peer.ledger_manager().unwrap().clone();
+        let id = handle.id().clone();
+        tokio::spawn(async move { manager.reload(&id).await })
+    };
+    lookup.entered.notified().await;
+
+    // The cache takes a later commit, still on the earlier index.
+    insert("bob").await;
+    let mut at_second = record().await;
+    at_second.index_head_id = at_first.index_head_id.clone();
+    at_second.index_t = at_first.index_t;
+    at_second.index_seq = at_first.index_seq;
+    assert_eq!(
+        follow(&peer, at_second.clone()).await,
+        fluree_db_api::NotifyResult::CommitsApplied { count: 1 }
+    );
+    assert_eq!(handle.state_metrics().await.0, at_second.commit_t);
+
+    lookup.release.notify_one();
+    reload.await.unwrap().unwrap();
+    assert_eq!(handle.state_metrics().await.0, at_second.commit_t);
+}
+
 /// A reload that read a head, held while the cache moved on and came back to
 /// the root it started on, does not install that head: the revisions order
 /// them where the root IDs cannot.
