@@ -479,6 +479,64 @@ async fn an_update_storing_a_computed_number_stores_its_value() {
     assert_eq!((written, indexed), (expected.clone(), expected));
 }
 
+/// Export writes a decimal in `xsd:decimal`'s plain form, as `STR()` gives it:
+/// never an exponent, which is not a decimal lexical form, before or after
+/// indexing.
+#[tokio::test]
+async fn export_writes_a_decimal_in_its_plain_form() {
+    use fluree_db_api::export::ExportFormat;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(path.clone()).build().expect("build");
+    fluree.create_ledger(LEDGER).await.expect("create");
+    let ttl = format!(
+        "{TTL_PFX}ex:e ex:big \"1000000000000000000000.00\"^^xsd:decimal ; \
+         ex:small \"0.0000001\"^^xsd:decimal ."
+    );
+    fluree
+        .graph(LEDGER)
+        .transact()
+        .insert_turtle(&ttl)
+        .commit()
+        .await
+        .expect("insert");
+    let export = |fluree: fluree_db_api::Fluree| async move {
+        let mut out = Vec::new();
+        for format in [
+            ExportFormat::NTriples,
+            ExportFormat::Turtle,
+            ExportFormat::JsonLd,
+        ] {
+            let mut bytes = Vec::new();
+            fluree
+                .export(LEDGER)
+                .format(format)
+                .context(&ctx())
+                .write_to(&mut bytes)
+                .await
+                .expect("export");
+            out.push(String::from_utf8(bytes).expect("UTF-8 export"));
+        }
+        out
+    };
+    let written = export(fluree.clone()).await;
+    support::rebuild_and_publish_index(&fluree, LEDGER).await;
+    drop(fluree);
+    let indexed = export(
+        FlureeBuilder::file(path)
+            .without_storage_lock()
+            .build()
+            .expect("reload"),
+    )
+    .await;
+    for text in written.iter().chain(&indexed) {
+        assert!(
+            text.contains("\"1000000000000000000000\"") && text.contains("\"0.0000001\""),
+            "a decimal is exported in its plain form:\n{text}"
+        );
+    }
+}
+
 /// A query constant is read as its value too: `VALUES` and `BIND` render a
 /// decimal without its trailing zeros, `-0.0` as `0.0` and a float at single
 /// precision, in SPARQL and in JSON-LD.

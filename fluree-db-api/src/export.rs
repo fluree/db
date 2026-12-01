@@ -1422,7 +1422,7 @@ fn flake_to_jsonld_raw(
             dt_iri().unwrap_or_else(|| xsd::INTEGER.to_string()),
         )),
         FlakeValue::Decimal(d) => Some(typed(
-            d.to_string(),
+            d.to_plain_string(),
             dt_iri().unwrap_or_else(|| xsd::DECIMAL.to_string()),
         )),
         FlakeValue::Double(f) => {
@@ -1700,7 +1700,7 @@ fn flake_to_jsonld(
             let dt =
                 resolve_datatype_iri(store, o_type).unwrap_or_else(|| xsd::DECIMAL.to_string());
             let compact_dt = compact_iri(&dt, prefixes);
-            serde_json::json!({ "@value": d.to_string(), "@type": compact_dt })
+            serde_json::json!({ "@value": d.to_plain_string(), "@type": compact_dt })
         }
 
         // Temporal types
@@ -2281,7 +2281,7 @@ fn write_value<W: Write>(
         ),
         FlakeValue::Decimal(d) => write_typed_literal(
             w,
-            &d.to_string(),
+            &d.to_plain_string(),
             &dt.map(str::to_string)
                 .unwrap_or_else(|| "http://www.w3.org/2001/XMLSchema#decimal".to_string()),
         ),
@@ -2477,7 +2477,7 @@ fn write_raw_object<W: Write>(
         FlakeValue::Decimal(d) => {
             write_typed_literal(
                 w,
-                &d.to_string(),
+                &d.to_plain_string(),
                 &dt_iri().unwrap_or_else(|| "http://www.w3.org/2001/XMLSchema#decimal".to_string()),
             )?;
             Ok(true)
