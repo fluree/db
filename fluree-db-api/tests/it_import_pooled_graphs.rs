@@ -3294,8 +3294,10 @@ async fn cached_state(
 
 /// A root compacted at the same `t` reaches other connections: a reader that
 /// cached the ledger before the compaction adopts it on refresh, by itself or
-/// with a commit that landed after it, which it keeps; a record read before
-/// the compaction does not take it back.
+/// with a commit that landed after it, which it keeps; a record or a peer
+/// watermark read before the compaction does not take it back, even after
+/// further replacements, and the reader tells so from its index head count
+/// without asking the nameservice.
 #[tokio::test]
 async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     use fluree_db_api::{
@@ -3357,12 +3359,25 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     assert!(compacted.compacted, "{compacted:?}");
     assert_eq!(compacted.index_t, root.index_t);
     let compacted_root = compacted.root_id.expect("root");
+    let compacted_seq = writer
+        .nameservice()
+        .lookup(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .index_seq;
+    assert!(
+        compacted_seq > before.index_seq,
+        "{compacted_seq} > {}",
+        before.index_seq
+    );
 
     // A peer's watermark naming the new root marks the cached state stale.
     let watermark = RemoteWatermark {
         commit_t: root.index_t,
         index_t: root.index_t,
         index_head_id: Some(compacted_root.clone()),
+        index_seq: compacted_seq,
         updated_at: std::time::Instant::now(),
     };
     assert_eq!(
@@ -3392,6 +3407,7 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     assert_eq!(state.head_index_id.as_ref(), Some(&compacted_root));
     let stale_watermark = RemoteWatermark {
         index_head_id: before.index_head_id.clone(),
+        index_seq: before.index_seq,
         ..watermark
     };
     assert_eq!(
@@ -3414,10 +3430,17 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         .unwrap();
     let read_count = reads.records_read().len();
     assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
-    assert_eq!(reads.records_read().len(), read_count + 1);
+    assert_eq!(reads.records_read().len(), read_count);
     assert_eq!(
         handle.state_metrics().await.1.id.as_ref(),
         Some(&rebuilt.root_id)
+    );
+    // Two replacements back, the original root is past what the installed
+    // root records it replaced; a peer watermark still naming it is older,
+    // and a query over this reader does not reload for it.
+    assert_eq!(
+        handle.check_freshness(&stale_watermark).await,
+        FreshnessCheck::Current
     );
 
     let store = writer.branched_content_store(ledger_id).await.unwrap();
@@ -3446,11 +3469,19 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
          INSERT DATA { GRAPH ex:g2 { ex:v ex:val 50 . } }",
     )
     .await;
-    // Replanning from the current record also applies its new commit.
-    assert_eq!(
-        notify_original().await.unwrap(),
-        NotifyResult::CommitsApplied { count: 1 }
-    );
+    // The old record is still dismissed without a read; the commit's own
+    // notification, from the current record, applies it.
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+    let notify_current = index_only
+        .ledger_manager()
+        .unwrap()
+        .notify(NsNotify {
+            ledger_id: id.clone(),
+            record: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(notify_current, NotifyResult::CommitsApplied { count: 1 });
     let refreshed = catch_up
         .refresh(ledger_id, RefreshOpts::default())
         .await

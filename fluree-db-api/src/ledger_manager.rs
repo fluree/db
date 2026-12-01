@@ -928,7 +928,7 @@ impl LedgerHandle {
     pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
         let (_, local) = self.state_metrics().await;
         let stale = match &remote.index_head_id {
-            Some(id) => local.is_replaced_by(remote.index_t, id),
+            Some(id) => local.is_replaced_by(remote.index_t, id, remote.index_seq),
             None => remote.index_t > local.t,
         };
         if stale {
@@ -954,12 +954,16 @@ impl LedgerHandle {
     /// index root and any inherited leaf/branch blobs that live under a
     /// parent branch's namespace can be resolved.
     ///
+    /// `index_seq` is the branch's index head count naming the root
+    /// (`NsRecord::index_seq`), `0` when not known.
+    ///
     /// Returns whether the root was installed: not when it, or a root that
     /// replaced it, already is, nor when the cached state has left the line
     /// `planned_on` since ([`Self::line`]).
     pub async fn apply_index_v2(
         &self,
         index_id: &ContentId,
+        index_seq: u64,
         cs: Arc<dyn ContentStore>,
         leaflet_cache: Option<Arc<LeafletCache>>,
         planned_on: Line,
@@ -970,7 +974,7 @@ impl LedgerHandle {
             ledger_id = %self.id(),
             index_t = tracing::field::Empty,
         );
-        self.apply_index_v2_inner(index_id, cs, leaflet_cache, planned_on)
+        self.apply_index_v2_inner(index_id, index_seq, cs, leaflet_cache, planned_on)
             .instrument(span)
             .await
     }
@@ -983,6 +987,7 @@ impl LedgerHandle {
     async fn apply_index_v2_inner(
         &self,
         index_id: &ContentId,
+        index_seq: u64,
         cs: Arc<dyn ContentStore>,
         leaflet_cache: Option<Arc<LeafletCache>>,
         planned_on: Line,
@@ -1101,7 +1106,7 @@ impl LedgerHandle {
             // dictionary entries the indexed commits introduced.
             let phase = Instant::now();
             let installed = state
-                .apply_loaded_db(db, Some(index_id))
+                .apply_loaded_db(db, Some(index_id), index_seq)
                 .map_err(|e| ApiError::internal(format!("apply_loaded_db failed: {e}")))?;
             if !installed {
                 // Already installed, or the root the installed one replaced.
@@ -1212,6 +1217,10 @@ pub struct RemoteWatermark {
     /// Remote index head CID: at an equal `index_t`, a different one is a
     /// replacement root (compaction, reindex)
     pub index_head_id: Option<ContentId>,
+    /// The branch's index head count naming `index_head_id`
+    /// (`NsRecord::index_seq`), `0` when the remote does not count: a
+    /// watermark that is not later than the installed head is not stale.
+    pub index_seq: u64,
     /// When this watermark was last updated
     pub updated_at: Instant,
 }
@@ -2957,11 +2966,19 @@ impl UpdatePlan {
         // commits, so it applies equally to a local state at, ahead of, or
         // behind the record's commit head.
         let index_advance = match &ns.index_head_id {
-            Some(ns_idx) if local_index.is_replaced_by(ns.index_t, ns_idx) => {
+            Some(ns_idx) if local_index.is_replaced_by(ns.index_t, ns_idx, ns.index_seq) => {
                 Some((ns_idx.clone(), ns.index_t))
             }
             _ => None,
         };
+        // A later head below the installed index's `t` (a reset) cannot be
+        // installed over it: the state moves back whole.
+        if index_advance
+            .as_ref()
+            .is_some_and(|(_, index_t)| *index_t < local_index.t)
+        {
+            return UpdatePlan::Reload;
+        }
 
         if ns.commit_t == local_t {
             match index_advance {
@@ -3219,15 +3236,16 @@ impl LedgerManager {
             let other_activation = other_activation(state.ns_record.as_ref(), &record);
             drop(state);
             // A prefetched head at this t can predate several replacements.
-            // Only the installed root and its immediate predecessor can be
-            // recognized locally. Read the current head under catch_up
-            // before opening an unfamiliar root, which GC may have removed.
+            // Their counts order them; without one, only the installed root
+            // and its immediate predecessor can be recognized locally. Then
+            // read the current head under catch_up before opening an
+            // unfamiliar root, which GC may have removed.
             if provided
+                && (record.index_seq == 0 || local_index.seq == 0)
                 && local_index.t == record.index_t
-                && record
-                    .index_head_id
-                    .as_ref()
-                    .is_some_and(|id| local_index.is_replaced_by(record.index_t, id))
+                && record.index_head_id.as_ref().is_some_and(|id| {
+                    local_index.is_replaced_by(record.index_t, id, record.index_seq)
+                })
             {
                 continue;
             }
@@ -3281,6 +3299,7 @@ impl LedgerManager {
                 // `get_or_load` among them, past the future layout limit.
                 let installed = Box::pin(handle.apply_index_v2(
                     &index_head_id,
+                    ns_record.index_seq,
                     cs,
                     self.config.leaflet_cache.clone(),
                     planned_on,
@@ -3481,6 +3500,7 @@ impl LedgerManager {
                     // Boxed, as in the index-only plan above.
                     Box::pin(handle.apply_index_v2(
                         &index_head_id,
+                        ns_record.index_seq,
                         Arc::clone(&cs),
                         self.config.leaflet_cache.clone(),
                         planned_on,
@@ -3749,6 +3769,7 @@ mod tests {
             commit_t: 10,
             index_t: 8,
             index_head_id: None,
+            index_seq: 0,
             updated_at: Instant::now(),
         };
 
@@ -3946,6 +3967,7 @@ mod tests {
             t,
             id: id.cloned(),
             replaced: None,
+            seq: 0,
         }
     }
 
@@ -4060,6 +4082,7 @@ mod tests {
             t: 5,
             id: Some(ns_idx.clone()),
             replaced: Some(local_idx.clone()),
+            seq: 0,
         };
         assert_eq!(UpdatePlan::plan(10, &compacted, &ns), UpdatePlan::Noop);
         let ns = make_ns_record(11, 5, Some(make_cid("commit:11")), Some(local_idx));
@@ -4070,6 +4093,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// With index head counts on both sides, the count orders heads, so
+    /// a root several replacements old is not taken back, and a later head
+    /// below the installed index's `t` (a reset) reloads the state.
+    #[test]
+    fn index_head_counts_order_heads() {
+        let (a, b, c) = (
+            make_index_cid("index:5-a"),
+            make_index_cid("index:5-b"),
+            make_index_cid("index:5-c"),
+        );
+        let at_c = InstalledIndex {
+            t: 5,
+            id: Some(c.clone()),
+            replaced: Some(b.clone()),
+            seq: 3,
+        };
+        let record = |index: &ContentId, index_t: i64, seq: u64| {
+            let mut ns = make_ns_record(
+                10,
+                index_t,
+                Some(make_cid("commit:10")),
+                Some(index.clone()),
+            );
+            ns.index_seq = seq;
+            ns
+        };
+        // A, two replacements back: past what C records it replaced.
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&a, 5, 1)),
+            UpdatePlan::Noop
+        );
+        assert!(!at_c.is_replaced_by(5, &a, 1));
+        // Without counts, A reads as a replacement: only a read of the
+        // nameservice could order it.
+        assert!(InstalledIndex {
+            seq: 0,
+            ..at_c.clone()
+        }
+        .is_replaced_by(5, &a, 1));
+        // A later root at the same t replaces C.
+        let d = make_index_cid("index:5-d");
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&d, 5, 4)),
+            UpdatePlan::IndexOnly {
+                index_head_id: d,
+                index_t: 5
+            }
+        );
+        // A reset to an older index, counted later, reloads.
+        let older = make_index_cid("index:3");
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&older, 3, 5)),
+            UpdatePlan::Reload
+        );
     }
 
     #[test]

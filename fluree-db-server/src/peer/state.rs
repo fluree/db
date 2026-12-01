@@ -21,6 +21,9 @@ pub struct RemoteLedgerWatermark {
     pub index_t: i64,
     pub commit_head_id: Option<String>,
     pub index_head_id: Option<String>,
+    /// The branch's index head count naming `index_head_id`; `0` when the
+    /// server does not count.
+    pub index_seq: u64,
     pub last_updated: Instant,
 }
 
@@ -147,6 +150,7 @@ impl PeerState {
             index_t,
             commit_head_id,
             index_head_id,
+            0,
             instance,
         )
         .await
@@ -163,6 +167,7 @@ impl PeerState {
         index_t: i64,
         commit_head_id: Option<String>,
         index_head_id: Option<String>,
+        index_seq: u64,
         instance: Option<InstanceId>,
     ) -> bool {
         let mut ledgers = self.ledgers.write().await;
@@ -176,6 +181,7 @@ impl PeerState {
                 || existing.index_t != index_t
                 || existing.commit_head_id != commit_head_id
                 || existing.index_head_id != index_head_id
+                || existing.index_seq != index_seq
         });
 
         if changed {
@@ -188,6 +194,7 @@ impl PeerState {
                     index_t,
                     commit_head_id,
                     index_head_id,
+                    index_seq,
                     last_updated: Instant::now(),
                 },
             );
@@ -374,6 +381,7 @@ impl fluree_db_api::FreshnessSource for PeerState {
                 .index_head_id
                 .as_deref()
                 .and_then(|s| s.parse::<fluree_db_core::ContentId>().ok()),
+            index_seq: w.index_seq,
             updated_at: w.last_updated,
         })
     }

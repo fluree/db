@@ -1870,7 +1870,7 @@ async fn the_writers_rebase_outlasts_an_index_install_planned_before_it() {
         .await
         .unwrap();
     let installed = handle
-        .apply_index_v2(&old_index, store, None, planned_on)
+        .apply_index_v2(&old_index, 0, store, None, planned_on)
         .await
         .unwrap();
 
