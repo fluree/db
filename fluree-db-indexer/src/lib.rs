@@ -31,6 +31,7 @@ mod build;
 pub mod config;
 pub mod drop;
 pub mod error;
+pub mod fence;
 pub mod fuel;
 pub mod fulltext_hook;
 pub mod gc;
@@ -53,9 +54,13 @@ pub use config::{
 };
 pub use drop::collect_ledger_cids;
 pub use error::{IndexerError, Result};
+pub use fence::{
+    BuildTicket, FenceArbiter, FenceError, HeldWindow, IndexFence, LocalIndexFence, WindowKind,
+    WindowLease,
+};
 pub use gc::{
-    clean_garbage, current_sibling_heads, execute_sweep, nested_ledgers, nested_prefixes,
-    plan_garbage, plan_sweep, release_garbage_plan, shared_blob_policy_for,
+    clean_garbage, current_sibling_heads, execute_sweep, execute_sweep_while, nested_ledgers,
+    nested_prefixes, plan_garbage, plan_sweep, release_garbage_plan, shared_blob_policy_for,
     shared_refs_of_branches, siblings_of, write_garbage_record, BranchIndexHead,
     CleanGarbageConfig, CleanGarbageResult, GarbagePlan, GarbageRecord, SharedBlobPolicy,
     SweepPlan, SweepResult, DEFAULT_HARD_MAX_OLD_INDEXES, DEFAULT_MAX_OLD_INDEXES,

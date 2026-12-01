@@ -151,6 +151,12 @@ impl EmbeddedRaftNode {
     /// integration.nameservice()))` — one bus, one nameservice — or
     /// the engine's subscribers and the adapter's events are on
     /// different channels and followers never hear about applies.
+    ///
+    /// For this member to index the branches it owns, build it with
+    /// indexing configured and
+    /// `FlureeBuilder::with_index_fence(integration.index_fence())`, and give
+    /// any other indexer worker in the process the same fence: it keeps
+    /// every member's builds and collector releases on a ledger apart.
     pub async fn attach(
         integration: Arc<RaftIntegration>,
         fluree: Arc<Fluree>,

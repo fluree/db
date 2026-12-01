@@ -22,7 +22,7 @@
 use crate::{
     AdminPublisher, BranchLifecycle, CasResult, CommitPublisher, ConfigCasResult, ConfigLookup,
     ConfigPublisher, ConfigValue, GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord,
-    GraphSourceType, IndexPublisher, LedgerHeads, LedgerLifecycle, NameServiceError,
+    GraphSourceType, IndexPublisher, LedgerHeads, LedgerLifecycle, LiveHead, NameServiceError,
     NameServiceLookup, NameServicePublisher, NsLookupResult, NsRecord, NsRecordSnapshot, RefKind,
     RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher,
     StatusValue,
@@ -72,9 +72,14 @@ impl RemoteMount {
     /// Rewrite a remote record so all identity fields carry the local
     /// (prefixed) alias. Branch names are unprefixed and stay as-is.
     fn localize_record(&self, mut record: NsRecord) -> Result<NsRecord> {
-        record.name = format!("{}/{}", self.prefix, record.ledger_id.name());
-        record.ledger_id = LedgerId::from_parts(&record.name, record.ledger_id.branch())?;
+        record.ledger_id = self.localize_id(&record.ledger_id)?;
+        record.name = record.ledger_id.name().to_string();
         Ok(record)
+    }
+
+    fn localize_id(&self, remote: &LedgerId) -> Result<LedgerId> {
+        let name = format!("{}/{}", self.prefix, remote.name());
+        Ok(LedgerId::from_parts(&name, remote.branch())?)
     }
 
     /// Rewrite a remote graph-source record onto the local alias namespace.
@@ -198,6 +203,19 @@ impl NameServiceLookup for CompositeNameService {
             Some((mount, remote)) => mount.lookup.heads(remote).await,
             None => self.local.heads(ledger_id).await,
         }
+    }
+
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let Some((mount, remote)) = self.mount_for(ledger_id) else {
+            return self.local.live_head(ledger_id).await;
+        };
+        let Some(head) = mount.lookup.live_head(remote).await? else {
+            return Ok(None);
+        };
+        Ok(Some(LiveHead {
+            ledger_id: mount.localize_id(&head.ledger_id)?,
+            commit: head.commit,
+        }))
     }
 }
 
@@ -534,6 +552,23 @@ mod tests {
             .await
             .expect("local lookup")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_mounted_live_head_carries_the_local_id() {
+        let (remote, composite) = mounted_composite();
+        remote.init("inventory:main").await.expect("init remote");
+        let live = |id: &'static str| {
+            let composite = &composite;
+            async move { composite.live_head(id).await.expect("live head") }
+        };
+
+        let head = live("acme/inventory:main").await.expect("mounted head");
+        assert_eq!(head.ledger_id, "acme/inventory:main");
+        assert_eq!(live("inventory:main").await, None);
+
+        remote.retract("inventory:main").await.expect("retract");
+        assert_eq!(live("acme/inventory:main").await, None);
     }
 
     #[tokio::test]

@@ -377,6 +377,8 @@ pub use search::EmbeddedBm25SearchProvider;
 
 // Re-export indexer types for background indexing setup
 #[cfg(not(target_arch = "wasm32"))]
+pub use fluree_db_indexer::IndexFence;
+#[cfg(not(target_arch = "wasm32"))]
 pub use fluree_db_indexer::{
     current_index_request_correlation, with_index_request_correlation, BackgroundIndexerWorker,
     IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation, IndexStatusSnapshot,
@@ -758,6 +760,16 @@ impl fluree_db_nameservice::NameServiceLookup for NameServiceMode {
         fluree_db_nameservice::NameServiceError,
     > {
         self.reader().heads(ledger_id).await
+    }
+
+    async fn live_head(
+        &self,
+        ledger_id: &str,
+    ) -> std::result::Result<
+        Option<fluree_db_nameservice::LiveHead>,
+        fluree_db_nameservice::NameServiceError,
+    > {
+        self.reader().live_head(ledger_id).await
     }
 }
 
@@ -1591,6 +1603,11 @@ pub struct FlureeBuilder {
     /// Optional background indexing configuration.
     /// When set, `build()` will spawn a `BackgroundIndexerWorker`.
     indexing_config: Option<IndexingBuilderConfig>,
+    /// Exclusion against other indexer workers on the same storage. Required
+    /// for a supplied nameservice to get a background indexer; see
+    /// [`FlureeBuilder::with_index_fence`].
+    #[cfg(not(target_arch = "wasm32"))]
+    index_fence: Option<Arc<dyn fluree_db_indexer::IndexFence>>,
     /// Optional novelty backpressure thresholds (independent of background indexing).
     ///
     /// When set, these override the thresholds from `indexing_config` for
@@ -1876,6 +1893,8 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_lock: false,
             indexer_config_user_set: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -1902,6 +1921,8 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_lock: false,
             indexer_config_user_set: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -1984,6 +2005,8 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_lock: false,
             indexer_config_user_set: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -2218,6 +2241,8 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_lock: false,
             indexer_config_user_set: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -2416,6 +2441,20 @@ impl FlureeBuilder {
     /// files. Those are the writer's to recover and clean up.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Exclude this instance's index builds and collector releases against
+    /// other indexer workers on the same storage through `fence`, as every
+    /// member of a Raft cluster must: see [`fluree_db_indexer::fence`].
+    ///
+    /// With [`build_client_with_nameservice`](Self::build_client_with_nameservice),
+    /// a supplied read-write nameservice gets a background indexer only when a
+    /// fence is set and indexing is configured. Without one, it indexes
+    /// nothing, and the embedder indexes as it chooses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_index_fence(mut self, fence: Arc<dyn fluree_db_indexer::IndexFence>) -> Self {
+        self.index_fence = Some(fence);
         self
     }
 
@@ -3313,6 +3352,32 @@ impl FlureeBuilder {
         )
     }
 
+    /// [`Self::start_background_indexing`] for a nameservice the embedder
+    /// supplied: a read-write one indexes as a backend-owned one does, when
+    /// indexing is configured and an index fence is set. A Raft member builds
+    /// the branches it owns and publishes through the replicated nameservice.
+    /// Without a fence the embedder owns indexing, as it did before members
+    /// built.
+    fn start_supplied_background_indexing(
+        &self,
+        backend: &StorageBackend,
+        nameservice: &NameServiceMode,
+        attachment_provider_cell: &indexer_attachment_provider::LedgerManagerCell,
+    ) -> tx::IndexingMode {
+        match nameservice {
+            #[cfg(not(target_arch = "wasm32"))]
+            NameServiceMode::ReadWrite(publisher) if self.index_fence.is_some() => {
+                let nameservice: Arc<dyn fluree_db_nameservice::ReadWriteNameService> =
+                    publisher.clone();
+                self.start_background_indexing_dyn(backend, nameservice, attachment_provider_cell)
+            }
+            _ => {
+                let _ = (backend, attachment_provider_cell);
+                tx::IndexingMode::Disabled
+            }
+        }
+    }
+
     /// Construct an empty late-binding cell for the api-side
     /// `AttachmentEventsProvider`. Filled in `finalize_with_backend`
     /// after `LedgerManager` is built.
@@ -3387,12 +3452,15 @@ impl FlureeBuilder {
                 Arc::new(crate::indexer_attachment_provider::LedgerManagerWarmCache {
                     manager: Arc::clone(attachment_provider_cell),
                 }) as Arc<dyn fluree_db_indexer::WarmCacheSource>;
-            let indexer_config = idx_config
+            let mut indexer_config = idx_config
                 .indexer_config
                 .clone()
                 .with_fulltext_config_provider(provider)
                 .with_attachment_events_provider(ann_provider)
                 .with_warm_cache_source(warm_cache_source);
+            if let Some(fence) = &self.index_fence {
+                indexer_config = indexer_config.with_fence(Arc::clone(fence));
+            }
             // BackgroundIndexerWorker takes an
             // `Arc<dyn IndexingNameService>` — the combined lookup
             // + index-publish surface. `ReadWriteNameService`
@@ -3520,10 +3588,11 @@ impl FlureeBuilder {
     /// committed log state rather than its local backend.
     ///
     /// The supplied nameservice fully replaces the per-backend
-    /// nameservice the default `build_client` path would build:
-    /// `NotifyingNameService` wrapping and the background indexer
-    /// are both skipped, because both presume a backend-owned
-    /// `ReadWrite` nameservice that the embedder controls.
+    /// nameservice the default `build_client` path would build, and
+    /// is not wrapped in a `NotifyingNameService`: it emits its own
+    /// events. A read-write one gets the background indexer, which
+    /// publishes through it, when indexing is configured and
+    /// [`with_index_fence`](Self::with_index_fence) set a fence.
     pub async fn build_client_with_nameservice(
         self,
         nameservice: NameServiceMode,
@@ -3576,7 +3645,14 @@ impl FlureeBuilder {
         let attachment_provider_cell = Self::new_attachment_provider_cell();
 
         let (ns_mode, indexing_mode) = match nameservice {
-            Some(ns) => (ns, tx::IndexingMode::Disabled),
+            Some(ns) => {
+                let indexing_mode = self.start_supplied_background_indexing(
+                    &backend,
+                    &ns,
+                    &attachment_provider_cell,
+                );
+                (ns, indexing_mode)
+            }
             None => {
                 let ns = MemoryNameService::new();
                 let notifying =
@@ -3663,7 +3739,14 @@ impl FlureeBuilder {
             let attachment_provider_cell = Self::new_attachment_provider_cell();
 
             let (ns_mode, indexing_mode) = match nameservice {
-                Some(ns) => (ns, tx::IndexingMode::Disabled),
+                Some(ns) => {
+                    let indexing_mode = self.start_supplied_background_indexing(
+                        &backend,
+                        &ns,
+                        &attachment_provider_cell,
+                    );
+                    (ns, indexing_mode)
+                }
                 None if self.read_only => (
                     NameServiceMode::ReadOnly(Arc::new(FileNameService::with_storage(ns_storage))),
                     tx::IndexingMode::Disabled,
@@ -3741,7 +3824,14 @@ impl FlureeBuilder {
         let attachment_provider_cell = Self::new_attachment_provider_cell();
 
         let (ns_mode, indexing_mode) = match nameservice {
-            Some(ns) => (ns, tx::IndexingMode::Disabled),
+            Some(ns) => {
+                let indexing_mode = self.start_supplied_background_indexing(
+                    &backend,
+                    &ns,
+                    &attachment_provider_cell,
+                );
+                (ns, indexing_mode)
+            }
             None if self.read_only => {
                 let ns: Arc<dyn NameServiceLookup> = aws_handle.nameservice_arc().clone();
                 (NameServiceMode::ReadOnly(ns), tx::IndexingMode::Disabled)
