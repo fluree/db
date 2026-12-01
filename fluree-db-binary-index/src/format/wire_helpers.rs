@@ -214,16 +214,24 @@ impl ClassStoreRefs {
     }
 }
 
+/// `g_id u32, ns_code u16, name: u32 length + bytes`: a class name is any
+/// IRI's local part, so its length gets a full u32.
 fn write_class_key(buf: &mut Vec<u8>, key: &super::class_store::ClassKey) {
     buf.extend_from_slice(&key.g_id.to_le_bytes());
     buf.extend_from_slice(&key.class.namespace_code.to_le_bytes());
-    write_str(buf, &key.class.name);
+    let name = key.class.name.as_bytes();
+    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(name);
 }
 
 fn read_class_key(data: &[u8], pos: &mut usize) -> io::Result<super::class_store::ClassKey> {
     let g_id = read_u32_at(data, pos)?;
     let ns = read_u16_at(data, pos)?;
-    let name = read_string(data, pos)?;
+    let len = read_u32_at(data, pos)? as usize;
+    ensure_bytes(data, *pos, len, "class key name")?;
+    let name = std::str::from_utf8(&data[*pos..*pos + len])
+        .map_err(|e| io_err(&format!("class key name: invalid UTF-8: {e}")))?;
+    *pos += len;
     Ok(super::class_store::ClassKey {
         g_id,
         class: fluree_db_core::Sid::new(ns, name),
@@ -231,7 +239,7 @@ fn read_class_key(data: &[u8], pos: &mut usize) -> io::Result<super::class_store
 }
 
 /// `hot: u8 + cid?, n: u32, n × (first key, last key, records u32, cid)`,
-/// a key being `g_id u32, ns_code u16, name`.
+/// a key as [`write_class_key`] writes it.
 pub(crate) fn write_class_store_refs(buf: &mut Vec<u8>, refs: &ClassStoreRefs) {
     match &refs.hot {
         Some(cid) => {
@@ -256,8 +264,8 @@ pub(crate) fn read_class_store_refs(data: &[u8], pos: &mut usize) -> io::Result<
         tag => return Err(io_err(&format!("class store refs: hot tag {tag}"))),
     };
     let n = read_u32_at(data, pos)? as usize;
-    // Two keys of at least 8 bytes each, a count and a CID's length prefix.
-    ensure_bytes(data, *pos, n.saturating_mul(22), "class store segment refs")?;
+    // Two keys of at least 10 bytes each, a count and a CID's length prefix.
+    ensure_bytes(data, *pos, n.saturating_mul(26), "class store segment refs")?;
     let mut segments: Vec<ClassSegmentRef> = Vec::with_capacity(n);
     for _ in 0..n {
         let first = read_class_key(data, pos)?;

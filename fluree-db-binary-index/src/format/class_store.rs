@@ -36,7 +36,9 @@ use std::cmp::Ordering;
 use fluree_db_core::index_stats::ClassStatEntry;
 use fluree_db_core::{GraphId, Sid};
 
-use super::stats_store::{decompress, malformed, StoreDecodeError, StoreObjectKind};
+use super::stats_store::{
+    decompress, malformed, StoreDecodeError, StoreObjectKind, MAX_SECTION_BYTES,
+};
 
 const MAGIC: [u8; 4] = *b"FSC1";
 const HEADER_LEN: usize = 20;
@@ -187,17 +189,24 @@ pub fn encode_records(
     if let Some(w) = records.windows(2).find(|w| w[0].key() >= w[1].key()) {
         return Err(invalid(format!("{:?} out of key order", w[1].key())));
     }
-    let mut graphs: Vec<(GraphId, Vec<ClassStatEntry>)> = Vec::new();
+    let mut graphs: Vec<(GraphId, Vec<&ClassStatEntry>)> = Vec::new();
     for record in records {
         match graphs.last_mut() {
-            Some((g_id, entries)) if *g_id == record.g_id => entries.push(record.entry.clone()),
-            _ => graphs.push((record.g_id, vec![record.entry.clone()])),
+            Some((g_id, entries)) if *g_id == record.g_id => entries.push(&record.entry),
+            _ => graphs.push((record.g_id, vec![&record.entry])),
         }
     }
-    let borrowed: Vec<(GraphId, &[ClassStatEntry])> =
-        graphs.iter().map(|(g, e)| (*g, e.as_slice())).collect();
     let mut body = Vec::new();
-    fluree_db_core::stats_wire::encode_class_tail(&mut body, &borrowed);
+    fluree_db_core::stats_wire::encode_class_tail_refs(&mut body, &graphs);
+    // What the reader will decompress: a larger body would be written and
+    // then refused.
+    if body.len() > MAX_SECTION_BYTES {
+        return Err(invalid(format!(
+            "{} records encode to {} bytes, past the {MAX_SECTION_BYTES}-byte section ceiling",
+            records.len(),
+            body.len()
+        )));
+    }
     let frame = zstd::bulk::compress(&body, zstd_level)?;
     let len = |n: usize, what: &str| {
         u32::try_from(n).map_err(|_| invalid(format!("{what} of {n} exceeds u32")))

@@ -1250,7 +1250,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         }
     }
     // Class store references: hot tag (+ CID), then segments, each two keys
-    // (`g_id u32, ns_code u16, name: u16 length + bytes`), a record count and
+    // (`g_id u32, ns_code u16, name: u32 length + bytes`), a record count and
     // a CID.
     if class_detail_in_store {
         if read_u8(bytes, &mut pos)? == 1 {
@@ -1260,7 +1260,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
             for _ in 0..2 {
                 ensure(bytes, pos, 6, "class store segment key")?;
                 pos += 6;
-                let name_len = read_u16(bytes, &mut pos)? as usize;
+                let name_len = read_u32(bytes, &mut pos)? as usize;
                 ensure(bytes, pos, name_len, "class store segment key name")?;
                 pos += name_len;
             }

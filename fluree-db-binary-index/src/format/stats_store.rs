@@ -70,7 +70,7 @@ const VALUES_DECLINED: u8 = 2;
 const HEADER_LEN: usize = 32;
 /// Bounds what a corrupt or hostile header can make a decoder allocate, per
 /// section. Far above any segment the compactor writes.
-const MAX_SECTION_BYTES: usize = 256 << 20;
+pub(crate) const MAX_SECTION_BYTES: usize = 256 << 20;
 
 /// Registers per HLL: precision 8.
 pub const REGISTERS: usize = 256;

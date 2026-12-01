@@ -1000,6 +1000,14 @@ impl IndexRoot {
             .stats
             .as_ref()
             .map_or(ClassPlacement::Inline, |s| s.class_placement);
+        // A root that says its class tables are in the store must say where,
+        // and one that keeps them inline names no class objects: either
+        // mismatch would publish class statistics no reader can reach.
+        assert_eq!(
+            class_placement.detail_in_store(),
+            self.class_store.is_some(),
+            "class placement {class_placement:?} disagrees with the class store references"
+        );
         if wide && class_placement.detail_in_store() {
             flags_ext2 |= Self::FLAG_EXT2_CLASS_DETAIL_IN_STORE;
             if class_placement == ClassPlacement::AllInStore {
@@ -1205,8 +1213,8 @@ impl IndexRoot {
         if let (true, Some(refs)) = (wide, &self.stats_store) {
             write_stats_store_refs(&mut buf, refs);
         }
-        if wide && class_placement.detail_in_store() {
-            write_class_store_refs(&mut buf, &self.class_store.clone().unwrap_or_default());
+        if let (true, Some(refs)) = (wide, &self.class_store) {
+            write_class_store_refs(&mut buf, refs);
         }
 
         buf
@@ -2177,6 +2185,9 @@ mod tests {
             }],
         };
         let union = vec![class("Org", 3), class("Person", 5)];
+        // A segment key with a name past u16 lengths reads back whole.
+        let mut refs = refs;
+        refs.segments[0].last.class = Sid::new(100, "P".repeat(70_000));
         let mut root = minimal_root_v6();
         root.stats_store = Some(StatsStoreRefs::default());
 
@@ -2220,6 +2231,19 @@ mod tests {
                 assert_eq!(stats.classes.as_ref(), expected, "{placement:?}");
             }
         }
+    }
+
+    /// A root whose class placement and class store references disagree is
+    /// never encoded: it would publish class statistics no reader can reach.
+    #[test]
+    #[should_panic(expected = "disagrees with the class store references")]
+    fn a_class_placement_without_references_is_refused() {
+        let mut root = minimal_root_v6();
+        root.stats = Some(IndexStats {
+            class_placement: fluree_db_core::index_stats::ClassPlacement::DetailInStore,
+            ..Default::default()
+        });
+        root.encode();
     }
 
     /// Per-graph stats round-trip in either place: inline in the stats
