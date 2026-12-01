@@ -117,9 +117,7 @@ fn prefix_match_count(ctx: &ExecutionContext<'_>, pred: &Ref, prefix: &str) -> R
         let mut previous = None;
         let mut matches = false;
         for op in ops.iter() {
-            if op.o_type != OType::XSD_STRING.as_u16()
-                && !OType::from_u16(op.o_type).is_lang_string()
-            {
+            if !OType::from_u16(op.o_type).is_string_dict_text() {
                 continue;
             }
             if previous != Some(op.o_key) {
@@ -211,6 +209,16 @@ fn post_object_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u64
     }
 }
 
+/// The o_types a prefix reads by string id ([`OType::is_string_dict_text`]).
+fn string_dict_text_otypes(
+    store: &fluree_db_binary_index::BinaryIndexStore,
+) -> impl Iterator<Item = u16> {
+    [OType::XSD_STRING, OType::FULLTEXT]
+        .into_iter()
+        .chain((1..=store.language_tag_count()).map(OType::lang_string))
+        .map(OType::as_u16)
+}
+
 fn count_prefix_rows_post(
     ctx: &ExecutionContext<'_>,
     store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -223,9 +231,7 @@ fn count_prefix_rows_post(
         .dedicated_branch(ctx.binary_g_id, order)
         .expect("POST checked above");
     let mut counted = PrefixRows::default();
-    let types = std::iter::once(OType::XSD_STRING.as_u16())
-        .chain((1..=store.language_tag_count()).map(|id| OType::lang_string(id).as_u16()));
-    for o_type in types {
+    for o_type in string_dict_text_otypes(store) {
         for &(lo, hi) in id_ranges {
             let min = RunRecordV2 {
                 s_id: SubjectId(0),
@@ -347,13 +353,7 @@ fn count_prefix_rows_opst(
     };
 
     let mut total = 0u64;
-    let mut string_otypes = Vec::with_capacity(store.language_tag_count() as usize + 1);
-    string_otypes.push(OType::XSD_STRING.as_u16());
-    for lang_id in 1..=store.language_tag_count() {
-        string_otypes.push(OType::lang_string(lang_id).as_u16());
-    }
-
-    for &o_type in &string_otypes {
+    for o_type in string_dict_text_otypes(store) {
         for &(start_id, end_id) in id_ranges {
             let min_key = RunRecordV2 {
                 s_id: SubjectId(0),
