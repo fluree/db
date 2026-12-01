@@ -212,6 +212,7 @@ impl NsFileV2 {
             commit_t: self.t,
             index_head_id: parse(self.index.as_ref().and_then(|i| i.cid.as_deref())),
             index_t: self.index.as_ref().map(|i| i.t).unwrap_or(0),
+            index_seq: 0,
             default_context: self
                 .default_context_cid
                 .as_deref()
@@ -227,11 +228,14 @@ impl NsFileV2 {
             erasure_generation: 0,
             config_version: self.config_v,
         };
-        // READ-TIME merge rule: the index file wins at equal or higher t.
+        // READ-TIME merge rule: see `index_file_wins`. The head and its
+        // count come from the one file, so a reader never pairs a head with
+        // another's count.
         if let Some(index_data) = index_file.filter(|f| f.fence == record.fence) {
-            if index_data.index.t >= record.index_t {
+            if index_file_wins(&index_data, record.index_t) {
                 record.index_head_id = parse(index_data.index.cid.as_deref());
                 record.index_t = index_data.index.t;
+                record.index_seq = index_data.index_seq;
             }
         }
         Ok(Some(record))
@@ -299,6 +303,63 @@ impl NsFileV2 {
     }
 }
 
+/// The count an index file written under `fence` over `existing` carries:
+/// one more than the file it replaces, when that file is the same
+/// incarnation's.
+pub(crate) fn next_index_seq(existing: Option<&NsIndexFileV2>, fence: Option<crate::Fence>) -> u64 {
+    existing
+        .filter(|e| e.fence == fence)
+        .map_or(0, |e| e.index_seq)
+        + 1
+}
+
+/// Whether the index file, under the record's fence, holds the index head
+/// over the main file's (at `inline_t`). It does once it has counted a
+/// change: every publish, compare-and-set and reset that counts writes it,
+/// so the main file's head is then never more recent, even while a reset
+/// has written one file and not yet the other. A file that has counted
+/// nothing (an older binary's, or one a create left empty) does at an equal
+/// or higher `t`, as before the count.
+pub(crate) fn index_file_wins(file: &NsIndexFileV2, inline_t: i64) -> bool {
+    file.index_seq > 0 || file.index.t >= inline_t
+}
+
+/// Whether publishing `cid` at `t` under `fence` moves the index head a
+/// record reads, from the index file `existing` and the main file's `inline`
+/// head (see [`index_file_wins`]): a later `t`, or, when `allow_equal`,
+/// another root at the same `t`. Compared with the index file alone, a
+/// publish below the main file's head (a mirrored or created record's)
+/// would count, and the counted file would then hold the older head.
+pub(crate) fn publish_moves_head(
+    existing: Option<&NsIndexFileV2>,
+    fence: Option<crate::Fence>,
+    inline: Option<&IndexRef>,
+    t: i64,
+    cid: &str,
+    allow_equal: bool,
+) -> bool {
+    let head = match (existing.filter(|e| e.fence == fence), inline) {
+        (Some(file), Some(inline)) if !index_file_wins(file, inline.t) => Some(inline),
+        (Some(file), _) => Some(&file.index),
+        (None, inline) => inline,
+    };
+    match head {
+        None => true,
+        Some(head) => {
+            t > head.t || (allow_equal && t == head.t && head.cid.as_deref() != Some(cid))
+        }
+    }
+}
+
+/// Whether two index heads name the same root at the same `t`.
+pub(crate) fn same_index(a: Option<&IndexRef>, b: Option<&IndexRef>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.t == b.t && a.cid == b.cid,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The index a reset to `snapshot` leaves, written over a newer one.
 pub(crate) fn snapshot_index(snapshot: &crate::NsRecordSnapshot) -> IndexRef {
     IndexRef {
@@ -317,7 +378,7 @@ pub(crate) fn merge_heads(main: &NsFileV2, index_file: Option<&NsIndexFileV2>) -
         t: main.index.as_ref().map(|i| i.t).unwrap_or(0),
     };
     if let Some(f) = index_file.filter(|f| f.fence == main.fence) {
-        if f.index.t >= index.t {
+        if index_file_wins(f, index.t) {
             index = RefValue {
                 id: parse(f.index.cid.as_deref()),
                 t: f.index.t,
@@ -342,6 +403,16 @@ pub(crate) struct NsIndexFileV2 {
 
     #[serde(rename = "f:ledgerIndex")]
     pub index: IndexRef,
+
+    /// How many times `index` has changed in this file: the record's
+    /// [`crate::NsRecord::index_seq`]. A file that has counted a change, or
+    /// names a head, holds the record's index head, read with its count.
+    #[serde(
+        rename = "f:indexSeq",
+        default,
+        skip_serializing_if = "crate::is_zero_u64"
+    )]
+    pub index_seq: u64,
 
     /// The fence of the record this index file belongs to. A file whose fence
     /// differs from its record's was left by an earlier incarnation.
@@ -493,6 +564,7 @@ mod tests {
                 cid: Some(c.to_string()),
                 t,
             },
+            index_seq: 0,
             fence: None,
             frozen: false,
             extra: Default::default(),
@@ -518,6 +590,33 @@ mod tests {
             Some(cid("separate")),
             "at equal t the separate index file must win, matching load_record"
         );
+    }
+
+    /// A record read across a reset, its main file before the reset and its
+    /// index file after, holds the reset's head with the reset's count: a
+    /// counted index file holds the head, even below the main file's `t`.
+    /// Paired the other way, two heads would read with one count.
+    #[test]
+    fn a_counted_index_file_holds_the_head_and_its_count() {
+        let inline = IndexRef {
+            cid: Some(cid("before-reset").to_string()),
+            t: 5,
+        };
+        let reset = NsIndexFileV2 {
+            index_seq: 4,
+            ..index_file(&cid("reset"), 3)
+        };
+        let id = LedgerId::parse("mydb:main").unwrap();
+        let record = main_file(Some(inline.clone()))
+            .into_record(id, Some(reset.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (record.index_head_id, record.index_t, record.index_seq),
+            (Some(cid("reset")), 3, 4)
+        );
+        let heads = merge_heads(&main_file(Some(inline)), Some(&reset));
+        assert_eq!((heads.index.id, heads.index.t), (Some(cid("reset")), 3));
     }
 
     #[test]

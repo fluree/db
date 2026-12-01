@@ -488,6 +488,12 @@ impl DynamoDbNameService {
         if let Some(id) = &record.index_head_id {
             index.insert(ATTR_INDEX_ID.to_string(), AttributeValue::S(id.to_string()));
         }
+        if record.index_seq > 0 {
+            index.insert(
+                ATTR_INDEX_SEQ.to_string(),
+                AttributeValue::N(record.index_seq.to_string()),
+            );
+        }
 
         let mut status = base(SK_STATUS);
         status.insert(

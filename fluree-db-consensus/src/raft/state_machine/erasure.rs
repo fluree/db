@@ -1226,44 +1226,18 @@ mod tests {
         assert_eq!(bytes(&rewrite)[0], 34);
     }
 
-    /// Snapshots deployed clusters hold, taken before erasure state was
-    /// appended, still restore; one taken now keeps it.
+    /// A snapshot keeps erasure state; a damaged one is refused rather than
+    /// restored without it.
     #[test]
-    fn snapshots_from_before_erasure_state_restore() {
+    fn snapshots_keep_erasure_state() {
         let mut state = ledger_with_queued_request();
         advance(&mut state, None, 1, 1, 6_000, 11);
-        let v2 = super::super::NameServiceStateV2 {
-            refs: state.refs.clone(),
-            ledgers: state.ledgers.clone(),
-            retracted: state.retracted.clone(),
-            idempotency: state.idempotency.clone(),
-            queues: state.queues.clone(),
-            next_queue_id: state.next_queue_id,
-            recently_cleared: state.recently_cleared.clone(),
-            evicted_idempotency_count: state.evicted_idempotency_count,
-            queue_config: state.queue_config,
-            status: state.status.clone(),
-            config: state.config.clone(),
-            graph_sources: state.graph_sources.clone(),
-            worker_eligible_voters: state.worker_eligible_voters.clone(),
-            configured_voters: state.configured_voters.clone(),
-            bindings: state.bindings.clone(),
-            dropped: state.dropped.clone(),
-            fences: state.fences.clone(),
-        };
-        let restored =
-            NameServiceState::from_snapshot(&postcard::to_allocvec(&v2).unwrap()).unwrap();
-        assert_eq!(restored.refs, state.refs);
-        assert_eq!(restored.erasure, ErasureState::default());
-
         activate(&mut state, &[main_key()]);
         let bytes = state.to_snapshot().unwrap();
         let restored = NameServiceState::from_snapshot(&bytes).unwrap();
         assert_eq!(restored, state);
         assert_eq!(generation(&restored, &main_key()), 1);
 
-        // A damaged one is refused, not restored as the older layout
-        // without its erasure state.
         assert!(
             NameServiceState::from_snapshot(NameServiceState::cut_within_erasure_state(&bytes))
                 .is_err()

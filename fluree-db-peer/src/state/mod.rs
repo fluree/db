@@ -21,6 +21,8 @@ pub struct LedgerState {
     pub index_t: i64,
     pub commit_head_id: Option<String>,
     pub index_head_id: Option<String>,
+    /// The revision of the branch's index head; `0` when not known.
+    pub index_seq: u64,
     /// Needs refresh (state changed since last query operation)
     pub dirty: bool,
     pub last_updated: Instant,
@@ -68,10 +70,12 @@ impl PeerState {
             Some(existing) => {
                 // A ledger created under the name since replaces the state,
                 // at whatever t it starts; otherwise the watermarks advanced,
-                // or another root replaced the index at its t.
+                // the index head's revision changed, or another root replaced
+                // the index at its t.
                 record.instance != existing.instance
                     || record.commit_t > existing.commit_t
                     || record.index_t > existing.index_t
+                    || record.index_seq != existing.index_seq
                     || (record.index_t == existing.index_t
                         && record.index_head_id.is_some()
                         && record.index_head_id != existing.index_head_id)
@@ -89,6 +93,7 @@ impl PeerState {
                     index_t: record.index_t,
                     commit_head_id: record.commit_head_id.clone(),
                     index_head_id: record.index_head_id.clone(),
+                    index_seq: record.index_seq,
                     dirty: true,
                     last_updated: Instant::now(),
                 },
@@ -278,6 +283,7 @@ mod tests {
             commit_t,
             index_head_id: Some(format!("index-cid:{index_t}")),
             index_t,
+            index_seq: 0,
             retracted: false,
             instance: None,
         }
@@ -339,6 +345,18 @@ mod tests {
         record5.index_head_id = Some("index-5-compacted".to_string());
         assert!(state.handle_ledger_record(&record5).await);
         assert!(!state.handle_ledger_record(&record5).await);
+
+        // The same root at a later revision (published again) - change
+        let mut record6 = record5.clone();
+        record6.index_seq = 3;
+        assert!(state.handle_ledger_record(&record6).await);
+        assert!(!state.handle_ledger_record(&record6).await);
+        assert_eq!(state.get_ledger("books:main").await.unwrap().index_seq, 3);
+
+        // A revision that went back (a restored nameservice) - change
+        let mut record7 = record6.clone();
+        record7.index_seq = 1;
+        assert!(state.handle_ledger_record(&record7).await);
     }
 
     #[tokio::test]

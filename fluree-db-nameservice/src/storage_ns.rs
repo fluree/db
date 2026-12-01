@@ -23,7 +23,8 @@ use crate::binding::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, ns_context, parse_record, IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, same_index,
+    IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -315,6 +316,21 @@ where
         }
 
         Ok(Some(record))
+    }
+
+    /// The index head the main file of `ledger_name:branch` holds, which a
+    /// publish compares with until the index file holds the head.
+    async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
+        let key = self.ns_key(ledger_name, branch);
+        match self.storage.read_bytes(&key).await {
+            Ok(bytes) if crate::ns_format::is_ledger_main_record(&bytes) => {
+                Ok(parse_record::<NsFileV2>(&bytes, &key)?.index)
+            }
+            Ok(_) | Err(CoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(NameServiceError::storage(format!(
+                "Failed to read {key}: {e}"
+            ))),
+        }
     }
 
     /// Read and parse a JSON file from storage
@@ -1049,6 +1065,9 @@ where
         // reset too, or the index could not move back.
         self.cas_update::<NsIndexFileV2, _>(&index_key, move |existing| {
             existing.map(|mut file| {
+                if !same_index(Some(&file.index), Some(&index)) {
+                    file.index_seq += 1;
+                }
                 file.index = index.clone();
                 file
             })
@@ -1148,17 +1167,23 @@ where
             let key = self.index_key(&ledger_name, &branch);
 
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             self.cas_update_fenced::<NsIndexFileV2, _, _>(
                 ledger_id,
                 &key,
                 move |current| index_admits(current, fence),
                 move |existing| {
-                    // Only update if strictly newer
-                    if let Some(ref file) = existing {
-                        if index_t <= file.index.t {
-                            return None;
-                        }
+                    // Only update if strictly newer than the head the record reads.
+                    if !publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        false,
+                    ) {
+                        return None;
                     }
 
                     Some(NsIndexFileV2 {
@@ -1167,6 +1192,7 @@ where
                             cid: Some(cid_str.clone()),
                             t: index_t,
                         },
+                        index_seq: next_index_seq(existing.as_ref(), fence),
                         fence,
                         frozen: false,
                         extra: Default::default(),
@@ -1196,16 +1222,22 @@ where
             let (ledger_name, branch) = split_ledger_id(ledger_id)?;
             let index_key = self.index_key(&ledger_name, &branch);
             let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
             self.cas_update_fenced::<NsIndexFileV2, _, _>(
                 ledger_id,
                 &index_key,
                 move |current| index_admits(current, fence),
                 move |existing| {
-                    let should_update = match &existing {
-                        Some(file) => index_t >= file.index.t, // Allow equal
-                        None => true,
-                    };
+                    // Allow equal; the same root again changes nothing.
+                    let should_update = publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        true,
+                    );
 
                     if should_update {
                         Some(NsIndexFileV2 {
@@ -1214,6 +1246,7 @@ where
                                 cid: Some(cid_str.clone()),
                                 t: index_t,
                             },
+                            index_seq: next_index_seq(existing.as_ref(), fence),
                             fence,
                             frozen: false,
                             extra: Default::default(),
@@ -2670,6 +2703,7 @@ mod tests {
         let stale = NsIndexFileV2 {
             context: ns_context(),
             index: IndexRef { cid: None, t: 0 },
+            index_seq: 0,
             fence: Some(Fence::generate()),
             frozen: false,
             extra: Default::default(),

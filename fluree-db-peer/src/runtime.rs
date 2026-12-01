@@ -252,6 +252,7 @@ mod tests {
             commit_t: 5,
             index_head_id: Some("index-cid:1".to_string()),
             index_t: 3,
+            index_seq: 0,
             retracted: false,
             instance: None,
         };
@@ -280,6 +281,7 @@ mod tests {
             commit_t: 5,
             index_head_id: Some("index-cid:1".to_string()),
             index_t: 3,
+            index_seq: 0,
             retracted: false,
             instance: None,
         };
@@ -316,6 +318,7 @@ mod tests {
             commit_t: 5,
             index_head_id: Some("index-cid:1".to_string()),
             index_t: 3,
+            index_seq: 0,
             retracted: false,
             instance: None,
         };

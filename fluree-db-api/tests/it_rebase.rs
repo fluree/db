@@ -1775,6 +1775,204 @@ async fn race_reload_with_reindex(collect_old_roots: bool) {
     assert_eq!(handle.state_metrics().await.1.id, Some(latest.root_id));
 }
 
+/// A peer watermark of a ledger re-created under the name is stale against a
+/// cache of the earlier one, though its revision is lower: revisions start
+/// again with the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watermark_of_a_recreated_ledger_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "recreate:main";
+    let create = || {
+        let writer = &writer;
+        async move {
+            let ledger = writer.create_ledger(ledger_id).await.unwrap();
+            writer
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "alice"}),
+                )
+                .await
+                .unwrap();
+            writer.reindex(ledger_id, Default::default()).await.unwrap();
+        }
+    };
+    create().await;
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let (peer, _lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+
+    writer
+        .drop_ledger("recreate", fluree_db_api::DropMode::Hard)
+        .await
+        .unwrap();
+    create().await;
+    let record = writer
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.index_seq > 0);
+    assert!(record.index_seq < handle.state_metrics().await.1.seq);
+    let watermark = fluree_db_api::RemoteWatermark {
+        commit_t: record.commit_t,
+        index_t: record.index_t,
+        index_head_id: record.index_head_id.clone(),
+        index_seq: record.index_seq,
+        instance: record.instance(),
+        updated_at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        handle.check_freshness(&watermark).await,
+        fluree_db_api::FreshnessCheck::Stale
+    );
+}
+
+/// A reload that read a later index revision with earlier commits does not
+/// drop a commit the cache took during the load: the revision says the index
+/// moved, not that the commits were reset, and the nameservice holds the
+/// cache's commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reload_keeps_a_commit_the_cache_took_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "keep:main";
+    let insert = |name: &'static str| {
+        let writer = &writer;
+        async move {
+            let ledger = writer.ledger(ledger_id).await.unwrap();
+            writer
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": name}),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    writer.create_ledger(ledger_id).await.unwrap();
+    insert("alice").await;
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let record = || async {
+        writer
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let at_first = record().await;
+
+    let (peer, lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+    // Another root at the same commit: a later index revision.
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    lookup
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reload = {
+        let manager = peer.ledger_manager().unwrap().clone();
+        let id = handle.id().clone();
+        tokio::spawn(async move { manager.reload(&id).await })
+    };
+    lookup.entered.notified().await;
+
+    // The cache takes a later commit, still on the earlier index.
+    insert("bob").await;
+    let mut at_second = record().await;
+    at_second.index_head_id = at_first.index_head_id.clone();
+    at_second.index_t = at_first.index_t;
+    at_second.index_seq = at_first.index_seq;
+    assert_eq!(
+        follow(&peer, at_second.clone()).await,
+        fluree_db_api::NotifyResult::CommitsApplied { count: 1 }
+    );
+    assert_eq!(handle.state_metrics().await.0, at_second.commit_t);
+
+    lookup.release.notify_one();
+    reload.await.unwrap().unwrap();
+    assert_eq!(handle.state_metrics().await.0, at_second.commit_t);
+}
+
+/// A reload that read a head, held while the cache moved on and came back to
+/// the root it started on, does not install that head: the revisions order
+/// them where the root IDs cannot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reload_cannot_undo_a_return_to_its_starting_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "return:main";
+    let ledger = writer.create_ledger(ledger_id).await.unwrap();
+    writer
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "alice"}),
+        )
+        .await
+        .unwrap();
+    let original = writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let record = || async {
+        writer
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let (peer, lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+
+    // Hold the reload after it reads that head.
+    lookup
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reload = {
+        let manager = peer.ledger_manager().unwrap().clone();
+        let id = handle.id().clone();
+        tokio::spawn(async move { manager.reload(&id).await })
+    };
+    lookup.entered.notified().await;
+
+    // The cache moves on, then back to the root it held when the reload
+    // started, published again.
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    assert_eq!(
+        follow(&peer, record().await).await,
+        fluree_db_api::NotifyResult::IndexUpdated
+    );
+    let current = record().await;
+    writer
+        .nameservice_mode()
+        .publisher_arc()
+        .unwrap()
+        .publish_index_allow_equal_fenced(
+            ledger_id,
+            current.write_basis(),
+            original.index_t,
+            &original.root_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        follow(&peer, record().await).await,
+        fluree_db_api::NotifyResult::IndexUpdated
+    );
+    assert_eq!(
+        handle.state_metrics().await.1.id.as_ref(),
+        Some(&original.root_id)
+    );
+
+    lookup.release.notify_one();
+    reload.await.unwrap().unwrap();
+    assert_eq!(
+        handle.state_metrics().await.1.id.as_ref(),
+        Some(&original.root_id)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_reload_cannot_undo_a_same_time_index_refresh() {
     race_reload_with_reindex(false).await;
@@ -1870,7 +2068,7 @@ async fn the_writers_rebase_outlasts_an_index_install_planned_before_it() {
         .await
         .unwrap();
     let installed = handle
-        .apply_index_v2(&old_index, store, None, planned_on)
+        .apply_index_v2(&old_index, 0, store, None, planned_on)
         .await
         .unwrap();
 

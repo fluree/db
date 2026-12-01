@@ -150,15 +150,30 @@ pub struct InstalledIndex {
     pub id: Option<ContentId>,
     /// The root the installed root replaced.
     pub replaced: Option<ContentId>,
+    /// The branch's index head count when the installed root was its head
+    /// (`NsRecord::index_seq`); `0` when not known.
+    pub seq: u64,
 }
 
 impl InstalledIndex {
-    /// Whether the root `id` at `t` replaces this one: a newer index, or
-    /// another root at the same `t` (a compaction, a reindex). Never the root
-    /// this one replaced, which a record read before the replacement still
-    /// names. For any other root at equal `t`, this assumes the caller
-    /// obtained the current published head: the IDs alone cannot order it.
-    pub fn is_replaced_by(&self, t: i64, id: &ContentId) -> bool {
+    /// Whether the head `id` at `t`, at revision `seq` of its branch,
+    /// replaces this one. When both revisions are known and differ, a later
+    /// head that names another root, or none (a cleared index), does,
+    /// whatever its `t`: a replacement repeats `t`, and a reset lowers it.
+    /// Otherwise by `t`: a newer index, or another root at the same `t` (a
+    /// compaction, a reindex), never the root this one replaced, which a
+    /// record read before the replacement still names. For any other root at
+    /// equal `t`, this assumes the caller obtained the current published
+    /// head: the IDs alone cannot order it. Equal revisions naming different
+    /// roots come from a writer that does not count (an older binary during a
+    /// rolling upgrade), so they too are ordered by `t`.
+    pub fn is_replaced_by(&self, t: i64, id: Option<&ContentId>, seq: u64) -> bool {
+        if seq > 0 && self.seq > 0 && seq != self.seq {
+            return seq > self.seq && self.id.as_ref() != id;
+        }
+        let Some(id) = id else {
+            return t > self.t;
+        };
         match &self.id {
             Some(installed) if t == self.t => id != installed && self.replaced.as_ref() != Some(id),
             _ => t > self.t,
@@ -808,6 +823,7 @@ impl LedgerState {
             t: self.snapshot.t,
             id: self.head_index_id.clone(),
             replaced: self.snapshot.prev_index.clone(),
+            seq: self.ns_record.as_ref().map_or(0, |r| r.index_seq),
         }
     }
 
@@ -979,9 +995,12 @@ impl LedgerState {
         self.head_index_id = Some(index_id.clone());
 
         // Update ns_record
+        // Built here, the root's revision is not known: an earlier root's
+        // would let a head between them read as newer.
         if let Some(ref mut record) = self.ns_record {
             record.index_head_id = Some(index_id.clone());
             record.index_t = self.snapshot.t;
+            record.index_seq = 0;
         }
 
         Ok(())
@@ -1003,6 +1022,7 @@ impl LedgerState {
         &mut self,
         new_snapshot: LedgerSnapshot,
         index_id: Option<&ContentId>,
+        index_seq: u64,
     ) -> Result<bool> {
         // Verify ledger ID matches
         if new_snapshot.ledger_id != self.snapshot.ledger_id {
@@ -1019,10 +1039,15 @@ impl LedgerState {
             return Err(LedgerError::stale_index(new_snapshot.t, current_index_t));
         }
         let replaces = match index_id {
-            Some(id) => self.installed_index().is_replaced_by(new_snapshot.t, id),
+            Some(id) => self
+                .installed_index()
+                .is_replaced_by(new_snapshot.t, Some(id), index_seq),
             None => new_snapshot.t > current_index_t,
         };
         if !replaces {
+            if index_id.is_some() {
+                self.note_index_revision(index_id, index_seq);
+            }
             return Ok(false);
         }
 
@@ -1155,8 +1180,48 @@ impl LedgerState {
             record.index_head_id = index_id.cloned();
             record.index_t = self.snapshot.t;
         }
+        // Another root: its own revision, even an unknown one, never the
+        // previous root's, which a head between the two would read past.
+        if let Some(ref mut record) = self.ns_record {
+            record.index_seq = index_seq;
+        }
 
         Ok(true)
+    }
+
+    /// Note that the installed root `id` (`None`: no index) is its branch's
+    /// index head at revision `seq`, when that is later than the revision
+    /// held: a head published again (A, then B, then A, or a cleared index
+    /// cleared again) must not be taken for its earlier revision, or B would
+    /// read as newer. Whether it did.
+    /// Forget the revision of the installed head `id`, so `t` orders it, as
+    /// for a head without one. For a branch whose count went back: the
+    /// nameservice's current head is then at a lower revision than the cached
+    /// one. `false` if `id` is no longer the installed head.
+    pub fn forget_index_revision(&mut self, id: Option<&ContentId>) -> bool {
+        if self.head_index_id.as_ref() != id {
+            return false;
+        }
+        match self.ns_record {
+            Some(ref mut record) if record.index_seq > 0 => {
+                record.index_seq = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn note_index_revision(&mut self, id: Option<&ContentId>, seq: u64) -> bool {
+        if self.head_index_id.as_ref() != id {
+            return false;
+        }
+        match self.ns_record {
+            Some(ref mut record) if seq > record.index_seq => {
+                record.index_seq = seq;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Overlay staged flakes as committed novelty at `t()+1` WITHOUT a
@@ -1838,7 +1903,7 @@ mod tests {
         let mut new_snapshot = LedgerSnapshot::genesis("test:main");
         new_snapshot.t = 2;
         new_snapshot.string_watermark = 2;
-        state.apply_loaded_db(new_snapshot, None).unwrap();
+        state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
         // Novelty at t<=2 cleared; t=3 remains active.
         assert_eq!(state.novelty.iter_index(IndexType::Spot).count(), 1);
@@ -1887,7 +1952,7 @@ mod tests {
         again
             .insert_namespace_code(100, "http://example.org/again/".to_string())
             .unwrap();
-        assert!(!state.apply_loaded_db(again, Some(&root_a)).unwrap());
+        assert!(!state.apply_loaded_db(again, Some(&root_a), 0).unwrap());
         assert!(state.snapshot.namespaces().get(&100).is_none());
 
         let mut replacement = indexed();
@@ -1895,11 +1960,13 @@ mod tests {
             .insert_namespace_code(100, "http://example.org/replacement/".to_string())
             .unwrap();
         replacement.prev_index = Some(root_a.clone());
-        assert!(state.apply_loaded_db(replacement, Some(&root_b)).unwrap());
+        assert!(state
+            .apply_loaded_db(replacement, Some(&root_b), 0)
+            .unwrap());
         assert_eq!(state.head_index_id, Some(root_b.clone()));
 
         // The root it replaced, offered again, is not stepped back to.
-        assert!(!state.apply_loaded_db(indexed(), Some(&root_a)).unwrap());
+        assert!(!state.apply_loaded_db(indexed(), Some(&root_a), 0).unwrap());
         assert_eq!(state.head_index_id, Some(root_b));
         assert_eq!(
             state.snapshot.namespaces().get(&100).map(String::as_str),
@@ -2309,7 +2376,7 @@ mod tests {
         indexed.t = 2;
         indexed.subject_watermarks = vec![1];
         indexed.string_watermark = 2;
-        state.apply_loaded_db(indexed, None).unwrap();
+        state.apply_loaded_db(indexed, None, 0).unwrap();
 
         assert_eq!(state.dict_novelty.subjects.find_subject(0, "ex:s"), None);
         assert_eq!(state.dict_novelty.strings.find_string("a"), None);
@@ -2400,7 +2467,7 @@ mod tests {
         // Apply index at t=1 — new snapshot won't have code 100
         let mut new_snapshot = LedgerSnapshot::genesis("test:main");
         new_snapshot.t = 1;
-        state.apply_loaded_db(new_snapshot, None).unwrap();
+        state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
         // Novelty at t=1 cleared, t=2 remains
         assert_eq!(state.index_t(), 1);
@@ -2456,7 +2523,7 @@ mod tests {
         // Apply index at t=1 — new snapshot won't have the custom graph
         let mut new_snapshot = LedgerSnapshot::genesis("test:main");
         new_snapshot.t = 1;
-        state.apply_loaded_db(new_snapshot, None).unwrap();
+        state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
         // Remaining novelty at t=2 exists
         assert_eq!(state.novelty.iter_index(IndexType::Spot).count(), 1);
@@ -2499,7 +2566,7 @@ mod tests {
         // Apply index at t=1 — absorbs all novelty
         let mut new_snapshot = LedgerSnapshot::genesis("test:main");
         new_snapshot.t = 1;
-        state.apply_loaded_db(new_snapshot, None).unwrap();
+        state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
         // All novelty at t<=1 should be cleared (no active flakes remain)
         assert_eq!(
@@ -2532,7 +2599,7 @@ mod tests {
         rebuilt.t = 1;
         rebuilt.graph_registry.apply_delta([z]);
         rebuilt.graph_registry.apply_delta([a]);
-        state.apply_loaded_db(rebuilt, None).unwrap();
+        state.apply_loaded_db(rebuilt, None, 0).unwrap();
 
         let registry = &state.snapshot.graph_registry;
         assert!(registry.is_dropped(registry.assigned_graph_id(a).unwrap()));

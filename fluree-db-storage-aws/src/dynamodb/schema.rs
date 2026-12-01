@@ -81,6 +81,9 @@ pub const ATTR_COMMIT_T: &str = "commit_t";
 // ── Index item attributes (ledger + graph source) ───────────────────────────
 pub const ATTR_INDEX_ID: &str = "index_id";
 pub const ATTR_INDEX_T: &str = "index_t";
+/// How many times the ledger's index head has changed; see
+/// `NsRecord::index_seq`. Absent on an item no head change has counted.
+pub const ATTR_INDEX_SEQ: &str = "index_seq";
 
 // ── Commit-CID index items (per advanced commit head) ────────────────────────
 /// Sort-key prefix for per-commit index items. The `t` is zero-padded so

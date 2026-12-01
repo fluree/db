@@ -378,6 +378,9 @@ fn record_from_state(
         record.source_branch = entry.source_branch.clone();
         record.branches = entry.branches;
     }
+    // A reset to an unborn branch removes its ref, but not the revision of
+    // the change it made.
+    record.index_seq = state.index_seqs.get(&ref_key).copied().unwrap_or(0);
     record.retracted = state.retracted.contains(&ref_key);
     record.erasure_generation =
         crate::raft::state_machine::view_generation(state, &ref_key, installed_through);

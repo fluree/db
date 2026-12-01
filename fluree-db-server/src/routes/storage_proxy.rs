@@ -190,6 +190,8 @@ pub struct NsRecordResponse {
     pub commit_t: i64,
     pub index_head_id: Option<String>,
     pub index_t: i64,
+    /// How many times the index head has changed; peers order heads by it.
+    pub index_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_context: Option<String>,
     pub retracted: bool,
@@ -577,6 +579,7 @@ pub async fn get_ns_record(
             .as_ref()
             .map(std::string::ToString::to_string),
         index_t: ns_record.index_t,
+        index_seq: ns_record.index_seq,
         default_context: ns_record
             .default_context
             .as_ref()
