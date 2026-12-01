@@ -897,6 +897,10 @@ An update of that shape run on an earlier release may have written or deleted th
 
 A node in an explicit JSON-LD `construct` template with no `@id`, such as the `{"ex:name": "?friend"}` in `{"@id": "?p", "ex:knows": {"ex:name": "?friend"}}`, could take the value of a `where` node that also had no `@id`, and then wrote triples the data does not hold. With `where: [{"@id": "?p", "ex:worksFor": {"ex:name": "?co"}}, {"@id": "?p", "ex:knows": {"ex:name": "?friend"}}]`, that template wrote `ex:alice ex:knows ex:acme` and `ex:acme ex:name "Bob"`. When no `where` node matched it up, the template node wrote nothing. Such a node is now a fresh blank node for each solution, as a `[ … ]` node in a SPARQL `CONSTRUCT` template is. A template that restated the `where` shape node for node got the `where`'s node by coincidence and now gets a blank node. To keep the `where`'s node, name it with `"@id": "?var"` in both places. `"construct": true` is unchanged. See [Solution multiplicity](../query/construct.md#solution-multiplicity-blank-nodes-and-limit).
 
+#### `fluree doc` re-ingests every document once after upgrading
+
+This release moves the document parser to a newer revision. The ingest skips a document only when the parser revision it was read with is the current one, so the first `fluree doc ingest` after the upgrade re-parses every document, re-embeds every chunk and re-extracts the chunks whose text changed (the extraction cache answers the rest). With a hosted embedding or extraction model, that run is billed like a first ingest. Ledgers nobody re-ingests are unchanged. The structure graph changes too: a PDF's title is a `doco:Title`, a deck's speaker notes are read, and a paragraph a page break cut is linked across it (`doc:continues`). Element IRIs may shift, as on any re-extraction. See [What gets built](../unstructured/concepts/what-gets-built.md).
+
 ## Supported Data Formats
 
 ### JSON-LD

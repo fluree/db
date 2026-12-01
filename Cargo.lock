@@ -2268,6 +2268,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f421161cb492475f1661ddc9815a745a1c894592070661180fdec3d4872e9c3"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2758,7 +2767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -4562,7 +4571,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-docx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4572,7 +4581,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-email"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -4583,7 +4592,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-html"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "encoding_rs",
  "fluree-doc-model",
@@ -4594,8 +4603,9 @@ dependencies = [
 [[package]]
 name = "fluree-doc-markdown"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
+ "fluree-doc-html",
  "fluree-doc-model",
  "pulldown-cmark",
 ]
@@ -4603,7 +4613,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-model"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4613,24 +4623,27 @@ dependencies = [
 [[package]]
 name = "fluree-doc-ooxml"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
  "quick-xml 0.36.2",
- "zip",
+ "zip 9.9.0",
 ]
 
 [[package]]
 name = "fluree-doc-pdf"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
+ "fluree-doc-vision",
  "hayro",
  "hayro-interpret",
  "hayro-syntax",
  "kurbo",
  "png 0.17.16",
+ "read-fonts",
+ "rustc-hash",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -4639,25 +4652,35 @@ dependencies = [
 [[package]]
 name = "fluree-doc-pptx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
+ "fluree-doc-xlsx",
  "quick-xml 0.36.2",
 ]
 
 [[package]]
 name = "fluree-doc-transcript"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
 ]
 
 [[package]]
+name = "fluree-doc-vision"
+version = "0.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fluree-doc-xlsx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=38068738caddd3ebe80e0c5e50f372d3c8e82767#38068738caddd3ebe80e0c5e50f372d3c8e82767"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=03a60762cb2297db01593630c74dd7ba209321f4#03a60762cb2297db01593630c74dd7ba209321f4"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -6628,6 +6651,18 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.31.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d6d0705320c1e6ba1d912b5e37cf18071b6c2e9b7fa8215a1e8a7651966f5d3"
+dependencies = [
+ "bitflags 2.10.0",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
 
 [[package]]
 name = "no_std_io2"
@@ -10066,6 +10101,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5283634e518fe9e82c7b20520bb4bc209009fd16c82077c802f8111ecbb0117a"
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10278,7 +10319,7 @@ dependencies = [
  "serde_json",
  "url",
  "utoipa",
- "zip",
+ "zip 2.4.2",
 ]
 
 [[package]]
@@ -11286,18 +11327,18 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.8.2"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "zeroize_derive",
 ]
 
 [[package]]
 name = "zeroize_derive"
-version = "1.4.3"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85a5b4158499876c763cb03bc4e49185d3cccbabb15b33c627f7884f43db852e"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11352,6 +11393,25 @@ dependencies = [
  "memchr",
  "thiserror 2.0.18",
  "zopfli",
+]
+
+[[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.1",
+ "indexmap 2.13.0",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]
