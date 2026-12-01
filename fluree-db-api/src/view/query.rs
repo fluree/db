@@ -20,6 +20,7 @@ use fluree_db_query::execute::{
 };
 use fluree_db_query::ir::{GraphName, Pattern};
 use fluree_db_query::r2rml::{R2rmlProvider, R2rmlTableProvider};
+use fluree_db_query::temporal_mode::DefaultGraphShape;
 use serde_json::Value as JsonValue;
 
 /// A query lowered for one view, before planning.
@@ -1742,6 +1743,14 @@ impl Fluree {
         let Some(primary) = dataset.primary() else {
             return Ok(None);
         };
+        if executable.reasoning.modes.datalog {
+            let runtime = self
+                .runtime_dataset(dataset, executable.query.union_default_graph)
+                .await?;
+            if !rules_answered_by_an_index(DefaultGraphShape::of(Some(&runtime))) {
+                return Ok(None);
+            }
+        }
         let within_ledger = dataset
             .default
             .iter()
@@ -1795,6 +1804,12 @@ impl Fluree {
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<GraphDb>> {
+        if executable.reasoning.modes.datalog {
+            let union = super::union_default_dataset(db, executable);
+            if !rules_answered_by_an_index(DefaultGraphShape::of(union.as_ref())) {
+                return Ok(None);
+            }
+        }
         let Some(served) = self
             .reasoning_index_for(db, &executable.reasoning, !db.is_root())
             .await?
@@ -2326,8 +2341,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
@@ -2423,8 +2439,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| e.name_variables(vars))?;
@@ -3172,6 +3189,17 @@ mod graph_source_guard_tests {
         let rows: usize = result.batches.iter().map(fluree_db_query::Batch::len).sum();
         assert_eq!(rows, 2, "`edge+` from n1 reaches n2 and n3");
     }
+}
+
+/// Whether a reasoning index may answer a datalog program over a default graph
+/// of this shape. A query whose default graph the rules would not read whole
+/// (several graphs merged, or several named graphs and no default graph) runs
+/// its reasoning in the query instead, where a non-empty rule set is refused
+/// ([`refuse_unreadable_inputs`](fluree_db_query::datalog_rules::refuse_unreadable_inputs)).
+/// Served from an index, the same query would answer over one graph's rules
+/// while it was refused whenever the index was not ready.
+fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
+    shape.rules_read_it_whole()
 }
 
 /// Report in the tracker's reasoning slot that a reasoning index answered.
