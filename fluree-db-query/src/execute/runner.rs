@@ -898,8 +898,11 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     // Surface the materialization outcome in request tracking so a capped
     // (incomplete) closure is visible to clients, not just in logs, and so is
     // what ran: the rule set by content, where its stored rules came from, and
-    // the data it ran over.
-    if let (Some(diag), Some(tracker)) = (&prepared.reasoning_diagnostics, config.tracker) {
+    // the data it ran over. An untracked query passes a disabled tracker,
+    // which would discard the tally: skip building it (a copy of every
+    // rule's name and hash).
+    let tracker = config.tracker.filter(|tracker| tracker.is_enabled());
+    if let (Some(diag), Some(tracker)) = (&prepared.reasoning_diagnostics, tracker) {
         tracker.record_reasoning(fluree_db_core::ReasoningTally {
             capped: diag.capped,
             capped_reason: diag.capped_reason.clone(),
