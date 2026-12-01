@@ -34,6 +34,7 @@ import type {
   InitRequest,
   InitResult,
   LedgerInfo,
+  ListStorage,
   QueryKind,
   Request,
   Response,
@@ -48,6 +49,7 @@ export type {
   EventBody,
   HeadChangeEvent,
   LedgerInfo,
+  ListStorage,
   QueryKind,
   ResultTransport,
   SnapshotInfo,
@@ -875,9 +877,12 @@ export class Playground {
   }
 
   /** Create a ledger (`"demo"` → `"demo:main"`). Rejects with `conflict` if
-   * it already exists. */
-  async createLedger(id: string): Promise<Ledger> {
-    const info = unwrap<LedgerInfo>(await this.channel.call({ op: "createLedger", ledger: id }));
+   * it already exists. `options.lists` is how it stores lists, fixed for its
+   * life: `"compact"` (the default) or `"rdf"`. */
+  async createLedger(id: string, options: { lists?: ListStorage } = {}): Promise<Ledger> {
+    const info = unwrap<LedgerInfo>(
+      await this.channel.call({ op: "createLedger", ledger: id, lists: options.lists }),
+    );
     return new Ledger(this.channel, info, this.transport);
   }
 

@@ -223,9 +223,6 @@ pub fn is_current_format(bytes: &[u8]) -> bool {
         // alpha's carries the monolithic sketch it replaced, or nothing.
         && bytes[5] & IndexRoot::FLAG_HAS_SKETCH == 0
         && bytes[7] & IndexRoot::FLAG_EXT2_HAS_STATS_STORE != 0
-        // An earlier alpha's store is FSS1, without integer summaries; this
-        // build reads such a store's per-graph stats as unknown.
-        && bytes[7] & IndexRoot::FLAG_EXT2_STATS_STORE_FSS2 != 0
 }
 
 /// What garbage collection needs from a retired annotation-arena root
@@ -778,10 +775,6 @@ impl IndexRoot {
     /// The per-graph property stats are the statistics store's, not the
     /// stats section's (see [`IndexStats::graphs_unfilled`]).
     const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
-    /// The statistics store's objects are FSS2 and the stats section may
-    /// carry the integer-summary tail. Set on every root with a store this
-    /// build writes.
-    const FLAG_EXT2_STATS_STORE_FSS2: u8 = 1 << 2;
 
     /// The decimal-encoding policy this root writes under. Equivalent to reading
     /// [`decimal_encoding`](Self::decimal_encoding) directly; provided as the
@@ -989,7 +982,7 @@ impl IndexRoot {
         buf.push(flags_ext);
         let mut flags_ext2 = 0u8;
         if wide && self.stats_store.is_some() {
-            flags_ext2 |= Self::FLAG_EXT2_HAS_STATS_STORE | Self::FLAG_EXT2_STATS_STORE_FSS2;
+            flags_ext2 |= Self::FLAG_EXT2_HAS_STATS_STORE;
             if self.stats.as_ref().is_some_and(IndexStats::graphs_unfilled) {
                 flags_ext2 |= Self::FLAG_EXT2_GRAPH_STATS_IN_STORE;
             }
@@ -2053,15 +2046,11 @@ mod tests {
         );
         root.sketch_ref = None;
         root.stats_store = Some(StatsStoreRefs::default());
-        let mut bytes = root.encode();
+        let bytes = root.encode();
         assert!(is_current_format(&bytes), "an empty store");
-        // An earlier alpha's store: FSS1 objects, the root without the bit.
-        bytes[7] &= !IndexRoot::FLAG_EXT2_STATS_STORE_FSS2;
-        assert!(!is_current_format(&bytes), "an FSS1 store");
         assert_eq!(
             IndexRoot::decode(&bytes).unwrap().stats_store,
-            root.stats_store,
-            "its references still decode, so GC still reaches its objects"
+            root.stats_store
         );
     }
 

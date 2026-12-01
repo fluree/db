@@ -54,6 +54,13 @@ settle it.
 `"take-both" | "abort" | "take-source" | "take-branch"`: how a merge settles a
 property both branches changed; see {py:meth}`fluree.Ledger.merge`.
 
+(type-liststorage)=
+## ListStorage
+
+`"compact" | "rdf"`: how a ledger stores lists, fixed when it is created:
+compactly, or each list as its `rdf:first`/`rdf:rest` triples; see
+{py:meth}`fluree.Connection.create`.
+
 (type-rebasestrategy)=
 ## RebaseStrategy
 
