@@ -1015,10 +1015,22 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
             let (spans, _guard) = span_capture::init_test_tracing();
             crate::support::genesis_ledger(&fluree, ledger).await;
             let handle = fluree.ledger_cached(ledger).await.unwrap();
+            // The same writes, rebuilt in full after each step: incremental
+            // attribution both placements share is checked against it.
+            let mirror = FlureeBuilder::memory().build_memory();
+            crate::support::genesis_ledger(&mirror, ledger).await;
+            let mirror_handle = mirror.ledger_cached(ledger).await.unwrap();
             let update = |sparql: &str| {
                 let sparql = format!("PREFIX ex: <http://example.org/> {sparql}");
                 let (fluree, handle) = (&fluree, &handle);
+                let (mirror, mirror_handle) = (&mirror, &mirror_handle);
                 async move {
+                    mirror
+                        .stage(mirror_handle)
+                        .sparql_update(&sparql)
+                        .execute()
+                        .await
+                        .unwrap();
                     fluree
                         .stage(handle)
                         .sparql_update(&sparql)
@@ -1027,6 +1039,20 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
                         .unwrap()
                         .receipt
                         .t
+                }
+            };
+            let rebuilt = || {
+                let mirror = &mirror;
+                async move {
+                    let config = IndexerConfig::small().with_stats_compaction(policy);
+                    mirror
+                        .reindex(
+                            ledger,
+                            ReindexOptions::default().with_indexer_config(config),
+                        )
+                        .await
+                        .unwrap();
+                    class_state(mirror, ledger, &root_of(mirror, ledger).await).await
                 }
             };
             let index = |t: i64| {
@@ -1115,6 +1141,7 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
                 }
             }
             states.push(class_state(&fluree, ledger, &incremental).await);
+            assert_eq!(states.last().unwrap(), &rebuilt().await, "after the moves");
 
             // No class moves: the same objects, nothing written or read.
             let before = reads();
@@ -1125,6 +1152,7 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
                 assert_eq!(reads(), before, "the install read no class object");
             }
             states.push(class_state(&fluree, ledger, &neutral).await);
+            assert_eq!(states.last().unwrap(), &rebuilt().await, "after no move");
 
             // A move small enough for the hot object alone.
             let small =
@@ -1137,6 +1165,11 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
                 assert!(folded <= 1, "{folded}");
             }
             states.push(class_state(&fluree, ledger, &small).await);
+            assert_eq!(
+                states.last().unwrap(),
+                &rebuilt().await,
+                "after a small move"
+            );
 
             // Every class gone, then one back: a union known empty in between,
             // which the next build moves from rather than leaving unknown.
@@ -1145,6 +1178,11 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
             let t = update("INSERT DATA { GRAPH ex:g0 { ex:back a ex:Doc } }").await;
             let back = index(t).await;
             states.push(class_state(&fluree, ledger, &back).await);
+            assert_eq!(
+                states.last().unwrap(),
+                &rebuilt().await,
+                "after a class back"
+            );
 
             fluree
                 .reindex(
