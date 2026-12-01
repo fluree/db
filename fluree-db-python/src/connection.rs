@@ -393,7 +393,7 @@ impl Connection {
                 let options = fluree_db_api::CreateLedgerOptions { list_storage };
                 block_on(py, fluree.create_ledger_with(&id, options))?
                     .map(drop)
-                    .map_err(api_error)?
+                    .map_err(api_error)?;
             }
             Some(source) => block_on(py, async {
                 fluree.create(&id).import(&source).execute().await.map(drop)
