@@ -1775,6 +1775,84 @@ async fn race_reload_with_reindex(collect_old_roots: bool) {
     assert_eq!(handle.state_metrics().await.1.id, Some(latest.root_id));
 }
 
+/// A reload that read a head, held while the cache moved on and came back to
+/// the root it started on, does not install that head: the revisions order
+/// them where the root IDs cannot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reload_cannot_undo_a_return_to_its_starting_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "return:main";
+    let ledger = writer.create_ledger(ledger_id).await.unwrap();
+    writer
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "alice"}),
+        )
+        .await
+        .unwrap();
+    let original = writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let record = || async {
+        writer
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let (peer, lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+
+    // Hold the reload after it reads that head.
+    lookup
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reload = {
+        let manager = peer.ledger_manager().unwrap().clone();
+        let id = handle.id().clone();
+        tokio::spawn(async move { manager.reload(&id).await })
+    };
+    lookup.entered.notified().await;
+
+    // The cache moves on, then back to the root it held when the reload
+    // started, published again.
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    assert_eq!(
+        follow(&peer, record().await).await,
+        fluree_db_api::NotifyResult::IndexUpdated
+    );
+    let current = record().await;
+    writer
+        .nameservice_mode()
+        .publisher_arc()
+        .unwrap()
+        .publish_index_allow_equal_fenced(
+            ledger_id,
+            current.write_basis(),
+            original.index_t,
+            &original.root_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        follow(&peer, record().await).await,
+        fluree_db_api::NotifyResult::IndexUpdated
+    );
+    assert_eq!(
+        handle.state_metrics().await.1.id.as_ref(),
+        Some(&original.root_id)
+    );
+
+    lookup.release.notify_one();
+    reload.await.unwrap().unwrap();
+    assert_eq!(
+        handle.state_metrics().await.1.id.as_ref(),
+        Some(&original.root_id)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_reload_cannot_undo_a_same_time_index_refresh() {
     race_reload_with_reindex(false).await;

@@ -2698,7 +2698,20 @@ impl LedgerManager {
                 .as_ref()
                 .is_some_and(|record| other_activation(cached.ns_record.as_ref(), record));
             let installed = &cached.head_index_id;
-            if installed != &index_before_load && installed != &new_state.head_index_id {
+            // Revisions order the cached and loaded index heads, even when
+            // a root became the head again: past the load's, the cache moved
+            // on during it (an ID compare cannot see that); behind it, the
+            // nameservice moved the branch, perhaps back (a reset).
+            let (cached_seq, loaded_seq) = (
+                cached.installed_index().seq,
+                new_state.installed_index().seq,
+            );
+            let counted = !replaced && cached_seq > 0 && loaded_seq > 0;
+            let outpaced = counted && cached_seq > loaded_seq;
+            let moved_back = counted && loaded_seq > cached_seq;
+            if outpaced
+                || (installed != &index_before_load && installed != &new_state.head_index_id)
+            {
                 // Ordinary publishes can outpace a reload. Once the cached
                 // index and commits cover this load, there is no work to retry.
                 if install == Install::UnlessBehind
@@ -2721,7 +2734,7 @@ impl LedgerManager {
             // newer in-memory commit to adopt a newer index. A state
             // of another activation is replaced whatever its t: its
             // commits can no longer be published.
-            if install == Install::Always || replaced || new_state.t() >= cached.t() {
+            if install == Install::Always || replaced || moved_back || new_state.t() >= cached.t() {
                 let mut bs_guard = handle.inner.binary_store.write().await;
                 write_guard.replace(new_state);
                 handle.inner.line.store(Line::fresh(), Ordering::Release);
@@ -2972,10 +2985,16 @@ impl UpdatePlan {
             _ => None,
         };
         // A later head below the installed index's `t` (a reset) cannot be
-        // installed over it: the state moves back whole.
-        if index_advance
-            .as_ref()
-            .is_some_and(|(_, index_t)| *index_t < local_index.t)
+        // installed over it, nor can a later head with no root (an index
+        // cleared by a reset): the state moves back whole.
+        let cleared = ns.index_head_id.is_none()
+            && local_index.id.is_some()
+            && local_index.seq > 0
+            && ns.index_seq > local_index.seq;
+        if cleared
+            || index_advance
+                .as_ref()
+                .is_some_and(|(_, index_t)| *index_t < local_index.t)
         {
             return UpdatePlan::Reload;
         }

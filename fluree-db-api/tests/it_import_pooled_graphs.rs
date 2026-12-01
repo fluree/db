@@ -3292,6 +3292,87 @@ async fn cached_state(
     handle.snapshot().await.to_ledger_state()
 }
 
+/// A reset moves a cached reader back with it: to an earlier commit and
+/// index, and to no index when the reset clears it.
+#[tokio::test]
+async fn a_cached_reader_follows_a_reset_back() {
+    use fluree_db_api::{NotifyResult, NsNotify};
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-reset:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let earlier = lookup().await;
+    sparql_update(
+        &writer,
+        ledger_id,
+        "PREFIX ex: <http://example.org/>
+         INSERT DATA { GRAPH ex:g2 { ex:z ex:val 20 . } }",
+    )
+    .await;
+    index_and_reload(&writer, ledger_id).await;
+    let later = lookup().await;
+    assert!(later.commit_t > earlier.commit_t && later.index_t > earlier.index_t);
+
+    let reader = connect();
+    reader.ledger_cached(ledger_id).await.unwrap();
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!(
+        (state.t(), state.index_t()),
+        (later.commit_t, later.index_t)
+    );
+    let notify = || {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: None,
+        })
+    };
+    let reset = |snapshot: fluree_db_nameservice::NsRecordSnapshot| async {
+        let current = lookup().await;
+        writer
+            .nameservice_mode()
+            .branch_admin()
+            .unwrap()
+            .reset_head_fenced(ledger_id, current.write_basis(), snapshot)
+            .await
+            .unwrap();
+    };
+
+    reset(fluree_db_nameservice::NsRecordSnapshot::from_record(
+        &earlier,
+    ))
+    .await;
+    assert_eq!(notify().await.unwrap(), NotifyResult::Reloaded);
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!(
+        (state.t(), state.index_t(), state.head_index_id.clone()),
+        (
+            earlier.commit_t,
+            earlier.index_t,
+            earlier.index_head_id.clone()
+        )
+    );
+
+    let mut cleared = fluree_db_nameservice::NsRecordSnapshot::from_record(&earlier);
+    cleared.index_head_id = None;
+    cleared.index_t = 0;
+    reset(cleared).await;
+    assert_eq!(notify().await.unwrap(), NotifyResult::Reloaded);
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!((state.t(), state.head_index_id), (earlier.commit_t, None));
+}
+
 /// A root published again at a later revision is the later head: a reader
 /// holding it from before takes the later revision, and a delayed record of
 /// the head between them does not take it back.
