@@ -4016,6 +4016,7 @@ mod tests {
                     HashMap::from([(FlakeValue::Ref(sid("JP")), country_rows)]),
                 ),
             ])));
+            complete_tables(&mut stats);
             stats
         };
         let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
@@ -4097,6 +4098,7 @@ mod tests {
             sid("country"),
             HashMap::from([(FlakeValue::Ref(sid("JP")), 50)]),
         )])));
+        complete_tables(&mut stats);
         let prefixes = HashMap::from([(100u16, "http://ex.org/".to_string())]);
         stats.iri_encoder = Some(
             fluree_db_core::stats_view::StatsIriEncoder::from_namespace_codes(
@@ -4195,6 +4197,7 @@ mod tests {
                 (sid("reviewer"), 1.0),
                 (sid("country"), 1.0),
             ]));
+        complete_tables(&mut stats);
         stats
     }
 
@@ -4245,6 +4248,28 @@ mod tests {
         corrected_step_rows(last, &bound, &reached, stats)
     }
 
+    /// `stats`' value tables completed as a build writes them, counting
+    /// every row of their property: the rows the test does not name, under
+    /// one other value. A table counting far fewer rows than its property
+    /// reads as outgrown by novelty and is set aside.
+    fn complete_tables(stats: &mut StatsView) {
+        let Some(tables) = stats.value_counts.as_deref() else {
+            return;
+        };
+        let mut tables = tables.clone();
+        for (p, counts) in &mut tables {
+            let tabled: u64 = counts.values().sum();
+            let rest = stats
+                .properties
+                .get(p)
+                .map_or(0, |d| d.count.saturating_sub(tabled));
+            if rest > 0 {
+                counts.insert(FlakeValue::String("rest".into()), rest);
+            }
+        }
+        stats.value_counts = Some(Arc::new(tables));
+    }
+
     fn stat(count: u64, ndv_values: u64, ndv_subjects: u64) -> PropertyStatData {
         PropertyStatData {
             count,
@@ -4267,6 +4292,7 @@ mod tests {
             sid("tag"),
             HashMap::from([(FlakeValue::Ref(sid("C")), 50)]),
         )])));
+        complete_tables(&mut stats);
         let (y, x) = (VarId(0), VarId(1));
         let knows = |p: &str| TriplePattern::new(Ref::Var(y), Ref::Sid(sid(p)), Term::Var(x));
         let check = TriplePattern::new(Ref::Var(x), Ref::Sid(sid("tag")), Term::Sid(sid("C")));
