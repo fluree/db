@@ -571,8 +571,11 @@ pub struct NameServiceState {
     /// every field above, so a snapshot taken before them still decodes
     /// through [`NameServiceStateV3`].
     pub reasoning_indexes: HashMap<String, StoredReasoningIndexes>,
-    /// How many times each branch's index head has changed: the record's
-    /// `index_seq`. Counted as commands apply, so every member agrees.
+    /// Each branch's index head revision, the record's `index_seq`: the log
+    /// index of the command that last changed the head. It rises with every
+    /// change, and every member derives the same one whichever snapshot it
+    /// restored from; a head no member saw change since a snapshot without
+    /// revisions has none (`0`).
     pub index_seqs: HashMap<RefKey, u64>,
 }
 
@@ -1927,10 +1930,10 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
     let index_key = index_branch(&command);
     let index_before = index_key
         .as_ref()
-        .map(|key| state.refs.get(key).and_then(|r| r.index.clone()));
+        .map(|(key, _)| state.refs.get(key).and_then(|r| r.index.clone()));
     let response = apply_fenced(state, command, log_index);
-    if let (Some(key), Some(before)) = (index_key, index_before) {
-        count_index_change(state, key, before);
+    if let (Some((key, purges)), Some(before)) = (index_key, index_before) {
+        note_index_change(state, key, purges, before, log_index);
     }
     let imported = importing
         .is_some_and(|(key, before)| state.refs.get(&key).map(|r| &r.head) != before.as_ref());
@@ -1957,41 +1960,48 @@ fn apply_fenced(state: &mut NameServiceState, command: Command, log_index: u64) 
     apply_admitted(state, command, log_index)
 }
 
-/// The branch whose index head `command` may change.
-fn index_branch(command: &Command) -> Option<RefKey> {
+/// The branch whose index head `command` may change, and whether the
+/// command purges it.
+fn index_branch(command: &Command) -> Option<(RefKey, bool)> {
     match command {
         Command::Fenced { command, .. } => index_branch(command),
         Command::AdvanceIndexHead(args) | Command::RewriteIndexHead(args) => {
-            Some(RefKey::new(&args.ledger_id, &args.branch))
+            Some((RefKey::new(&args.ledger_id, &args.branch), false))
         }
         Command::ResetHead {
             ledger_id, branch, ..
         }
         | Command::DropBranch {
             ledger_id, branch, ..
-        }
-        | Command::PurgeBranch {
+        } => Some((RefKey::new(ledger_id, branch), false)),
+        Command::PurgeBranch {
             ledger_id, branch, ..
-        } => Some(RefKey::new(ledger_id, branch)),
-        Command::CompareAndSetRef(args) => Some(RefKey::new(&args.ledger_id, &args.branch)),
-        Command::ClearFrozenIndex { key } => Some(key.clone()),
-        Command::InsertBranchRecord(record) => Some(record.key.clone()),
+        } => Some((RefKey::new(ledger_id, branch), true)),
+        Command::CompareAndSetRef(args) => {
+            Some((RefKey::new(&args.ledger_id, &args.branch), false))
+        }
+        Command::ClearFrozenIndex { key } => Some((key.clone(), false)),
+        Command::InsertBranchRecord(record) => Some((record.key.clone(), false)),
         _ => None,
     }
 }
 
-/// Count a change of `key`'s index head from `before` in its
-/// [`NameServiceState::index_seqs`], and forget the count of a branch whose
-/// ref is gone.
-fn count_index_change(state: &mut NameServiceState, key: RefKey, before: Option<IndexState>) {
-    match state.refs.get(&key) {
-        None => {
-            state.index_seqs.remove(&key);
-        }
-        Some(entry) if entry.index != before => {
-            *state.index_seqs.entry(key).or_insert(0) += 1;
-        }
-        Some(_) => {}
+/// Record that `key`'s index head changed from `before` at `log_index` in
+/// [`NameServiceState::index_seqs`]. A reset to an unborn branch, which
+/// removes its ref, is a change like any other; only a purge forgets the
+/// branch's revision.
+fn note_index_change(
+    state: &mut NameServiceState,
+    key: RefKey,
+    purges: bool,
+    before: Option<IndexState>,
+    log_index: u64,
+) {
+    let after = state.refs.get(&key).and_then(|r| r.index.clone());
+    if purges && !state.refs.contains_key(&key) {
+        state.index_seqs.remove(&key);
+    } else if after != before {
+        state.index_seqs.insert(key, log_index);
     }
 }
 
@@ -4862,6 +4872,54 @@ mod tests {
             .refs
             .get(&RefKey::new(ledger, branch))
             .expect("ref present")
+    }
+
+    /// Every member derives a branch's index head revision from the log:
+    /// two restored from snapshots without revisions, taken either side of
+    /// a publication, agree once they replay to the same entry. A reset to
+    /// an unborn branch is a change too, so the revision keeps rising.
+    #[test]
+    fn index_head_revisions_agree_across_restores() {
+        let key = RefKey::new("test/db", "main");
+        let mut early = ledger_with_commit_at_t10();
+        let mut late = early.clone();
+        apply(&mut late, advance_index("test/db", "main", cid(42), 10), 5);
+        late.index_seqs.clear();
+        apply(&mut early, advance_index("test/db", "main", cid(42), 10), 5);
+        for state in [&mut early, &mut late] {
+            let rewrite = Command::RewriteIndexHead(NewIndexHead {
+                ledger_id: "test/db".into(),
+                branch: "main".into(),
+                new_index_head: cid(43),
+                t: 10,
+                applied_at_millis: 3_000,
+            });
+            apply(state, rewrite, 9);
+        }
+        assert_eq!(early.index_seqs.get(&key), Some(&9));
+        assert_eq!(late.index_seqs, early.index_seqs);
+
+        let reset = Command::ResetHead {
+            ledger_id: "test/db".into(),
+            branch: "main".into(),
+            snapshot: ResetHeadSnapshot {
+                commit_head_id: None,
+                commit_t: 0,
+                index_head_id: None,
+                index_t: 0,
+            },
+            applied_at_millis: 4_000,
+        };
+        apply(&mut early, reset, 11);
+        assert!(!early.refs.contains_key(&key), "an unborn branch");
+        assert_eq!(early.index_seqs.get(&key), Some(&11));
+        seed_head(&mut early, "test/db", "main", cid(1), 10);
+        apply(
+            &mut early,
+            advance_index("test/db", "main", cid(44), 10),
+            12,
+        );
+        assert_eq!(early.index_seqs.get(&key), Some(&12));
     }
 
     #[test]
