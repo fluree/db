@@ -300,8 +300,8 @@ async fn sparql_rule_head_with_annotation_or_missing_graph_rejected() {
 /// nothing and commit, which read exactly like "the rules derived nothing".
 /// Each placement, the same option on an insert, and the SPARQL pragma are
 /// now a 400 that says a write does not evaluate reasoning, and the ledger is
-/// left as it was; `"reasoning": "none"`, which asks for what a write does
-/// anyway, still commits.
+/// left as it was. `"reasoning": "none"`, which asks for what a write does
+/// anyway, is refused too, as the SPARQL pragma is whatever its value.
 #[tokio::test]
 async fn writes_refuse_reasoning() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -427,22 +427,28 @@ async fn writes_refuse_reasoning() {
         "a refused write commits nothing"
     );
 
-    // `"reasoning": "none"` asks for what a write does: its where reads
-    // stored facts, so it flags the stored accounts.
+    // `"reasoning": "none"` is refused like any other value, and commits
+    // nothing.
     let none = json!({
         "@context": ctx,
         "where": {"@id": "?a", "@type": "ex:Account"},
         "insert": {"@id": "?a", "ex:flagged": true},
         "reasoning": "none"
     });
-    graph
+    let err = graph
         .transact()
         .update(&none)
         .commit()
         .await
-        .expect("reasoning none");
+        .expect_err("reasoning none on a write");
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(
+        err.to_string().contains("does not evaluate reasoning"),
+        "{err}"
+    );
     assert_eq!(
-        rows(select(json!({"@id": "?a", "ex:flagged": true}), false)).await,
-        ["ex:alice", "ex:bob"]
+        fluree.ledger(ledger_id).await.unwrap().t(),
+        t_before,
+        "a refused write commits nothing"
     );
 }

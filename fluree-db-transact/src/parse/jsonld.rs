@@ -21,7 +21,6 @@ use crate::namespace::NamespaceRegistry;
 use fluree_db_core::dataset_ref::GraphIri;
 use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::FlakeValue;
-use fluree_db_query::ir::ReasoningModes;
 use fluree_db_query::parse::options::REASONING_KEYS;
 use fluree_db_query::parse::{
     parse_where_with_counters, JsonLdParseCtx, JsonLdParsePolicy, PathAliasMap, UnresolvedQuery,
@@ -225,8 +224,10 @@ fn parse_rooted(
 ///   reads exactly like "the rules derived nothing". The keys are refused in
 ///   `opts` on every write, and at the top level of an update, whose
 ///   top-level keys are the request's own; an insert's or upsert's top-level
-///   keys are its data. `"reasoning": "none"`, which asks for what a write
-///   does anyway, is accepted.
+///   keys are its data. Any value is refused, `"reasoning": "none"`
+///   included, as the SPARQL pragma is and `opts.unionDefaultGraph` is even
+///   as `false`: should writes ever evaluate reasoning, accepting `none` then
+///   breaks no one, where refusing it later would.
 fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
     let Some(body) = json.as_object() else {
         return Ok(());
@@ -243,10 +244,7 @@ fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
             continue;
         };
         for &key in REASONING_KEYS {
-            let Some(value) = keys.get(key) else {
-                continue;
-            };
-            if key == "reasoning" && disables_reasoning(value) {
+            if !keys.contains_key(key) {
                 continue;
             }
             return Err(TransactError::Parse(format!(
@@ -256,12 +254,6 @@ fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether a `reasoning` value explicitly turns reasoning off, as a query
-/// reads it: the single mode `"none"`.
-fn disables_reasoning(value: &Value) -> bool {
-    ReasoningModes::from_json(value).is_ok_and(|modes| modes.is_disabled())
 }
 
 /// Fill `opts.shapes` and `opts.unique_properties` from the body's `opts`
@@ -4777,30 +4769,15 @@ mod tests {
         }
     }
 
-    /// `"reasoning": "none"` asks for what a write does anyway, so it is
-    /// accepted; any other value, including ones a query reads as no request
-    /// at all (`null`) or as no mode (`["none"]`), is refused.
+    /// A reasoning key is refused whatever its value: `"none"`, which asks for
+    /// what a write does anyway, and values a query reads as no request at all
+    /// (`null`) or as no mode (`["none"]`), as well as real modes. This
+    /// matches the SPARQL pragma, refused on an update whatever its value.
     #[test]
-    fn writes_accept_only_reasoning_none() {
-        for none in [json!("none"), json!("NONE")] {
-            for extra in [
-                json!({"reasoning": none.clone()}),
-                json!({"opts": {"reasoning": none.clone()}}),
-            ] {
-                let doc = derived_fact_update(extra.clone());
-                let txn = parse_doc(&doc, TxnType::Update)
-                    .unwrap_or_else(|e| panic!("{extra} must be accepted: {e}"));
-                assert_eq!(txn.insert_templates.len(), 1, "{extra}");
-            }
-            let insert = json!({
-                "@context": {"ex": "http://example.org/"},
-                "opts": {"reasoning": none.clone()},
-                "@id": "ex:a",
-                "ex:p": 1
-            });
-            parse_doc(&insert, TxnType::Insert).expect("opts.reasoning none on an insert");
-        }
+    fn writes_refuse_reasoning_whatever_its_value() {
         for value in [
+            json!("none"),
+            json!("NONE"),
             json!(null),
             json!(["none"]),
             json!("rdfs"),
@@ -4808,16 +4785,30 @@ mod tests {
             json!("not-a-mode"),
             json!(true),
         ] {
-            let doc = derived_fact_update(json!({"reasoning": value.clone()}));
+            let top = derived_fact_update(json!({"reasoning": value.clone()}));
             assert_refused_as_reasoning(
-                parse_doc(&doc, TxnType::Update),
+                parse_doc(&top, TxnType::Update),
                 "reasoning",
-                &format!("{value}"),
+                &format!("update, top level, {value}"),
+            );
+            let in_opts = derived_fact_update(json!({"opts": {"reasoning": value.clone()}}));
+            assert_refused_as_reasoning(
+                parse_doc(&in_opts, TxnType::Update),
+                "opts.reasoning",
+                &format!("update, opts, {value}"),
+            );
+            let insert = json!({
+                "@context": {"ex": "http://example.org/"},
+                "opts": {"reasoning": value.clone()},
+                "@id": "ex:a",
+                "ex:p": 1
+            });
+            assert_refused_as_reasoning(
+                parse_doc(&insert, TxnType::Insert),
+                "opts.reasoning",
+                &format!("insert, opts, {value}"),
             );
         }
-        // `none` does not excuse the other keys beside it.
-        let doc = derived_fact_update(json!({"reasoning": "none", "rules": []}));
-        assert_refused_as_reasoning(parse_doc(&doc, TxnType::Update), "rules", "none + rules");
     }
 
     /// An insert's top-level keys are its data: a node's `reasoning` property

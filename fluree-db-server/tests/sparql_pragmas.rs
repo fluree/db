@@ -380,7 +380,7 @@ async fn malformed_pragmas_are_rejected() {
 /// says so on every write route, rather than a commit whose where silently
 /// matched no derived fact: the SPARQL pragma, and the JSON-LD key at an
 /// update's top level and in `opts` on an update, an insert and an upsert.
-/// `"reasoning": "none"` asks for what a write does anyway and commits.
+/// `"reasoning": "none"` is refused too, as the SPARQL pragma is.
 #[tokio::test]
 async fn writes_refuse_reasoning() {
     let ledger = "prag:reason";
@@ -461,7 +461,11 @@ async fn writes_refuse_reasoning() {
         .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reasoning none: {json}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "reasoning none: {json}");
+    assert!(
+        json.to_string().contains("does not evaluate reasoning"),
+        "reasoning none: {json}"
+    );
 }
 
 /// On SPARQL UPDATE, `max-fuel` and `meta` behave as their headers do.
