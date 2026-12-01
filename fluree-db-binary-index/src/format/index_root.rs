@@ -2231,6 +2231,29 @@ mod tests {
                 assert_eq!(stats.classes.as_ref(), expected, "{placement:?}");
             }
         }
+
+        // A union known to hold no class reads back known, not unknown.
+        root.class_store = Some(refs.clone());
+        for union in [Some(Vec::new()), None] {
+            root.stats = Some(IndexStats {
+                flakes: 8,
+                classes: union.clone(),
+                graph_classes: Some(Vec::new()),
+                class_placement: ClassPlacement::DetailInStore,
+                ..Default::default()
+            });
+            let bytes = root.encode();
+            let core = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .unwrap()
+                .stats
+                .unwrap();
+            for stats in [
+                IndexRoot::decode(&bytes).unwrap().stats.unwrap(),
+                (*core).clone(),
+            ] {
+                assert_eq!(stats.classes, union, "{union:?}");
+            }
+        }
     }
 
     /// A root whose class placement and class store references disagree is

@@ -909,6 +909,14 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
             }
             states.push(class_state(&fluree, ledger, &small).await);
 
+            // Every class gone, then one back: a union known empty in between,
+            // which the next build moves from rather than leaving unknown.
+            let t = update("DELETE WHERE { GRAPH ?g { ?s a ?c } }").await;
+            index(t).await;
+            let t = update("INSERT DATA { GRAPH ex:g0 { ex:back a ex:Doc } }").await;
+            let back = index(t).await;
+            states.push(class_state(&fluree, ledger, &back).await);
+
             fluree
                 .reindex(
                     ledger,

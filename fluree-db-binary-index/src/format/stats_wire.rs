@@ -177,10 +177,11 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
     let graph_classes: Vec<_> = match stats.class_placement {
         ClassPlacement::Inline => stats.per_graph_classes().collect(),
         ClassPlacement::DetailInStore => {
+            // Written even empty: a union known to hold no class is not
+            // one unknown.
             union_tail = stats
                 .classes
                 .as_deref()
-                .filter(|c| !c.is_empty())
                 .map(|c| (CLASS_UNION_GRAPH, c))
                 .into_iter()
                 .collect();

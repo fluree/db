@@ -913,7 +913,11 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             CLASS_TAIL_TAG => {
                 pos += 1;
                 graph_classes = decode_class_tail(data, &mut pos, width)?;
-                graph_classes.retain(|(_, classes)| !classes.is_empty());
+                // A union with no classes is known to be empty; a graph's
+                // empty table says nothing its absence would not.
+                graph_classes.retain(|(g_id, classes)| {
+                    !classes.is_empty() || *g_id == crate::index_stats::CLASS_UNION_GRAPH
+                });
             }
             INTEGER_TAIL_TAG => {
                 pos += 1;
