@@ -296,6 +296,12 @@ impl BinaryCursor {
             if self.filter.o_i.is_some() {
                 set.insert(ColumnId::OI);
             }
+            // The pooled tree holds many graphs: a graph filter reads each
+            // row's graph, which a projection without it would leave
+            // undecoded, so no row would match.
+            if self.filter.g_id.is_some() {
+                set.insert(ColumnId::GId);
+            }
         }
         if self.need_replay() {
             set.insert(ColumnId::T);
