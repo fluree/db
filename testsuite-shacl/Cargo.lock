@@ -1184,6 +1184,7 @@ name = "fluree-db-binary-index"
 version = "5.0.0-alpha.4"
 dependencies = [
  "arc-swap",
+ "async-trait",
  "bigdecimal 0.4.10",
  "chrono",
  "ciborium",
