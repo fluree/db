@@ -109,6 +109,16 @@ async fn numeric_counts_use_live_bounds_with_novelty() {
         ttl.push_str(&format!("ex:s{i:03} ex:mixed {value} .\n"));
     }
     ttl.push_str("ex:nan ex:mixed \"NaN\"^^xsd:double .\nex:inf ex:mixed \"INF\"^^xsd:double .\nex:neg-inf ex:mixed \"-INF\"^^xsd:double .\nex:text ex:mixed \"not numeric\" .\n");
+    // Values no numeric comparison matches: they count as no match, not as a
+    // reason to leave the lane.
+    ttl.push_str(
+        "ex:yes ex:mixed true .\nex:no ex:mixed false .\n\
+         ex:day ex:mixed \"2024-01-01\"^^xsd:date .\n\
+         ex:moment ex:mixed \"2024-01-01T00:00:00Z\"^^xsd:dateTime .\n\
+         ex:lang ex:mixed \"zero\"@en .\nex:ref ex:mixed ex:s000 .\n\
+         ex:span ex:mixed \"P1Y2M\"^^xsd:duration .\n\
+         ex:custom ex:mixed \"7\"^^ex:units .\n",
+    );
     for i in 1..=12 {
         ttl.push_str(&format!("ex:h{i} ex:history {i} .\n"));
     }
