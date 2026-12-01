@@ -419,6 +419,50 @@ async fn lanes_that_read_no_class_table_read_none_from_the_store() {
 
 const G1: &str = "http://example.org/g1";
 
+/// Class A in one named graph, B in another, and C in both.
+fn two_graphs() -> String {
+    format!(
+        "@prefix ex: <http://example.org/> .\n\
+         <{G1}> {{ ex:a1 a ex:A ; ex:v 1 . ex:c1 a ex:C ; ex:v 2 . }}\n\
+         ex:g2 {{ ex:b1 a ex:B ; ex:v 3 . ex:c2 a ex:C ; ex:v 4 . ex:c3 a ex:C . }}\n"
+    )
+}
+
+/// A ledger past both budgets and its inline twin, from [`two_graphs`].
+async fn twins(path: &str) -> Fluree {
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("graphs.trig"), two_graphs()).unwrap();
+    let fluree = FlureeBuilder::file(path.to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    for ledger in [LEDGER, INLINE] {
+        fluree
+            .create(ledger)
+            .import(src.path())
+            .execute()
+            .await
+            .unwrap();
+    }
+    reindex(&fluree, 1, 1).await;
+    fluree
+}
+
+async fn head_t(fluree: &Fluree, ledger: &str) -> i64 {
+    fluree
+        .ledger_cached(ledger)
+        .await
+        .unwrap()
+        .clone_state()
+        .await
+        .t()
+}
+
+async fn union_at(fluree: &Fluree, ledger: &str, t: i64) -> Option<Vec<ClassStatEntry>> {
+    let db = fluree.db_at_t(ledger, t).await.unwrap();
+    db.snapshot.stats.as_ref().unwrap().classes.clone()
+}
+
 /// The ledger-wide union as the cached head's snapshot holds it, and merged
 /// with novelty.
 async fn unions(fluree: &Fluree, ledger: &str) -> [Option<Vec<ClassStatEntry>>; 2] {
@@ -456,15 +500,7 @@ async fn update(fluree: &Fluree, ledger: &str, sparql: &str) {
 async fn a_dropped_graph_leaves_the_union_whichever_way_it_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
-    std::fs::write(
-        src.path().join("graphs.trig"),
-        format!(
-            "@prefix ex: <http://example.org/> .\n\
-             <{G1}> {{ ex:a1 a ex:A ; ex:v 1 . ex:c1 a ex:C ; ex:v 2 . }}\n\
-             ex:g2 {{ ex:b1 a ex:B ; ex:v 3 . ex:c2 a ex:C ; ex:v 4 . ex:c3 a ex:C . }}\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(src.path().join("graphs.trig"), two_graphs()).unwrap();
     let path = dir.path().to_string_lossy().to_string();
     let fluree = FlureeBuilder::file(path.clone())
         .without_indexing()
@@ -534,4 +570,121 @@ async fn a_dropped_graph_leaves_the_union_whichever_way_it_is_kept() {
         .unwrap();
     assert_eq!(unions(&cold, LEDGER).await, unions(&cold, INLINE).await);
     assert_eq!(unions(&cold, LEDGER).await[1], recreated[1]);
+}
+
+/// A view as of an earlier `t` reads the class stats an index keeps in its
+/// store as the head does: the union filled, and a graph dropped after the
+/// index taken out of it.
+#[tokio::test]
+async fn a_historical_view_reads_class_stats_kept_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = twins(&dir.path().to_string_lossy()).await;
+    assert_eq!(
+        root_of(&fluree, LEDGER)
+            .await
+            .stats
+            .unwrap()
+            .class_placement,
+        ClassPlacement::AllInStore
+    );
+    let indexed_t = head_t(&fluree, LEDGER).await;
+    let write = "PREFIX ex: <http://example.org/> INSERT DATA { ex:x ex:w 1 }";
+    for ledger in [LEDGER, INLINE] {
+        update(&fluree, ledger, write).await;
+    }
+    let at_index = union_at(&fluree, INLINE, indexed_t).await;
+    assert!(at_index.is_some());
+    assert_eq!(union_at(&fluree, LEDGER, indexed_t).await, at_index);
+
+    for ledger in [LEDGER, INLINE] {
+        update(&fluree, ledger, &format!("DROP GRAPH <{G1}>")).await;
+    }
+    let dropped_t = head_t(&fluree, LEDGER).await;
+    for ledger in [LEDGER, INLINE] {
+        update(&fluree, ledger, write).await;
+    }
+    let after_drop = union_at(&fluree, INLINE, dropped_t).await;
+    assert_ne!(after_drop, at_index);
+    assert_eq!(union_at(&fluree, LEDGER, dropped_t).await, after_drop);
+}
+
+/// A class policy over an index whose class union could not be read from
+/// its store refuses rather than covering only `@id` and `rdf:type`.
+#[tokio::test]
+async fn a_class_policy_refuses_an_unreadable_class_union() {
+    use fluree_db_api::{policy_builder, GovernanceOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = twins(&path).await;
+    let root = root_of(&fluree, LEDGER).await;
+    let union_segment = root
+        .class_store
+        .as_ref()
+        .unwrap()
+        .segments
+        .iter()
+        .find(|s| s.first.g_id == UNION_GRAPH)
+        .unwrap()
+        .cid
+        .address_digest();
+    drop(fluree);
+    let mut removed = 0;
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.to_string_lossy().contains(&union_segment) {
+                std::fs::remove_file(path).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!(removed, 1);
+
+    let cold = FlureeBuilder::file(path)
+        .without_indexing()
+        .build()
+        .unwrap();
+    let state = cold
+        .ledger_cached(LEDGER)
+        .await
+        .unwrap()
+        .clone_state()
+        .await;
+    assert!(state.snapshot.needs_class_union());
+    let policy = |on: serde_json::Value| GovernanceOptions {
+        policy: Some(serde_json::json!([on])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let build = |opts: GovernanceOptions| {
+        let state = &state;
+        async move {
+            policy_builder::build_policy_context_from_opts(
+                &state.snapshot,
+                state.novelty.as_ref(),
+                Some(state.novelty.as_ref()),
+                state.t(),
+                &opts,
+                &[0],
+            )
+            .await
+        }
+    };
+    let on_class = policy(serde_json::json!({
+        "@id": "ex:hidden",
+        "f:onClass": [{"@id": "http://example.org/A"}],
+        "f:action": [{"@id": "f:view"}],
+        "f:allow": false
+    }));
+    assert!(build(on_class).await.is_err());
+    let on_property = policy(serde_json::json!({
+        "@id": "ex:hidden",
+        "f:onProperty": [{"@id": "http://example.org/v"}],
+        "f:action": [{"@id": "f:view"}],
+        "f:allow": false
+    }));
+    assert!(build(on_property).await.is_ok());
 }

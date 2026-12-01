@@ -177,12 +177,11 @@ pub fn store_without_dropped_graphs(
 /// Call before applying the drops; a table that cannot be read leaves the
 /// union as it was.
 pub async fn read_dropped_class_tables(
-    state: &LedgerState,
+    snapshot: &fluree_db_core::LedgerSnapshot,
     store: &BinaryIndexStore,
     g_ids: &[fluree_db_core::GraphId],
 ) {
-    let spilled = state
-        .snapshot
+    let spilled = snapshot
         .stats
         .as_ref()
         .is_some_and(|s| s.class_placement.detail_in_store());
@@ -190,7 +189,7 @@ pub async fn read_dropped_class_tables(
         return;
     }
     if let Err(e) = store
-        .load_class_tables(g_ids, state.snapshot.stats_predicate_keys(), None)
+        .load_class_tables(g_ids, snapshot.stats_predicate_keys(), None)
         .await
     {
         tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");

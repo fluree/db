@@ -1059,10 +1059,20 @@ impl LedgerHandle {
                 db.fill_graph_stats(graphs);
             }
         }
-        fill_class_union(&mut db, &store, index_id, written.as_ref()).await;
+        fill_class_union(&mut db, &store, written.as_ref()).await;
         drop(written);
         db.set_class_table_source(store.class_table_source());
         let index_t = db.t;
+        // The class tables of graphs dropped after this index, read before
+        // the lock so installing does no I/O under it: the drops the head
+        // knows, carried onto the root's registry as installing carries them.
+        if store.class_tables_in_store() {
+            let mut registry = db.graph_registry.clone();
+            registry
+                .merge_graph_drops_by_iri(&self.inner.state.read().await.snapshot.graph_registry);
+            let dropped = registry.dropped_after(index_t);
+            fluree_db_transact::read_dropped_class_tables(&db, &store, &dropped).await;
+        }
 
         // Exclusive lock: apply snapshot (trims novelty, rebuilds dict_novelty),
         // then wire up range_provider with the correct dict_novelty.
@@ -1111,7 +1121,7 @@ impl LedgerHandle {
             }
             let apply_us = phase.elapsed().as_micros() as u64;
             let phase = Instant::now();
-            forget_dropped_class_tables(&mut state.snapshot, &store, index_t).await;
+            forget_dropped_class_union(&mut state.snapshot, index_t);
 
             // Sync namespace codes between store and snapshot (bimap validation).
             crate::ns_helpers::sync_store_and_snapshot_ns(
@@ -1701,14 +1711,7 @@ async fn attach_binary_store_only(
     }
     fill_graph_stats(state, &store, root.stats_store.as_ref(), &index_cid, prev).await;
     if state.snapshot.index_root_id() == Some(&index_cid) {
-        if state.snapshot.needs_class_union() {
-            fill_class_union(Arc::make_mut(&mut state.snapshot), &store, &index_cid, None).await;
-        }
-        if let Some(source) = store.class_table_source() {
-            Arc::make_mut(&mut state.snapshot).set_class_table_source(Some(source));
-            let index_t = root.index_t;
-            forget_dropped_class_tables(&mut state.snapshot, &store, index_t).await;
-        }
+        attach_store_class_stats(&mut state.snapshot, &store, root.index_t).await;
     }
     state.dict_novelty = Arc::new(DictNovelty::with_watermarks(
         state.snapshot.subject_watermarks.clone(),
@@ -1787,15 +1790,33 @@ async fn fill_graph_stats(
     }
 }
 
-/// Take the class tables of the graphs dropped after the index out of the
-/// snapshot's ledger-wide union, when the index keeps them in its statistics
-/// store: read them, then forget them, which takes each out once. A drop
-/// applied before they could be read left the union as it was.
-async fn forget_dropped_class_tables(
+/// Attach what an index's statistics store keeps of `snapshot`'s class
+/// stats, when it keeps the per-graph tables: the ledger-wide union if the
+/// root keeps that there too, where the per-graph tables are found once
+/// read, and the tables of the graphs dropped after the index, which leave
+/// the union. Every loader of a root for a snapshot to serve calls this, but
+/// the live install, which reads before its lock and forgets under it.
+pub(crate) async fn attach_store_class_stats(
     snapshot: &mut Arc<LedgerSnapshot>,
     store: &BinaryIndexStore,
     index_t: i64,
 ) {
+    if !store.class_tables_in_store() {
+        return;
+    }
+    let snap = Arc::make_mut(snapshot);
+    fill_class_union(snap, store, None).await;
+    snap.set_class_table_source(store.class_table_source());
+    let dropped = snap.graph_registry.dropped_after(index_t);
+    fluree_db_transact::read_dropped_class_tables(snap, store, &dropped).await;
+    forget_dropped_class_union(snapshot, index_t);
+}
+
+/// Take the class tables of the graphs dropped after the index out of the
+/// snapshot's ledger-wide union, when the index keeps them in its statistics
+/// store, from what has been read of them (each once:
+/// [`LedgerSnapshot::forget_graph_stats`]). No I/O: read them first.
+fn forget_dropped_class_union(snapshot: &mut Arc<LedgerSnapshot>, index_t: i64) {
     if !snapshot
         .stats
         .as_ref()
@@ -1804,25 +1825,18 @@ async fn forget_dropped_class_tables(
         return;
     }
     let dropped = snapshot.graph_registry.dropped_after(index_t);
-    if dropped.is_empty() {
-        return;
+    if !dropped.is_empty() {
+        Arc::make_mut(snapshot).forget_graph_stats(&dropped);
     }
-    if let Err(e) = store
-        .load_class_tables(&dropped, snapshot.stats_predicate_keys(), None)
-        .await
-    {
-        tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");
-    }
-    Arc::make_mut(snapshot).forget_graph_stats(&dropped);
 }
 
 /// Fill the snapshot's ledger-wide class union from its root's statistics
-/// store, when the root keeps it there. Like the per-graph stats it serves
-/// estimates only, so an unreadable store leaves it unknown.
+/// store, when the root keeps it there. One that cannot be read stays
+/// unknown, which the planner estimates around and a class-scoped policy
+/// refuses to evaluate without.
 async fn fill_class_union(
     snapshot: &mut LedgerSnapshot,
     store: &BinaryIndexStore,
-    index_cid: &ContentId,
     written: Option<&fluree_db_binary_index::read::written::WrittenObjects>,
 ) {
     use fluree_db_binary_index::format::class_store::UNION_GRAPH;
@@ -1838,7 +1852,7 @@ async fn fill_class_union(
         Ok(()) => store.class_table(UNION_GRAPH),
         Err(e) => {
             tracing::warn!(
-                index = %index_cid,
+                index = ?snapshot.index_root_id(),
                 error = %e,
                 "class store unreadable; class union left unknown"
             );
@@ -3412,6 +3426,36 @@ impl LedgerManager {
                     return Ok(NotifyResult::Reloaded);
                 }
 
+                // The class tables of graphs these commits drop, read before
+                // the lock, so the drops take them out of the ledger-wide
+                // union without I/O under it. A graph the read misses keeps
+                // the union as it was until the next install.
+                if commits.iter().any(|c| !c.graph_drops.is_empty()) {
+                    let view = handle.snapshot().await;
+                    if let Some(store) = view
+                        .snapshot
+                        .range_provider
+                        .as_ref()
+                        .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
+                        .map(|brp| Arc::clone(brp.store()))
+                    {
+                        let dropped: Vec<fluree_db_core::GraphId> = commits
+                            .iter()
+                            .flat_map(|c| {
+                                view.snapshot
+                                    .graph_registry
+                                    .graph_ids_of_drops(&c.graph_drops)
+                            })
+                            .collect();
+                        fluree_db_transact::read_dropped_class_tables(
+                            &view.snapshot,
+                            &store,
+                            &dropped,
+                        )
+                        .await;
+                    }
+                }
+
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 let translation_prefetch: Option<(
                     Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -3468,21 +3512,6 @@ impl LedgerManager {
                         .map(|brp| Arc::clone(brp.store()));
                     if provider_store.is_some() {
                         Arc::make_mut(&mut write_guard.state_mut().snapshot).range_provider = None;
-                    }
-                    // The class tables of graphs these commits drop, so the
-                    // drops take them out of the ledger-wide union.
-                    if let Some(store) = provider_store.as_deref() {
-                        let state = write_guard.state();
-                        let dropped: Vec<fluree_db_core::GraphId> = commits
-                            .iter()
-                            .flat_map(|c| {
-                                state
-                                    .snapshot
-                                    .graph_registry
-                                    .graph_ids_of_drops(&c.graph_drops)
-                            })
-                            .collect();
-                        fluree_db_transact::read_dropped_class_tables(state, store, &dropped).await;
                     }
 
                     // Apply commits, capturing the first error instead of `?`-ing
