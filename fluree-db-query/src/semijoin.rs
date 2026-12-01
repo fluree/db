@@ -240,6 +240,8 @@ impl SemijoinOperator {
                 any_solution(
                     Box::new(seed),
                     &self.inner_patterns,
+                    // Apart from the key-set build's slot 0.
+                    1,
                     self.stats.clone(),
                     &self.planning,
                     ctx,

@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -390,6 +390,42 @@ fn instrument(
         runtime_details: None,
         stats: NodeStats::default(),
     })
+}
+
+/// Slots for the subquery clauses (`EXISTS`, pattern comprehensions) of one
+/// expression, numbered in the order a walk of it reaches them: the inner
+/// trees two clauses build stay two nodes even when their roots are the same
+/// operator, and one clause rebuilt per row stays one node. The top bits keep
+/// them apart from the small fixed slots (a branch index, 0) and from each
+/// other's kind.
+pub(crate) struct ClauseSlots {
+    next: AtomicU32,
+    tag: u32,
+}
+
+impl ClauseSlots {
+    const TAGS: u32 = 0b11 << 30;
+
+    /// For the clauses an expression resolves once per row.
+    pub(crate) fn per_row() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            tag: 0b10 << 30,
+        }
+    }
+
+    /// For the clauses an expression resolves once per batch.
+    pub(crate) fn per_batch() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            tag: Self::TAGS,
+        }
+    }
+
+    /// The next clause's slot.
+    pub(crate) fn next(&self) -> u32 {
+        self.tag | (self.next.fetch_add(1, Ordering::Relaxed) & !Self::TAGS)
+    }
 }
 
 /// Prepare's hook: when a profile is armed, record how long a top-level
