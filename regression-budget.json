@@ -26,6 +26,12 @@
       "fulltext_query": {
         "small": 5.0
       },
+      "query_string_prefix_count": {
+        "small": 5.0
+      },
+      "query_numeric_range_count": {
+        "small": 5.0
+      },
       "import_bulk": {
         "tiny": 10.0,
         "small": 5.0,
