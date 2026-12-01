@@ -3503,6 +3503,17 @@ impl LedgerManager {
         Ok(self.nameservice_mode.reader().lookup(ledger_id).await?)
     }
 
+    /// Bring the cached `ledger_id` up to `t` if it is behind, or wait for
+    /// the catch-up already in flight on it ([`Self::catch_up`]). Nothing
+    /// when it is not cached. Best effort: `false` when it is still behind.
+    #[cfg(feature = "iceberg")]
+    pub(crate) async fn catch_up_to(&self, ledger_id: &LedgerId, t: i64) -> Result<bool> {
+        match self.ready_handle(ledger_id).await {
+            Some(handle) => self.catch_up(&handle, Some(t)).await,
+            None => Ok(false),
+        }
+    }
+
     /// The line of the cached ledger, for a record its caller is about to
     /// read and pass to [`Self::notify_planned`]. A ledger not cached now has
     /// a line no handle has.
@@ -3535,12 +3546,71 @@ impl LedgerManager {
 // Tests
 // ============================================================================
 
+#[cfg(all(test, feature = "iceberg"))]
+#[path = "../tests/support/recording_ns.rs"]
+#[allow(dead_code)]
+mod recording_ns;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn id(s: &str) -> LedgerId {
         LedgerId::parse(s).unwrap()
+    }
+
+    /// An instance whose cached copy of `ledger` is three commits behind one
+    /// sharing its storage, the nameservice it reads, and the current `t`.
+    #[cfg(feature = "iceberg")]
+    async fn instance_behind(
+        ledger: &str,
+    ) -> (
+        crate::Fluree,
+        Arc<super::recording_ns::RecordingLookups>,
+        i64,
+    ) {
+        use crate::{FlureeBuilder, NameServiceMode};
+        let storage = fluree_db_core::MemoryStorage::new();
+        let names = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+        let writer = FlureeBuilder::memory()
+            .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone()));
+        let mut state = writer.create_ledger(ledger).await.unwrap();
+
+        let recording = Arc::new(super::recording_ns::RecordingLookups::new(names));
+        let reader = FlureeBuilder::memory()
+            .build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+        reader.ledger_cached(ledger).await.unwrap();
+        for n in 0..3 {
+            let data =
+                serde_json::json!({"@id": format!("http://ex.org/{n}"), "http://ex.org/p": n});
+            state = writer.insert(state, &data).await.unwrap().ledger;
+        }
+        (reader, recording, state.t())
+    }
+
+    /// Requests that find one cached ledger behind together catch it up once:
+    /// one reads the record and applies its commits, and the rest wait for it
+    /// and find the ledger caught up, rather than reload it.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn concurrent_requests_catch_a_ledger_up_once() {
+        use super::recording_ns::Asked;
+        let ledger = id("catch-up-once:main");
+        let (reader, names, t) = instance_behind(&ledger).await;
+        let manager = reader.ledger_manager().unwrap();
+        let line = manager.line_of(&ledger).await;
+        let before = names.asked().len();
+
+        let caught_up =
+            futures::future::join_all((0..8).map(|_| manager.catch_up_to(&ledger, t))).await;
+
+        assert!(caught_up.into_iter().all(|r| r.unwrap()));
+        assert_eq!(manager.current_t(&ledger).await, Some(t));
+        assert_eq!(
+            names.asked()[before..],
+            [(Asked::Record, ledger.to_string())]
+        );
+        assert_eq!(manager.line_of(&ledger).await, line, "it was not reloaded");
     }
 
     #[test]

@@ -344,6 +344,18 @@ impl SparqlParams {
         Ok(())
     }
 
+    /// Refuse `analyze=true` on an endpoint that does not run it, so it is
+    /// never a silent no-op: a plan or an answer read as the measured run.
+    pub(crate) fn refuse_analyze(&self, endpoint: &str) -> Result<()> {
+        if !self.analyze {
+            return Ok(());
+        }
+        Err(ServerError::bad_request(format!(
+            "`analyze=true` is not supported on {endpoint}; it runs on a ledger's explain \
+             endpoint (/v1/fluree/explain/<ledger>) for a SPARQL query without FROM clauses"
+        )))
+    }
+
     /// Whether the request names a dataset through protocol parameters.
     pub(crate) fn has_dataset(&self) -> bool {
         !self.default_graph_uri.is_empty() || !self.named_graph_uri.is_empty()
@@ -757,6 +769,7 @@ pub async fn query(
     // Detect input format before span creation so otel.name is set at open time
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else if headers.is_cypher_query() {
@@ -1182,6 +1195,7 @@ pub async fn query_ledger(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {
@@ -1574,6 +1588,11 @@ pub async fn explain_ledger(
         None, // tenant_id not yet supported
         Some(input_format),
     );
+    // As `/query`: `analyze=true` runs the query, so it runs under the
+    // request's verified identity, timeout and disconnect handling.
+    let timeout_ms = state.config.query_timeout_ms;
+    let server_identity = headers.server_identity.clone();
+    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
     async move {
         let span = tracing::Span::current();
 
@@ -1698,9 +1717,15 @@ pub async fn explain_ledger(
             };
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
             let result = if params.analyze {
+                // The header's fuel cap, which `/query` applies through its
+                // tracker, merged with the text's `# PRAGMA max-fuel` above.
+                let mut options = params.execution_options(&state);
+                if let Some(max_fuel) = headers.to_tracking_options().max_fuel {
+                    options = options.with_max_fuel(max_fuel);
+                }
                 state
                     .fluree
-                    .explain_analyze(&db, sparql.as_str(), params.execution_options(&state))
+                    .explain_analyze(&db, sparql.as_str(), options)
                     .await
             } else {
                 state
@@ -1855,6 +1880,8 @@ pub async fn explain_ledger(
         Ok(Json(result))
     }
     .instrument(span)
+    .await
+    })
     .await
 }
 
@@ -3053,7 +3080,7 @@ async fn execute_query(
             // source gets the explicit format error (matching the SPARQL
             // handler). A genuinely-missing ledger returns a clean NotFound
             // (404 + NotFound span) instead of being misreported by that path.
-            if state.fluree.resolve_graph_source(ledger_id).await?.is_some() {
+            if state.fluree.is_graph_source(ledger_id).await? {
                 if let Some(fmt) = delimited {
                     return Err(ServerError::not_acceptable(format!(
                         "{} format not supported for graph source queries",
@@ -3790,7 +3817,7 @@ async fn execute_sparql_ledger(
             // genuinely-missing ledger still propagates its not-found.
             if let Err(e) = load_ledger_or_missing(state, ledger_id, &span).await {
                 let is_not_found = matches!(&e, ServerError::Api(api) if api.is_not_found());
-                if !(is_not_found && state.fluree.resolve_graph_source(ledger_id).await?.is_some())
+                if !(is_not_found && state.fluree.is_graph_source(ledger_id).await?)
                 {
                     report_missing_ledger(&span, &e);
                     return Err(e);
@@ -3996,7 +4023,7 @@ async fn execute_sparql_ledger(
                 // registered source reports the JSON-only format errors before
                 // running via the R2RML-aware single-target path. A genuinely-
                 // missing ledger returns a clean NotFound.
-                if state.fluree.resolve_graph_source(ledger_id).await?.is_some() {
+                if state.fluree.is_graph_source(ledger_id).await? {
                     if wants_sparql_xml || graph_format.is_some() {
                         return Err(ServerError::not_acceptable(
                             "Only JSON output is supported for graph source queries".to_string(),
@@ -4322,6 +4349,7 @@ pub async fn explain(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the connection explain endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {

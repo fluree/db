@@ -800,6 +800,36 @@ async fn single_node_round_trip_via_http() {
         .await;
 }
 
+/// A cluster member's builds stage under `--index-staging-dir`. Its first
+/// build of a ledger is a full rebuild, which leaves
+/// `{dir}/{name}/{branch}/tmp_import` behind once it has removed its session
+/// directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_members_builds_stage_under_the_index_staging_dir() {
+    let staging = TempDir::new().expect("staging tempdir");
+    let config = ServerConfig {
+        index_staging_dir: Some(staging.path().to_path_buf()),
+        ..Default::default()
+    };
+    let cluster = TestCluster::spawn_with_config(1, LivenessConfig::default(), config).await;
+    cluster.bootstrap().await;
+
+    let leader = cluster.current_leader().await.expect("leader");
+    let ledger = "staging:main";
+    cluster.create_ledger(leader, ledger).await;
+    cluster.insert_subject(leader, ledger, "a", "A").await;
+
+    let staged = staging.path().join("staging/main/tmp_import");
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !staged.is_dir() {
+        assert!(
+            Instant::now() < deadline,
+            "no build staged under the index staging dir"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Writes sent to a follower are forwarded to the leader, replicated,
 /// and visible on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1149,6 +1179,134 @@ async fn push_with_merges_through_a_follower() {
         stored.is_ok(),
         "txn blob {txn} of dev's commit is not stored"
     );
+}
+
+/// A no-op update on a ledger created with no commit, whose branch a
+/// follower's worker runs: the follower completes the entry through the
+/// leader, and the client gets the no-op's receipt at `t` 0, as outside a
+/// cluster, on the first try and on a retry under the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_op_on_a_ledger_with_no_commit_completes_through_the_leader() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+
+    init_test_tracing();
+    let cluster = TestCluster::spawn(3).await;
+    cluster.bootstrap().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let mut voters = read_eligible_voters(&cluster, leader).await;
+    if voters.is_empty() {
+        voters = cluster.nodes.iter().map(|n| n.node_id).collect();
+    }
+    let name = (0..)
+        .map(|i| format!("raft-noop-{i}"))
+        .find(|name| owner(&RefKey::new(name, "main"), &voters).is_some_and(|o| o != leader))
+        .expect("a name a follower owns");
+    let ledger = format!("{name}:main");
+    cluster.create_ledger(leader, &ledger).await;
+
+    let update = json!({
+        "ledger": ledger,
+        "where": {"@id": "?s", "http://example.org/p": "?o"},
+        "delete": {"@id": "?s", "http://example.org/p": "?o"}
+    });
+    for attempt in ["first", "retry"] {
+        let resp = cluster
+            .client
+            .post(format!("{}/v1/fluree/update", cluster.public_url(leader)))
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "noop")
+            .body(update.to_string())
+            .send()
+            .await
+            .expect("update request");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("json body");
+        assert!(status.is_success(), "{attempt}: {status}: {body}");
+        assert_eq!(body["t"], 0, "{attempt}: {body}");
+    }
+
+    cluster
+        .insert_subject(leader, &ledger, "alice", "Alice")
+        .await;
+    for node in &cluster.nodes {
+        cluster
+            .wait_for_names(node.node_id, &ledger, &["Alice"], DEFAULT_TIMEOUT)
+            .await;
+    }
+}
+
+/// Writes that find novelty full, on a branch a follower's worker runs,
+/// wait for the leader's indexer to drain it and then commit: every one is
+/// answered with its commit. The worker's view has to take up each index
+/// the leader publishes for a wait to end. (The embedded node's
+/// `a_write_that_finds_novelty_full_commits_once_a_build_drains_it` holds
+/// the build back past the staging retries; here the indexer is real and
+/// usually faster.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_that_find_novelty_full_commit_once_the_indexer_drains_it() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+
+    init_test_tracing();
+    // A write below is about 34 KB of novelty: two do not fit.
+    let config = ServerConfig {
+        reindex_min_bytes: 1,
+        reindex_max_bytes: Some(56_000),
+        ..ServerConfig::default()
+    };
+    let cluster = TestCluster::spawn_with_config(3, LivenessConfig::default(), config).await;
+    cluster.bootstrap().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let mut voters = read_eligible_voters(&cluster, leader).await;
+    if voters.is_empty() {
+        voters = cluster.nodes.iter().map(|n| n.node_id).collect();
+    }
+    let name = (0..)
+        .map(|i| format!("raft-novelty-{i}"))
+        .find(|name| owner(&RefKey::new(name, "main"), &voters).is_some_and(|o| o != leader))
+        .expect("a name a follower owns");
+    let ledger = format!("{name}:main");
+    cluster.create_ledger(leader, &ledger).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("client");
+    let writes = (0..12).map(|round| {
+        let graph: Vec<serde_json::Value> = (0..200)
+            .map(|i| {
+                json!({
+                    "@id": format!("ex:r{round}-{i}"),
+                    "ex:name": format!("Item {round}-{i}"),
+                    "ex:rank": i
+                })
+            })
+            .collect();
+        let body = json!({
+            "ledger": ledger,
+            "@context": {"ex": "http://example.org/"},
+            "insert": graph
+        });
+        let request = client
+            .post(format!("{}/v1/fluree/update", cluster.public_url(leader)))
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", format!("round-{round}"))
+            .body(body.to_string());
+        async move {
+            let resp = request.send().await.expect("update request");
+            let status = resp.status();
+            (round, status, resp.text().await.unwrap_or_default())
+        }
+    });
+    let mut ts = Vec::new();
+    for (round, status, body) in futures::future::join_all(writes).await {
+        assert!(status.is_success(), "round {round}: {status}: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("json");
+        ts.push(body["t"].as_i64().expect("t"));
+    }
+    ts.sort_unstable();
+    assert_eq!(ts, (1..=12).collect::<Vec<_>>());
 }
 
 /// Regression test for the event-bus wiring bug fixed in this branch.
@@ -2016,7 +2174,7 @@ async fn every_node_journals_the_shared_root_under_its_own_log() {
 /// it by the log that holds the commit keys, abandons that log as a crash
 /// would, stops the node, and removes every commit file from the shared
 /// root. A surviving node explicitly reads a missing payload through its
-/// storage, applies the stopped node's log, and serves the data. A query alone
+/// storage and gets it back from the stopped node's log, and serves the data. A query alone
 /// may use cached state or an index without ever reading a missing commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_survivors_miss_applies_the_stopped_workers_log() {
@@ -2091,6 +2249,13 @@ async fn a_survivors_miss_applies_the_stopped_workers_log() {
     );
     let worker = workers[0];
 
+    // Lose the payloads while the worker's log is still live. Once it is
+    // abandoned, any node's miss on the shared root applies it and retires its
+    // segments; removing the files after that would lose them for good.
+    let expected_payload = std::fs::read(&commits[0]).expect("read payload before simulated loss");
+    for path in &commits {
+        std::fs::remove_file(path).expect("remove a payload the crash lost");
+    }
     let (_, probe) = probes.iter().find(|(id, _)| *id == worker).unwrap();
     probe.simulate_crash_for_test();
     let index = cluster
@@ -2099,10 +2264,6 @@ async fn a_survivors_miss_applies_the_stopped_workers_log() {
         .position(|n| n.node_id == worker)
         .expect("worker is a node");
     cluster.nodes[index].shutdown().await;
-    let expected_payload = std::fs::read(&commits[0]).expect("read payload before simulated loss");
-    for path in &commits {
-        std::fs::remove_file(path).expect("remove a payload the crash lost");
-    }
 
     // Read through a surviving node's actual storage, bypassing ledger/index
     // caches. Query success alone does not prove a storage miss occurred.
@@ -2374,4 +2535,105 @@ async fn a_replica_without_a_quorum_serves_history_from_its_journal() {
     let (status, body) = cluster.names_as_of(last, ledger, "c", 3).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(cluster.query_names(last, ledger).await, vec!["C"]);
+}
+
+/// The commit and index `t` `node`'s replicated state records for
+/// `ledger_id`.
+async fn replicated_heads(node: &TestNode, ledger_id: &str) -> (i64, i64) {
+    node._state
+        .fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("lookup")
+        .map_or((0, 0), |record| (record.commit_t, record.index_t))
+}
+
+/// Each branch's owner indexes it once novelty reaches
+/// `--reindex-min-bytes`, and a follower publishes through the leader.
+/// The leader does not build after every commit. With catch-up re-sweeps
+/// off, the owner's publish is the only way the index can advance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_indexes_the_branch_it_owns_once_novelty_reaches_the_threshold() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+
+    init_test_tracing();
+    let cluster = TestCluster::spawn_with_config(
+        3,
+        LivenessConfig::default(),
+        ServerConfig {
+            reindex_min_bytes: 512 * 1024,
+            indexer_catchup_interval_secs: 0,
+            ..Default::default()
+        },
+    )
+    .await;
+    cluster.bootstrap().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let voters: Vec<NodeId> = cluster.nodes.iter().map(|n| n.node_id).collect();
+    let ledger = (0..)
+        .map(|i| format!("raft/owned-{i}"))
+        .find(|name| owner(&RefKey::new(name, "main"), &voters).is_some_and(|o| o != leader))
+        .expect("some ledger is owned by a follower");
+    let ledger_id = format!("{ledger}:main");
+    let leader_node = cluster
+        .nodes
+        .iter()
+        .find(|n| n.node_id == leader)
+        .expect("leader is a node");
+
+    cluster.create_ledger(leader, &ledger).await;
+    for i in 0..5 {
+        cluster
+            .insert_subject(leader, &ledger, &format!("small-{i}"), "small")
+            .await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        replicated_heads(leader_node, &ledger_id).await,
+        (5, 0),
+        "small commits stay below the threshold, so nothing indexes them"
+    );
+
+    let filler = "x".repeat(200);
+    let graph: Vec<_> = (0..4000)
+        .map(|i| json!({"@id": format!("ex:big-{i}"), "ex:name": format!("{filler}{i}")}))
+        .collect();
+    let resp = cluster
+        .client
+        .post(format!("{}/v1/fluree/insert", cluster.public_url(leader)))
+        .header("content-type", "application/json")
+        .header("fluree-ledger", &ledger)
+        .body(json!({"@context": {"ex": "http://example.org/"}, "@graph": graph}).to_string())
+        .send()
+        .await
+        .expect("insert request");
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    // The owner indexes through the commit that crossed the threshold, not
+    // the head its own replicated state held when the leader answered.
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    loop {
+        let heads = replicated_heads(leader_node, &ledger_id).await;
+        if heads == (6, 6) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let id = fluree_db_core::LedgerId::parse(&ledger_id).expect("ledger id");
+            let mut indexers = Vec::new();
+            for node in &cluster.nodes {
+                let status = match node._state.fluree.indexer_handle() {
+                    Some(handle) => format!("{:?}", handle.status(&id).await),
+                    None => "no indexer".to_string(),
+                };
+                indexers.push((node.node_id, status));
+            }
+            panic!(
+                "the owner's index never reached the large commit: {heads:?}; leader {leader}, \
+                 indexers {indexers:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

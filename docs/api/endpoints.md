@@ -1728,7 +1728,7 @@ POST /explain[/{ledger...}]
 - SPARQL body: returns the plan for the parsed SPARQL query. On the ledger-scoped endpoint (`/explain/{ledger}`) a `FROM` must name the path's ledger, optionally with a time pin (`FROM <mydb:main@t:5>`), and the plan is for that snapshot.
 - A time pin in the path (`/explain/{ledger}@t:5`) plans against that snapshot, with the same forms and rules as [`/query/{ledger}`](#post-queryledger). On a pinned path a SPARQL `FROM` must repeat the pin.
 - Cypher body (`Content-Type: application/cypher`): returns the plan for the lowered Cypher query. Accepts raw Cypher or the `{"cypher": "...", "params": {...}}` envelope — `$param` references are substituted before lowering, exactly like `/query`. Ledger-scoped endpoint only (the connection-scoped `/explain` returns 400 for Cypher).
-- `analyze=true` (ledger-scoped endpoint, SPARQL without `FROM`): runs the query and returns the operator tree that executed, with actual rows and inclusive time per node. See [Explain Analyze](../query/explain.md#explain-analyze). Other lanes return 400 for it, as does a policy-scoped request.
+- `analyze=true` (ledger-scoped endpoint, SPARQL without `FROM`): runs the query, under the caller's identity and the `fluree-max-fuel` header as `/query` would, and returns the operator tree that executed, with actual rows and inclusive time per node. See [Explain Analyze](../query/explain.md#explain-analyze). Other lanes, the connection-scoped `/explain` and the query endpoints return 400 for it, as does a request under a policy (a ledger's configured default included). The report is diagnostic output whose shape can change between releases.
 - SPARQL UPDATE is rejected (HTTP 400) — use `/update` for updates.
 - Same ledger-scope enforcement for Bearer tokens as `/query`.
 
@@ -1738,7 +1738,7 @@ A JSON object describing the logical / physical plan. Shape mirrors the query en
 
 **Status Codes:**
 - `200 OK` — plan returned
-- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, or a malformed or conflicting time pin
+- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, a malformed or conflicting time pin, or `analyze=true` where it does not run (including a fuel limit it exceeds)
 - `401 Unauthorized` — authentication required and missing
 - `404 Not Found` — ledger not found or not authorized
 

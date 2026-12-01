@@ -812,7 +812,11 @@ async fn shacl_enforced(db: &GraphDb) -> bool {
     };
     resolved
         .as_ref()
-        .and_then(|resolved| crate::config_resolver::merge_shacl_opts(resolved, None, None))
+        .and_then(|resolved| {
+            crate::config_resolver::merge_shacl_opts(resolved, None, None)
+                .ok()
+                .flatten()
+        })
         .is_some_and(|shacl| shacl.enabled)
 }
 

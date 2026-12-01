@@ -344,7 +344,7 @@ Example connection config (`connection.jsonld`):
 
 - `--connection-config` and `--storage-path` are mutually exclusive. If both are set, `--connection-config` takes precedence (a warning is logged).
 - Server-level settings (`--cache-max-mb`, `--indexing-enabled`, `--reindex-min-bytes`, `--reindex-max-bytes`) override any equivalent values from the connection config.
-- `--indexing-enabled` defaults to `true`. Set `--indexing-enabled=false` (or `FLUREE_INDEXING_ENABLED=false`, or `[server.indexing] enabled = false`) only when a separate peer/indexer process owns index maintenance for the same storage. File storage is not shared that way: the server locks its directory ([One process per directory](storage.md#one-process-per-directory)).
+- `--indexing-enabled` defaults to `true`. Set `--indexing-enabled=false` (or `FLUREE_INDEXING_ENABLED=false`, or `[server.indexing] enabled = false`) only when a separate peer/indexer process owns index maintenance for the same storage. File storage is not shared that way: the server locks its directory ([One process per directory](storage.md#one-process-per-directory)). A Raft cluster member refuses to start with it: each member indexes the branches it owns ([Raft clusters](raft-clusters.md#indexing)).
 - AWS credentials and region are resolved via the standard AWS SDK chain (env vars, instance profile, `~/.aws/config`, etc.) — they are not part of the connection config.
 - The connection config can use `envVar` indirection for sensitive fields like S3 bucket names or encryption keys (see [ConfigurationValue](../reference/connection-config-jsonld.md#configurationvalue-env-var-indirection)).
 
@@ -507,9 +507,10 @@ Enable background indexing and configure novelty backpressure thresholds:
 
 | Flag                  | Env Var                    | Default   | Description                                     |
 | --------------------- | -------------------------- | --------- | ----------------------------------------------- |
-| `--indexing-enabled`  | `FLUREE_INDEXING_ENABLED`  | `true`    | Enable background indexing (set `false` only when an external indexer process owns this storage) |
+| `--indexing-enabled`  | `FLUREE_INDEXING_ENABLED`  | `true`    | Enable background indexing (set `false` only when an external indexer process owns this storage; refused on a Raft cluster member) |
 | `--reindex-min-bytes` | `FLUREE_REINDEX_MIN_BYTES` | `100`     | Soft threshold (triggers background indexing; default ≈ reindex every commit) |
-| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up — nothing waits or queues; clients should retry |
+| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up, and clients should retry. On a [Raft cluster](raft-clusters.md#submission-flow-writes) a transaction, revert or merge waits in its branch's queue for the indexer instead (parked up to 10 minutes; `504` after 60 s through a follower). A transaction whose own novelty reaches the threshold is refused with 413 `err:db/NoveltyDeltaTooLarge` |
+| `--index-staging-dir`  | `FLUREE_INDEX_STAGING_DIR`  | `$TMPDIR/fluree-index` | Directory index builds stage in. A full rebuild writes sorted commit runs, dictionaries and leaves here while it runs and removes them when it ends. Applies to background indexing, an admin reindex, a bulk import (unless `FLUREE_IMPORT_DIR` is set), and under Raft the leader's catch-up sweeps. On many Linux hosts `$TMPDIR` is a RAM-backed tmpfs, so set this to a disk with room for a large rebuild. Make it readable only by the server's user, and give each instance its own: crash cleanup judges sessions by process id, so a directory shared across containers or hosts is not safe. The files are not encrypted, so with [encryption at rest](../security/encryption.md#index-build-staging) put it on an encrypted volume |
 
 Index garbage-collection retention (see [Index Retention](../indexing-and-search/background-indexing.md#index-retention)). The age guard (`--gc-min-time-mins`) decides, the ceiling (`--gc-hard-max-old-indexes`) backs it up for ledgers that publish fast, and the floor (`--gc-max-old-indexes`) is optional. These settings apply only on a server that runs the indexer; a peer, or a server with indexing disabled, collects nothing:
 
@@ -526,6 +527,7 @@ Config file equivalent:
 enabled = true
 reindex_min_bytes = 100            # ≈ every commit — soft trigger
 # reindex_max_bytes = 536870912    # 512 MB — defaults to 20% of system RAM if omitted
+# index_staging_dir = "/var/lib/fluree-index-staging"  # defaults to $TMPDIR/fluree-index
 # gc_max_old_indexes = 0
 # gc_min_time_mins = 15
 # gc_hard_max_old_indexes = 10     # past 10 old versions, collect even inside the age guard
@@ -1239,6 +1241,10 @@ It is the `mimalloc` Cargo feature, on by default.
   R2RML/Iceberg graph-source scans, which materialize many RDF terms in
   parallel: TPC-H Q1 over a 6M-row Iceberg table took ~62s with the system
   allocator and ~31s with mimalloc.
+
+**Version:** mimalloc v2.2.4, pinned exactly in the workspace `Cargo.toml`.
+mimalloc v3 was measured in November 2026 and not adopted; see
+[mimalloc v3 evaluation](../design/mimalloc-v3-evaluation.md).
 
 **Building without it:** turn off default features and list the ones you
 want, for example
