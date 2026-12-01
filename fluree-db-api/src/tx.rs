@@ -698,9 +698,38 @@ pub(crate) async fn list_storage_for_write(
     }
 }
 
+/// [`list_storage_for_write`], memoized on the ledger's handle. The setting
+/// is read from the config graph, which changes only when the config-write
+/// marker advances; the index `t` in the key covers a reindex resetting it.
+async fn list_storage_cached(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    let handle = match fluree.ledger_manager() {
+        Some(mgr) => mgr.get_loaded_handle(&ledger.snapshot.ledger_id).await,
+        None => None,
+    };
+    let key = (ledger.snapshot.t, ledger.novelty.config_write_t);
+    if let Some(hit) = match &handle {
+        Some(handle) => handle.list_storage_cache_get(key).await,
+        None => None,
+    } {
+        return Ok(hit);
+    }
+    let storage = list_storage_for_write(ledger).await?;
+    if let Some(handle) = handle {
+        handle.list_storage_cache_put(key, storage).await;
+    }
+    Ok(storage)
+}
+
 /// How a write stores lists: as the ledger stored them before the request
 /// the write is an operation of, else at the head it stages on.
 async fn write_list_storage(
+    fluree: &crate::Fluree,
     ledger: &LedgerState,
     request: Option<&RequestGovernance>,
 ) -> std::result::Result<
@@ -709,7 +738,7 @@ async fn write_list_storage(
 > {
     match request {
         Some(request) => request.list_storage().await,
-        None => list_storage_for_write(ledger).await,
+        None => list_storage_cached(fluree, ledger).await,
     }
 }
 
@@ -3215,7 +3244,7 @@ impl crate::Fluree {
         #[cfg(feature = "shacl")]
         let shacl_request = ShaclRequest::take(&mut txn, policy);
 
-        let options = options.with_list_storage(write_list_storage(&ledger, request).await?);
+        let options = options.with_list_storage(write_list_storage(self, &ledger, request).await?);
         // The staged delta, not the Txn's: it includes graphs `GRAPH ?g`
         // templates resolved to, and drives per-graph config lookup.
         //
@@ -4575,7 +4604,7 @@ impl crate::Fluree {
         let base_t = ledger.t();
         let txn_id = generate_txn_id();
 
-        let list_storage = write_list_storage(&ledger, request)
+        let list_storage = write_list_storage(self, &ledger, request)
             .await
             .map_err(ApiError::from)?;
 

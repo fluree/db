@@ -228,6 +228,10 @@ struct ConfigCacheEntry {
     /// Resolved config at `key`. `None` (with `key = Some(_)`) memoizes the
     /// "ledger declares no config" result so unconfigured ledgers skip the scan.
     config: Option<Arc<LedgerConfig>>,
+    /// How the ledger stores lists, keyed by the index `t` and the
+    /// config-write marker it was read at: the index `t` changes when a
+    /// reindex resets the marker, so a reset never meets an entry read before.
+    list_storage: Option<((i64, i64), fluree_db_core::ledger_config::ListStorage)>,
 }
 
 /// Log once per ledger load when the ledger holds shapes that no graph's
@@ -624,6 +628,26 @@ impl LedgerHandle {
         let mut entry = self.inner.config_cache.write().await;
         entry.key = Some(key);
         entry.config = config;
+    }
+
+    /// The cached list storage, if it was read at `key`.
+    pub(crate) async fn list_storage_cache_get(
+        &self,
+        key: (i64, i64),
+    ) -> Option<fluree_db_core::ledger_config::ListStorage> {
+        let entry = self.inner.config_cache.read().await;
+        entry
+            .list_storage
+            .and_then(|(at, storage)| (at == key).then_some(storage))
+    }
+
+    /// Store the list storage read at `key`.
+    pub(crate) async fn list_storage_cache_put(
+        &self,
+        key: (i64, i64),
+        storage: fluree_db_core::ledger_config::ListStorage,
+    ) {
+        self.inner.config_cache.write().await.list_storage = Some((key, storage));
     }
 
     /// Drop the resolved-config entry so the next read re-resolves.

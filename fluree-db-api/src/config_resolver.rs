@@ -142,7 +142,6 @@ async fn read_ledger_config(
     let serving = read_serving_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let query = read_query_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let indexing = read_indexing_defaults(snapshot, overlay, to_t, &config_sid).await?;
-    let data_model = read_data_model(snapshot, overlay, to_t, &config_sid).await?;
     let graph_overrides = read_graph_overrides(snapshot, overlay, to_t, &config_sid).await?;
 
     Ok(Some(LedgerConfig {
@@ -157,7 +156,6 @@ async fn read_ledger_config(
         serving,
         query,
         indexing,
-        data_model,
         graph_overrides,
     }))
 }

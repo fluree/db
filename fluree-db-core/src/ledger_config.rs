@@ -48,8 +48,6 @@ pub struct LedgerConfig {
     pub query: Option<QueryDefaults>,
     /// Indexing defaults (`f:indexingDefaults`).
     pub indexing: Option<IndexingDefaults>,
-    /// The ledger's data model (`f:dataModel`). Ledger-scoped and fixed.
-    pub data_model: Option<DataModel>,
     /// Per-graph config overrides (`f:graphOverrides`).
     pub graph_overrides: Vec<GraphConfig>,
 }

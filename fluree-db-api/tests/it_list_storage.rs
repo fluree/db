@@ -983,3 +983,16 @@ async fn a_removal_or_erasure_keeps_the_list_storage() {
     assert!(erasure.to_string().contains("fixed"), "{erasure}");
     assert_eq!(list_storage(&fluree, &id).await, "rdf");
 }
+
+/// A ledger of RDF lists stores them so after its index is rebuilt, which
+/// starts the novelty's config-write marker again.
+#[tokio::test]
+async fn rdf_lists_hold_across_a_reindex() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = rdf_ledger(&fluree, "reindex").await;
+    crate::support::rebuild_and_publish_index(&fluree, &id).await;
+    sparql(&fluree, &id, "INSERT DATA { ex:s ex:p (1 2) }")
+        .await
+        .unwrap();
+    assert_eq!(cells(&fluree, &id).await, 2);
+}

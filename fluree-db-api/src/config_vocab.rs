@@ -247,7 +247,8 @@ mod tests {
     }
 
     /// The pointer that names each setting group of a [`LedgerConfig`]
-    /// (`f:graphOverrides` aside: several values, read as overrides). The
+    /// (`f:graphOverrides` aside: several values, read as overrides), and
+    /// `f:dataModel`, read on its own by `resolve_data_model`. The
     /// destructure names every field, so a group added to `LedgerConfig`
     /// stops this compiling until it is listed here, and so reaches the
     /// checks below.
@@ -266,7 +267,6 @@ mod tests {
             serving,
             query,
             indexing,
-            data_model,
             graph_overrides: _,
         } = config;
         vec![
@@ -280,7 +280,7 @@ mod tests {
             (config_iris::SERVING_DEFAULTS, serving.is_some()),
             (config_iris::QUERY_DEFAULTS, query.is_some()),
             (config_iris::INDEXING_DEFAULTS, indexing.is_some()),
-            (config_iris::DATA_MODEL, data_model.is_some()),
+            (config_iris::DATA_MODEL, false),
         ]
     }
 
@@ -435,8 +435,16 @@ mod tests {
             state.t(),
         )
         .await;
+        // The data model is read on its own, by every write.
+        let data_model = crate::config_resolver::resolve_data_model(
+            &state.snapshot,
+            state.novelty.as_ref(),
+            state.t(),
+        )
+        .await;
         let read = read_recorder::stop();
         config.expect("resolves").expect("a config");
+        data_model.expect("resolves").expect("a data model");
 
         let fields: BTreeSet<&str> = CONFIG_EDGES
             .iter()
