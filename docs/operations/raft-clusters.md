@@ -89,6 +89,13 @@ Two things are load-bearing here. **Only the leader can propose log entries**, b
 
 Each node indexes the branches it owns. Once a commit brings a branch's novelty to `--reindex-min-bytes`, the owning node's indexer builds the index into the shared CAS and publishes its head: on the leader as a local `Command::AdvanceIndexHead`, from a follower over `POST /raft/apply_index_head`. Builds spread across the cluster like staging, and the leader proposes only the head. The leader also sweeps for ledgers whose commits are ahead of their index, every `--indexer-catchup-interval-secs` and whenever it takes leadership, which catches a branch whose owner stopped before it built.
 
+Builds and collector passes on one ledger never overlap, whichever members run them. A collector pass releases index blobs that no retained index root references, and a build can produce one of those blobs again; if the release landed after the build uploaded it, the root the build publishes would name a blob that is gone. The leader arbitrates, through `POST /raft/index_fence` for a member that does not lead:
+
+- A build takes a ticket from the leader before it starts, and publishes with it.
+- A collector pass, a branch drop, a sweep or a reindex first opens a window on the ledger, which waits for ticketed builds to finish. No ticket is issued while a window is open.
+- The leader refuses the publish of a build that a window overtook. That build is discarded and built again.
+- A window is a 10-second lease that its holder renews; a holder that cannot renew stops releasing. A new leader issues no ticket for its first 10 seconds, by which time any window the previous leader granted has ended, so builds pause for that long after a leadership change.
+
 A reindex (`POST /v1/fluree/reindex`) is forwarded to the leader and runs there. A cluster member cannot run with `--indexing-enabled=false`: no process outside the cluster can publish its indexes, so the server refuses to start.
 
 ### Storage layering

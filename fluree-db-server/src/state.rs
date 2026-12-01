@@ -448,7 +448,7 @@ pub async fn build_default_fluree(
     if config.is_proxy_storage_mode() {
         build_proxy_fluree(config)
     } else {
-        build_direct_fluree(config, None, event_bus, CatchupSweeps::Owned, None).await
+        build_direct_fluree(config, None, event_bus, CatchupSweeps::Owned, None, None).await
     }
 }
 
@@ -470,6 +470,7 @@ pub async fn build_fluree_with_nameservice(
     nameservice: fluree_db_api::NameServiceMode,
     event_bus: Option<Arc<fluree_db_nameservice::LedgerEventBus>>,
     node_id: u64,
+    index_fence: Arc<dyn fluree_db_api::IndexFence>,
 ) -> Result<(Arc<Fluree>, tokio::task::JoinHandle<()>), fluree_db_api::ApiError> {
     if config.is_proxy_storage_mode() {
         return Err(fluree_db_api::ApiError::config(
@@ -482,13 +483,16 @@ pub async fn build_fluree_with_nameservice(
     // through the replicated nameservice, which a member that does not lead
     // sends to the leader. Catch-up sweeps are delegated to the leader-scope
     // worker `Server::run` spawns inside `leader_tasks`, started and stopped
-    // with leadership, so no two workers sweep at once.
+    // with leadership, so no two workers sweep at once. Every worker builds
+    // and releases through the cluster's index fence, so no two workers'
+    // builds and releases on one ledger overlap.
     build_direct_fluree(
         config,
         Some(nameservice),
         event_bus,
         CatchupSweeps::Delegated,
         Some(format!("node-{node_id}")),
+        Some(index_fence),
     )
     .await
 }
@@ -505,6 +509,7 @@ async fn build_direct_fluree(
     event_bus: Option<Arc<fluree_db_nameservice::LedgerEventBus>>,
     catchup_sweeps: CatchupSweeps,
     wal_owner: Option<String>,
+    index_fence: Option<Arc<dyn fluree_db_api::IndexFence>>,
 ) -> Result<(Arc<Fluree>, tokio::task::JoinHandle<()>), fluree_db_api::ApiError> {
     let mut builder = if config.memory {
         FlureeBuilder::memory()
@@ -600,6 +605,9 @@ async fn build_direct_fluree(
             .with_novelty_thresholds(config.reindex_min_bytes, max_bytes);
     }
 
+    if let Some(fence) = index_fence {
+        builder = builder.with_index_fence(fence);
+    }
     let fluree = match nameservice {
         Some(ns) => Arc::new(builder.build_client_with_nameservice(ns).await?),
         None => Arc::new(builder.build_client().await?),

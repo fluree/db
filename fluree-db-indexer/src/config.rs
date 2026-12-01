@@ -452,6 +452,13 @@ pub struct IndexerConfig {
     /// disk. `None` (default) = off. Not build output, so excluded from config
     /// identity.
     pub warm_cache_source: Option<Arc<dyn WarmCacheSource>>,
+
+    /// Exclusion between this worker's builds and releases and those of other
+    /// workers sharing its storage — see [`crate::fence`]. Required wherever
+    /// more than one worker writes one storage, as in a Raft cluster. `None`
+    /// (default): this worker's own locks are the only exclusion. Not build
+    /// output, so excluded from config identity.
+    pub fence: Option<Arc<dyn crate::fence::IndexFence>>,
 }
 
 /// Default run-sort budget: 256 MB.
@@ -509,6 +516,7 @@ impl Default for IndexerConfig {
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            fence: None,
         }
     }
 }
@@ -561,6 +569,7 @@ impl IndexerConfig {
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            fence: None,
         }
     }
 
@@ -593,6 +602,7 @@ impl IndexerConfig {
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            fence: None,
         }
     }
 
@@ -625,6 +635,7 @@ impl IndexerConfig {
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            fence: None,
         }
     }
 
@@ -660,6 +671,13 @@ impl IndexerConfig {
     /// it unset (they can't reach the query server's cache).
     pub fn with_warm_cache_source(mut self, source: Arc<dyn WarmCacheSource>) -> Self {
         self.warm_cache_source = Some(source);
+        self
+    }
+
+    /// Exclude this worker's builds and releases against other workers on
+    /// the same storage through `fence`.
+    pub fn with_fence(mut self, fence: Arc<dyn crate::fence::IndexFence>) -> Self {
+        self.fence = Some(fence);
         self
     }
 
