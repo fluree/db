@@ -3313,7 +3313,10 @@ impl LedgerManager {
             // The installed head (a root, or none), published again at a
             // later revision: the cached state takes the revision, so a head
             // between the two does not read as newer.
-            if !other_activation && record.index_seq > local_index.seq {
+            if !other_activation
+                && record.index_seq > local_index.seq
+                && record.index_head_id == local_index.id
+            {
                 handle
                     .inner
                     .state
