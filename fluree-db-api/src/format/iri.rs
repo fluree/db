@@ -97,7 +97,19 @@ impl<'a> NodeRef<'a> {
         match binding {
             Binding::Sid { sid, .. } => Some(Self::Sid(sid)),
             Binding::IriMatch { iri, .. } | Binding::Iri(iri) => Some(Self::Iri(iri)),
-            _ => None,
+            // Listed rather than `_`, so a new variant that names a node is a
+            // build error here instead of an arm in each writer.
+            Binding::Unbound
+            | Binding::Poisoned
+            | Binding::Lit { .. }
+            | Binding::EncodedLit { .. }
+            | Binding::EncodedSid { .. }
+            | Binding::EncodedPid { .. }
+            | Binding::Grouped(_)
+            | Binding::Path { .. }
+            | Binding::Rel(_)
+            | Binding::List(_)
+            | Binding::Map(_) => None,
         }
     }
 }
@@ -377,6 +389,15 @@ impl IriCompactor {
     pub fn compact_sid_for_display(&self, sid: &Sid) -> Result<String> {
         let iri = self.decode_sid(sid)?;
         Ok(self.compact_for_display(&iri))
+    }
+
+    /// A node for display, however the query produced it: compacted with
+    /// the fallback prefixes, as [`compact_for_display`](Self::compact_for_display).
+    pub fn display_node(&self, node: NodeRef<'_>) -> Result<String> {
+        match node {
+            NodeRef::Sid(sid) => self.compact_sid_for_display(sid),
+            NodeRef::Iri(iri) => self.compact_iri_for_display(iri),
+        }
     }
 
     /// Compact an IRI string for display (with fallback prefixes).
