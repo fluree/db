@@ -7914,9 +7914,18 @@ pub(crate) fn clear_import_residue(ledger_id: &str) -> std::io::Result<usize> {
     fluree_db_core::process::clear_ended(&sessions_dir(&alias_prefix), session_pid)
 }
 
-/// The process a [`session_id`] names.
+/// The process a [`session_id`] names. Any other name, such as a rebuild's
+/// `{pid}-{uuid}` session in a directory shared with the indexer, names none.
 fn session_pid(sid: &str) -> Option<u32> {
-    u32::from_str_radix(sid.split('-').nth(1)?, 16).ok()
+    let hex = |field: &str, len: usize| {
+        field.len() == len && field.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    match sid.split('-').collect::<Vec<_>>()[..] {
+        [nanos, pid, seq] if hex(nanos, 32) && hex(pid, 8) && hex(seq, 16) => {
+            u32::from_str_radix(pid, 16).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Build a JSON-LD @context from turtle prefix declarations + built-in namespaces,
@@ -8033,6 +8042,14 @@ mod session_tests {
             super::session_pid(&super::session_id()),
             Some(std::process::id())
         );
+    }
+
+    /// A rebuild's session, `{pid}-{uuid}`, is not an import's: when the two
+    /// share a directory, the import's sweep leaves it to the rebuild's.
+    #[test]
+    fn a_rebuild_session_names_no_import_process() {
+        let rebuild = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+        assert_eq!(super::session_pid(&rebuild), None);
     }
 }
 
