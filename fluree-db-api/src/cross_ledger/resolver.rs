@@ -636,4 +636,105 @@ mod tests {
             other => panic!("expected UnsupportedFeature for f:rollbackGuard, got {other:?}"),
         }
     }
+
+    /// Commit one stored rule, `ex:<name>`, to the rules graph of `ledger`,
+    /// and return the head that commit made.
+    async fn commit_rule(
+        fluree: &crate::Fluree,
+        ledger: crate::LedgerState,
+        name: &str,
+    ) -> (crate::LedgerState, ModelHead) {
+        let result = fluree
+            .update(
+                ledger,
+                &serde_json::json!({
+                    "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                    "insert": [["graph", RULES_GRAPH, {
+                        "@id": format!("ex:{name}"),
+                        "f:rule": {"@type": "@json", "@value": {
+                            "@context": {"ex": "http://example.org/"},
+                            "where": {"@id": "?a", "ex:score": "?s"},
+                            "insert": {"@id": "?a", "@type": "ex:Scored"}
+                        }}
+                    }]]
+                }),
+            )
+            .await
+            .expect("store a rule");
+        let head = ModelHead {
+            t: result.receipt.t,
+            commit_id: Some(result.receipt.commit_id),
+        };
+        (result.ledger, head)
+    }
+
+    const RULES_GRAPH: &str = "http://example.org/rules";
+
+    fn rules_from(text: &str) -> fluree_db_query::ir::RulesFrom {
+        fluree_db_query::ir::RulesFrom::parse(text).expect("a rulesFrom address")
+    }
+
+    /// An unpinned `rulesFrom` reads the rules ledger at the request's head
+    /// of it, the one an earlier stage (a policy wrap) captured, or else the
+    /// live head, which it then captures for the rest of the request. A
+    /// pinned one reads its pin and neither reads nor sets the request's
+    /// heads. A ledger that is not there is a 404 either way.
+    #[tokio::test]
+    async fn rules_from_reads_the_requests_head_unless_pinned() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger = fluree.create_ledger("rules").await.unwrap();
+        let (ledger, first) = commit_rule(&fluree, ledger, "r1").await;
+        let (_, second) = commit_rule(&fluree, ledger, "r2").await;
+        let rules = id("rules:main");
+        let data = id("d:main");
+        let unpinned = rules_from(&format!("rules:main#{RULES_GRAPH}"));
+        let read_at = |resolved: &ResolvedGraph| ModelHead {
+            t: resolved.resolved_t,
+            commit_id: resolved.commit_id.clone(),
+        };
+
+        // The request already reads the rules ledger at its first commit.
+        let mut ctx = ResolveCtx::with_resolved_heads(
+            &data,
+            &fluree,
+            [(rules.clone(), first.clone())].into(),
+        );
+        let resolved = resolve_rules_from(&unpinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the request's head");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&first));
+        assert_eq!(ctx.looked_up.get("rules:main"), Some(&rules));
+
+        // A fresh request captures the live head.
+        let mut ctx = ResolveCtx::new(&data, &fluree);
+        let resolved = resolve_rules_from(&unpinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), second, "the live head");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&second));
+
+        // A pin reads its own head, beside a captured one or none.
+        let pinned = rules_from(&format!("rules:main@t:{}#{RULES_GRAPH}", first.t));
+        let mut ctx = ResolveCtx::with_resolved_heads(
+            &data,
+            &fluree,
+            [(rules.clone(), second.clone())].into(),
+        );
+        let resolved = resolve_rules_from(&pinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the pin");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&second));
+        assert!(ctx.looked_up.is_empty());
+        let mut ctx = ResolveCtx::new(&data, &fluree);
+        let resolved = resolve_rules_from(&pinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the pin");
+        assert!(ctx.resolved_heads.is_empty() && ctx.looked_up.is_empty());
+
+        for missing in [
+            format!("nope:main#{RULES_GRAPH}"),
+            format!("nope:main@t:1#{RULES_GRAPH}"),
+        ] {
+            let mut ctx = ResolveCtx::new(&data, &fluree);
+            let err = resolve_rules_from(&rules_from(&missing), &mut ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), 404, "{missing}: {err}");
+        }
+    }
 }
