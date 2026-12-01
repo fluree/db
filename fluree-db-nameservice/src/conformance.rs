@@ -1391,6 +1391,23 @@ pub async fn every_index_head_change_raises_its_seq<S: crate::NameServicePublish
         after_reset > after_c,
         "a reset to an older head: {after_c} -> {after_reset}"
     );
+
+    let unborn = crate::NsRecordSnapshot {
+        commit_head_id: None,
+        commit_t: 0,
+        index_head_id: None,
+        index_t: 0,
+    };
+    store
+        .reset_head_fenced("mydb:main", basis.clone(), unborn)
+        .await
+        .unwrap();
+    let (id, _, after_unborn) = head().await;
+    assert_eq!(id, None);
+    assert!(
+        after_unborn > after_reset,
+        "a reset to an unborn branch: {after_reset} -> {after_unborn}"
+    );
 }
 
 /// A publish below a mirrored record's index head changes nothing: the
