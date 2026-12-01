@@ -206,7 +206,7 @@ fn write_value(
     }
     // A reference is a bare compacted IRI string (not an `{"@id":...}` object).
     if let Some(node) = NodeRef::of(binding) {
-        push_json_string(out, &compactor.render_node(node)?);
+        compactor.push_node_json(out, node)?;
         return Ok(());
     }
     match binding {
@@ -244,7 +244,7 @@ fn write_value(
                 if i > 0 {
                     out.push(',');
                 }
-                push_json_string(out, &compactor.render_node(NodeRef::Sid(sid))?);
+                compactor.push_node_json(out, NodeRef::Sid(sid))?;
             }
             out.push(']');
         }
@@ -252,11 +252,11 @@ fn write_value(
         // IRIs (its properties are reached via `properties(r)`).
         Binding::Rel(rel) => {
             out.push_str("{\"start\":");
-            push_json_string(out, &compactor.render_node(NodeRef::Sid(&rel.start))?);
+            compactor.push_node_json(out, NodeRef::Sid(&rel.start))?;
             out.push_str(",\"type\":");
-            push_json_string(out, &compactor.render_node(NodeRef::Sid(&rel.predicate))?);
+            compactor.push_node_json(out, NodeRef::Sid(&rel.predicate))?;
             out.push_str(",\"end\":");
-            push_json_string(out, &compactor.render_node(NodeRef::Sid(&rel.end))?);
+            compactor.push_node_json(out, NodeRef::Sid(&rel.end))?;
             out.push('}');
         }
         // A list (collect / list literal / list function) renders as a JSON

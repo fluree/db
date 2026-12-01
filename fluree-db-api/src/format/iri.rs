@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use super::json_write::escape_json_into;
 use super::{FormatError, Result};
 
 /// Context for compacting IRIs using the json-ld library and Db namespace codes.
@@ -161,8 +162,9 @@ impl IriCompactor {
     /// otherwise as [`compact_node`](Self::compact_node) writes it.
     ///
     /// The JSON-LD, typed JSON, SPARQL JSON and CSV/TSV writers write every
-    /// node reference through here, so a node reads the same whether the query
-    /// read it from storage or computed it. SPARQL XML writes only absolute
+    /// node reference through here (the streamed JSON-LD and typed JSON
+    /// writers through [`push_node_json`](Self::push_node_json)), so a node
+    /// reads the same whether the query read it from storage or computed it. SPARQL XML writes only absolute
     /// IRIs and streams a SID from the namespace table instead.
     pub fn render_node<'a>(&self, node: NodeRef<'a>) -> Result<Cow<'a, str>> {
         if !self.absolute_iris {
@@ -172,6 +174,31 @@ impl IriCompactor {
             NodeRef::Sid(sid) => Cow::Owned(self.decode_sid(sid)?),
             NodeRef::Iri(iri) => Cow::Borrowed(iri),
         })
+    }
+
+    /// [`render_node`](Self::render_node) appended to `out` as a quoted JSON
+    /// string, streaming the compacted pieces rather than building the
+    /// compacted string. The JSON-LD and typed JSON writers write a node this
+    /// way.
+    pub(crate) fn push_node_json(&self, out: &mut String, node: NodeRef<'_>) -> Result<()> {
+        let decoded;
+        let iri = match node {
+            NodeRef::Iri(iri) => iri,
+            NodeRef::Sid(sid) => {
+                decoded = self.decode_sid(sid)?;
+                decoded.as_str()
+            }
+        };
+        out.push('"');
+        if self.absolute_iris {
+            escape_json_into(out, iri);
+        } else {
+            for piece in self.compactor.compact_id_parts(iri).pieces() {
+                escape_json_into(out, piece);
+            }
+        }
+        out.push('"');
+        Ok(())
     }
 
     /// A node as an `@id`: shortened by the context's terms, prefixes and
@@ -870,6 +897,44 @@ mod tests {
         }
         assert_eq!(display.render_node(NodeRef::Iri(&iri)).unwrap(), "ex:alice");
         assert_eq!(w3c.render_node(NodeRef::Iri(&iri)).unwrap(), iri);
+    }
+
+    /// `push_node_json` writes what `render_node` renders, quoted and escaped,
+    /// for every compacted form and under either profile.
+    #[test]
+    fn a_streamed_node_is_the_rendered_node_as_json() {
+        let context = ParsedContext::parse(
+            None,
+            &serde_json::json!({
+                "ex": "http://example.org/",
+                "home": "http://example.org/home",
+                "@base": "http://base.example/doc#"
+            }),
+        )
+        .unwrap();
+        let display = IriCompactor::new(Arc::new(make_test_namespaces()), &context);
+        let w3c = display.clone().with_absolute_iris(true);
+        let sid = Sid::new(100, "alice");
+        let nodes = [
+            NodeRef::Sid(&sid),
+            NodeRef::Iri("http://example.org/home"),
+            NodeRef::Iri("http://example.org/a\"b"),
+            NodeRef::Iri("http://base.example/doc#frag"),
+            NodeRef::Iri("urn:unmatched"),
+            NodeRef::Iri("_:b0"),
+        ];
+        for compactor in [&display, &w3c] {
+            for node in nodes {
+                let mut streamed = String::new();
+                compactor.push_node_json(&mut streamed, node).unwrap();
+                let rendered = compactor.render_node(node).unwrap();
+                assert_eq!(
+                    streamed,
+                    serde_json::to_string(&*rendered).unwrap(),
+                    "{node:?}"
+                );
+            }
+        }
     }
 
     /// With BOTH `@base` and `@vocab` set to distinct namespaces, each governs

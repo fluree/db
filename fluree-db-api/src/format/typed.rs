@@ -177,7 +177,7 @@ fn write_value(
 
     if let Some(node) = NodeRef::of(binding) {
         out.push_str(r#"{"@id":"#);
-        push_json_string(out, &compactor.render_node(node)?);
+        compactor.push_node_json(out, node)?;
         out.push('}');
         return Ok(());
     }
@@ -213,7 +213,7 @@ fn write_value(
                     out.push(',');
                 }
                 out.push_str(r#"{"@id":"#);
-                push_json_string(out, &compactor.render_node(NodeRef::Sid(sid))?);
+                compactor.push_node_json(out, NodeRef::Sid(sid))?;
                 out.push('}');
             }
             out.push(']');
@@ -222,7 +222,7 @@ fn write_value(
         Binding::Rel(rel) => {
             let id_ref = |out: &mut String, sid: &fluree_db_core::Sid| -> Result<()> {
                 out.push_str(r#"{"@id":"#);
-                push_json_string(out, &compactor.render_node(NodeRef::Sid(sid))?);
+                compactor.push_node_json(out, NodeRef::Sid(sid))?;
                 out.push('}');
                 Ok(())
             };
