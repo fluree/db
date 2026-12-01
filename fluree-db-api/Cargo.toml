@@ -1024,6 +1024,13 @@ required-features = ["native"]
 
 # Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill
 # switch AND asserts stats-merge routing via span capture.
+# Own binary: holds an index install through a tracing subscriber, which
+# concurrently running tests' subscribers would disturb.
+[[test]]
+name = "it_class_store_install_race"
+path = "tests/it_class_store_install_race.rs"
+required-features = ["native"]
+
 [[test]]
 name = "it_fast_stats_1391_regression"
 path = "tests/it_fast_stats_1391_regression.rs"

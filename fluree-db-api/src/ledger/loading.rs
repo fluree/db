@@ -140,8 +140,39 @@ impl Fluree {
         ledger_id: &str,
         target_t: i64,
     ) -> Result<HistoricalLedgerView> {
-        self.ledger_view_at_from_head(ledger_id, target_t, None)
-            .await
+        let mut view = self
+            .ledger_view_at_from_head(ledger_id, target_t, None)
+            .await?;
+        self.attach_root_class_stats(ledger_id, &mut view.snapshot)
+            .await?;
+        Ok(view)
+    }
+
+    /// The class stats `snapshot`'s index root keeps in its statistics
+    /// store, attached as a head load attaches them, for a view that loads
+    /// no store of its own. (A view that does attaches them through it.)
+    async fn attach_root_class_stats(
+        &self,
+        ledger_id: &str,
+        snapshot: &mut fluree_db_core::LedgerSnapshot,
+    ) -> Result<()> {
+        let in_store = snapshot
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.class_placement.detail_in_store());
+        let Some(index_cid) = snapshot.index_root_id().cloned().filter(|_| in_store) else {
+            return Ok(());
+        };
+        let cs = self.branched_content_store(ledger_id).await?;
+        let bytes = cs.get(&index_cid).await.map_err(|e| {
+            ApiError::internal(format!("failed to read index root {index_cid}: {e}"))
+        })?;
+        let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
+            .map_err(|e| ApiError::internal(format!("failed to decode index root: {e}")))?;
+        let tables = fluree_db_binary_index::read::class_tables::ClassTables::new(root.class_store);
+        crate::ledger_manager::attach_class_stats(snapshot, &tables, cs.as_ref(), root.index_t)
+            .await;
+        Ok(())
     }
 
     /// [`Self::ledger_view_at`], taking the drops after the index from

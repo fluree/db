@@ -440,12 +440,12 @@ impl LedgerSnapshot {
     }
 
     /// Fill the ledger-wide class union read from the index's statistics
-    /// store, re-keyed as the rest of the stats were.
-    pub fn fill_class_union(&mut self, mut classes: Vec<crate::index_stats::ClassStatEntry>) {
+    /// store, keyed by [`Self::stats_predicate_keys`] as the rest of the
+    /// stats were.
+    pub fn fill_class_union(&mut self, classes: Vec<crate::index_stats::ClassStatEntry>) {
         if !self.needs_class_union() {
             return;
         }
-        crate::index_stats::rekey_class_predicates(&mut classes, &self.stats_predicate_keys);
         if let Some(stats) = self.stats.as_mut() {
             Arc::make_mut(stats).classes = Some(classes);
         }
@@ -708,6 +708,15 @@ impl LedgerSnapshot {
         source: Option<Arc<dyn crate::index_stats::ClassTableSource>>,
     ) {
         self.class_tables = source;
+    }
+
+    /// Graph `g_id`'s class table as the index's statistics store holds it,
+    /// if it has been read ([`Self::set_class_table_source`]).
+    pub fn stored_class_table(
+        &self,
+        g_id: crate::GraphId,
+    ) -> Option<crate::index_stats::SharedList<crate::index_stats::ClassStatEntry>> {
+        self.class_tables.as_ref()?.class_table(g_id)
     }
 
     /// Forget the index statistics of `g_ids`: a reader answering from them

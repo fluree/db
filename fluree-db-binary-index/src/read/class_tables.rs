@@ -40,6 +40,9 @@ struct Shared {
     /// The hot object's records, once read.
     hot: RwLock<Option<Arc<Vec<ClassRecord>>>>,
     tables: RwLock<HashMap<GraphId, SharedList<ClassStatEntry>>>,
+    /// The predicate keys the cached tables were keyed by; a load under
+    /// others starts the cache over.
+    keys: RwLock<HashMap<Sid, Sid>>,
 }
 
 /// What loading tables read.
@@ -63,6 +66,19 @@ impl ClassTables {
         }
     }
 
+    /// [`Self::new`], sharing what `prev` has read when it is the same class
+    /// family: a root whose build changed no class record reads nothing
+    /// again.
+    pub fn reusing(refs: Option<ClassStoreRefs>, prev: Option<&ClassTables>) -> Self {
+        match prev {
+            Some(prev) if refs.is_some() && prev.shared.refs == refs => Self {
+                shared: Arc::clone(&prev.shared),
+                dropped: Arc::default(),
+            },
+            _ => Self::new(refs),
+        }
+    }
+
     /// These tables less `g_ids`', which read empty from the result.
     pub fn without(&self, g_ids: &[GraphId]) -> Self {
         let mut dropped = (*self.dropped).clone();
@@ -71,6 +87,11 @@ impl ClassTables {
             shared: Arc::clone(&self.shared),
             dropped: Arc::new(dropped),
         }
+    }
+
+    /// The hot object's records, once [`Self::load`] has read it.
+    pub fn hot_records(&self) -> Option<Arc<Vec<ClassRecord>>> {
+        self.shared.hot.read().clone()
     }
 
     /// Whether the root keeps its class tables in the store.
@@ -103,16 +124,23 @@ impl ClassTables {
         let Some(refs) = &self.shared.refs else {
             return Ok(load);
         };
+        if *self.shared.keys.read() != *keys {
+            let mut cached = self.shared.tables.write();
+            let mut keyed = self.shared.keys.write();
+            if *keyed != *keys {
+                cached.clear();
+                *keyed = keys.clone();
+            }
+        }
         let missing: Vec<GraphId> = {
             let tables = self.shared.tables.read();
-            let mut missing: Vec<GraphId> = g_ids
+            g_ids
                 .iter()
                 .copied()
                 .filter(|g| !self.dropped.contains(g) && !tables.contains_key(g))
-                .collect();
-            missing.sort_unstable();
-            missing.dedup();
-            missing
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
         };
         if missing.is_empty() {
             return Ok(load);

@@ -460,7 +460,12 @@ async fn head_t(fluree: &Fluree, ledger: &str) -> i64 {
 
 async fn union_at(fluree: &Fluree, ledger: &str, t: i64) -> Option<Vec<ClassStatEntry>> {
     let db = fluree.db_at_t(ledger, t).await.unwrap();
-    db.snapshot.stats.as_ref().unwrap().classes.clone()
+    let union = db.snapshot.stats.as_ref().unwrap().classes.clone();
+    // The public view a query view is built from reads the same.
+    let view = fluree.ledger_view_at(ledger, t).await.unwrap();
+    let from_view = fluree_db_api::GraphDb::from_historical(&view);
+    assert_eq!(from_view.snapshot.stats.as_ref().unwrap().classes, union);
+    union
 }
 
 /// The ledger-wide union as the cached head's snapshot holds it, and merged

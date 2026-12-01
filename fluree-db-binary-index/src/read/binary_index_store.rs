@@ -903,7 +903,10 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
-            class_tables: super::class_tables::ClassTables::new(root.class_store.clone()),
+            class_tables: super::class_tables::ClassTables::reusing(
+                root.class_store.clone(),
+                prev.map(|p| &p.class_tables),
+            ),
             value_counts: std::sync::OnceLock::new(),
         })
     }
@@ -1002,6 +1005,12 @@ impl BinaryIndexStore {
         self.class_tables
             .in_store()
             .then(|| Arc::new(self.class_tables.clone()) as _)
+    }
+
+    /// This store's class tables: what it has read of its root's class
+    /// family.
+    pub fn class_tables(&self) -> &super::class_tables::ClassTables {
+        &self.class_tables
     }
 
     /// Whether this store's root keeps its per-graph class tables in its
