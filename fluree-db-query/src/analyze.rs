@@ -382,11 +382,28 @@ fn instrument(
         return op;
     }
     let (id, first) = profile.node(parent, slot, edge, op.as_ref());
-    let rels: Vec<PlanEdgeRel> = op.plan_children().iter().map(|c| c.rel).collect();
+    // Each child's edge is the one `plan_children` gives that same object,
+    // matched by address rather than by position, so the two lists cannot
+    // drift apart unnoticed.
+    let rels: Vec<(*const (), PlanEdgeRel)> = op
+        .plan_children()
+        .iter()
+        .map(|c| (operator_addr(c.op), c.rel))
+        .collect();
     // A repeat instance measures into the node its first one described.
     let planned = first.then(|| op.plan_details());
+    #[cfg(debug_assertions)]
+    let op_name = op.op_name();
     for (i, child) in op.children_mut().into_iter().enumerate() {
-        let edge = Edge::Planned(rels.get(i).copied().unwrap_or(PlanEdgeRel::Child));
+        let addr = operator_addr(child.as_ref());
+        let rel = rels.iter().find(|(a, _)| *a == addr).map(|(_, rel)| *rel);
+        // An operator that describes itself without `plan_children` lists
+        // none; one that lists some must list every child it hands out.
+        debug_assert!(
+            rel.is_some() || rels.is_empty(),
+            "{op_name}: child {i} of children_mut is not in plan_children"
+        );
+        let edge = Edge::Planned(rel.unwrap_or(PlanEdgeRel::Child));
         let taken = std::mem::replace(child, Box::new(crate::seed::EmptyOperator::new()));
         *child = instrument(taken, profile, Some(id), i as u32, edge);
     }
@@ -398,6 +415,12 @@ fn instrument(
         runtime_details: None,
         stats: NodeStats::default(),
     })
+}
+
+/// The address of the operator object, for matching one operator reached
+/// through two lists.
+fn operator_addr(op: &dyn Operator) -> *const () {
+    op as *const dyn Operator as *const ()
 }
 
 /// Slots for the subquery clauses (`EXISTS`, pattern comprehensions) of one
