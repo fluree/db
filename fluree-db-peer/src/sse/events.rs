@@ -18,6 +18,10 @@ pub struct LedgerRecord {
     #[serde(default)]
     pub index_head_id: Option<String>,
     pub index_t: i64,
+    /// The revision of the branch's index head; `0` from a server that
+    /// does not send one.
+    #[serde(default)]
+    pub index_seq: u64,
     #[serde(default)]
     pub retracted: bool,
     /// The ledger the branch belongs to; sent by servers with name bindings.
