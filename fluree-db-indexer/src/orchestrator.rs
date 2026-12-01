@@ -1165,8 +1165,8 @@ pub struct IndexerHandle {
     trigger: TriggerHandle,
     housekeeping: HousekeepingSlot,
     build_observer: BuildObserverSlot,
-    /// Where the worker's builds spill: [`IndexerConfig::data_dir`].
-    data_dir: Option<std::path::PathBuf>,
+    /// The configuration the worker runs with.
+    config: Arc<IndexerConfig>,
     /// Holding this Arc bumps the shutdown trigger's strong count;
     /// dropping the last clone fires the worker's `shutdown_rx`.
     _shutdown: Arc<ShutdownTrigger>,
@@ -1572,7 +1572,12 @@ impl TriggerHandle {
 impl IndexerHandle {
     /// Where the worker's builds spill: [`IndexerConfig::data_dir`].
     pub fn data_dir(&self) -> Option<&std::path::Path> {
-        self.data_dir.as_deref()
+        self.config.data_dir.as_deref()
+    }
+
+    /// The configuration the worker runs with.
+    pub fn config(&self) -> &IndexerConfig {
+        &self.config
     }
 
     /// Run `housekeeping` on this worker's catch-up ticks, replacing any
@@ -1870,7 +1875,7 @@ impl BackgroundIndexerWorker {
             trigger: trigger.clone(),
             housekeeping: Arc::clone(&housekeeping),
             build_observer: Arc::clone(&build_observer),
-            data_dir: config.data_dir.clone(),
+            config: Arc::new(config.clone()),
             _shutdown: shutdown,
         };
 

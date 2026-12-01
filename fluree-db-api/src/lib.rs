@@ -2801,7 +2801,7 @@ impl FlureeBuilder {
     /// the instance runs stages here: the background worker's,
     /// [`Fluree::reindex`], [`Fluree::build_index`], and a rebuild after an
     /// erasure purge. A worker the embedder starts itself takes it through
-    /// [`Fluree::apply_index_staging_dir`].
+    /// [`Fluree::worker_indexer_config`].
     ///
     /// Unlike the rest of the indexer configuration, it survives
     /// [`without_indexing`](Self::without_indexing): a reindex runs without
@@ -4507,12 +4507,29 @@ impl Fluree {
             .or_else(|| self.indexer_handle().and_then(IndexerHandle::data_dir))
     }
 
+    /// The configuration this instance's background worker runs with, for a
+    /// worker the embedder starts beside it, such as a Raft leader's: the
+    /// staging directory, GC retention, run budget, catch-up interval, and the
+    /// providers that refresh a ledger's config and warm its read cache. With
+    /// no background worker it is the defaults with this instance's staging
+    /// directory and ledger-config provider. The caller sets what belongs to
+    /// its own worker, such as whether it sweeps and its fence.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn worker_indexer_config(&self) -> fluree_db_indexer::IndexerConfig {
+        match self.indexer_handle() {
+            Some(handle) => handle.config().clone(),
+            None => self.fill_index_staging_dir(
+                fluree_db_indexer::IndexerConfig::default()
+                    .with_ledger_config_provider(self.ledger_config_provider()),
+            ),
+        }
+    }
+
     /// `config` with [`Self::index_staging_dir`] filled in, unless it names a
-    /// directory of its own, for a build or a worker the embedder runs itself,
-    /// such as a Raft leader's. Warns when that staging is plaintext beside
+    /// directory of its own. Warns when that staging is plaintext beside
     /// encrypted storage.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn apply_index_staging_dir(
+    pub(crate) fn fill_index_staging_dir(
         &self,
         mut config: fluree_db_indexer::IndexerConfig,
     ) -> fluree_db_indexer::IndexerConfig {
@@ -4795,7 +4812,7 @@ impl Fluree {
         config.history_suppression = self
             .suppressed_history_for_index(fluree_db_core::LedgerId::parse(ledger_id)?.as_str())
             .await?;
-        let config = self.apply_index_staging_dir(config);
+        let config = self.fill_index_staging_dir(config);
         let content_store = self.branched_content_store(ledger_id).await?;
         let built = fluree_db_indexer::build_index_for_ledger(
             content_store,
