@@ -602,6 +602,8 @@ Every write lane now reads these values the way the index does, as do a commit r
 
 To show a decimal at a fixed scale, such as a price as `1.50`, format it when displaying it. See [A number is its value](#rdf-11).
 
+A SHACL constraint that reads a decimal's lexical form (`sh:pattern`, `sh:minLength`, `sh:maxLength`) now sees the stored value's form when the value is written, as it already did when indexed data was validated again. So a shape that checks a decimal's scale, such as `sh:pattern "^[0-9]+\\.[0-9]{2}$"` on a price, refuses `20.00` and `19.90`, which it used to accept. Check the value's range (`sh:minInclusive`, `sh:maxInclusive`) instead, or store a formatted price as a string.
+
 #### A float is stored at single precision (breaking)
 
 An `xsd:float` is now stored as the single-precision value XSD defines. Earlier releases stored it at double precision, so `"0.1234567890123"^^xsd:float` printed as `1.234567890123E-1` while arithmetic used `0.12345679`, and `"3.4e39"^^xsd:float` was a finite value that the cast `xsd:float("3.4e39")` made `INF`. Now the first reads back as `1.2345679E-1` and the second as `INF`, on every write surface and for a query constant.
