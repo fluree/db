@@ -9,6 +9,7 @@ use fluree_db_query::datalog_rules::{ExplainTarget, Explanation, RuleInputScope}
 use fluree_db_query::execute::{explain_derived_facts, QueryRequest};
 use fluree_db_query::parse::IriEncoder;
 use fluree_db_query::schema_bundle::SchemaBundleOverlay;
+use fluree_db_query::temporal_mode::PlanningContext;
 use fluree_graph_json_ld::{details_with_vocab_policy, ParsedContext};
 use serde_json::{json, Map, Value as JsonValue};
 use std::sync::Arc;
@@ -114,9 +115,11 @@ impl Fluree {
             .map_or(db_ref.overlay, |o| o as &dyn OverlayProvider);
         let base = GraphDbRef::new(db_ref.snapshot, db_ref.g_id, overlay, db_ref.t);
         let graph_sources = crate::r2rml_provider!(self);
+        let union = super::union_default_dataset(db, &executable);
         let inputs = RuleInputScope {
-            multi_default_graph: super::union_default_dataset(db, &executable)
-                .is_some_and(|ds| ds.default_graphs().len() >= 2),
+            multi_default_graph: PlanningContext::current()
+                .with_dataset_scope(union.as_ref())
+                .multi_default_graph,
             graph_sources: Some(&graph_sources),
         };
         Ok(explain_derived_facts(
