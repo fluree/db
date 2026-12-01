@@ -53,6 +53,22 @@ impl tracing::Subscriber for PauseInstall {
 /// install puts in place.
 #[test]
 fn a_drop_during_an_index_install_stays_out_of_the_union() {
+    drop_during_install(
+        &format!("<{G1}> {{ ex:a a ex:Book ; ex:p 1 . }}"),
+        &format!("DROP GRAPH <{G1}>"),
+    );
+}
+
+/// The default graph has no IRI to match by.
+#[test]
+fn dropping_the_default_graph_during_an_install_stays_out_of_the_union() {
+    drop_during_install("ex:a a ex:Book ; ex:p 1 .", "DROP DEFAULT");
+}
+
+/// Hold an install of a root that keeps the class union in the store before
+/// its write lock, run `drop` over the ledger `data` seeds, then let it go:
+/// the union it puts in place must not count the dropped `Book`.
+fn drop_during_install(data: &str, drop: &str) {
     let (arrived, at_lock) = tokio::sync::oneshot::channel();
     let (release, go) = std::sync::mpsc::channel();
     let pause = tracing::Dispatch::new(PauseInstall(std::sync::Mutex::new(Some((arrived, go)))));
@@ -67,7 +83,7 @@ fn a_drop_during_an_index_install_stays_out_of_the_union() {
         let src = tempfile::tempdir().unwrap();
         std::fs::write(
             src.path().join("data.trig"),
-            format!("@prefix ex: <http://example.org/> . <{G1}> {{ ex:a a ex:Book ; ex:p 1 . }}"),
+            format!("@prefix ex: <http://example.org/> . {data}"),
         )
         .unwrap();
         let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
@@ -125,7 +141,7 @@ fn a_drop_during_an_index_install_stays_out_of_the_union() {
             .unwrap();
         fluree
             .stage(&handle)
-            .sparql_update(&format!("DROP GRAPH <{G1}>"))
+            .sparql_update(drop)
             .execute()
             .await
             .unwrap();

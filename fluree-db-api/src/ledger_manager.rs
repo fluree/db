@@ -1888,8 +1888,7 @@ fn dropped_after_index(
     dropped.extend(
         head.dropped_after(index_t)
             .into_iter()
-            .filter_map(|g_id| head.iri_for_graph_id(g_id))
-            .filter_map(|iri| root.assigned_graph_id(iri)),
+            .filter_map(|g_id| root.droppable_graph_of(head, g_id)),
     );
     dropped.sort_unstable();
     dropped.dedup();
