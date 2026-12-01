@@ -151,7 +151,11 @@ Key properties:
     and no properties is a tombstone, which compaction drops with what it shadows, so the class family
     has no drop markers. The stats section's class tail then holds only the ledger-wide union, under
     graph id `u32::MAX`. The tables move once their inline encoding outgrows a byte budget, at any
-    build, and stay until a full rebuild decides again.
+    build, and stay until a full rebuild decides again. An incremental build reads only the tables of
+    the graphs its window touches or purges, writes each changed record and a tombstone for each class
+    a graph lost into a new hot object, and moves the union by difference; past the hot threshold it
+    folds the hot object into the segments its keys fall in, leaving the others as they were. A window
+    that changes no class record keeps every class object.
   - bit 3 `CLASS_UNION_IN_STORE` (with bit 2) — the union is in the class objects too, under graph id
     `u32::MAX`, and the stats section carries none; it is read from the store when the index is
     attached.

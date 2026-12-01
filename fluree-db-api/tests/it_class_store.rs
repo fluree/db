@@ -693,3 +693,257 @@ async fn a_class_policy_refuses_an_unreadable_class_union() {
     }));
     assert!(build(on_property).await.is_ok());
 }
+
+/// Every graph's class table and the union as a root's class family holds
+/// them: segments, the hot object over them, tombstones applied.
+async fn resolved(
+    fluree: &Fluree,
+    ledger: &str,
+    root: &IndexRoot,
+) -> (
+    std::collections::BTreeMap<GraphId, Vec<ClassStatEntry>>,
+    Option<Vec<ClassStatEntry>>,
+) {
+    let cs = fluree.branched_content_store(ledger).await.unwrap();
+    let refs = root.class_store.as_ref().expect("a class store");
+    let mut records: std::collections::BTreeMap<_, ClassRecord> = Default::default();
+    for seg in &refs.segments {
+        for r in ClassObject::decode(&cs.get(&seg.cid).await.unwrap())
+            .unwrap()
+            .records
+        {
+            records.insert(r.key(), r);
+        }
+    }
+    if let Some(hot) = &refs.hot {
+        for r in ClassObject::decode(&cs.get(hot).await.unwrap())
+            .unwrap()
+            .records
+        {
+            if r.is_tombstone() {
+                records.remove(&r.key());
+            } else {
+                records.insert(r.key(), r);
+            }
+        }
+    }
+    let mut tables: std::collections::BTreeMap<GraphId, Vec<ClassStatEntry>> = Default::default();
+    for r in records.into_values() {
+        tables.entry(r.g_id).or_default().push(r.entry);
+    }
+    let stats = root.stats.clone().unwrap();
+    let union = match stats.class_placement {
+        ClassPlacement::AllInStore => tables.remove(&UNION_GRAPH),
+        _ => stats.classes.clone(),
+    };
+    (tables, union)
+}
+
+/// The class-store update an incremental build logged, if it ran one.
+fn class_store_update(spans: &span_capture::SpanStore) -> Option<(u64, u64)> {
+    spans
+        .find_events("Phase 3b: class store updated")
+        .last()
+        .map(|e| {
+            let field = |name: &str| e.fields.get(name).and_then(|v| v.parse().ok()).unwrap();
+            (field("records_changed"), field("bytes_written"))
+        })
+}
+
+/// Every graph's class table and the union, wherever the root keeps them.
+async fn class_state(
+    fluree: &Fluree,
+    ledger: &str,
+    root: &IndexRoot,
+) -> (
+    std::collections::BTreeMap<GraphId, Vec<ClassStatEntry>>,
+    Option<Vec<ClassStatEntry>>,
+) {
+    let stats = root.stats.clone().unwrap();
+    if stats.class_placement.detail_in_store() {
+        return resolved(fluree, ledger, root).await;
+    }
+    let tables = stats
+        .per_graph_classes()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(g_id, c)| (g_id, c.to_vec()))
+        .collect();
+    (tables, stats.classes.clone())
+}
+
+type ClassState = (
+    std::collections::BTreeMap<GraphId, Vec<ClassStatEntry>>,
+    Option<Vec<ClassStatEntry>>,
+);
+
+/// Index a ledger, publish a window that moves classes in several ways and
+/// one that moves none, then rebuild: the class state after each, under
+/// `policy`'s budgets.
+async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) -> Vec<ClassState> {
+    let ledger = "it/class-store-incremental:main";
+    let mut fluree = FlureeBuilder::memory()
+        .with_ledger_cache_config(fluree_db_api::LedgerManagerConfig::default())
+        .build_memory();
+    let config = IndexerConfig::small().with_stats_compaction(policy);
+    let (local, indexer) = crate::support::start_background_indexer_for(&fluree, config);
+    fluree.set_indexing_mode(fluree_db_api::tx::IndexingMode::Background(indexer.clone()));
+    let spilled = policy.class_detail_inline_bytes < 1024;
+    local
+        .run_until(async {
+            let (spans, _guard) = span_capture::init_test_tracing();
+            crate::support::genesis_ledger(&fluree, ledger).await;
+            let handle = fluree.ledger_cached(ledger).await.unwrap();
+            let update = |sparql: &str| {
+                let sparql = format!("PREFIX ex: <http://example.org/> {sparql}");
+                let (fluree, handle) = (&fluree, &handle);
+                async move {
+                    fluree
+                        .stage(handle)
+                        .sparql_update(&sparql)
+                        .execute()
+                        .await
+                        .unwrap()
+                        .receipt
+                        .t
+                }
+            };
+            let index = |t: i64| {
+                let (fluree, indexer) = (&fluree, &indexer);
+                async move {
+                    let within = std::time::Duration::from_secs(60);
+                    tokio::time::timeout(
+                        within,
+                        crate::support::trigger_index_and_wait_outcome(indexer, ledger, t),
+                    )
+                    .await
+                    .expect("index build");
+                    tokio::time::timeout(
+                        within,
+                        crate::support::wait_for_index_application(fluree, ledger, t),
+                    )
+                    .await
+                    .expect("index installed");
+                    root_of(fluree, ledger).await
+                }
+            };
+            let reads = || {
+                spans
+                    .find_events("class tables read from the statistics store")
+                    .len()
+            };
+            let mut states = Vec::new();
+
+            let mut seed = String::from("INSERT DATA {");
+            for g in 0..4 {
+                seed.push_str(&format!(" GRAPH ex:g{g} {{"));
+                for d in 0..3 {
+                    seed.push_str(&format!(
+                        " ex:d{g}-{d} a ex:Doc ; ex:t \"t{d}\" ; ex:by ex:p{g} . \
+                         ex:p{g} a ex:Person ; ex:name \"n{g}\" ."
+                    ));
+                }
+                seed.push_str(" }");
+            }
+            seed.push_str(" }");
+            let t = update(&seed).await;
+            let first = if first_inline {
+                // Built within the default budgets: the incremental build
+                // that follows makes the first spill.
+                fluree
+                    .reindex(ledger, ReindexOptions::default())
+                    .await
+                    .unwrap();
+                crate::support::wait_for_index_application(&fluree, ledger, t).await;
+                root_of(&fluree, ledger).await
+            } else {
+                index(t).await
+            };
+            let placement = first.stats.as_ref().unwrap().class_placement;
+            assert_eq!(placement.detail_in_store(), spilled && !first_inline);
+            states.push(class_state(&fluree, ledger, &first).await);
+
+            // A new typed document, a retype, a class gone from a graph, a
+            // new graph, and a dropped one.
+            update("INSERT DATA { GRAPH ex:g0 { ex:new a ex:Doc ; ex:t \"n\"@en } }").await;
+            update(
+                "DELETE DATA { GRAPH ex:g1 { ex:d1-0 a ex:Doc } } ; \
+                 INSERT DATA { GRAPH ex:g1 { ex:d1-0 a ex:Note } }",
+            )
+            .await;
+            update("DELETE WHERE { GRAPH ex:g2 { ex:p2 a ex:Person } }").await;
+            update("INSERT DATA { GRAPH ex:g9 { ex:z a ex:Zine ; ex:t \"z\" } }").await;
+            let t = update("DROP GRAPH ex:g3").await;
+            let incremental = index(t).await;
+            if spilled {
+                let placement = incremental.stats.as_ref().unwrap().class_placement;
+                assert!(placement.detail_in_store());
+                if !first_inline {
+                    let (changed, _) = class_store_update(&spans).expect("an incremental build");
+                    assert!(changed > 0);
+                }
+            }
+            states.push(class_state(&fluree, ledger, &incremental).await);
+
+            // No class moves: the same objects, nothing written or read.
+            let before = reads();
+            let neutral = index(update("INSERT DATA { ex:untyped ex:w 1 }").await).await;
+            if spilled {
+                assert_eq!(class_store_update(&spans), Some((0, 0)));
+                assert_eq!(neutral.class_store, incremental.class_store);
+                assert_eq!(reads(), before, "the install read no class object");
+            }
+            states.push(class_state(&fluree, ledger, &neutral).await);
+
+            // A move small enough for the hot object alone.
+            let small =
+                index(update("INSERT DATA { GRAPH ex:g0 { ex:new2 a ex:Doc } }").await).await;
+            if spilled {
+                let refs = small.class_store.as_ref().unwrap();
+                let (changed, _) = class_store_update(&spans).unwrap();
+                assert!((1..=3).contains(&changed), "{changed}");
+                assert!(refs.hot.is_some());
+                assert_eq!(
+                    refs.segments,
+                    neutral.class_store.as_ref().unwrap().segments
+                );
+            }
+            states.push(class_state(&fluree, ledger, &small).await);
+
+            fluree
+                .reindex(
+                    ledger,
+                    ReindexOptions::default()
+                        .with_indexer_config(IndexerConfig::small().with_stats_compaction(policy)),
+                )
+                .await
+                .unwrap();
+            states.push(class_state(&fluree, ledger, &root_of(&fluree, ledger).await).await);
+            states
+        })
+        .await
+}
+
+/// Incremental publishes over class tables in the store come out as the
+/// same publishes over tables kept inline: per graph, in the union, and
+/// after a rebuild. One that moves no class keeps every class object and
+/// reads none on the install that follows.
+#[tokio::test]
+async fn incremental_publishes_keep_stored_class_tables_as_inline_ones() {
+    let inline = publish_class_moves(StatsCompactionPolicy::default(), false).await;
+    for (detail, union, first_inline) in [(1, 1 << 20, false), (1, 1, false), (1, 1 << 20, true)] {
+        let policy = StatsCompactionPolicy {
+            class_detail_inline_bytes: detail,
+            class_union_inline_bytes: union,
+            hot_threshold_entries: 3,
+            segment_target_entries: 4,
+            ..StatsCompactionPolicy::default()
+        };
+        let stored = publish_class_moves(policy, first_inline).await;
+        for (step, (stored, inline)) in stored.iter().zip(&inline).enumerate() {
+            assert_eq!(
+                stored, inline,
+                "step {step}, budgets ({detail}, {union}), first inline {first_inline}"
+            );
+        }
+    }
+}

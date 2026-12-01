@@ -52,7 +52,10 @@ pub(crate) fn log_root_stats_share(root: &mut IndexRoot, root_bytes: usize) {
     let Some(mut stats) = root.stats.take() else {
         return;
     };
+    // The class family's references go with the stats that place them.
+    let class_store = root.class_store.take();
     let without_stats = root.encode().len();
+    root.class_store = class_store;
 
     // Graphs carrying classes leave the ledger-wide table unwritten, so both
     // go for the class share.

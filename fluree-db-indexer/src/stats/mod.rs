@@ -13,6 +13,7 @@
 pub mod class_property;
 pub mod class_stats;
 pub(crate) mod class_store_io;
+pub(crate) mod class_store_update;
 pub mod hashing;
 pub mod id_hook;
 pub mod integer_collector;

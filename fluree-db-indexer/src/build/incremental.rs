@@ -2683,15 +2683,6 @@ pub(crate) async fn index_novelty(
     // write the hot object. A base without statistics (an import that skipped
     // them) has none for this window's to add to: they stay missing, and
     // whatever relies on them declines, until a full rebuild.
-    if base_root
-        .stats
-        .as_ref()
-        .is_some_and(|s| s.class_placement.detail_in_store())
-    {
-        return Err(IndexerError::IncrementalAbort(
-            "class tables are in the statistics store; maintained by a full rebuild".into(),
-        ));
-    }
     if base_root.stats.is_some() {
         use crate::stats;
         let ms = |since: Instant| since.elapsed().as_millis() as u64;
@@ -2878,6 +2869,7 @@ pub(crate) async fn index_novelty(
         // entry's change. Taken after finalize's NDV floor, which the
         // planner's estimates rely on.
         let base_stats = base_root.stats.as_ref();
+        let mut class_store: Option<fluree_db_binary_index::ClassStoreRefs> = None;
         let mut properties = base_stats
             .and_then(|s| s.properties.clone())
             .unwrap_or_default();
@@ -2955,15 +2947,49 @@ pub(crate) async fn index_novelty(
             //
             // Class tables stay in the root, per graph: the base's, less a
             // purged graph's, unless attribution rebuilds them below.
+            //
+            // Tables the base keeps in the statistics store are read for the
+            // graphs this window touches and the ones it purges, and only
+            // those are attributed; every other graph's stays in the store.
+            let class_base = match (
+                base_root.class_store.as_ref(),
+                base_stats.map(|s| s.class_placement),
+            ) {
+                (Some(refs), Some(placement)) if placement.detail_in_store() => {
+                    let read_started = Instant::now();
+                    let g_ids: std::collections::BTreeSet<fluree_db_core::GraphId> = novelty
+                        .records
+                        .iter()
+                        .map(|r| r.g_id)
+                        .chain(novelty.purged_graphs.iter().copied())
+                        .collect();
+                    let base = stats::class_store_update::ClassBase::read(
+                        content_store.as_ref(),
+                        refs,
+                        placement,
+                        g_ids,
+                    )
+                    .await?;
+                    tracing::debug!(
+                        elapsed_ms = ms(read_started),
+                        "Phase 3b: read the touched graphs' class tables from the store"
+                    );
+                    Some(base)
+                }
+                _ => None,
+            };
             let mut graph_classes: Vec<(fluree_db_core::GraphId, Vec<is::ClassStatEntry>)> =
-                base_stats
-                    .map(|s| {
-                        s.per_graph_classes()
-                            .filter(|(g_id, _)| !novelty.purged_graphs.contains(g_id))
-                            .map(|(g_id, c)| (g_id, c.to_vec()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                match &class_base {
+                    Some(base) => novelty_graphs_read(base, &novelty.purged_graphs),
+                    None => base_stats
+                        .map(|s| {
+                            s.per_graph_classes()
+                                .filter(|(g_id, _)| !novelty.purged_graphs.contains(g_id))
+                                .map(|(g_id, c)| (g_id, c.to_vec()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
 
             let has_class_changes =
                 !class_count_deltas.is_empty() || !novelty_subject_class_deltas.is_empty();
@@ -4345,7 +4371,38 @@ pub(crate) async fn index_novelty(
                 );
             }
 
-            let root_classes = crate::stats::union_graph_class_tables(&graph_classes);
+            // Tables in the store: write back what changed, and move the
+            // union by difference. Inline: the union of every graph's.
+            let (graph_classes, root_classes, placement) = match class_base {
+                Some(base) => {
+                    let update = stats::class_store_update::update_class_store(
+                        content_store.as_ref(),
+                        base,
+                        base_stats.and_then(|s| s.classes.clone()),
+                        graph_classes.into_iter().collect(),
+                        &config.stats_compaction,
+                    )
+                    .await?;
+                    tracing::debug!(
+                        records_changed = update.records_changed,
+                        objects_read = update.objects_read,
+                        bytes_written = update.bytes_written,
+                        compacted_segments = update.compacted_segments,
+                        placement = ?update.placement,
+                        "Phase 3b: class store updated"
+                    );
+                    class_store = Some(update.refs);
+                    let union = match update.placement {
+                        is::ClassPlacement::AllInStore => None,
+                        _ => update.union,
+                    };
+                    (Vec::new(), union, update.placement)
+                }
+                None => {
+                    let union = crate::stats::union_graph_class_tables(&graph_classes);
+                    (graph_classes, union, is::ClassPlacement::Inline)
+                }
+            };
             let links = links_known.then(|| {
                 crate::stats::link_stat_entries(&id_stats_result.term_rows, reifies_p_id, |p_id| {
                     let iri = novelty.shared.predicates.resolve(p_id).unwrap_or("");
@@ -4367,9 +4424,21 @@ pub(crate) async fn index_novelty(
                 graphs: None,
                 historical_since_t,
                 links,
-                class_placement: Default::default(),
+                class_placement: placement,
             }
         };
+        // Inline tables past their budget move to the store: the first
+        // spill, which stays until a full rebuild decides again.
+        let mut db_stats = db_stats;
+        if class_store.is_none() {
+            class_store = stats::place_class_tables(
+                content_store.as_ref(),
+                &mut db_stats,
+                &config.stats_compaction,
+            )
+            .await?
+            .map(|(refs, _)| refs);
+        }
 
         // Past the policy's threshold, fold hot entries into base segments.
         let write_started = Instant::now();
@@ -4386,7 +4455,6 @@ pub(crate) async fn index_novelty(
             &mut markers,
         )
         .await?;
-        let mut db_stats = db_stats;
         if stats::inline_graph_stats(&segments) {
             db_stats.fill_graphs(stats::served_graph_stats(
                 hot.values().map(|e| e.summary.clone()).collect(),
@@ -4436,6 +4504,7 @@ pub(crate) async fn index_novelty(
         );
 
         root_builder.set_stats(Some(db_stats));
+        root_builder.set_class_store(class_store);
         root_builder.set_stats_store(Some(fluree_db_binary_index::StatsStoreRefs {
             hot: hot_cid,
             segments,
@@ -6682,6 +6751,24 @@ pub fn predicate_sids<'a>(
         fluree_db_core::StatsIriEncoder::from_namespace_codes(namespace_codes, split_mode);
     iris.into_iter()
         .map(|iri| encoder.encode_parts(iri))
+        .collect()
+}
+
+/// The base class tables an incremental build read from the store, less the
+/// purged graphs': what it attributes its window onto.
+fn novelty_graphs_read(
+    base: &crate::stats::class_store_update::ClassBase,
+    purged: &[fluree_db_core::GraphId],
+) -> Vec<(
+    fluree_db_core::GraphId,
+    Vec<fluree_db_core::index_stats::ClassStatEntry>,
+)> {
+    base.graphs()
+        .filter(|g_id| !purged.contains(g_id))
+        .filter_map(|g_id| {
+            let table = base.table(g_id)?;
+            (!table.is_empty()).then_some((g_id, table))
+        })
         .collect()
 }
 

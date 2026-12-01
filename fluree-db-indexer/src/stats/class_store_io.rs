@@ -142,21 +142,26 @@ pub(crate) async fn put_class_records(
     records: &[ClassRecord],
     policy: &StatsCompactionPolicy,
 ) -> Result<(ClassStoreRefs, usize)> {
-    let caps = Caps {
-        object: SEGMENT_MAX_BYTES,
-        body: MAX_SECTION_BYTES,
-    };
-    put_class_records_capped(cs, records, policy, caps).await
+    put_class_records_capped(cs, records, policy, Caps::default()).await
 }
 
 /// Size bounds on class objects.
 #[derive(Clone, Copy)]
-struct Caps {
+pub(super) struct Caps {
     /// Compressed bytes past which a segment of several records splits.
-    object: usize,
+    pub(super) object: usize,
     /// Uncompressed body bytes a reader accepts: records past it split,
     /// and a single record past it fails the write.
-    body: usize,
+    pub(super) body: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            object: SEGMENT_MAX_BYTES,
+            body: MAX_SECTION_BYTES,
+        }
+    }
 }
 
 async fn put_class_records_capped(
@@ -198,12 +203,15 @@ async fn put_class_records_capped(
 }
 
 /// An encoded segment: its bytes, first and last keys, and record count.
-type EncodedClassSegment = (Vec<u8>, ClassKey, ClassKey, u32);
+pub(super) type EncodedClassSegment = (Vec<u8>, ClassKey, ClassKey, u32);
 
 /// `records` as one segment, or as pieces under the caps each. A single
 /// record past the object cap stays one segment; one past the body ceiling
 /// fails, since no reader could take it.
-fn encode_segments(records: &[ClassRecord], caps: Caps) -> Result<Vec<EncodedClassSegment>> {
+pub(super) fn encode_segments(
+    records: &[ClassRecord],
+    caps: Caps,
+) -> Result<Vec<EncodedClassSegment>> {
     let pieces = match encode(StoreObjectKind::Segment, records, caps.body)? {
         Some(bytes) if bytes.len() <= caps.object || records.len() == 1 => {
             let first = records[0].key();
@@ -229,7 +237,7 @@ fn encode_segments(records: &[ClassRecord], caps: Caps) -> Result<Vec<EncodedCla
 }
 
 /// `records` encoded, or `None` when their body passes `max_body`.
-fn encode(
+pub(super) fn encode(
     kind: StoreObjectKind,
     records: &[ClassRecord],
     max_body: usize,
@@ -247,7 +255,7 @@ fn encode(
     }
 }
 
-async fn put(cs: &dyn ContentStore, bytes: &[u8]) -> Result<fluree_db_core::ContentId> {
+pub(super) async fn put(cs: &dyn ContentStore, bytes: &[u8]) -> Result<fluree_db_core::ContentId> {
     cs.put(ContentKind::StatsSketch, bytes)
         .await
         .map_err(|e| IndexerError::StorageWrite(e.to_string()))
