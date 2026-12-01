@@ -209,6 +209,13 @@ or `f:OverrideAll` for every writer.
 
 Every existing response field keeps its name and meaning.
 
+### For `fluree doc` users
+
+The document parser moves to a newer revision, so the first `fluree doc ingest`
+after the upgrade re-parses, re-embeds and re-extracts every document it had
+skipped as unchanged, billed like a first ingest on a hosted model. See
+[`fluree doc` re-ingests every document once](../reference/compatibility.md#fluree-doc-re-ingests-every-document-once-after-upgrading).
+
 ## What the first start does
 
 On every backend the upgrade:
