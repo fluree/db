@@ -906,7 +906,7 @@ impl IndexHeadPublish {
             index_id: index_id.clone(),
             rewrite,
             ticket,
-            fence: basis.fence.map(|f| f.as_u64()),
+            fence: basis.fence.map(Fence::as_u64),
             erasure_generation: basis.erasure_generation,
             source: basis.source.clone(),
         }
@@ -3359,33 +3359,168 @@ impl ConfigPublisher for RaftNameService {
         expected: Option<&ConfigValue>,
         new: &ConfigValue,
     ) -> Result<ConfigCasResult> {
-        // Same canonicalize-before-propose contract as `push_status`.
-        let (name, branch) = split_ledger_id(ledger_id)?;
-        let cmd = fenced_command(
+        let push = ConfigPush {
+            ledger_id: ledger_id.to_string(),
+            fence: fence.map(Fence::as_u64),
+            expected: expected.map(StoredConfig::from),
+            new: StoredConfig::from(new),
+            seen: fluree_db_api::collect::seen(),
+        };
+        // A member that does not lead sends it to the leader: retention
+        // registers a branch from whichever member builds its index.
+        let outcome = match &self.forwarding {
+            Some(forwarding) if !self.is_local_leader(forwarding.id).await => {
+                let body = postcard::to_allocvec(&push)
+                    .map_err(|e| NameServiceError::storage(format!("encode ConfigPush: {e}")))?;
+                let bytes = self
+                    .post_to_leader(APPLY_CONFIG_PUSH_PATH, body, forwarding.request_timeout)
+                    .await
+                    .map_err(NameServiceError::storage)?
+                    .ok_or_else(|| {
+                        NameServiceError::storage(format!(
+                            "the leader runs a release without {APPLY_CONFIG_PUSH_PATH}"
+                        ))
+                    })?;
+                postcard::from_bytes(&bytes).map_err(|e| {
+                    NameServiceError::storage(format!("decode {APPLY_CONFIG_PUSH_PATH}: {e}"))
+                })?
+            }
+            _ => self.apply_config_push(push).await,
+        };
+        config_push_result(outcome, ledger_id)
+    }
+}
+
+impl RaftNameService {
+    /// Propose a configuration push on this member, the leader.
+    async fn apply_config_push(&self, push: ConfigPush) -> ConfigPushOutcome {
+        let ConfigPush {
             ledger_id,
-            SmCommand::PushConfig(Box::new(ConfigUpdate {
-                ledger_id: format_ledger_id(&name, &branch),
-                expected: expected.map(StoredConfig::from),
-                new: StoredConfig::from(new),
-            })),
             fence,
-        )?;
+            expected,
+            new,
+            seen,
+        } = push;
+        // Same canonicalize-before-propose contract as `push_status`.
+        let built = split_ledger_id(&ledger_id)
+            .map_err(NameServiceError::from)
+            .and_then(|(name, branch)| {
+                fenced_command(
+                    &ledger_id,
+                    SmCommand::PushConfig(Box::new(ConfigUpdate {
+                        ledger_id: format_ledger_id(&name, &branch),
+                        expected,
+                        new,
+                    })),
+                    fence.map(Fence::from_u64),
+                )
+            });
+        let cmd = match built {
+            Ok(cmd) => cmd,
+            Err(NameServiceError::Fenced(_)) => return ConfigPushOutcome::Fenced,
+            Err(e) => return ConfigPushOutcome::Failed(e.to_string()),
+        };
         // Of what a configuration names, collection condemns only
         // registration chunks, whose updates run in scopes.
         let collecting = self.state.read().await.collect.enabled;
-        let cmd = by_writer(collecting, cmd.clone(), fluree_db_api::collect::seen()).unwrap_or(cmd);
-        let response = self.submit_lifecycle(cmd).await?;
-        check_erasure_response(&response)?;
-        check_fence_response(&response, ledger_id)?;
-        match response {
-            SmResponse::ConfigUpdated => Ok(ConfigCasResult::Updated),
-            SmResponse::ConfigConflict { actual } => Ok(ConfigCasResult::Conflict {
-                actual: actual.as_ref().map(ConfigValue::from),
-            }),
-            other => Err(NameServiceError::storage(format!(
-                "unexpected Response variant for PushConfig: {other:?}"
-            ))),
+        let cmd = by_writer(collecting, cmd.clone(), seen).unwrap_or(cmd);
+        let response = match self.submit_lifecycle(cmd).await {
+            Ok(response) => response,
+            Err(e) => return ConfigPushOutcome::Failed(e.to_string()),
+        };
+        if let Some(reason) = erasure_refusal(&response) {
+            return ConfigPushOutcome::Lagged(reason);
         }
+        if check_fence_response(&response, &ledger_id).is_err() {
+            return ConfigPushOutcome::Fenced;
+        }
+        match response {
+            SmResponse::ConfigUpdated => ConfigPushOutcome::Updated,
+            SmResponse::ConfigConflict { actual } => ConfigPushOutcome::Conflict(actual),
+            other => ConfigPushOutcome::Failed(format!(
+                "unexpected Response variant for PushConfig: {other:?}"
+            )),
+        }
+    }
+}
+
+/// Path under [`apply_config_push_router`]'s root: a member that does not
+/// lead pushes a branch's configuration here, as retention's registration
+/// does from whichever member builds the branch's index.
+pub const APPLY_CONFIG_PUSH_PATH: &str = "/apply_config_push";
+
+/// A configuration push, as a member that does not lead sends it.
+#[derive(Debug, Serialize, Deserialize)]
+struct ConfigPush {
+    ledger_id: String,
+    fence: Option<u64>,
+    expected: Option<StoredConfig>,
+    new: StoredConfig,
+    /// The collection intents the writer had loaded when its scope began.
+    seen: Option<u64>,
+}
+
+/// How the leader answered a [`ConfigPush`].
+#[derive(Debug, Serialize, Deserialize)]
+enum ConfigPushOutcome {
+    Updated,
+    Conflict(Option<StoredConfig>),
+    Fenced,
+    Lagged(String),
+    Failed(String),
+}
+
+fn config_push_result(outcome: ConfigPushOutcome, ledger_id: &str) -> Result<ConfigCasResult> {
+    match outcome {
+        ConfigPushOutcome::Updated => Ok(ConfigCasResult::Updated),
+        ConfigPushOutcome::Conflict(actual) => Ok(ConfigCasResult::Conflict {
+            actual: actual.as_ref().map(ConfigValue::from),
+        }),
+        ConfigPushOutcome::Fenced => Err(NameServiceError::fenced(ledger_id)),
+        ConfigPushOutcome::Lagged(reason) => Err(NameServiceError::apply_lagged(reason)),
+        ConfigPushOutcome::Failed(message) => Err(NameServiceError::storage(message)),
+    }
+}
+
+/// Axum router for [`APPLY_CONFIG_PUSH_PATH`], mounted beside
+/// `apply_index_head` with the same intra-cluster trust posture.
+pub fn apply_config_push_router(
+    ns: Arc<RaftNameService>,
+    network_config: &crate::raft::network::NetworkConfig,
+) -> Router {
+    Router::new()
+        .route(
+            APPLY_CONFIG_PUSH_PATH,
+            post(handle_apply_config_push).layer(DefaultBodyLimit::max(
+                network_config.apply_queue_poison_max_body_bytes,
+            )),
+        )
+        .with_state(ns)
+}
+
+async fn handle_apply_config_push(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let push: ConfigPush = match postcard::from_bytes(&body) {
+        Ok(push) => push,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on ConfigPush: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let outcome = ns.apply_config_push(push).await;
+    match postcard::to_allocvec(&outcome) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

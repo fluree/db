@@ -626,6 +626,12 @@ async fn build_direct_fluree(
             config.housekeeping_options(),
             Some(config.retention_options()),
         );
+    } else if config.indexing_enabled {
+        // A Raft member's worker builds the branches it owns, so its builds
+        // apply what retention removed and register a branch before an index
+        // covers its first retention input, as the leader's do. Expiration
+        // itself runs on the leader.
+        fluree.install_retention_build_hook();
     }
 
     tracing::info!(

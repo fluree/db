@@ -376,6 +376,10 @@ impl RaftIntegration {
                 Arc::clone(&self.nameservice),
             ))
             .merge(apply_index_head_router(Arc::clone(&self.nameservice)))
+            .merge(crate::raft::nameservice::apply_config_push_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
             .merge(index_fence_router(Arc::clone(&self.index_fence)))
     }
 
