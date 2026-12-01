@@ -181,7 +181,7 @@ pub use commit_transfer::{
     ExportCommitsRequest, ExportCommitsResponse, PushAuthority, PushCommitsRequest,
     PushCommitsResponse, PushedHead, RestoreResult, StagedPush, ERASURES_NEEDED,
 };
-pub use config_vocab::list_storage_txn;
+pub use config_vocab::{list_storage_txn, list_storage_unrecorded};
 pub use dataset::{
     parsed_sparql_dataset_ledgers, sparql_dataset_ledger_ids, sparql_dataset_ledgers,
     sparql_has_dataset_clause, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource,

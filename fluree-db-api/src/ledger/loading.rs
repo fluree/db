@@ -180,7 +180,9 @@ impl Fluree {
     /// Create a new empty ledger, as [`Self::create_ledger`] does, with the
     /// given options. A ledger storing RDF lists records that in its config
     /// by its first transaction ([`crate::list_storage_txn`]), so it starts
-    /// at `t` 1; with the default options it is at `t` 0.
+    /// at `t` 1; with the default options it is at `t` 0. When that
+    /// transaction fails, the ledger is left at `t` 0 storing compact lists,
+    /// and the error says how to complete it.
     pub async fn create_ledger_with(
         &self,
         ledger_id: &str,
@@ -190,7 +192,13 @@ impl Fluree {
         let id = ledger.ledger_id().to_string();
         match crate::list_storage_txn(&id, options.list_storage) {
             None => Ok(ledger),
-            Some(txn) => Ok(self.insert(ledger, &txn).await?.ledger),
+            Some(txn) => self
+                .insert(ledger, &txn)
+                .await
+                .map(|result| result.ledger)
+                .map_err(|e| {
+                    ApiError::http(e.status_code(), crate::list_storage_unrecorded(&id, &e))
+                }),
         }
     }
 

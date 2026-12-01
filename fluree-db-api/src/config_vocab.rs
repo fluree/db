@@ -153,6 +153,18 @@ pub fn list_storage_txn(
     }))
 }
 
+/// Why a create left `ledger_id` storing compact lists: the ledger was made,
+/// at `t` 0, and the transaction recording its list storage failed with
+/// `cause`. Its name is taken, so it is completed, not created again.
+pub fn list_storage_unrecorded(ledger_id: &str, cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "ledger {ledger_id} was created at t 0, but recording its list storage failed: \
+         {cause}. It stores compact lists until its first transaction writes \
+         f:dataModel [ f:listStorage f:RdfLists ] on its f:LedgerConfig, alone, before \
+         any data"
+    )
+}
+
 /// Whether `p` is a predicate the config reader reads: a group pointer or
 /// source edge ([`CONFIG_EDGES`]), a single-valued setting
 /// ([`SINGLE_VALUED`]) or a multi-valued one ([`MULTI_VALUED`]). Only these

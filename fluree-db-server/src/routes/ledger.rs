@@ -207,7 +207,11 @@ async fn create_local(state: Arc<AppState>, request: Request) -> Result<impl Int
                 let receipt = state.committer.transact(request).await.map_err(|err| {
                     set_span_error_code(&span, "error:InvalidTransaction");
                     tracing::error!(error = %err, "recording the list storage failed");
-                    submission_error_to_server_error(err)
+                    let err = submission_error_to_server_error(err);
+                    ServerError::Api(fluree_db_api::ApiError::http(
+                        err.status_code().as_u16(),
+                        fluree_db_api::list_storage_unrecorded(&ledger_id, &err),
+                    ))
                 })?;
                 let id = receipt.commit.commit_id.to_string();
                 (
