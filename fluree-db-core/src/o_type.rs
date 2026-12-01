@@ -384,6 +384,15 @@ impl OType {
         self.tag() == TAG_LANG_STRING
     }
 
+    /// True for the string-dictionary types the string builtins (`STRSTARTS`,
+    /// `REGEX`, ...) read as text: `xsd:string`, a language-tagged string and
+    /// `@fulltext`. (`rdf:JSON` also reads as text, but its `o_key` is a JSON
+    /// arena id.)
+    #[inline]
+    pub const fn is_string_dict_text(self) -> bool {
+        self.0 == Self::XSD_STRING.0 || self.0 == Self::FULLTEXT.0 || self.is_lang_string()
+    }
+
     /// True if `o_key` indexes into a dictionary or arena (tags `01`, `10`, or `11`).
     #[inline]
     pub const fn is_dict_backed(self) -> bool {
