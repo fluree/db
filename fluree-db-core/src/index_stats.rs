@@ -601,6 +601,10 @@ pub trait ClassTableSource: Send + Sync {
 /// inverse of [`union_class_stat_slices`] for tables leaving it. A class or
 /// property left counting nothing goes. `union` is in canonical order
 /// ([`sort_classes`]), and stays so.
+///
+/// Emptied classes and properties stay in place until every table is taken
+/// out, then go in one pass: removing each as it empties would shift the rest
+/// every time, quadratic when the tables hold most of the union.
 pub fn subtract_class_tables(union: &mut Vec<ClassStatEntry>, tables: &[&[ClassStatEntry]]) {
     fn subtract<K: PartialEq>(into: &mut Vec<(K, u64)>, from: &[(K, u64)]) {
         for (key, count) in from {
@@ -612,11 +616,13 @@ pub fn subtract_class_tables(union: &mut Vec<ClassStatEntry>, tables: &[&[ClassS
             }
         }
     }
+    let mut touched = Vec::new();
     for table in tables {
         for entry in *table {
             let Ok(i) = union.binary_search_by(|u| u.class_sid.cmp(&entry.class_sid)) else {
                 continue;
             };
+            touched.push(i);
             let class = &mut union[i];
             class.count = class.count.saturating_sub(entry.count);
             for usage in &entry.properties {
@@ -642,15 +648,21 @@ pub fn subtract_class_tables(union: &mut Vec<ClassStatEntry>, tables: &[&[ClassS
                         }
                     }
                 }
-                if held.datatypes.is_empty() && held.langs.is_empty() && held.ref_classes.is_empty()
-                {
-                    class.properties.remove(j);
-                }
-            }
-            if class.count == 0 && class.properties.is_empty() {
-                union.remove(i);
             }
         }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    let mut emptied = false;
+    for i in touched {
+        let class = &mut union[i];
+        class.properties.retain(|held| {
+            !(held.datatypes.is_empty() && held.langs.is_empty() && held.ref_classes.is_empty())
+        });
+        emptied |= class.count == 0 && class.properties.is_empty();
+    }
+    if emptied {
+        union.retain(|class| !(class.count == 0 && class.properties.is_empty()));
     }
 }
 
@@ -905,5 +917,56 @@ pub fn union_class_stat_slices(slices: &[&[ClassStatEntry]]) -> Option<Vec<Class
         None
     } else {
         Some(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(i: usize, count: u64, properties: &[(&str, u64)]) -> ClassStatEntry {
+        ClassStatEntry {
+            class_sid: Sid::new(100, format!("C{i:07}")),
+            count,
+            properties: properties
+                .iter()
+                .map(|(p, n)| ClassPropertyUsage {
+                    property_sid: Sid::new(100, p),
+                    datatypes: vec![(1, *n)],
+                    langs: Vec::new(),
+                    ref_classes: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A table holding most of a 400,000-class union leaves it in one pass:
+    /// the even classes go whole, the odd ones lose one instance and one
+    /// property. Removing each emptied class as it emptied took over 30 s here,
+    /// against under a second.
+    #[test]
+    fn a_table_holding_most_of_the_union_leaves_it_in_one_pass() {
+        const N: usize = 400_000;
+        let union_of = |i| class(i, 2, &[("p0", 2), ("p1", 1)]);
+        let mut union: Vec<_> = (0..N).map(union_of).collect();
+        let table: Vec<_> = (0..N)
+            .map(|i| {
+                if i % 2 == 0 {
+                    union_of(i)
+                } else {
+                    class(i, 1, &[("p0", 2)])
+                }
+            })
+            .chain(std::iter::once(class(N, 1, &[("p0", 1)])))
+            .collect();
+        let started = std::time::Instant::now();
+        subtract_class_tables(&mut union, &[&table]);
+        let elapsed = started.elapsed();
+        let want: Vec<_> = (1..N)
+            .step_by(2)
+            .map(|i| class(i, 1, &[("p1", 1)]))
+            .collect();
+        assert!(union == want, "the odd classes, less one instance and p0");
+        assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
     }
 }
