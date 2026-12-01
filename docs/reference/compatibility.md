@@ -547,6 +547,10 @@ Earlier data:
 - Under `rdfs` or `owl2ql` without `owl2rl`, a program with a rule that negates or aggregates is refused with an error naming the rule, also when the modes come from `f:reasoningDefaults`. Add `owl2rl`, or drop the negation or aggregate.
 - Reasoning keys are read one by one, each from the top level when it is there, else from `opts`. A top-level `reasoningBudget` or `reasoningTime` beside `opts.reasoning` used to make the top level the only source and drop the mode without a word.
 
+#### A datalog rule body reads only its own ledger's graphs (breaking)
+
+A `GRAPH <iri>` in a rule body naming a graph the ledger has never had (a typo'd IRI, or a graph not yet written) or has dropped by the query's `t`, another ledger, a graph source or a system graph used to match nothing, so a `NOT EXISTS` over it held for every subject. The query now fails with a 400 naming the rule and the graph. A query whose default graph merges several graphs (two ledgers in `from`, two graphs of one, or a [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph)) and has rules to run fails the same way, instead of running them over the first graph only, and so does a query with no default graph and several named graphs (only `fromNamed`), instead of running them over the first named graph's ledger. That includes rules the ledger's config runs (`f:reasoningDefaults` with datalog) for a query that asked for no reasoning: a multi-ledger query on such a ledger now fails until it reads the other ledgers through `fromNamed`, or sends `"reasoning": "none"` where the ledger's `f:overrideControl` allows it. On a ledger whose config also turns on `f:unionDefaultGraph`, and which has a named graph, every query with rules to run fails until it sends `"opts": {"unionDefaultGraph": false}` (a query can always do this) or `"reasoning": "none"`. A rule set that reads a graph before the graph has data fails until the graph exists. See [What a body can read](../query/datalog-rules.md#what-a-body-can-read).
+
 #### Materialization and property paths are charged fuel
 
 A query that materializes (OWL 2 RL or datalog) now pays fuel for it; a query served from the reasoning cache doesn't. A query with a fuel limit can therefore fail while materializing, and a cancelled or out-of-fuel run caches nothing. Every property-path query pays fuel for the edges it reads and the rows it emits. A client disconnect or a query timeout now fails a query that is still materializing. Raise the fuel limit of queries that start failing. See [What Is Fuel?](../query/tracking-and-fuel.md#what-is-fuel).
@@ -637,6 +641,24 @@ A ledger built or extended by an import in an earlier release, with `rdf:JSON` o
 #### Bulk import keeps an out-of-range bounded integer as text
 
 A bulk import stored an out-of-range value of a bounded integer type, such as `"300"^^xsd:byte`, as the number 300 under `xsd:byte`. It now keeps it as text under its datatype, as it keeps every other literal that is not a value of its datatype (see [Text That Is Not a Value of Its Datatype](../concepts/datatypes.md#text-that-is-not-a-value-of-its-datatype)), so it no longer compares equal to a number. A transaction refuses it ("Value 300 is out of range for byte").
+
+#### Raft cluster members index the branches they own
+
+The leader used to build every index in a cluster, after every commit. Each member now builds the branches it owns, once a commit brings a branch's novelty to `--reindex-min-bytes`, so every member needs the memory and temporary disk space an index build takes, not only the leader. A member configured with `--indexing-enabled=false` now refuses to start, since no process outside the cluster can publish its indexes; on earlier releases that flag did nothing on a cluster member. Remove it before upgrading. See [Indexing](../operations/raft-clusters.md#indexing).
+
+#### A write cut off by a Raft leadership change answers `err:db/LeaderChanged`
+
+A transaction forwarded to a node that had just stopped leading, or whose wait was cut off when a new leader's snapshot replaced the node's state, was answered `503` with `"@type": "err:system/InternalError"`. It is now `503` with `err:db/LeaderChanged` and a `Retry-After` header. Retry it with the same `Idempotency-Key`: the write may have committed. Clients that matched these by `err:system/InternalError` need the new type. See [Errors](../api/errors.md).
+
+#### A `[]` inside a SPARQL `EXISTS` is a node of its own (data integrity)
+
+An unlabeled blank node (`[]` or `[ … ]`) inside `EXISTS` or `NOT EXISTS` was read as the same node as the first one written outside it. In a query's `WHERE` such a query was refused. Elsewhere it ran and matched as if the two were one node: in a `SELECT` expression, `HAVING` or `ORDER BY`, and in an update's `WHERE`. So `INSERT { ?p ex:flag "works nowhere" } WHERE { ?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] } }` flagged everyone who did not work for the node they knew, including people who work somewhere. Each `[]` is now a node of its own, as SPARQL defines.
+
+An update of that shape run on an earlier release may have written or deleted the wrong triples. To check one, run its `WHERE` as a `SELECT` on this release: the rows it returns are the ones the update should have matched.
+
+#### A JSON-LD `construct` template node without an `@id` is a fresh blank node (data integrity)
+
+A node in an explicit JSON-LD `construct` template with no `@id`, such as the `{"ex:name": "?friend"}` in `{"@id": "?p", "ex:knows": {"ex:name": "?friend"}}`, could take the value of a `where` node that also had no `@id`, and then wrote triples the data does not hold. With `where: [{"@id": "?p", "ex:worksFor": {"ex:name": "?co"}}, {"@id": "?p", "ex:knows": {"ex:name": "?friend"}}]`, that template wrote `ex:alice ex:knows ex:acme` and `ex:acme ex:name "Bob"`. When no `where` node matched it up, the template node wrote nothing. Such a node is now a fresh blank node for each solution, as a `[ … ]` node in a SPARQL `CONSTRUCT` template is. A template that restated the `where` shape node for node got the `where`'s node by coincidence and now gets a blank node. To keep the `where`'s node, name it with `"@id": "?var"` in both places. `"construct": true` is unchanged. See [Solution multiplicity](../query/construct.md#solution-multiplicity-blank-nodes-and-limit).
 
 ## Supported Data Formats
 

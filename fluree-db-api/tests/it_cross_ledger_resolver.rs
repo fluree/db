@@ -8,7 +8,7 @@
 
 use crate::support::genesis_ledger;
 use fluree_db_api::cross_ledger::{
-    resolve_graph_ref, ArtifactKind, GovernanceArtifact, ResolveCtx,
+    resolve_graph_ref, ArtifactKind, CrossLedgerError, GovernanceArtifact, ResolveCtx,
 };
 use fluree_db_api::FlureeBuilder;
 use fluree_db_core::ledger_config::GraphSourceRef;
@@ -1059,4 +1059,53 @@ async fn recreated_model_ledger_is_not_served_the_dropped_ones_artifact() {
         "the recreated M must not be served the dropped M's cached artifact"
     );
     assert_eq!(rules(&after), ["http://example.org/ns/denyRule"]);
+}
+
+/// A context asks the nameservice about a model once, so an operation that
+/// began before the model was dropped finishes at the head it captured. A
+/// later context asks again, though it is seeded with that head, and refuses
+/// the dropped model.
+#[tokio::test]
+async fn a_context_seeded_with_a_dropped_models_head_refuses_it() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger/seeded-drop-model:main";
+    let graph = "http://example.org/seeded-drop-policy";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, model_id))
+        .upsert_turtle(&format!(
+            "@prefix f: <https://ns.flur.ee/db#> .
+             GRAPH <{graph}> {{
+                 <http://example.org/rule> a f:AccessPolicy ; f:action f:view ; f:allow true .
+             }}"
+        ))
+        .execute()
+        .await
+        .expect("seed M");
+
+    let data = fluree_db_api::LedgerId::parse("test/cross-ledger/seeded-drop-data:main").unwrap();
+    let graph_ref = cross_ref(model_id, graph);
+    let mut first = ResolveCtx::new(&data, &fluree);
+    resolve_graph_ref(&graph_ref, ArtifactKind::PolicyRules, &mut first)
+        .await
+        .expect("resolve a live M");
+
+    fluree
+        .drop_ledger(
+            "test/cross-ledger/seeded-drop-model",
+            fluree_db_api::DropMode::Soft,
+        )
+        .await
+        .expect("drop M");
+
+    resolve_graph_ref(&graph_ref, ArtifactKind::PolicyRules, &mut first)
+        .await
+        .expect("the context that looked M up keeps its head");
+
+    let mut seeded = ResolveCtx::with_resolved_heads(&data, &fluree, first.resolved_heads.clone());
+    let refused = resolve_graph_ref(&graph_ref, ArtifactKind::PolicyRules, &mut seeded).await;
+    assert!(
+        matches!(refused, Err(CrossLedgerError::ModelLedgerMissing { .. })),
+        "a seeded context must refuse a dropped M: {:?}",
+        refused.map(|r| r.resolved_t)
+    );
 }

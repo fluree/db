@@ -239,6 +239,13 @@ pub struct GraphDb {
     pub(crate) cross_ledger_resolved_heads:
         Arc<std::collections::HashMap<fluree_db_core::LedgerId, crate::cross_ledger::ModelHead>>,
 
+    /// The model heads a local policy's class hierarchy was read at, when its
+    /// schema source is in another ledger. Read with
+    /// `cross_ledger_resolved_heads` (see [`Self::model_heads`]), and kept
+    /// apart because these do not decide a cached result: see
+    /// [`Self::hash_for_result_cache`]. `None` for every other view.
+    pub(crate) policy_schema_heads: Option<Arc<crate::cross_ledger::ModelHeads>>,
+
     // ========================================================================
     // Graph source context (optional — set when view is created from a graph source)
     // ========================================================================
@@ -322,6 +329,7 @@ impl GraphDb {
             datalog_override_allowed: true,
             rules_source_g_id: None,
             cross_ledger_resolved_heads: Arc::new(std::collections::HashMap::new()),
+            policy_schema_heads: None,
             graph_source_id: None,
             graph_source_time: None,
             over_graph_source: false,
@@ -746,6 +754,16 @@ impl GraphDb {
     {
         &self.cross_ledger_resolved_heads
     }
+
+    /// Every model head this request has captured, for a later stage of it to
+    /// read each model at.
+    pub(crate) fn model_heads(&self) -> crate::cross_ledger::ModelHeads {
+        let mut heads = (*self.cross_ledger_resolved_heads).clone();
+        for (model, head) in self.policy_schema_heads.iter().flat_map(|h| h.iter()) {
+            heads.entry(model.clone()).or_insert_with(|| head.clone());
+        }
+        heads
+    }
 }
 
 // ============================================================================
@@ -1091,6 +1109,10 @@ impl GraphDb {
             query_time_rules_allowed: _,
             datalog_override_allowed: _,
             rules_source_g_id: _,
+            // The hierarchy read at these heads is in the hashed policy, whose
+            // restrictions name the classes and properties it expanded them
+            // to. Otherwise only reasoning reads a model at them.
+            policy_schema_heads: _,
             // Serves `f:query` restrictions, which the policy hash refuses.
             policy_enforcer: _,
         } = self;
