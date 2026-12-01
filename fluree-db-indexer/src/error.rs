@@ -18,6 +18,11 @@ pub enum IndexerError {
     #[error("Nameservice error: {0}")]
     NameService(String),
 
+    /// The index fence refused a build's publish: a release ran on the
+    /// ledger since the build began. See [`crate::fence`].
+    #[error("Index publish refused: {0}")]
+    FenceRefused(String),
+
     /// Ledger not found in nameservice
     #[error("Ledger not found: {0}")]
     LedgerNotFound(String),

@@ -551,8 +551,10 @@ pub fn resolve_ledger(explicit: Option<&str>, dirs: &FlureeDir) -> CliResult<Str
 
 /// Build a Fluree instance using the resolved storage path.
 ///
-/// Honors `[server].storage_path` and `[server.indexing]` thresholds
-/// from the config file if set, otherwise falls back to defaults.
+/// Honors `[server].storage_path` and `[server.indexing]` thresholds and
+/// staging directory from the config file if set, otherwise falls back to
+/// defaults. `FLUREE_INDEX_STAGING_DIR` takes precedence over the file, as it
+/// does for the server.
 pub async fn build_fluree(dirs: &FlureeDir) -> CliResult<Fluree> {
     let storage = config::resolve_storage_path(dirs);
     let storage_str = storage.to_string_lossy().to_string();
@@ -574,6 +576,13 @@ pub async fn build_fluree(dirs: &FlureeDir) -> CliResult<Fluree> {
     builder = builder
         .without_indexing()
         .with_novelty_thresholds(min_bytes, max_bytes);
+    // A reindex or an import from the CLI stages where the server's would.
+    if let Some(dir) = std::env::var_os("FLUREE_INDEX_STAGING_DIR")
+        .map(std::path::PathBuf::from)
+        .or(thresholds.index_staging_dir)
+    {
+        builder = builder.with_index_staging_dir(dir);
+    }
 
     open_waiting(builder, dirs, storage_lock_wait()).await
 }

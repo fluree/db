@@ -523,6 +523,16 @@ impl<'a> FlakeGenerator<'a> {
                     }
                 }
             }
+            // A number an expression computed (a cast, arithmetic) is stored
+            // as its value, as a written one is: no trailing zeros, and
+            // `-0.0` as `0.0`.
+            if let TemplateTerm::Var(_) = &template.object {
+                o = match o {
+                    FlakeValue::Decimal(d) => FlakeValue::decimal(*d),
+                    FlakeValue::Double(d) => FlakeValue::double(d),
+                    other => other,
+                };
+            }
         }
 
         // Late hard guard for storage invariants: catches (FlakeValue, dt)

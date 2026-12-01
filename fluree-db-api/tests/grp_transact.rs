@@ -36,6 +36,8 @@ mod it_jsonld_vocab_as_written;
 #[path = "it_list_identity.rs"]
 mod it_list_identity;
 mod it_nested_lists;
+#[path = "it_numeric_storage_canonical.rs"]
+mod it_numeric_storage_canonical;
 #[path = "it_overflow_iri_delete_index.rs"]
 mod it_overflow_iri_delete_index;
 #[path = "it_projection_lists.rs"]
