@@ -128,11 +128,11 @@ pub fn explain_patterns_for_goal(
 }
 
 /// [`explain_patterns_for_goal`] for triples collected from a query whose
-/// patterns are `one_group` or not: exactly one group's, all triples, which
-/// execution reorders as one list. Triples gathered from several groups, or
-/// from a group with other patterns beside them, are never ordered as one
-/// list, and execution's seed look-ahead does not run on such a group: they
-/// get the greedy order.
+/// patterns are `one_group` or not: exactly one group's, one the seed
+/// look-ahead reorders ([`crate::seed_look_ahead_group`]). Triples gathered
+/// from several groups are never ordered as one list, and execution's seed
+/// look-ahead does not run on a group with a BIND, VALUES or other pattern
+/// beside its triples: they get the greedy order.
 pub fn explain_patterns_of_group(
     patterns: &[TriplePattern],
     stats: Option<&StatsView>,

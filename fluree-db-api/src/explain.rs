@@ -478,12 +478,12 @@ fn explain_from_parsed(
     let normalize_ref = |r: &Ref| -> Ref { normalize_ref_snap(snapshot, r) };
     let normalize_term = |t: &Term| -> Term { normalize_term_snap(snapshot, t) };
 
-    /// Whether `patterns` are one group of triples alone, as execution
-    /// reorders them in one list: the root's, or a lone subquery's.
-    fn one_triple_group(patterns: &[Pattern]) -> bool {
+    /// Whether `patterns` are one group the seed look-ahead reorders as
+    /// execution does: the root's, or a lone subquery's.
+    fn one_look_ahead_group(patterns: &[Pattern]) -> bool {
         match patterns {
-            [Pattern::Subquery(sq)] => one_triple_group(&sq.patterns),
-            _ => patterns.iter().all(|p| matches!(p, Pattern::Triple(_))),
+            [Pattern::Subquery(sq)] => one_look_ahead_group(&sq.patterns),
+            _ => fluree_db_query::seed_look_ahead_group(patterns),
         }
     }
 
@@ -644,7 +644,7 @@ fn explain_from_parsed(
         &triples_in_order,
         stats_view.as_deref(),
         row_goal,
-        one_triple_group(&expanded_patterns),
+        one_look_ahead_group(&expanded_patterns),
     );
     let (original, optimized) =
         plan_patterns_to_json(&explain, &triples_in_order, vars, &compactor);
