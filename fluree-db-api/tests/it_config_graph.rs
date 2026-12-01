@@ -8781,6 +8781,94 @@ async fn query_time_rules_and_ontology_under_a_config_that_sets_reasoning_are_re
     );
 }
 
+/// Config sets rdfs as a default a query may override. A query that brings
+/// an inline ontology and no `"reasoning"` key runs the default's rdfs over
+/// its axioms. The default's modes replace the query's empty selection; they
+/// used to replace its ontology too, so a query reading what the axioms
+/// entail came back empty.
+#[tokio::test]
+async fn an_inline_ontology_holds_under_a_configured_default_mode() {
+    let ledger_id = "it/config-reasoning-default-ontology:main";
+    let fluree = seed_reasoning_defaults_with(
+        ledger_id,
+        "<urn:config:reasoning> f:reasoningModes f:rdfs .",
+        "",
+    )
+    .await;
+    // Only the inline ontology relates `ex:childName` to `ex:label`.
+    let label_query = |extra: serde_json::Value| {
+        let mut query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": "?v",
+            "where": {"@id": "ex:alice", "ex:label": "?v"}
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            query[key] = value.clone();
+        }
+        query
+    };
+    let ontology = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+        },
+        "@id": "ex:childName",
+        "rdfs:subPropertyOf": {"@id": "ex:label"}
+    });
+
+    // Controls: the config's default runs (its own schema entails `ex:name`),
+    // nothing entails `ex:label` without the ontology, and the ontology
+    // entails it when the query names the mode itself.
+    assert_eq!(
+        answer_jsonld(&fluree, ledger_id, &entailment_query(json!({})))
+            .await
+            .expect("the config's default"),
+        json!(["Alice"])
+    );
+    assert_eq!(
+        answer_jsonld(&fluree, ledger_id, &label_query(json!({})))
+            .await
+            .expect("no ontology"),
+        json!([])
+    );
+    assert_eq!(
+        answer_jsonld(
+            &fluree,
+            ledger_id,
+            &label_query(json!({"reasoning": "rdfs", "ontology": ontology.clone()}))
+        )
+        .await
+        .expect("the ontology under the query's own mode"),
+        json!(["Alice"])
+    );
+
+    for (extra, what) in [
+        (json!({"ontology": ontology.clone()}), "top level"),
+        (json!({"opts": {"ontology": ontology.clone()}}), "in opts"),
+    ] {
+        assert_eq!(
+            answer_jsonld(&fluree, ledger_id, &label_query(extra.clone()))
+                .await
+                .expect(what),
+            json!(["Alice"]),
+            "view, ontology {what}"
+        );
+        let mut connection = label_query(extra);
+        connection["from"] = json!(ledger_id);
+        let ledger_state = fluree.ledger(ledger_id).await.expect("load ledger");
+        assert_eq!(
+            fluree
+                .query_connection(&connection)
+                .await
+                .expect(what)
+                .to_jsonld(&ledger_state.snapshot)
+                .expect("to_jsonld"),
+            json!(["Alice"]),
+            "connection, ontology {what}"
+        );
+    }
+}
+
 /// `f:datalogEnabled false` under `f:OverrideNone`: datalog the query asks
 /// for, by name or with rules, is refused; datalog a reasoning default turns
 /// on is switched off without a word, as before.

@@ -325,7 +325,12 @@ Semantics:
   `ontology` runs against only the configured bundle.
 - **Reasoning mode still required.** Inline axioms don't enable
   reasoning on their own — set `reasoning` so the engine actually
-  uses them.
+  uses them. Where the ledger's `f:reasoningDefaults` supply the
+  modes (a default the request may override), a query that brings
+  an `ontology` and no `reasoning` key runs those modes over its
+  axioms. Where the config's modes are forced on the request, an
+  inline `ontology` is refused (see
+  [Configured reasoning a query may not change](#configured-reasoning-a-query-may-not-change)).
 - **Namespace-scoped.** IRIs the snapshot already knows reuse
   their codes; previously-unseen IRIs allocate request-scoped
   codes that are discarded with the response — the on-disk

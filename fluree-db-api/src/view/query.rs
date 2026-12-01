@@ -1812,18 +1812,32 @@ impl Fluree {
                 // never carry one, so anything dropped here is silently lost
                 // (the query's budget never applies; `NOW()` in a rule body
                 // reads the commit time instead of the query's
-                // `reasoningTime`).
-                let (max_facts, max_seconds, max_memory_mb, evaluation_time) = (
+                // `reasoningTime`; the axioms of an inline `ontology` never
+                // reach the reasoner, and a query reading what they entail
+                // comes back empty).
+                //
+                // An ontology turns on no mode, so a query that brings one
+                // without a `"reasoning"` key runs the default's modes, over
+                // its axioms (an embedder's wrapper modes keep their own
+                // ontology when the query brings none). Under `Force` it was
+                // refused above. Query-time `rules` and `rulesFrom` turn
+                // datalog on, so under a default the query's own modes run
+                // and they never reach this replacement.
+                let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology) = (
                     executable.reasoning.modes.max_facts,
                     executable.reasoning.modes.max_seconds,
                     executable.reasoning.modes.max_memory_mb,
                     executable.reasoning.modes.evaluation_time.take(),
+                    executable.reasoning.modes.ontology.take(),
                 );
                 executable.reasoning.modes = effective.clone();
                 executable.reasoning.modes.max_facts = max_facts;
                 executable.reasoning.modes.max_seconds = max_seconds;
                 executable.reasoning.modes.max_memory_mb = max_memory_mb;
                 executable.reasoning.modes.evaluation_time = evaluation_time;
+                if ontology.is_some() {
+                    executable.reasoning.modes.ontology = ontology;
+                }
             }
         }
 
