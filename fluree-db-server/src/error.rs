@@ -876,7 +876,7 @@ mod tests {
         }
         // The allowlist itself is part of the contract: growing it is a
         // conscious act, recorded here.
-        assert_eq!(RETRYABLE_503_TYPES.len(), 6);
+        assert_eq!(RETRYABLE_503_TYPES.len(), 7);
     }
 
     /// The two 413s carry distinct codes for clients to branch on: the HTTP
