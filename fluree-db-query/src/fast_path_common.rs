@@ -4790,7 +4790,10 @@ pub(crate) fn graph_class_table(
 ) -> Option<fluree_db_core::index_stats::SharedList<fluree_db_core::index_stats::ClassStatEntry>> {
     let stats = ctx.active_snapshot.stats.as_ref()?;
     if stats.class_placement.detail_in_store() {
-        return ctx.binary_store.as_ref()?.class_table(g_id);
+        return ctx
+            .binary_store
+            .as_ref()?
+            .class_table(g_id, ctx.active_snapshot.stats_predicate_keys());
     }
     let graphs = stats.graphs.as_ref()?;
     graphs.iter().find(|g| g.g_id == g_id)?.classes.clone()
@@ -4810,13 +4813,11 @@ pub(crate) async fn load_class_table(ctx: &ExecutionContext<'_>, g_id: GraphId) 
     let Some(store) = ctx.binary_store.as_ref() else {
         return;
     };
-    if store.class_table(g_id).is_some() {
+    let keys = ctx.active_snapshot.stats_predicate_keys();
+    if store.class_table(g_id, keys).is_some() {
         return;
     }
-    if let Err(e) = store
-        .load_class_tables(&[g_id], ctx.active_snapshot.stats_predicate_keys(), None)
-        .await
-    {
+    if let Err(e) = store.load_class_tables(&[g_id], keys, None).await {
         tracing::warn!(g_id, error = %e, "class table unreadable; left unknown");
     }
 }

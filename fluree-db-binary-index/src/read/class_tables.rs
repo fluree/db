@@ -121,18 +121,33 @@ impl ClassTables {
         self.shared().hot.get().cloned()
     }
 
+    /// The predicate keys what has been read was keyed by.
+    #[cfg(test)]
+    fn keys(&self) -> HashMap<Sid, Sid> {
+        self.shared().keys.read().clone()
+    }
+
     /// Whether the root keeps its class tables in the store.
     pub fn in_store(&self) -> bool {
         self.shared().refs.is_some()
     }
 
-    /// `g_id`'s table if it has been read; `None` when it is unknown here.
-    pub fn cached(&self, g_id: GraphId) -> Option<SharedList<ClassStatEntry>> {
+    /// `g_id`'s table if it has been read under the predicate keys `keys`;
+    /// `None` when it is unknown here, or was read under others (a store
+    /// sharing its predecessor's tables before its own first read).
+    pub fn cached(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<Sid, Sid>,
+    ) -> Option<SharedList<ClassStatEntry>> {
         if self.dropped.contains(&g_id) {
             return Some(SharedList::default());
         }
         let shared = self.shared();
         shared.refs.as_ref()?;
+        if *shared.keys.read() != *keys {
+            return None;
+        }
         let table = shared.tables.read().get(&g_id).cloned();
         table
     }
@@ -272,8 +287,12 @@ impl ClassTables {
 }
 
 impl fluree_db_core::index_stats::ClassTableSource for ClassTables {
-    fn class_table(&self, g_id: GraphId) -> Option<SharedList<ClassStatEntry>> {
-        self.cached(g_id)
+    fn class_table(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<Sid, Sid>,
+    ) -> Option<SharedList<ClassStatEntry>> {
+        self.cached(g_id, keys)
     }
 }
 
@@ -334,7 +353,7 @@ mod tests {
     }
 
     fn property(tables: &ClassTables) -> Sid {
-        tables.cached(3).unwrap()[0].properties[0]
+        tables.cached(3, &tables.keys()).unwrap()[0].properties[0]
             .property_sid
             .clone()
     }
@@ -357,6 +376,10 @@ mod tests {
 
         let rekeyed: HashMap<Sid, Sid> = [(Sid::new(101, "title"), Sid::new(102, "title"))].into();
         let newer = ClassTables::reusing(Some(refs), Some(&older));
+        assert!(
+            newer.cached(3, &rekeyed).is_none(),
+            "the predecessor's tables are not the successor's under other keys"
+        );
         newer.load(&cs, None, &[3], &rekeyed).await.unwrap();
         assert_eq!(property(&newer), Sid::new(102, "title"));
         assert_eq!(property(&older), Sid::new(101, "title"), "as it was");

@@ -716,7 +716,9 @@ impl LedgerSnapshot {
         &self,
         g_id: crate::GraphId,
     ) -> Option<crate::index_stats::SharedList<crate::index_stats::ClassStatEntry>> {
-        self.class_tables.as_ref()?.class_table(g_id)
+        self.class_tables
+            .as_ref()?
+            .class_table(g_id, &self.stats_predicate_keys)
     }
 
     /// Forget the index statistics of `g_ids`: a reader answering from them
@@ -779,7 +781,10 @@ impl LedgerSnapshot {
         let mut tables = Vec::new();
         if stats.class_placement.detail_in_store() {
             for &g_id in pending {
-                let Some(table) = self.class_tables.as_ref().and_then(|s| s.class_table(g_id))
+                let Some(table) = self
+                    .class_tables
+                    .as_ref()
+                    .and_then(|s| s.class_table(g_id, &self.stats_predicate_keys))
                 else {
                     continue;
                 };
@@ -1564,7 +1569,11 @@ mod tests {
         };
         struct Store(Vec<(crate::GraphId, Vec<ClassStatEntry>)>);
         impl ClassTableSource for Store {
-            fn class_table(&self, g_id: crate::GraphId) -> Option<SharedList<ClassStatEntry>> {
+            fn class_table(
+                &self,
+                g_id: crate::GraphId,
+                _keys: &HashMap<Sid, Sid>,
+            ) -> Option<SharedList<ClassStatEntry>> {
                 self.0
                     .iter()
                     .find(|(g, _)| *g == g_id)

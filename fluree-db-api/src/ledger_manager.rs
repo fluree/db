@@ -1854,7 +1854,7 @@ pub(crate) async fn attach_class_stats(
     if snapshot.needs_class_union() {
         match tables.load(cs, None, &[UNION_GRAPH], &keys).await {
             Ok(_) => {
-                if let Some(union) = tables.cached(UNION_GRAPH) {
+                if let Some(union) = tables.cached(UNION_GRAPH, &keys) {
                     snapshot.fill_class_union(union.to_vec());
                 }
             }
@@ -1931,7 +1931,7 @@ async fn fill_class_union(
         .load_class_tables(&[UNION_GRAPH], &keys, written)
         .await
     {
-        Ok(()) => store.class_table(UNION_GRAPH),
+        Ok(()) => store.class_table(UNION_GRAPH, &keys),
         Err(e) => {
             tracing::warn!(
                 index = ?snapshot.index_root_id(),

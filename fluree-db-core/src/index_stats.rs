@@ -588,7 +588,13 @@ impl IndexStats {
 /// it: the index's statistics store, through what its store has read.
 pub trait ClassTableSource: Send + Sync {
     /// `g_id`'s table if it has been read; `None` when unknown here.
-    fn class_table(&self, g_id: GraphId) -> Option<SharedList<ClassStatEntry>>;
+    /// `g_id`'s table if it has been read under the predicate keys `keys`
+    /// (the snapshot's); `None` when unknown here.
+    fn class_table(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<Sid, Sid>,
+    ) -> Option<SharedList<ClassStatEntry>>;
 }
 
 /// Take `tables`' counts out of `union`, which sums them among others: the

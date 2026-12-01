@@ -87,7 +87,7 @@ impl ClassBase {
     pub(crate) fn table(&self, g_id: GraphId) -> Option<Vec<ClassStatEntry>> {
         self.read.binary_search(&g_id).ok().map(|_| {
             self.tables
-                .cached(g_id)
+                .cached(g_id, &HashMap::new())
                 .map(|t| t.to_vec())
                 .unwrap_or_default()
         })
@@ -108,7 +108,7 @@ impl ClassBase {
         self.objects_read += loaded.objects_read;
         Ok(self
             .tables
-            .cached(UNION_GRAPH)
+            .cached(UNION_GRAPH, &HashMap::new())
             .map(|t| t.to_vec())
             .unwrap_or_default())
     }

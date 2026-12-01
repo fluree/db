@@ -656,7 +656,9 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
             .await
         {
             Ok(()) => {
-                if let Some(classes) = store.class_table(g_id) {
+                if let Some(classes) =
+                    store.class_table(g_id, ledger.snapshot.stats_predicate_keys())
+                {
                     Arc::make_mut(&mut indexed).put_graph_classes(g_id, classes);
                 }
             }

@@ -986,13 +986,15 @@ impl BinaryIndexStore {
 
     /// Graph `g_id`'s class table when this store's root keeps the
     /// per-graph tables in its statistics store and the table has been read
-    /// ([`Self::load_class_tables`]); `None` when it is unknown here.
+    /// under the predicate keys `keys` ([`Self::load_class_tables`]); `None`
+    /// when it is unknown here.
     pub fn class_table(
         &self,
         g_id: GraphId,
+        keys: &HashMap<fluree_db_core::Sid, fluree_db_core::Sid>,
     ) -> Option<fluree_db_core::index_stats::SharedList<fluree_db_core::index_stats::ClassStatEntry>>
     {
-        self.class_tables.cached(g_id)
+        self.class_tables.cached(g_id, keys)
     }
 
     /// Where a snapshot of this store's root finds the class tables read
