@@ -2374,14 +2374,7 @@ impl LedgerManager {
             prev_store.as_deref(),
             root,
         )
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(
-                %ledger_id,
-                %error,
-                "Failed to load binary store during reload; keeping the previous state"
-            );
-        })?;
+        .await?;
         Ok((state, store))
     }
 
@@ -2481,11 +2474,25 @@ impl LedgerManager {
             let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
             {
                 Ok(loaded) => loaded,
-                Err(_) if handle.inner.state.read().await.head_index_id != index_before_load => {
+                Err(error)
+                    if handle.inner.state.read().await.head_index_id != index_before_load =>
+                {
                     // The load can fail if GC collected the superseded root.
+                    tracing::debug!(
+                        %ledger_id,
+                        %error,
+                        "reload: a concurrent install replaced the root this load read; retrying"
+                    );
                     continue;
                 }
-                Err(error) => break Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        %ledger_id,
+                        %error,
+                        "Failed to load the ledger during reload; keeping the previous state"
+                    );
+                    break Err(error);
+                }
             };
 
             // Brief coherent swap. Lock order: state -> binary_store;
