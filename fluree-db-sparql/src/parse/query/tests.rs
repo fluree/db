@@ -3240,11 +3240,12 @@ fn test_reasoning_pragmas_refused_on_update() {
     let reasoning: Vec<&str> = crate::pragma_names()
         .filter(|name| name.starts_with("reasoning"))
         .collect();
-    assert_eq!(reasoning.len(), 5, "{reasoning:?}");
+    assert_eq!(reasoning.len(), 6, "{reasoning:?}");
     for name in reasoning {
         let value = match name {
             "reasoning" => "datalog",
             "reasoning-time" => "2026-01-01T00:00:00Z",
+            "reasoning-freshness" => "exact",
             _ => "10",
         };
         let update = format!(
