@@ -43,6 +43,7 @@
 
 use crate::config::IndexerConfig;
 use crate::error::Result;
+use crate::fence::{BuildTicket as FenceTicket, FenceError, HeldWindow, IndexFence, WindowKind};
 use crate::{publish_index_result, IndexResult};
 #[cfg(feature = "embedded-orchestrator")]
 use fluree_db_core::Storage;
@@ -512,13 +513,16 @@ type MaintenanceHolds = Arc<std::sync::Mutex<std::collections::HashSet<LedgerId>
 /// that is gone. A pass therefore releases inside a [`ReleaseWindow`], which
 /// waits out builds in flight and keeps new ones from starting.
 ///
-/// Only this process is covered; a second-process indexer is the
-/// single-process caveat that [`MaintenanceGuard`] carries too.
+/// Only this process is covered here. Workers in other processes that share
+/// the storage are excluded through the configured [`IndexFence`], which
+/// every window and build here also goes through: see [`crate::fence`].
 #[derive(Default)]
 struct GcLockState {
     inner: std::sync::Mutex<GcLockInner>,
     /// Woken on every change, so a waiter re-checks.
     changed: Notify,
+    /// Exclusion against other workers on the same storage, if any.
+    fence: Option<Arc<dyn IndexFence>>,
 }
 
 #[derive(Default)]
@@ -656,6 +660,92 @@ fn built_branches(locks: &GcLocks, ledger_name: &LedgerName) -> Vec<LedgerId> {
     )
 }
 
+/// A fence ticket held by a build. Returned to the fence on drop unless the
+/// build took it to publish.
+struct TicketGuard {
+    fence: Arc<dyn IndexFence>,
+    ledger_name: LedgerName,
+    ticket: Option<FenceTicket>,
+}
+
+impl TicketGuard {
+    fn take(&mut self) -> Option<(Arc<dyn IndexFence>, FenceTicket)> {
+        self.ticket.take().map(|t| (Arc::clone(&self.fence), t))
+    }
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let fence = Arc::clone(&self.fence);
+        let ledger_name = self.ledger_name.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                fence.end_build(ledger_name.as_str(), ticket).await;
+            });
+        }
+    }
+}
+
+/// A build outside the worker, registered here and, under a fence, with
+/// every worker on the storage: see [`IndexerHandle::begin_external_build`].
+pub struct ExternalBuild {
+    _local: BuildTicket,
+    fenced: Option<TicketGuard>,
+}
+
+impl ExternalBuild {
+    /// Admit the build's publish, which it holds the permit across. `None`
+    /// without a fence; `Err` when a window overtook the build, which is
+    /// then not published.
+    pub async fn admit_publish(
+        &mut self,
+    ) -> std::result::Result<Option<crate::fence::PublishPermit>, FenceError> {
+        let Some(guard) = self.fenced.as_mut() else {
+            return Ok(None);
+        };
+        let ledger_name = guard.ledger_name.clone();
+        let Some((fence, ticket)) = guard.take() else {
+            return Err(FenceError::Refused(
+                "the publish was already admitted".to_string(),
+            ));
+        };
+        fence
+            .admit_publish(ledger_name.as_str(), ticket)
+            .await
+            .map(Some)
+    }
+}
+
+/// [`crate::publish_index_result`] through the fence, with the build's ticket.
+async fn publish_fenced(
+    store: &dyn fluree_db_core::ContentStore,
+    fence: &dyn IndexFence,
+    ticket: FenceTicket,
+    result: &IndexResult,
+) -> Result<()> {
+    store.sync().await.map_err(|e| {
+        crate::error::IndexerError::Core(fluree_db_core::Error::io(format!(
+            "flush index artifacts: {e}"
+        )))
+    })?;
+    fence
+        .publish_index(
+            ticket,
+            result.ledger_id.as_str(),
+            result.basis.clone(),
+            result.index_t,
+            &result.root_id,
+        )
+        .await
+        .map_err(|e| match e {
+            FenceError::Refused(reason) => crate::error::IndexerError::FenceRefused(reason),
+            other => crate::error::IndexerError::NameService(other.to_string()),
+        })
+}
+
 /// What a pass does about a build already running when it wants to release.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InFlightBuild {
@@ -674,6 +764,21 @@ pub struct ReleaseWindow {
     locks: GcLocks,
     /// Wakes the worker on close so deferred builds resume promptly.
     tick: watch::Sender<u64>,
+    /// The window other workers on the storage honour, where a fence exists.
+    lease: Option<HeldWindow>,
+}
+
+impl ReleaseWindow {
+    /// The fence's window, for gating releases: see
+    /// [`GatedStore`](crate::fence::GatedStore). `None` without a fence.
+    pub fn fence_window(&self) -> Option<&HeldWindow> {
+        self.lease.as_ref()
+    }
+
+    /// Whether releases may still go ahead under this window.
+    pub fn held(&self) -> bool {
+        self.lease.as_ref().is_none_or(HeldWindow::held)
+    }
 }
 
 impl std::fmt::Debug for ReleaseWindow {
@@ -712,10 +817,11 @@ async fn open_release_window(
 ) -> Option<ReleaseWindow> {
     let name = &gc.ledger_name;
     gc.locks.inner.lock().ok()?.releasing.insert(name.clone());
-    let window = ReleaseWindow {
+    let mut window = ReleaseWindow {
         ledger_name: name.clone(),
         locks: Arc::clone(&gc.locks),
         tick: tick.clone(),
+        lease: None,
     };
     let under_maintenance = maintenance.lock().map_or(true, |holds| {
         holds.iter().any(|id| ledger_name_of(id) == *name)
@@ -726,14 +832,36 @@ async fn open_release_window(
     loop {
         let changed = gc.locks.changed.notified();
         if !gc.locks.inner.lock().ok()?.building.contains_key(name) {
-            return Some(window);
+            break;
         }
         if in_flight == InFlightBuild::GiveUp {
             return None;
         }
         changed.await;
     }
+    if let Some(fence) = &gc.locks.fence {
+        let wait = match in_flight {
+            InFlightBuild::WaitOut => FENCE_RELEASE_WAIT,
+            InFlightBuild::GiveUp => Duration::ZERO,
+        };
+        window.lease =
+            Some(HeldWindow::open(fence, name.as_str(), WindowKind::Release, wait).await?);
+    }
+    Some(window)
 }
+
+/// How long a pass that waits out builds waits for other workers' builds
+/// before leaving the release to a later pass.
+const FENCE_RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long maintenance waits for other workers' builds and releases.
+const FENCE_MAINTENANCE_WAIT: Duration = Duration::from_secs(60);
+
+/// How soon a build the fence deferred, or refused at publish, is tried again.
+const FENCE_RETRY: Duration = Duration::from_millis(500);
+
+/// How soon a build is tried again when the fence could not be reached.
+const FENCE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(2);
 
 /// Wait until no release window is open on `ledger_name`.
 async fn wait_release_window_closed(locks: &GcLocks, ledger_name: &LedgerName) {
@@ -840,6 +968,7 @@ impl GcPassContext {
             self.nameservice.as_ref(),
             ledger_id,
             siblings.as_deref(),
+            _window.fence_window(),
         )
         .await
     }
@@ -861,6 +990,17 @@ pub struct MaintenanceGuard {
     /// Wakes the worker on release so deferred builds resume promptly rather
     /// than waiting for the next commit to tick.
     tick: watch::Sender<u64>,
+    /// The window other workers on the storage honour, where a fence exists.
+    lease: Option<HeldWindow>,
+}
+
+impl MaintenanceGuard {
+    /// Whether the hold still excludes every worker on the storage. Always
+    /// true without a fence; with one, false once its window lapsed, after
+    /// which deletes under the hold must stop.
+    pub fn held(&self) -> bool {
+        self.lease.as_ref().is_none_or(HeldWindow::held)
+    }
 }
 
 impl std::fmt::Debug for MaintenanceGuard {
@@ -1211,6 +1351,7 @@ impl TriggerHandle {
             ledger_id: ledger_id.clone(),
             holds: Arc::clone(&self.maintenance),
             tick: self.tick.clone(),
+            lease: None,
         })
     }
 
@@ -1272,14 +1413,30 @@ impl TriggerHandle {
     /// Returns `None` when another maintenance operation already holds the
     /// ledger. Callers report that rather than waiting: a sweep queued behind
     /// a multi-hour reindex is indistinguishable from a hang.
+    ///
+    /// With a fence, the hold also opens a maintenance window, which waits out
+    /// other workers' builds and releases and keeps them off until the guard
+    /// drops. `None` as well when that window cannot open.
     pub async fn hold_quiesced(&self, ledger_id: &LedgerId) -> Option<MaintenanceGuard> {
-        let guard = self.acquire_maintenance(ledger_id)?;
+        let mut guard = self.acquire_maintenance(ledger_id)?;
         // The ledger goes on, so a halt stays.
         self.cancel_inner(ledger_id, false).await;
         self.wait_for_idle(ledger_id).await;
         // A collector pass mid-release on any branch of the ledger finishes
         // first; later passes see the hold and release nothing.
-        wait_release_window_closed(&self.gc_locks, &ledger_name_of(ledger_id)).await;
+        let ledger_name = ledger_name_of(ledger_id);
+        wait_release_window_closed(&self.gc_locks, &ledger_name).await;
+        if let Some(fence) = &self.gc_locks.fence {
+            guard.lease = Some(
+                HeldWindow::open(
+                    fence,
+                    ledger_name.as_str(),
+                    WindowKind::Maintenance,
+                    FENCE_MAINTENANCE_WAIT,
+                )
+                .await?,
+            );
+        }
         Some(guard)
     }
 
@@ -1486,6 +1643,38 @@ impl IndexerHandle {
         try_begin_build(&self.trigger.gc_locks, ledger_id)
     }
 
+    /// [`Self::begin_build`], also excluded against other workers on the
+    /// storage through the fence, when there is one: the build takes a
+    /// ticket, and [`ExternalBuild::admit_publish`] admits its publish.
+    /// `Ok(None)` while a window is open here or elsewhere; `Err` when the
+    /// fence cannot be reached. Either way the caller retries later.
+    pub async fn begin_external_build(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> std::result::Result<Option<ExternalBuild>, FenceError> {
+        let Some(local) = try_begin_build(&self.trigger.gc_locks, ledger_id) else {
+            return Ok(None);
+        };
+        let fenced = match &self.trigger.gc_locks.fence {
+            None => None,
+            Some(fence) => {
+                let ledger_name = ledger_name_of(ledger_id);
+                match fence.begin_build(ledger_name.as_str()).await? {
+                    Some(ticket) => Some(TicketGuard {
+                        fence: Arc::clone(fence),
+                        ledger_name,
+                        ticket: Some(ticket),
+                    }),
+                    None => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(ExternalBuild {
+            _local: local,
+            fenced,
+        }))
+    }
+
     /// Hold `ledger_name`'s collector passes off until the guard drops,
     /// waiting out a pass already in flight.
     ///
@@ -1663,7 +1852,10 @@ impl BackgroundIndexerWorker {
         let idle_notify = Arc::new(Notify::new());
         let (shutdown, shutdown_rx) = ShutdownTrigger::pair();
         let maintenance: MaintenanceHolds = Arc::default();
-        let gc_locks: GcLocks = Arc::default();
+        let gc_locks: GcLocks = Arc::new(GcLockState {
+            fence: config.fence.clone(),
+            ..GcLockState::default()
+        });
         let housekeeping: HousekeepingSlot = Arc::default();
         let build_observer: BuildObserverSlot = Arc::default();
 
@@ -1707,8 +1899,9 @@ impl BackgroundIndexerWorker {
     /// re-sweeping if the broadcast channel lags. The subscriber's
     /// lifetime is tied to the `run` task.
     ///
-    /// This is optional and orthogonal to catching up: `run` sweeps for
-    /// behind ledgers with or without a bus.
+    /// Every commit then triggers a build, with no `reindex_min_bytes`
+    /// gate. This is optional and orthogonal to catching up: `run` sweeps
+    /// for behind ledgers with or without a bus.
     pub fn with_event_bus(mut self, event_bus: Arc<LedgerEventBus>) -> Self {
         self.event_bus = Some(event_bus);
         self
@@ -1741,8 +1934,8 @@ impl BackgroundIndexerWorker {
         // bus was wired.
         //
         // This sweep used to live in `run_event_subscriber`, which runs only
-        // when a caller supplied an event bus — and the only caller that does
-        // is the raft leader task. Every embedded and standalone deployment
+        // when a caller supplied an event bus — and the only caller that did
+        // was the raft leader task. Every embedded and standalone deployment
         // therefore had NO catch-up sweep at all, not even at startup, leaving
         // triggering entirely to the post-commit hooks in the api layer. Those
         // are in-process, so they die with the process.
@@ -2075,6 +2268,16 @@ impl BackgroundIndexerWorker {
                 "Deferring queued indexing; a collector pass is releasing on this ledger"
             );
             return;
+        };
+
+        // And while another worker on the storage holds a window on it. The
+        // ticket goes back to the fence on any return that does not publish.
+        let mut ticket = match self.begin_fenced_build(ledger_id).await {
+            Ok(ticket) => ticket,
+            Err(retry_in) => {
+                self.defer_build(ledger_id, retry_in).await;
+                return;
+            }
         };
 
         // Mark as in-progress
@@ -2450,17 +2653,33 @@ impl BackgroundIndexerWorker {
                 )
                 .await
                 {
-                    Ok(()) => {
-                        crate::publish_index_result(
-                            &content_store,
-                            self.nameservice.as_ref(),
-                            &index_result,
-                        )
-                        .await
-                    }
+                    Ok(()) => match ticket.as_mut().and_then(TicketGuard::take) {
+                        Some((fence, ticket)) => {
+                            publish_fenced(&content_store, fence.as_ref(), ticket, &index_result)
+                                .await
+                        }
+                        None => {
+                            crate::publish_index_result(
+                                &content_store,
+                                self.nameservice.as_ref(),
+                                &index_result,
+                            )
+                            .await
+                        }
+                    },
                     Err(e) => Err(e),
                 };
-                if let Err(e) = published {
+                if let Err(crate::error::IndexerError::FenceRefused(reason)) = &published {
+                    // Not a failure of the build: it may name a blob the
+                    // release removed. Discarded, and built again.
+                    info!(
+                        ledger_id = %ledger_id,
+                        index_t = index_result.index_t,
+                        reason = %reason,
+                        "Index build discarded: a release ran on the ledger while it built; rebuilding"
+                    );
+                    self.defer_build(ledger_id, FENCE_RETRY).await;
+                } else if let Err(e) = published {
                     // Surface the build's fuel + index_t on publish failure —
                     // in background mode there is no caller, so this is the
                     // only place the (already-paid-for) work shows up.
@@ -2654,6 +2873,52 @@ impl BackgroundIndexerWorker {
             state.pending_min_t = None;
             state.next_retry_at = None;
             state.phase = IndexPhase::Idle;
+        }
+    }
+
+    /// A fence ticket for a build of `ledger_id`, `None` without a fence, or
+    /// how soon to try again.
+    async fn begin_fenced_build(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> std::result::Result<Option<TicketGuard>, Duration> {
+        let Some(fence) = &self.gc_locks.fence else {
+            return Ok(None);
+        };
+        let ledger_name = ledger_name_of(ledger_id);
+        match fence.begin_build(ledger_name.as_str()).await {
+            Ok(Some(ticket)) => Ok(Some(TicketGuard {
+                fence: Arc::clone(fence),
+                ledger_name,
+                ticket: Some(ticket),
+            })),
+            Ok(None) => {
+                debug!(
+                    ledger_id = %ledger_id,
+                    "Deferring queued indexing; a window is open on this ledger"
+                );
+                Err(FENCE_RETRY)
+            }
+            Err(e) => {
+                debug!(
+                    ledger_id = %ledger_id,
+                    error = %e,
+                    "Deferring queued indexing; the index fence is unavailable"
+                );
+                Err(FENCE_UNAVAILABLE_RETRY)
+            }
+        }
+    }
+
+    /// Try `ledger_id` again in `delay`, without counting a failure.
+    async fn defer_build(&self, ledger_id: &LedgerId, delay: Duration) {
+        let mut states = self.states.lock().await;
+        if let Some(state) = states.get_mut(ledger_id) {
+            if state.cancelled || !state.has_pending_work() {
+                return;
+            }
+            state.phase = IndexPhase::Pending;
+            state.next_retry_at = Some(tokio::time::Instant::now() + delay);
         }
     }
 
@@ -4138,6 +4403,149 @@ mod tests {
         assert_eq!(ns.calls(), (0, 1), "one listing of db's branches");
     }
 
+    /// A pass in one worker does not release while another worker on the same
+    /// storage builds the ledger, once both share a fence. Each worker's own
+    /// locks see only its own builds, so without the fence the pass releases
+    /// a blob the other worker's build has produced again, and the root that
+    /// build publishes names a blob that is gone.
+    #[tokio::test]
+    async fn a_pass_does_not_release_while_another_workers_build_is_in_flight() {
+        use crate::fence::{IndexFence, LocalIndexFence};
+        use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
+        use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
+        use fluree_db_core::{ContentStore, DictKind, StorageWrite};
+
+        const MAIN: &str = "twowk:main";
+        let dict_kind = ContentKind::DictBlob {
+            dict: DictKind::Graphs,
+        };
+        let storage = MemoryStorage::new();
+        let (shared, shared_addr) = cid_and_addr_for(MAIN, dict_kind, b"twowk leaf N");
+        let (touched, touched_addr) = cid_and_addr_for(MAIN, dict_kind, b"twowk leaf N+1");
+        let (cid1, addr1) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r1");
+        let (cid2, addr2) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r2");
+        let (cid3, addr3) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r3");
+        let (garb2, garb2_addr) = cid_and_addr_for(MAIN, ContentKind::GarbageRecord, b"twowk-g2");
+        let prev = |t: i64, id: &ContentId| Some(BinaryPrevIndexRef { t, id: id.clone() });
+        let root1 = minimal_fir6_for(MAIN, 1, None, None, shared.clone());
+        let root2 = minimal_fir6_for(
+            MAIN,
+            2,
+            prev(1, &cid1),
+            Some(BinaryGarbageRef { id: garb2.clone() }),
+            touched.clone(),
+        );
+        let root3 = minimal_fir6_for(MAIN, 3, prev(2, &cid2), None, touched.clone());
+        let garbage2 = format!(
+            r#"{{"ledger_id": "{MAIN}", "t": 2, "garbage": ["{shared}"], "created_at_ms": 1}}"#
+        );
+        for (addr, bytes) in [
+            (&addr1, root1.as_slice()),
+            (&addr2, root2.as_slice()),
+            (&addr3, root3.as_slice()),
+            (&garb2_addr, garbage2.as_bytes()),
+            (&shared_addr, b"twowk leaf N".as_slice()),
+            (&touched_addr, b"twowk leaf N+1".as_slice()),
+        ] {
+            storage.write_bytes(addr, bytes).await.unwrap();
+        }
+        let ns = Arc::new(MemoryNameService::new());
+        ns.create_ledger(MAIN).unwrap();
+        ns.publish_index(MAIN, 3, &cid3).await.unwrap();
+
+        let fence: Arc<dyn IndexFence> = Arc::new(LocalIndexFence::new(ns.clone()));
+        let fenced_locks = || -> GcLocks {
+            Arc::new(GcLockState {
+                fence: Some(Arc::clone(&fence)),
+                ..GcLockState::default()
+            })
+        };
+
+        // The other worker's build: in its own locks, with its fence ticket.
+        let builder_locks = fenced_locks();
+        let _build = try_begin_build(&builder_locks, &id(MAIN)).expect("no window open");
+        let ticket = fence
+            .begin_build("twowk")
+            .await
+            .unwrap()
+            .expect("no window open");
+
+        let record_basis = ns.lookup(&id(MAIN)).await.unwrap().unwrap().write_basis();
+        let collector_locks = fenced_locks();
+        let ctx = GcPassContext {
+            backend: StorageBackend::Managed(Arc::new(storage.clone())),
+            nameservice: ns.clone(),
+            config: IndexerConfig {
+                gc_max_old_indexes: 1,
+                ..IndexerConfig::default()
+            },
+            maintenance: Arc::default(),
+            tick: watch::channel(0u64).0,
+        };
+        let gc = try_hold_gc(&collector_locks, &name("twowk")).expect("free lock");
+        let result = ctx
+            .run(
+                &id(MAIN),
+                &StorageNamespace::legacy(&id(MAIN)),
+                &cid3,
+                &gc,
+                InFlightBuild::GiveUp,
+            )
+            .await
+            .unwrap();
+
+        let store = fluree_db_core::storage::content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+        );
+        assert_eq!(result.indexes_cleaned, 0, "the pass gave way to the build");
+        assert!(
+            store.has(&shared).await.unwrap(),
+            "the other worker's build may name the blob; it must survive"
+        );
+        fence
+            .publish_index(ticket, MAIN, record_basis, 4, &cid3)
+            .await
+            .expect("no release ran while the build was in flight");
+    }
+
+    /// A build whose ticket a window has since overtaken is refused at
+    /// publish, and the worker reads that as a discard, not a failure.
+    #[tokio::test]
+    async fn a_build_a_window_overtook_is_refused_at_publish() {
+        use crate::fence::{HeldWindow, IndexFence, LocalIndexFence, WindowKind};
+        use fluree_db_nameservice::NameServiceLookup;
+
+        let ns = Arc::new(MemoryNameService::new());
+        ns.create_ledger("overtaken:main").unwrap();
+        let fence: Arc<dyn IndexFence> = Arc::new(LocalIndexFence::new(ns.clone()));
+        let ticket = fence.begin_build("overtaken").await.unwrap().unwrap();
+        fence.end_build("overtaken", ticket).await;
+        let window = HeldWindow::open(&fence, "overtaken", WindowKind::Release, Duration::ZERO)
+            .await
+            .expect("no build in flight");
+        drop(window);
+
+        let root = ContentId::new(ContentKind::IndexRoot, b"overtaken-root");
+        let result = IndexResult {
+            root_id: root.clone(),
+            index_t: 1,
+            ledger_id: id("overtaken:main"),
+            stats: Default::default(),
+            fuel: None,
+            basis: fluree_db_nameservice::WriteBasis::default(),
+            retention_input_from_t: None,
+        };
+        let store = fluree_db_core::MemoryContentStore::new();
+        let outcome = publish_fenced(&store, fence.as_ref(), ticket, &result).await;
+        assert!(
+            matches!(outcome, Err(crate::error::IndexerError::FenceRefused(_))),
+            "{outcome:?}"
+        );
+        let record = ns.lookup(&id("overtaken:main")).await.unwrap().unwrap();
+        assert_eq!(record.index_head_id, None, "nothing published");
+    }
+
     /// A pass lists its ledger's branches afresh, inside the release window
     /// where the ledger's builds wait on it, and never the whole nameservice.
     /// Under the default settings, a ledger publishing faster than the age
@@ -5526,7 +5934,7 @@ mod tests {
 
     /// **The deadlock this exists to break.** The catch-up sweep used to run
     /// only from `run_event_subscriber`, which is spawned only when a caller
-    /// supplied an event bus — and in this repo only the raft leader task does.
+    /// supplied an event bus — and in this repo only the raft leader task did.
     /// So every embedded and standalone deployment started with no sweep, and a
     /// ledger whose backlog already exceeded `reindex_max_bytes` rejected every
     /// write, published no commit, and therefore never triggered the indexer

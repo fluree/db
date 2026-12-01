@@ -858,6 +858,14 @@ A ledger built or extended by an import in an earlier release, with `rdf:JSON` o
 
 A bulk import stored an out-of-range value of a bounded integer type, such as `"300"^^xsd:byte`, as the number 300 under `xsd:byte`. It now keeps it as text under its datatype, as it keeps every other literal that is not a value of its datatype (see [Text That Is Not a Value of Its Datatype](../concepts/datatypes.md#text-that-is-not-a-value-of-its-datatype)), so it no longer compares equal to a number. A transaction refuses it ("Value 300 is out of range for byte").
 
+#### Raft cluster members index the branches they own
+
+The leader used to build every index in a cluster, after every commit. Each member now builds the branches it owns, once a commit brings a branch's novelty to `--reindex-min-bytes`, so every member needs the memory and temporary disk space an index build takes, not only the leader. A member configured with `--indexing-enabled=false` now refuses to start, since no process outside the cluster can publish its indexes; on earlier releases that flag did nothing on a cluster member. Remove it before upgrading. See [Indexing](../operations/raft-clusters.md#indexing).
+
+#### A write cut off by a Raft leadership change answers `err:db/LeaderChanged`
+
+A transaction forwarded to a node that had just stopped leading, or whose wait was cut off when a new leader's snapshot replaced the node's state, was answered `503` with `"@type": "err:system/InternalError"`. It is now `503` with `err:db/LeaderChanged` and a `Retry-After` header. Retry it with the same `Idempotency-Key`: the write may have committed. Clients that matched these by `err:system/InternalError` need the new type. See [Errors](../api/errors.md).
+
 ## Supported Data Formats
 
 ### JSON-LD

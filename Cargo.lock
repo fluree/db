@@ -3668,6 +3668,7 @@ dependencies = [
  "fluree-db-api",
  "fluree-db-core",
  "fluree-db-erasure",
+ "fluree-db-indexer",
  "fluree-db-ledger",
  "fluree-db-nameservice",
  "fluree-db-transact",

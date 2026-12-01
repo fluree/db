@@ -162,6 +162,11 @@ impl EmbeddedRaftNode {
     /// payload before its reference is proposed, and takes no lock on the
     /// store. Without it the engine locks the store, and a second node on
     /// it is refused with `ApiError::StorageInUse`.
+    /// For this member to index the branches it owns, build it with
+    /// indexing configured and
+    /// `FlureeBuilder::with_index_fence(integration.index_fence())`, and give
+    /// any other indexer worker in the process the same fence: it keeps
+    /// every member's builds and collector releases on a ledger apart.
     pub async fn attach(
         integration: Arc<RaftIntegration>,
         fluree: Arc<Fluree>,
