@@ -84,6 +84,21 @@ patterns, only the expression's input variables must be bound — the target
 variable is an output that feeds back into `bound_vars`, potentially enabling
 further deferred patterns to be placed immediately (cascading placement).
 
+### Starting a Short Chain
+
+For a short chain the cheapest first pattern is not always the cheapest
+plan: a small class whose members fan out can cost more than a larger but
+selective start. When a group is 3 to 8 connected triples and nothing else
+(no FILTER, BIND, VALUES, OPTIONAL or subquery beside them), nothing is bound
+on entry, and every predicate has statistics, the planner also completes the
+order from each of a few other starting triples anchored by a constant
+subject or object, and estimates the rows every step produces. It takes
+another start when that start is estimated to produce at most half of the
+rows of the greedy one, and keeps the greedy start otherwise. A query with a
+small `LIMIT` (up to 1,024 rows with its `OFFSET`) keeps the greedy start,
+since only its first rows matter. So the first pattern in an EXPLAIN is not
+always the one with the smallest estimate.
+
 ### Compound Pattern Nesting
 
 When a deferred pattern (FILTER or BIND) becomes ready and the last placed

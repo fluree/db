@@ -287,6 +287,15 @@ Greedy placement keeps planning cost small relative to execution, even for large
 WHERE clauses. Plan quality therefore depends primarily on the estimator rather
 than on search.
 
+One exception revisits the start. For a group of 3 to 8 connected triples and
+nothing else, with nothing bound on entry and statistics for every predicate,
+the planner completes the greedy order from up to three other starting triples
+anchored by a constant subject or object, and sums each order's estimated step
+rows. A start estimated at no more than half of the greedy one's total replaces
+it. Only anchored starts compete: an unanchored scan is weighed by averages
+(rows per class, types per edge) that a typed chain can miss several times
+over. A small row goal keeps the greedy start (see Row goals below).
+
 ### Estimation
 
 Selectivity estimates come from HLL-derived per-predicate statistics
@@ -709,7 +718,8 @@ where correctness permits, and loosening the gate could make an aggregate query
 that previously streamed memory-bound with no benefit.
 
 **Planning is greedy.** There is no dynamic-programming join enumeration. On
-very large WHERE clauses, a plan prefix chosen early is not revisited. In
+very large WHERE clauses, a plan prefix chosen early is not revisited; only a
+short chain's start is (see [Placement algorithm](#placement-algorithm)). In
 exchange, planning time stays small and plans are deterministic. Because plan
 quality depends on the estimator's handling of specific shapes, a shape the
 estimator does not model may be ordered poorly. `EXPLAIN` shows the resulting
