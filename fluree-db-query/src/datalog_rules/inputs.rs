@@ -55,12 +55,11 @@ pub async fn refuse_unreadable_inputs(
     if rule_set.is_empty() {
         return Ok(());
     }
-    match scope.default_graph {
-        DefaultGraphShape::One | DefaultGraphShape::OnlyNamed(0 | 1) => {}
-        DefaultGraphShape::Several => return Err(several_default_graphs(rule_set, db)),
-        DefaultGraphShape::OnlyNamed(named) => {
-            return Err(several_named_graphs_only(rule_set, db, named))
-        }
+    if !scope.default_graph.rules_read_it_whole() {
+        return Err(match scope.default_graph {
+            DefaultGraphShape::OnlyNamed(named) => several_named_graphs_only(rule_set, db, named),
+            _ => several_default_graphs(rule_set, db),
+        });
     }
     for rule in rule_set.iter_in_order() {
         for iri in &rule.footprint.read_graphs {

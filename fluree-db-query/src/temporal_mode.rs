@@ -138,6 +138,13 @@ pub enum DefaultGraphShape {
 }
 
 impl DefaultGraphShape {
+    /// Whether rules that run over one graph read this default graph whole:
+    /// it is one graph, or there is none and at most one named graph, which
+    /// the rules run over and the query reads under `GRAPH`.
+    pub fn rules_read_it_whole(self) -> bool {
+        matches!(self, Self::One | Self::OnlyNamed(0 | 1))
+    }
+
     /// The shape of the default graph a query over `dataset` reads (`None`:
     /// the ledger's own default graph).
     pub fn of(dataset: Option<&crate::dataset::DataSet<'_>>) -> Self {

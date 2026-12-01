@@ -2836,3 +2836,105 @@ async fn cypher_reads_a_matching_reasoning_generation() {
         .unwrap();
     assert_eq!(json["results"][0]["data"][0]["row"][0], json!(1));
 }
+
+/// An account is a candidate unless the ledger's `ex:exclusions` graph (or
+/// `graph`) excludes it.
+fn candidate_rule(graph: &str) -> JsonValue {
+    json!({
+        "@context": ctx(),
+        "@id": "ex:candidate",
+        "where": [
+            {"@id": "?a", "@type": "ex:Account"},
+            ["not-exists", ["graph", graph, {"@id": "?a", "ex:excluded": "?x"}]]
+        ],
+        "insert": {"@id": "?a", "@type": "ex:Candidate"}
+    })
+}
+
+async fn accounts_with_exclusions(fluree: &Fluree, id: &str) {
+    let ledger = ledger_with(
+        fluree,
+        id,
+        json!({"@context": ctx(), "@graph": [
+            {"@id": "ex:alice", "@type": "ex:Account"},
+            {"@id": "ex:bob", "@type": "ex:Account"}
+        ]}),
+    )
+    .await;
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@id": "ex:exclusions",
+                    "@graph": [{"@id": "ex:alice", "ex:excluded": true}]}),
+        )
+        .await
+        .expect("exclusions");
+}
+
+/// Rules run over one graph, so a query whose default graph merges several
+/// is refused when it reasons at query time. An index of the same program
+/// must not answer it instead: the refusal would then depend on whether the
+/// index was ready. With the union off, the index serves the query.
+#[tokio::test]
+async fn an_index_does_not_answer_rules_over_a_default_graph_of_several_graphs() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "reasoning-indexes/several-graphs:main";
+    accounts_with_exclusions(&fluree, id).await;
+    let rules = json!([candidate_rule("http://example.org/exclusions")]);
+    let index = fluree
+        .register_reasoning_index(id, &json!({"reasoning": "datalog", "rules": rules}))
+        .await
+        .unwrap();
+    published(fluree.refresh_reasoning_index(id, &index).await.unwrap());
+
+    let mut q = json!({
+        "@context": ctx(),
+        "select": "?a",
+        "where": {"@id": "?a", "@type": "ex:Candidate"},
+        "reasoning": "datalog",
+        "rules": rules
+    });
+    let (one_graph, served) = rows(&fluree, id, &q).await;
+    assert!(served.is_some(), "one graph: the index answers");
+    assert_eq!(one_graph, vec![json!("ex:bob")]);
+
+    q["opts"] = json!({"unionDefaultGraph": true});
+    let err = fluree
+        .graph(id)
+        .query()
+        .jsonld(&q)
+        .execute_formatted()
+        .await
+        .expect_err("rules over a union default graph");
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(
+        err.to_string()
+            .contains("default graph merges several graphs"),
+        "{err}"
+    );
+}
+
+/// A stored rule whose body reads a graph the ledger does not have fails the
+/// index run, as it fails a query, and nothing is published.
+#[tokio::test]
+async fn a_rule_reading_a_missing_graph_publishes_nothing() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "reasoning-indexes/missing-body-graph:main";
+    accounts_with_exclusions(&fluree, id).await;
+    let index = fluree
+        .register_reasoning_index(
+            id,
+            &json!({"reasoning": "datalog",
+                    "rules": [candidate_rule("http://example.org/exclusionz")]}),
+        )
+        .await
+        .unwrap();
+    match fluree.refresh_reasoning_index(id, &index).await.unwrap() {
+        RefreshOutcome::Failed { reason } => {
+            assert!(reason.contains("exclusionz"), "{reason}");
+        }
+        other => panic!("expected a failed run, got {other:?}"),
+    }
+    let doc = fluree.reasoning_indexes(id).await.unwrap();
+    assert!(doc.indexes[&index].head.is_none());
+}
