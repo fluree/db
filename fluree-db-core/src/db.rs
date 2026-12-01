@@ -798,6 +798,13 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     let has_stats_store_section = version == 4 && bytes[7] & FLAG_EXT2_HAS_STATS_STORE != 0;
     let graph_stats_in_store =
         has_stats_store_section && bytes[7] & FLAG_EXT2_GRAPH_STATS_IN_STORE != 0;
+    // The per-graph class tables, and maybe their union, in the statistics
+    // store's class objects, whose references follow the store's.
+    const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
+    const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
+    let class_detail_in_store = version == 4 && bytes[7] & FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0;
+    let class_union_in_store =
+        class_detail_in_store && bytes[7] & FLAG_EXT2_CLASS_UNION_IN_STORE != 0;
     let has_list_meta = if flags_ext & FLAG_EXT_LIST_META_TRACKED == 0 {
         None
     } else {
@@ -1163,6 +1170,14 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         if graph_stats_in_store {
             s.mark_graphs_in_store();
         }
+        if class_detail_in_store {
+            s.class_placement = if class_union_in_store {
+                s.classes = None;
+                crate::index_stats::ClassPlacement::AllInStore
+            } else {
+                crate::index_stats::ClassPlacement::DetailInStore
+            };
+        }
         Some(Arc::new(s))
     } else {
         None
@@ -1231,6 +1246,26 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
             // first and last keys, entry count
             ensure(bytes, pos, 20, "stats store segment ref")?;
             pos += 20;
+            skip_cid(bytes, &mut pos)?;
+        }
+    }
+    // Class store references: hot tag (+ CID), then segments, each two keys
+    // (`g_id u32, ns_code u16, name: u16 length + bytes`), a record count and
+    // a CID.
+    if class_detail_in_store {
+        if read_u8(bytes, &mut pos)? == 1 {
+            skip_cid(bytes, &mut pos)?;
+        }
+        for _ in 0..read_u32(bytes, &mut pos)? {
+            for _ in 0..2 {
+                ensure(bytes, pos, 6, "class store segment key")?;
+                pos += 6;
+                let name_len = read_u16(bytes, &mut pos)? as usize;
+                ensure(bytes, pos, name_len, "class store segment key name")?;
+                pos += name_len;
+            }
+            ensure(bytes, pos, 4, "class store segment ref")?;
+            pos += 4;
             skip_cid(bytes, &mut pos)?;
         }
     }

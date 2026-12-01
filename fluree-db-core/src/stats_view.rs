@@ -543,6 +543,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -590,6 +591,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(!view.has_property_stats());
@@ -616,6 +618,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(view.has_property_stats());
@@ -643,6 +646,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(view.has_class_stats());

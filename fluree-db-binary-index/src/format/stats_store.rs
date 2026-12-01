@@ -157,7 +157,7 @@ pub struct StoreSummaries {
 #[error("malformed stats store object: {0}")]
 pub struct StoreDecodeError(String);
 
-fn malformed(msg: impl Into<String>) -> StoreDecodeError {
+pub(crate) fn malformed(msg: impl Into<String>) -> StoreDecodeError {
     StoreDecodeError(msg.into())
 }
 
@@ -588,7 +588,7 @@ fn read_hll(r: &mut Cursor<'_>, key: &StatsKey) -> Result<Registers, StoreDecode
 
 /// Decompress exactly one zstd frame to exactly `declared` bytes, never
 /// buffering more than the ceiling whatever the header claims.
-fn decompress(frame: &[u8], declared: usize) -> Result<Vec<u8>, StoreDecodeError> {
+pub(crate) fn decompress(frame: &[u8], declared: usize) -> Result<Vec<u8>, StoreDecodeError> {
     if declared > MAX_SECTION_BYTES {
         return Err(malformed(format!(
             "declared section of {declared} bytes exceeds the {MAX_SECTION_BYTES}-byte ceiling"

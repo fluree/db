@@ -142,6 +142,18 @@ Key properties:
     stats section can carry the summaries and exact tables of its inline per-graph stats in tagged
     tails (4 and 5).
   - bit 1 `GRAPH_STATS_IN_STORE` — the per-graph property stats live in the store, not the stats section.
+  - bit 2 `CLASS_DETAIL_IN_STORE` — the per-graph class tables live in the store's class objects, whose
+    references follow the store's (a hot object and base segments, each segment bounded by a first and
+    last `(g_id, class Sid)` key). Class objects are FSC1: a 20-byte header (magic, kind, reserved,
+    record count, body length, frame length) and one zstd frame holding the records as the stats
+    section's class tail encodes per-graph tables. A record is one (graph, class); one with a zero count
+    and no properties is a tombstone, which compaction drops with what it shadows, so the class family
+    has no drop markers. The stats section's class tail then holds only the ledger-wide union, under
+    graph id `u32::MAX`. The tables move once their inline encoding outgrows a byte budget, at any
+    build, and stay until a full rebuild decides again.
+  - bit 3 `CLASS_UNION_IN_STORE` (with bit 2) — the union is in the class objects too, under graph id
+    `u32::MAX`, and the stats section carries none; it is read from the store when the index is
+    attached.
 
 At a high level the root contains:
 

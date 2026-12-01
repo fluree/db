@@ -24,8 +24,8 @@
 
 use fluree_db_core::index_schema::{IndexSchema, SchemaPredicateInfo, SchemaPredicates};
 use fluree_db_core::index_stats::{
-    ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
-    IndexStats, PropertyStatEntry,
+    ClassPlacement, ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry,
+    GraphStatsEntry, IndexStats, PropertyStatEntry, CLASS_UNION_GRAPH,
 };
 use fluree_db_core::sid::Sid;
 use std::io;
@@ -170,9 +170,25 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
 
     // Classes. The ledger-wide table is the union of the graphs' tables
     // (`union_per_graph_classes`), so once graphs carry classes it is derived
-    // on decode rather than stored a second time.
-    let graph_classes: Vec<_> = stats.per_graph_classes().collect();
-    let graphs_carry_classes = !graph_classes.is_empty();
+    // on decode rather than stored a second time. Once the per-graph tables
+    // are in the statistics store, the root keeps the union in the class
+    // tail under its own graph id, or, once it too is in the store, nothing.
+    let union_tail: Vec<(fluree_db_core::GraphId, &[ClassStatEntry])>;
+    let graph_classes: Vec<_> = match stats.class_placement {
+        ClassPlacement::Inline => stats.per_graph_classes().collect(),
+        ClassPlacement::DetailInStore => {
+            union_tail = stats
+                .classes
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .map(|c| (CLASS_UNION_GRAPH, c))
+                .into_iter()
+                .collect();
+            union_tail
+        }
+        ClassPlacement::AllInStore => Vec::new(),
+    };
+    let graphs_carry_classes = !graph_classes.is_empty() || stats.class_placement.detail_in_store();
     let classes = match stats.classes.as_deref() {
         Some(classes) if !graphs_carry_classes => classes,
         _ => &[],
@@ -197,7 +213,7 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
 
     // Historical tail (see `encode_historical_tail` for the evolution rules).
     encode_historical_tail(&mut buf, stats);
-    if graphs_carry_classes {
+    if !graph_classes.is_empty() {
         fluree_db_core::stats_wire::encode_class_tail(&mut buf, &graph_classes);
     }
     if let Some(links) = &stats.links {
@@ -597,6 +613,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -661,6 +678,7 @@ mod tests {
             ]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -711,6 +729,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -760,6 +779,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -886,6 +906,7 @@ mod tests {
             graphs: Some(graphs.clone()),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
         let bytes = encode_stats(&stats);
         let (via_core, consumed) =
@@ -952,6 +973,7 @@ mod tests {
             ]),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -1119,6 +1141,7 @@ mod tests {
             graphs: Some(class_tables()),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
         let mut without = with.clone();
         for g in without.graphs.iter_mut().flatten() {
@@ -1212,6 +1235,7 @@ mod tests {
             graphs: Some(graphs),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let imported = IndexStats {
             classes: None,
@@ -1270,6 +1294,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes1 = encode_stats(&stats);
@@ -1294,6 +1319,7 @@ mod tests {
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -1336,6 +1362,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let bytes = encode_stats(&stats);
         let expected = vec![1u8, 7];
@@ -1407,6 +1434,7 @@ mod tests {
             }]),
             historical_since_t: Some(2),
             links: None,
+            class_placement: Default::default(),
         }
     }
 

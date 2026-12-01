@@ -2637,6 +2637,7 @@ mod tests {
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -2735,6 +2736,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         assert_eq!(count_literal_rows_from_stats(&no_graphs, 0), None);
     }

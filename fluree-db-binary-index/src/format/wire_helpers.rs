@@ -182,6 +182,101 @@ pub(crate) fn read_stats_store_refs(data: &[u8], pos: &mut usize) -> io::Result<
     Ok(StatsStoreRefs { hot, segments })
 }
 
+/// The statistics store's class objects a v5 root references
+/// ([`super::class_store`]): present once a ledger's per-graph class tables
+/// outgrow the root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassStoreRefs {
+    /// Every class record changed since its segment was written. `None` when
+    /// there is none.
+    pub hot: Option<ContentId>,
+    /// In key order. Each owns the keys from its `first` up to the next
+    /// segment's; the last owns everything after.
+    pub segments: Vec<ClassSegmentRef>,
+}
+
+/// One base segment of the class family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSegmentRef {
+    /// The first key the segment owns. The first segment owns from the start
+    /// of the key space whatever this says.
+    pub first: super::class_store::ClassKey,
+    /// The last key the segment holds.
+    pub last: super::class_store::ClassKey,
+    pub records: u32,
+    pub cid: ContentId,
+}
+
+impl ClassStoreRefs {
+    /// Every CID referenced, hot object first.
+    pub fn cids(&self) -> impl Iterator<Item = &ContentId> {
+        self.hot.iter().chain(self.segments.iter().map(|s| &s.cid))
+    }
+}
+
+fn write_class_key(buf: &mut Vec<u8>, key: &super::class_store::ClassKey) {
+    buf.extend_from_slice(&key.g_id.to_le_bytes());
+    buf.extend_from_slice(&key.class.namespace_code.to_le_bytes());
+    write_str(buf, &key.class.name);
+}
+
+fn read_class_key(data: &[u8], pos: &mut usize) -> io::Result<super::class_store::ClassKey> {
+    let g_id = read_u32_at(data, pos)?;
+    let ns = read_u16_at(data, pos)?;
+    let name = read_string(data, pos)?;
+    Ok(super::class_store::ClassKey {
+        g_id,
+        class: fluree_db_core::Sid::new(ns, name),
+    })
+}
+
+/// `hot: u8 + cid?, n: u32, n × (first key, last key, records u32, cid)`,
+/// a key being `g_id u32, ns_code u16, name`.
+pub(crate) fn write_class_store_refs(buf: &mut Vec<u8>, refs: &ClassStoreRefs) {
+    match &refs.hot {
+        Some(cid) => {
+            buf.push(1);
+            write_cid(buf, cid);
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&(refs.segments.len() as u32).to_le_bytes());
+    for seg in &refs.segments {
+        write_class_key(buf, &seg.first);
+        write_class_key(buf, &seg.last);
+        buf.extend_from_slice(&seg.records.to_le_bytes());
+        write_cid(buf, &seg.cid);
+    }
+}
+
+pub(crate) fn read_class_store_refs(data: &[u8], pos: &mut usize) -> io::Result<ClassStoreRefs> {
+    let hot = match read_u8_at(data, pos)? {
+        0 => None,
+        1 => Some(read_cid(data, pos)?),
+        tag => return Err(io_err(&format!("class store refs: hot tag {tag}"))),
+    };
+    let n = read_u32_at(data, pos)? as usize;
+    // Two keys of at least 8 bytes each, a count and a CID's length prefix.
+    ensure_bytes(data, *pos, n.saturating_mul(22), "class store segment refs")?;
+    let mut segments: Vec<ClassSegmentRef> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let first = read_class_key(data, pos)?;
+        let last = read_class_key(data, pos)?;
+        let records = read_u32_at(data, pos)?;
+        let cid = read_cid(data, pos)?;
+        if last < first || segments.last().is_some_and(|prev| prev.last >= first) {
+            return Err(io_err("class store refs: segments out of key order"));
+        }
+        segments.push(ClassSegmentRef {
+            first,
+            last,
+            records,
+            cid,
+        });
+    }
+    Ok(ClassStoreRefs { hot, segments })
+}
+
 // ============================================================================
 // Dictionary and arena reference types
 // ============================================================================

@@ -1330,6 +1330,7 @@ where
                     // ledger has ever had.
                     historical_since_t: Some(0),
                     links: Some(links),
+                    class_placement: Default::default(),
                 };
                 if crate::stats::inline_graph_stats(&stats_store.segments) {
                     stats.fill_graphs(crate::stats::finalized_graph_stats(&id_stats_result.graphs));

@@ -7552,6 +7552,7 @@ where
                 // genesis.
                 historical_since_t: Some(0),
                 links: Some(links),
+                class_placement: Default::default(),
             };
             if fluree_db_indexer::stats::inline_graph_stats(&stats_store.segments) {
                 stats.fill_graphs(fluree_db_indexer::stats::finalized_graph_stats(
@@ -7661,6 +7662,7 @@ where
             decimal_encoding: IMPORT_DECIMAL_ENCODING,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool,
+            class_store: None,
         };
 
         // Encode and upload FIR6 root.

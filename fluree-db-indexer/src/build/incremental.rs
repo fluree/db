@@ -4358,6 +4358,7 @@ pub(crate) async fn index_novelty(
                 graphs: None,
                 historical_since_t,
                 links,
+                class_placement: Default::default(),
             }
         };
 

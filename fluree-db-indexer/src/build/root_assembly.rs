@@ -367,6 +367,7 @@ pub(crate) async fn encode_and_write_root_v6(
         has_list_meta: Some(inputs.saw_list_meta),
         pool,
         graph_drops: inputs.graph_drops,
+        class_store: None,
     };
 
     // `IndexStats.size` is defined as total commit data size (bytes) for the ledger.
@@ -520,6 +521,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 

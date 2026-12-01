@@ -584,6 +584,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }));
 
         let mut novelty = Novelty::new(1);
@@ -832,6 +833,7 @@ mod tests {
                 graphs: None,
                 historical_since_t: since,
                 links: None,
+                class_placement: Default::default(),
             }));
             snapshot
         };

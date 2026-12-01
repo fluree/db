@@ -315,6 +315,39 @@ pub struct IndexStats {
     /// Live `rdf:reifies` links per inner predicate. `None` when the stats
     /// predate the count, which consumers must read as unknown.
     pub links: Option<Vec<LinkStatEntry>>,
+    /// Where the per-graph class tables and their ledger-wide union are kept.
+    pub class_placement: ClassPlacement,
+}
+
+/// The graph id the ledger-wide class union is kept under where per-graph
+/// class tables are (a root's class tail, the statistics store): past every
+/// real graph id.
+pub const CLASS_UNION_GRAPH: GraphId = GraphId::MAX;
+
+/// Where an index keeps its per-graph class tables and their ledger-wide
+/// union ([`IndexStats::classes`]). Small tables stay in the index root;
+/// once they outgrow it they move to the index's statistics store, and stay
+/// there until a full rebuild decides again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClassPlacement {
+    /// Both here: the per-graph tables in [`IndexStats::graphs`] or
+    /// [`IndexStats::graph_classes`], the union in [`IndexStats::classes`].
+    #[default]
+    Inline,
+    /// The per-graph tables are in the statistics store, read per graph on
+    /// demand, and not here; the union is here.
+    DetailInStore,
+    /// The per-graph tables and the union are both in the statistics store.
+    /// [`IndexStats::classes`] is filled from it when the index is attached,
+    /// and unknown until then.
+    AllInStore,
+}
+
+impl ClassPlacement {
+    /// Whether the per-graph class tables are kept in the statistics store.
+    pub fn detail_in_store(self) -> bool {
+        self != Self::Inline
+    }
 }
 
 impl IndexStats {
@@ -532,7 +565,7 @@ impl IndexStats {
 ///
 /// Tracks property usage patterns for instances of this class.
 /// Used for query optimization (selectivity estimation) and schema inference.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassStatEntry {
     /// The class SID (target of rdf:type assertions).
     pub class_sid: Sid,
@@ -552,7 +585,7 @@ pub struct ClassStatEntry {
 /// - ontology / schema visualization (class→property edges, ref target classes)
 /// - datatype distribution (which datatypes appear for this property on instances of this class)
 /// - language tag distribution (which language tags appear for this property on instances of this class)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassPropertyUsage {
     /// The property SID.
     pub property_sid: Sid,
@@ -572,7 +605,7 @@ pub struct ClassPropertyUsage {
 }
 
 /// Reference target class counts for a class-scoped property.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassRefCount {
     /// Target class SID (rdf:type of the referenced object).
     pub class_sid: Sid,

@@ -754,6 +754,7 @@ fn assemble_fast_stats_inner(
         graph_classes: None,
         historical_since_t: indexed.historical_since_t,
         links: finalize_links(indexed, snapshot, link_deltas),
+        class_placement: indexed.class_placement,
     };
     if graphs.is_empty() || indexed.graphs_unfilled() {
         // The base's per-graph section is `None` or empty, so this copies
@@ -1855,6 +1856,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -1940,6 +1942,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         assert_eq!(
             fluree_db_core::StatsView::from_db_stats(&indexed).is_property_ref_only(&p),
@@ -2055,6 +2058,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let alice = sid(10, "alice");
         let bob = sid(10, "bob");
@@ -2151,6 +2155,7 @@ mod tests {
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut novelty = Novelty::new(1);
@@ -2215,6 +2220,7 @@ mod tests {
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut novelty = Novelty::new(1);
@@ -2321,6 +2327,7 @@ mod tests {
             classes: None,
             graphs: None,
             links: None,
+            class_placement: Default::default(),
         };
         (snapshot, indexed, provider)
     }
@@ -2695,6 +2702,7 @@ mod tests {
             classes: None,
             graphs: None,
             links: None,
+            class_placement: Default::default(),
         };
         let mut novelty = Novelty::new(0);
         novelty
@@ -2765,6 +2773,7 @@ mod tests {
                 classes: classes.map(Into::into),
             }]),
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -3127,6 +3136,7 @@ mod tests {
             }]),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
 
         let mut novelty = Novelty::new(1);
@@ -3273,6 +3283,7 @@ mod tests {
             }]),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
 
         let mut novelty = Novelty::new(1);
