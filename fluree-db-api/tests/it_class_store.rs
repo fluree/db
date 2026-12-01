@@ -739,15 +739,17 @@ async fn resolved(
     (tables, union)
 }
 
-/// The class-store update an incremental build logged, if it ran one.
+/// The class-store update an incremental build logged, if it ran one:
+/// records changed and bytes written.
 fn class_store_update(spans: &span_capture::SpanStore) -> Option<(u64, u64)> {
+    class_store_field(spans, "records_changed").zip(class_store_field(spans, "bytes_written"))
+}
+
+fn class_store_field(spans: &span_capture::SpanStore, name: &str) -> Option<u64> {
     spans
         .find_events("Phase 3b: class store updated")
         .last()
-        .map(|e| {
-            let field = |name: &str| e.fields.get(name).and_then(|v| v.parse().ok()).unwrap();
-            (field("records_changed"), field("bytes_written"))
-        })
+        .map(|e| e.fields.get(name).and_then(|v| v.parse().ok()).unwrap())
 }
 
 /// Every graph's class table and the union, wherever the root keeps them.
@@ -898,14 +900,11 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
             let small =
                 index(update("INSERT DATA { GRAPH ex:g0 { ex:new2 a ex:Doc } }").await).await;
             if spilled {
-                let refs = small.class_store.as_ref().unwrap();
                 let (changed, _) = class_store_update(&spans).unwrap();
                 assert!((1..=3).contains(&changed), "{changed}");
-                assert!(refs.hot.is_some());
-                assert_eq!(
-                    refs.segments,
-                    neutral.class_store.as_ref().unwrap().segments
-                );
+                // Past the hot threshold, one compaction step a publish.
+                let folded = class_store_field(&spans, "compacted_segments").unwrap();
+                assert!(folded <= 1, "{folded}");
             }
             states.push(class_state(&fluree, ledger, &small).await);
 

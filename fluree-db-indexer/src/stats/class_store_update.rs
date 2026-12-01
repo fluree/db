@@ -13,7 +13,7 @@
 //! A window that changes no class record keeps the base's objects: the same
 //! references, nothing written.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use fluree_db_binary_index::format::class_store::{
     ClassKey, ClassObject, ClassRecord, UNION_GRAPH,
@@ -37,6 +37,8 @@ pub(crate) struct ClassBase {
     tables: ClassTables,
     /// The graphs read, ascending: the window's and the purged ones.
     read: Vec<GraphId>,
+    /// Class objects read so far.
+    objects_read: usize,
 }
 
 /// What an incremental build writes of the class family.
@@ -54,8 +56,8 @@ pub(crate) struct ClassUpdate {
 }
 
 impl ClassBase {
-    /// Read the base tables of `g_ids` and, when the store keeps it, the
-    /// union.
+    /// Read the base tables of `g_ids`. The union waits until a class
+    /// record changes ([`Self::stored_union`]).
     pub(crate) async fn read(
         cs: &dyn ContentStore,
         refs: &ClassStoreRefs,
@@ -66,12 +68,8 @@ impl ClassBase {
         read.sort_unstable();
         read.dedup();
         let tables = ClassTables::new(Some(refs.clone()));
-        let mut wanted = read.clone();
-        if placement == ClassPlacement::AllInStore {
-            wanted.push(UNION_GRAPH);
-        }
-        tables
-            .load(cs, None, &wanted, &HashMap::new())
+        let loaded = tables
+            .load(cs, None, &read, &HashMap::new())
             .await
             .map_err(|e| IndexerError::IncrementalAbort(format!("class store read: {e}")))?;
         Ok(Self {
@@ -79,6 +77,7 @@ impl ClassBase {
             placement,
             tables,
             read,
+            objects_read: loaded.objects_read,
         })
     }
 
@@ -98,11 +97,19 @@ impl ClassBase {
         self.read.iter().copied()
     }
 
-    /// The union the store keeps; `None` when the root keeps it.
-    fn stored_union(&self) -> Option<Vec<ClassStatEntry>> {
-        (self.placement == ClassPlacement::AllInStore)
-            .then(|| self.tables.cached(UNION_GRAPH).map(|t| t.to_vec()))
-            .flatten()
+    /// The union the store keeps, read now.
+    async fn stored_union(&mut self, cs: &dyn ContentStore) -> Result<Vec<ClassStatEntry>> {
+        let loaded = self
+            .tables
+            .load(cs, None, &[UNION_GRAPH], &HashMap::new())
+            .await
+            .map_err(|e| IndexerError::IncrementalAbort(format!("class union read: {e}")))?;
+        self.objects_read += loaded.objects_read;
+        Ok(self
+            .tables
+            .cached(UNION_GRAPH)
+            .map(|t| t.to_vec())
+            .unwrap_or_default())
     }
 }
 
@@ -112,7 +119,7 @@ impl ClassBase {
 /// when it does.
 pub(crate) async fn update_class_store(
     cs: &dyn ContentStore,
-    base: ClassBase,
+    mut base: ClassBase,
     root_union: Option<Vec<ClassStatEntry>>,
     mut new_tables: HashMap<GraphId, Vec<ClassStatEntry>>,
     policy: &StatsCompactionPolicy,
@@ -129,13 +136,29 @@ pub(crate) async fn update_class_store(
         old.push(was);
         new.push(is);
     }
+    let mut update = ClassUpdate {
+        refs: base.refs.clone(),
+        placement: base.placement,
+        union: None,
+        records_changed: 0,
+        objects_read: 0,
+        bytes_written: 0,
+        compacted_segments: 0,
+    };
+    // No table changed: nor did the union, which is not read.
+    if changed.is_empty() {
+        update.union = root_union;
+        update.objects_read = base.objects_read;
+        return Ok(update);
+    }
 
     // The union, by difference: less the read graphs' old tables, plus
     // their new ones.
-    let base_union = match base.placement {
-        ClassPlacement::AllInStore => base.stored_union(),
-        _ => root_union,
+    let stored_union = match base.placement {
+        ClassPlacement::AllInStore => Some(base.stored_union(cs).await?),
+        _ => None,
     };
+    let base_union = stored_union.clone().or(root_union);
     let union = base_union.map(|mut union| {
         let old: Vec<&[ClassStatEntry]> = old.iter().map(Vec::as_slice).collect();
         subtract_class_tables(&mut union, &old);
@@ -144,37 +167,25 @@ pub(crate) async fn update_class_store(
         union_class_stat_slices(&slices).unwrap_or_default()
     });
     // A union past its budget moves to the store, and stays.
-    let mut placement = base.placement;
-    if placement == ClassPlacement::DetailInStore {
+    if update.placement == ClassPlacement::DetailInStore {
         if let Some(union) = &union {
             if inline_bytes(&[(UNION_GRAPH, union)]) > policy.class_union_inline_bytes {
-                placement = ClassPlacement::AllInStore;
+                update.placement = ClassPlacement::AllInStore;
             }
         }
     }
-    if placement == ClassPlacement::AllInStore {
-        let was = match base.placement {
-            ClassPlacement::AllInStore => base.stored_union().unwrap_or_default(),
-            _ => Vec::new(),
-        };
+    if update.placement == ClassPlacement::AllInStore {
         if let Some(union) = &union {
-            diff(UNION_GRAPH, &was, union, &mut changed);
+            diff(
+                UNION_GRAPH,
+                stored_union.as_deref().unwrap_or_default(),
+                union,
+                &mut changed,
+            );
         }
     }
-
-    let records_changed = changed.len();
-    let mut update = ClassUpdate {
-        refs: base.refs.clone(),
-        placement,
-        union,
-        records_changed,
-        objects_read: 0,
-        bytes_written: 0,
-        compacted_segments: 0,
-    };
-    if changed.is_empty() {
-        return Ok(update);
-    }
+    update.union = union;
+    update.records_changed = changed.len();
 
     // The hot object: the base's records, shadowed by this build's.
     let mut hot: BTreeMap<ClassKey, ClassRecord> = base
@@ -188,23 +199,20 @@ pub(crate) async fn update_class_store(
     let hot: Vec<ClassRecord> = hot.into_values().collect();
     let caps = Caps::default();
     let mut segments = base.refs.segments.clone();
-    if hot.len() <= policy.hot_threshold_entries {
-        if let Some(bytes) = encode(StoreObjectKind::Hot, &hot, caps.body)? {
-            if bytes.len() <= caps.object {
-                update.bytes_written = bytes.len();
-                update.refs.hot = Some(put(cs, &bytes).await?);
-                return Ok(update);
-            }
-        }
-    }
     let compaction = compact(cs, &mut segments, hot, policy, caps).await?;
+    update.objects_read = base.objects_read + compaction.objects_read;
+    update.bytes_written = compaction.bytes_written;
+    update.compacted_segments = compaction.segments_folded;
     update.refs = ClassStoreRefs {
-        hot: None,
+        hot: match compaction.hot {
+            Some(bytes) => {
+                update.bytes_written += bytes.len();
+                Some(put(cs, &bytes).await?)
+            }
+            None => None,
+        },
         segments,
     };
-    update.objects_read = compaction.0;
-    update.bytes_written = compaction.1;
-    update.compacted_segments = compaction.2;
     Ok(update)
 }
 
@@ -248,65 +256,122 @@ fn live(g_id: GraphId, entry: &ClassStatEntry) -> ClassRecord {
     }
 }
 
-/// Fold `hot` (in key order) into the segments its keys fall in: read them,
-/// apply the hot records over theirs, drop tombstones, and write the result
-/// as new segments in their place. A segment no hot record falls in stays.
-/// Returns objects read, bytes written and segments rewritten.
+/// What compacting the hot object did.
+struct Compaction {
+    /// The hot object left, encoded; `None` when nothing is left.
+    hot: Option<Vec<u8>>,
+    objects_read: usize,
+    bytes_written: usize,
+    segments_folded: usize,
+}
+
+/// Compact `hot` (in key order) into `segments` in steps, as the property
+/// family does: none while it is within the hot threshold and a hot
+/// object's bytes; past the threshold, [`StatsCompactionPolicy::normal_steps`]
+/// a publish; past the ceiling, or past a hot object's bytes, as many as
+/// bring it back within them.
+///
+/// A step folds the hot records one segment owns into it: the segment owns
+/// the keys from its first to the next segment's first, the union's and the
+/// per-graph detail's apart, so a step reads and rewrites that one segment.
+/// Records no segment of their kind owns become segments of their own.
 async fn compact(
     cs: &dyn ContentStore,
     segments: &mut Vec<ClassSegmentRef>,
-    hot: Vec<ClassRecord>,
+    mut hot: Vec<ClassRecord>,
     policy: &StatsCompactionPolicy,
     caps: Caps,
-) -> Result<(usize, usize, usize)> {
-    let hot_graphs: BTreeSet<GraphId> = hot.iter().map(|r| r.g_id).collect();
-    let (affected, kept): (Vec<ClassSegmentRef>, Vec<ClassSegmentRef>) =
-        std::mem::take(segments).into_iter().partition(|seg| {
-            hot_graphs
-                .range(seg.first.g_id..=seg.last.g_id)
-                .next()
-                .is_some()
-        });
-
-    let mut merged: BTreeMap<ClassKey, ClassRecord> = BTreeMap::new();
-    let mut objects_read = 0;
-    for seg in &affected {
-        let bytes = cs
-            .get(&seg.cid)
-            .await
-            .map_err(|e| IndexerError::StorageRead(format!("class segment {}: {e}", seg.cid)))?;
-        let object = ClassObject::decode(&bytes)
-            .map_err(|e| IndexerError::StorageRead(format!("class segment {}: {e}", seg.cid)))?;
-        objects_read += 1;
-        merged.extend(object.records.into_iter().map(|r| (r.key(), r)));
-    }
-    for record in hot {
-        if record.is_tombstone() {
-            merged.remove(&record.key());
-        } else {
-            merged.insert(record.key(), record);
+) -> Result<Compaction> {
+    let mut done = Compaction {
+        hot: None,
+        objects_read: 0,
+        bytes_written: 0,
+        segments_folded: 0,
+    };
+    let mut steps = 0;
+    loop {
+        if hot.is_empty() {
+            return Ok(done);
         }
-    }
+        let fits = |hot: &[ClassRecord]| -> Result<Option<Vec<u8>>> {
+            Ok(encode(StoreObjectKind::Hot, hot, caps.body)?
+                .filter(|bytes| bytes.len() <= caps.object))
+        };
+        let within = hot.len() <= policy.hot_threshold_entries
+            || (steps >= policy.normal_steps && hot.len() <= policy.hot_ceiling_entries);
+        if within {
+            if let Some(bytes) = fits(&hot)? {
+                done.hot = Some(bytes);
+                return Ok(done);
+            }
+        }
+        steps += 1;
 
-    // Runs between the kept segments, the union apart from the detail, so
-    // every segment keeps a key range of its own.
-    let boundaries: Vec<ClassKey> = kept.iter().map(|s| s.first.clone()).collect();
-    let mut runs: BTreeMap<(usize, bool), Vec<ClassRecord>> = BTreeMap::new();
-    for (key, record) in merged {
-        let run = boundaries.partition_point(|first| *first <= key);
-        runs.entry((run, record.g_id == UNION_GRAPH))
-            .or_default()
-            .push(record);
-    }
-    let mut written = 0;
-    let mut out = kept;
-    let target = policy.segment_target_entries.max(1);
-    for records in runs.into_values() {
-        for chunk in records.chunks(target) {
+        // The owner of each hot record, among segments of its kind.
+        let owner = |record: &ClassRecord| -> Option<usize> {
+            let key = record.key();
+            let union = record.g_id == UNION_GRAPH;
+            let kind: Vec<usize> = (0..segments.len())
+                .filter(|&i| (segments[i].first.g_id == UNION_GRAPH) == union)
+                .collect();
+            let first = *kind.first()?;
+            Some(
+                kind.iter()
+                    .copied()
+                    .take_while(|&i| segments[i].first <= key)
+                    .last()
+                    .unwrap_or(first),
+            )
+        };
+        let owners: Vec<Option<usize>> = hot.iter().map(owner).collect();
+        let mut counts: BTreeMap<Option<usize>, usize> = BTreeMap::new();
+        for o in &owners {
+            *counts.entry(*o).or_default() += 1;
+        }
+        let (&chosen, _) = counts
+            .iter()
+            .max_by_key(|(o, n)| (**n, std::cmp::Reverse(**o)))
+            .expect("hot is not empty");
+        let mut folded: Vec<ClassRecord> = Vec::new();
+        let mut kept = Vec::with_capacity(hot.len());
+        for (record, o) in hot.into_iter().zip(owners) {
+            if o == chosen {
+                folded.push(record);
+            } else {
+                kept.push(record);
+            }
+        }
+        hot = kept;
+
+        let mut merged: BTreeMap<ClassKey, ClassRecord> = BTreeMap::new();
+        if let Some(i) = chosen {
+            let seg = &segments[i];
+            let bytes = cs.get(&seg.cid).await.map_err(|e| {
+                IndexerError::StorageRead(format!("class segment {}: {e}", seg.cid))
+            })?;
+            let object = ClassObject::decode(&bytes).map_err(|e| {
+                IndexerError::StorageRead(format!("class segment {}: {e}", seg.cid))
+            })?;
+            done.objects_read += 1;
+            done.segments_folded += 1;
+            merged.extend(object.records.into_iter().map(|r| (r.key(), r)));
+        }
+        for record in folded {
+            if record.is_tombstone() {
+                merged.remove(&record.key());
+            } else {
+                merged.insert(record.key(), record);
+            }
+        }
+        let merged: Vec<ClassRecord> = merged.into_values().collect();
+        let mut written = Vec::new();
+        let (detail, union) = merged.split_at(merged.partition_point(|r| r.g_id != UNION_GRAPH));
+        let target = policy.segment_target_entries.max(1);
+        for chunk in detail.chunks(target).chain(union.chunks(target)) {
             for (bytes, first, last, n) in encode_segments(chunk, caps)? {
-                written += bytes.len();
+                done.bytes_written += bytes.len();
                 let cid = put(cs, &bytes).await?;
-                out.push(ClassSegmentRef {
+                written.push(ClassSegmentRef {
                     first,
                     last,
                     records: n,
@@ -314,10 +379,13 @@ async fn compact(
                 });
             }
         }
+        if let Some(i) = chosen {
+            segments.splice(i..=i, written);
+        } else {
+            segments.extend(written);
+            segments.sort_by(|a, b| a.first.cmp(&b.first));
+        }
     }
-    out.sort_by(|a, b| a.first.cmp(&b.first));
-    *segments = out;
-    Ok((objects_read, written, affected.len()))
 }
 
 #[cfg(test)]
@@ -362,13 +430,39 @@ mod tests {
         );
     }
 
-    /// Compaction rewrites only the segments the hot keys fall in, applies
-    /// tombstones, keeps the union in segments of its own, and leaves the
-    /// segments in key order.
+    async fn records(
+        cs: &MemoryContentStore,
+        segments: &[ClassSegmentRef],
+    ) -> Vec<(GraphId, String)> {
+        let mut all = Vec::new();
+        for seg in segments {
+            let records = ClassObject::decode(&cs.get(&seg.cid).await.unwrap())
+                .unwrap()
+                .records;
+            assert!(
+                records.iter().all(|r| r.g_id == UNION_GRAPH)
+                    || records.iter().all(|r| r.g_id != UNION_GRAPH),
+                "the union in segments of its own"
+            );
+            all.extend(records);
+        }
+        assert!(all.windows(2).all(|w| w[0].key() < w[1].key()), "key order");
+        all.iter()
+            .map(|r| (r.g_id, r.entry.class_sid.name.to_string()))
+            .collect()
+    }
+
+    /// A compaction step folds the hot records one segment owns into it,
+    /// the segment owning the most first; past the ceiling, steps continue
+    /// until the hot object is empty. The union's records fold only into
+    /// union segments.
     #[tokio::test]
-    async fn compaction_rewrites_only_the_segments_its_keys_fall_in() {
+    async fn compaction_folds_into_the_segments_that_own_the_keys() {
         let cs = MemoryContentStore::new();
-        let policy = StatsCompactionPolicy {
+        let policy = |ceiling| StatsCompactionPolicy {
+            hot_threshold_entries: 0,
+            hot_ceiling_entries: ceiling,
+            normal_steps: 1,
             segment_target_entries: 2,
             ..StatsCompactionPolicy::default()
         };
@@ -382,44 +476,42 @@ mod tests {
             record(UNION_GRAPH, "A", 3),
             record(UNION_GRAPH, "B", 3),
         ];
-        let (refs, _) = super::super::class_store_io::put_class_records(&cs, &base, &policy)
+        let (refs, _) = super::super::class_store_io::put_class_records(&cs, &base, &policy(100))
             .await
             .unwrap();
         assert_eq!(refs.segments.len(), 4);
-        let untouched = refs.segments[1].cid.clone();
-        let hot = vec![
+        let mut hot = vec![
             record(1, "C", 2),
             ClassRecord::tombstone(1, Sid::new(100, "A")),
             record(3, "A", 1),
             record(UNION_GRAPH, "C", 2),
         ];
-        let mut hot = hot;
         hot.sort_by_key(ClassRecord::key);
+
+        // One step: graph 1's segment, which owns two of them.
         let mut segments = refs.segments.clone();
-        let (read, _, rewritten) = compact(&cs, &mut segments, hot, &policy, Caps::default())
+        let done = compact(
+            &cs,
+            &mut segments,
+            hot.clone(),
+            &policy(100),
+            Caps::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((done.objects_read, done.segments_folded), (1, 1));
+        assert_eq!(segments[1..], refs.segments[1..], "the rest as they were");
+        let left = ClassObject::decode(&done.hot.unwrap()).unwrap().records;
+        assert_eq!(left, vec![record(3, "A", 1), record(UNION_GRAPH, "C", 2)]);
+
+        // Past the ceiling: every owner, until nothing is left.
+        let mut segments = refs.segments.clone();
+        let done = compact(&cs, &mut segments, hot, &policy(0), Caps::default())
             .await
             .unwrap();
-        assert_eq!((read, rewritten), (2, 2), "graph 1's and the union's");
-        assert!(
-            segments.iter().any(|s| s.cid == untouched),
-            "graph 2's stays"
-        );
-        assert!(segments.windows(2).all(|w| w[0].last < w[1].first));
-        let mut all = Vec::new();
-        for seg in &segments {
-            let records = ClassObject::decode(&cs.get(&seg.cid).await.unwrap())
-                .unwrap()
-                .records;
-            assert!(
-                records.iter().all(|r| r.g_id == UNION_GRAPH)
-                    || records.iter().all(|r| r.g_id != UNION_GRAPH)
-            );
-            all.extend(records);
-        }
-        let keys: Vec<(GraphId, String)> = all
-            .iter()
-            .map(|r| (r.g_id, r.entry.class_sid.name.to_string()))
-            .collect();
+        assert!(done.hot.is_none());
+        assert_eq!(done.segments_folded, 3);
+        assert!(segments.contains(&refs.segments[2]), "graph 5's untouched");
         let expected: Vec<(GraphId, String)> = [
             (1, "B"),
             (1, "C"),
@@ -435,6 +527,47 @@ mod tests {
         .into_iter()
         .map(|(g, n)| (g, n.to_string()))
         .collect();
-        assert_eq!(keys, expected);
+        assert_eq!(records(&cs, &segments).await, expected);
+    }
+
+    /// An update that changes no table reads no union; one that changes a
+    /// table reads it to move it.
+    #[tokio::test]
+    async fn the_union_is_read_only_when_a_table_changes() {
+        let cs = MemoryContentStore::new();
+        let policy = StatsCompactionPolicy {
+            segment_target_entries: 2,
+            ..StatsCompactionPolicy::default()
+        };
+        let base: Vec<ClassRecord> = vec![
+            record(1, "A", 1),
+            record(2, "A", 1),
+            record(UNION_GRAPH, "A", 2),
+        ];
+        let (refs, _) = super::super::class_store_io::put_class_records(&cs, &base, &policy)
+            .await
+            .unwrap();
+        let read = || ClassBase::read(&cs, &refs, ClassPlacement::AllInStore, [1]);
+
+        let unchanged = read().await.unwrap();
+        let before = unchanged.objects_read;
+        assert_eq!(before, 1, "graph 1's segment alone");
+        let tables: HashMap<GraphId, Vec<ClassStatEntry>> = [(1, vec![class("A", 1)])].into();
+        let update = update_class_store(&cs, unchanged, None, tables, &policy)
+            .await
+            .unwrap();
+        assert_eq!(update.records_changed, 0);
+        assert_eq!(update.objects_read, before, "no union read");
+        assert_eq!(update.refs, refs);
+
+        let changed = read().await.unwrap();
+        let before = changed.objects_read;
+        let tables: HashMap<GraphId, Vec<ClassStatEntry>> = [(1, vec![class("A", 2)])].into();
+        let update = update_class_store(&cs, changed, None, tables, &policy)
+            .await
+            .unwrap();
+        assert!(update.objects_read > before, "the union read");
+        let union = update.union.unwrap();
+        assert_eq!(union, vec![class("A", 3)]);
     }
 }
