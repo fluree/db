@@ -838,15 +838,17 @@ pub async fn stage_with_graph_delta(
 
         // A nested list a delete takes values from keeps its other lists: the
         // leaf after each run of deleted leaves is restated in its new shape.
+        // The repair changes no value, only the shape of a leaf the delete
+        // moved, so modify policy does not judge it: whether a permitted
+        // delete commits must not depend on a value the identity can't see.
         let repairs = crate::lists::repair_trees(&ledger, &flakes, new_t).await?;
-        flakes.extend(repairs);
 
         // Charge 1 micro-fuel per staged flake. Matches query-side scan fuel,
         // which also charges per flake without filtering schema flakes.
         // Fuel exhaustion returns an error so transactions exceeding fuel
         // limits fail before policy enforcement runs.
         if let Some(tracker) = options.tracker {
-            tracker.consume_fuel(flakes.len() as u64)?;
+            tracker.consume_fuel((flakes.len() + repairs.len()) as u64)?;
         }
 
         // Enforce modify policies (if policy context provided and not root).
@@ -881,6 +883,7 @@ pub async fn stage_with_graph_delta(
                 .await?;
             }
         }
+        flakes.extend(repairs);
 
         let total_flakes = flakes.len();
         let assertions = flakes.iter().filter(|f| f.op).count();

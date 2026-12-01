@@ -613,6 +613,55 @@ async fn deleting_a_run_of_values_repairs_the_leaf_after_it() {
     }
 }
 
+/// Modify policy does not judge a delete's repair: whether a delete the
+/// identity may make commits does not depend on whether the value after it
+/// is one the identity can't see or modify.
+#[tokio::test]
+async fn a_permitted_delete_does_not_depend_on_a_hidden_value() {
+    use fluree_db_api::{policy_builder, GovernanceOptions};
+    let fluree = FlureeBuilder::memory().build_memory();
+    for (name, next) in [("hidden-next", 3), ("visible-next", 4)] {
+        let id = create(&fluree, name).await;
+        turtle(&fluree, &id, &format!("ex:s ex:p ((1) (2 {next})) .")).await;
+        let ledger = load(&fluree, &id).await;
+        let opts = GovernanceOptions {
+            policy: Some(json!([
+                {"@id": "ex:viewAll", "f:action": "f:view", "f:allow": true},
+                {"@id": "ex:modifyAll", "f:action": "f:modify", "f:allow": true},
+                {"@id": "ex:gate", "f:required": true,
+                 "f:onProperty": [{"@id": "http://example.org/p"}],
+                 "f:action": [{"@id": "f:view"}, {"@id": "f:modify"}],
+                 "f:query": {"@type": "f:sparql", "@value": "ASK { FILTER($value != 3) }"}}
+            ])),
+            default_allow: Some(false),
+            ..Default::default()
+        };
+        let policy = policy_builder::build_policy_context_from_opts(
+            &ledger.snapshot,
+            ledger.novelty.as_ref(),
+            Some(ledger.novelty.as_ref()),
+            ledger.t(),
+            &opts,
+            &[0],
+        )
+        .await
+        .expect("policy");
+        fluree
+            .graph(&id)
+            .transact()
+            .sparql_update(&format!("{PREFIX}DELETE DATA {{ ex:s ex:p 2 }}"))
+            .policy(policy)
+            .commit()
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            crawl(&fluree, &id).await,
+            json!({"@list": [{"@list": [1]}, {"@list": [next]}]}),
+            "{name}"
+        );
+    }
+}
+
 /// A CONSTRUCT whose WHERE filters entries out writes the tree without
 /// them, as if they were deleted.
 #[tokio::test]
