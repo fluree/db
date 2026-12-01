@@ -289,19 +289,7 @@ impl BinaryCursor {
         }
         let mut set = self.projection.effective();
         if !self.filter.is_empty() {
-            set.insert(ColumnId::SId);
-            set.insert(ColumnId::OKey);
-            set.insert(ColumnId::PId);
-            set.insert(ColumnId::OType);
-            if self.filter.o_i.is_some() {
-                set.insert(ColumnId::OI);
-            }
-            // The pooled tree holds many graphs: a graph filter reads each
-            // row's graph, which a projection without it would leave
-            // undecoded, so no row would match.
-            if self.filter.g_id.is_some() {
-                set.insert(ColumnId::GId);
-            }
+            set = set.union(self.filter.columns());
         }
         if self.need_replay() {
             set.insert(ColumnId::T);
@@ -1469,9 +1457,36 @@ mod tests {
         }
         assert_eq!(s_ids, [5], "the filter tests the decoded place");
 
-        let mut replaying = cursor(on_predicate);
+        let mut replaying = cursor(on_predicate.clone());
         replaying.set_to_t(0);
         let set = replaying.leaflet_decode_set(false);
         assert!(set.contains(ColumnId::OI) && set.contains(ColumnId::T));
+
+        // A narrow projection, as the batched lookups ask for: a graph
+        // filter decodes the graph, which no row would match undecoded.
+        let narrow = |filter: BinaryFilter| {
+            let mut output = ColumnSet::EMPTY;
+            output.insert(ColumnId::SId);
+            output.insert(ColumnId::OKey);
+            BinaryCursor::new(
+                Arc::clone(&store),
+                RunSortOrder::Spot,
+                Arc::clone(&branch),
+                &make_key(1, 0),
+                &make_key(200, u32::MAX),
+                filter,
+                ColumnProjection {
+                    output,
+                    internal: ColumnSet::EMPTY,
+                },
+            )
+        };
+        let in_graph = narrow(BinaryFilter {
+            g_id: Some(3),
+            ..on_predicate.clone()
+        });
+        assert!(in_graph.leaflet_decode_set(false).contains(ColumnId::GId));
+        let any_graph = narrow(on_predicate);
+        assert!(!any_graph.leaflet_decode_set(false).contains(ColumnId::GId));
     }
 }
