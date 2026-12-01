@@ -80,6 +80,7 @@
   - [Graph sources](concepts/graph-sources.md)
   - [IRIs, namespaces, and JSON-LD @context](concepts/iri-and-context.md)
   - [Datatypes and typed values](concepts/datatypes.md)
+  - [Lists](concepts/lists.md)
   - [Datasets and named graphs](concepts/datasets-and-named-graphs.md)
   - [Edge annotations](concepts/edge-annotations.md)
   - [Time travel](concepts/time-travel.md)
@@ -108,6 +109,7 @@
 
 - [Design](design/README.md)
   - [Performance architecture](design/performance.md)
+  - [Memory allocator: mimalloc v3 evaluation](design/mimalloc-v3-evaluation.md)
   - [Row-returning multi-fact virtual joins (late-materialization corridor)](design/virtual-multifact-row-corridor.md)
   - [Query execution and overlay merge](design/query-execution.md)
   - [Auth contract (CLI ↔ Server)](design/auth-contract.md)

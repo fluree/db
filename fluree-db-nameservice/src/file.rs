@@ -42,8 +42,8 @@ use crate::{
     check_cas_expectation, deserialize_json, ref_values_match, serialize_json, AdminPublisher,
     CasResult, CommitPublisher, ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue,
     GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher,
-    LedgerHeads, NameServiceError, NsLookupResult, NsRecord, RefKind, RefLookup, RefPublisher,
-    RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
+    LedgerHeads, LiveHead, NameServiceError, NsLookupResult, NsRecord, RefKind, RefLookup,
+    RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
 };
 use async_trait::async_trait;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id, split_persisted_ledger_id};
@@ -497,9 +497,23 @@ impl FileNameService {
     /// identity from the file rather than the path: a path does not determine
     /// `name:branch` once names and branches may both contain `/`.
     async fn read_record_at(&self, relative: &str) -> Result<Option<NsRecord>> {
+        let index_address = format!("fluree:file://{NS_VERSION}/{relative}.index.json");
+        let Some((ledger_id, main)) = self.read_main_at(relative).await? else {
+            return Ok(None);
+        };
+
+        // Read index file (if exists)
+        let index_file: Option<NsIndexFileV2> = self.read_json_from_address(&index_address).await?;
+
+        main.into_record(ledger_id, index_file)
+    }
+
+    /// The main file at `ns@v3/{relative}.json`, without its index file, and
+    /// the ledger it names. `None` when there is none, or it is not a ledger's
+    /// main file.
+    async fn read_main_at(&self, relative: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
         use fluree_db_core::StorageRead;
         let main_address = format!("fluree:file://{NS_VERSION}/{relative}.json");
-        let index_address = format!("fluree:file://{NS_VERSION}/{relative}.index.json");
 
         // Read the main record bytes once.
         let main_bytes = match self.storage.read_bytes(&main_address).await {
@@ -535,10 +549,23 @@ impl FileNameService {
             return Ok(None);
         };
 
-        // Read index file (if exists)
-        let index_file: Option<NsIndexFileV2> = self.read_json_from_address(&index_address).await?;
+        Ok(Some((ledger_id, main)))
+    }
 
-        main.into_record(ledger_id, index_file)
+    /// The record of `ledger_name:branch` from its main file alone. Its index
+    /// head is the one the main file holds, which may be behind the index
+    /// file's.
+    async fn load_main_record(&self, ledger_name: &str, branch: &str) -> Result<Option<NsRecord>> {
+        let Some((ledger_id, main)) = self
+            .read_main_at(&format!("{ledger_name}/{branch}"))
+            .await?
+        else {
+            return Ok(None);
+        };
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .into_record(ledger_id, None)?
+            .filter(|r| r.name == ledger_name && r.branch == branch))
     }
 
     /// Head pointers only: same files and merge rule as `load_record`, minus
@@ -688,6 +715,15 @@ impl crate::NameServiceLookup for FileNameService {
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// The main file and the binding, read together: the main file holds the
+    /// commit head, and the binding says whether the record is live.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let record =
+            crate::lookup_resolved(self, &name, self.load_main_record(&name, &branch)).await?;
+        Ok(record.filter(|r| !r.retracted).map(LiveHead::from))
     }
 
     async fn branch_records(&self, ledger_name: &str) -> Result<Vec<NsRecord>> {

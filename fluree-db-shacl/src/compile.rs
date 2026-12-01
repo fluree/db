@@ -4,11 +4,11 @@
 //! efficient `CompiledShape` structures that can be used for validation.
 
 use crate::constraints::{Constraint, NestedShape, NodeConstraint};
-use crate::error::Result;
+use crate::error::{Result, ShaclError};
 use crate::path::{resolve_sh_path, PropertyPath};
 use crate::predicates;
 use fluree_db_core::{
-    Flake, FlakeMeta, FlakeValue, GraphDbRef, IndexType, RangeMatch, RangeTest, Sid,
+    list_index, Flake, FlakeMeta, FlakeValue, GraphDbRef, IndexType, RangeMatch, RangeTest, Sid,
 };
 use fluree_vocab::namespaces::{RDF, SHACL};
 use fluree_vocab::rdf_names;
@@ -191,15 +191,25 @@ struct ShapeLists {
 impl ShapeLists {
     /// Group the values read in one graph: a compact list's members are one
     /// list. List ids are the graph's own, so lists of two graphs never merge.
-    fn group_read(&mut self) {
+    /// A list holding a list is refused: each member must be a shape.
+    fn group_read(&mut self, shape: &Sid, term: &str) -> Result<()> {
         let mut compact: BTreeMap<u32, Vec<Sid>> = BTreeMap::new();
         for (list, value) in self.read.drain(..) {
             match list {
+                Some(list) if list_index::is_nested(list) => {
+                    return Err(ShaclError::InvalidConstraint {
+                        shape_id: shape.clone(),
+                        message: format!(
+                            "{term} holds a list of lists; each member must be a shape"
+                        ),
+                    });
+                }
                 Some(list) => compact.entry(list).or_default().push(value),
                 None => self.unplaced.push(value),
             }
         }
         self.lists.extend(compact.into_values());
+        Ok(())
     }
 }
 
@@ -734,10 +744,10 @@ impl ShapeCompiler {
         // RDF collection stored as an rdf:first / rdf:rest spine, cell by
         // cell, arrives as one flake whose object is the spine's head,
         // resolved once every graph is read (`resolve_logical_lists`).
-        for sd in self.shapes.values_mut() {
-            sd.and_shapes.group_read();
-            sd.or_shapes.group_read();
-            sd.xone_shapes.group_read();
+        for (id, sd) in &mut self.shapes {
+            sd.and_shapes.group_read(id, "sh:and")?;
+            sd.or_shapes.group_read(id, "sh:or")?;
+            sd.xone_shapes.group_read(id, "sh:xone")?;
         }
 
         Ok(())

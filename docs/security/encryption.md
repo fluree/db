@@ -88,6 +88,12 @@ export FLUREE_ENCRYPTION_KEY=$(openssl rand -base64 32)
 fluree server run --connection-config config.jsonld
 ```
 
+Encryption covers the storage only. Some data stays on local disk in
+plaintext: index build and import scratch (`--index-staging-dir`,
+`FLUREE_IMPORT_DIR`), uploaded import files (`--import-staging-dir`), and a
+Raft cluster's log (`--raft-storage-path`). See
+[What Stays Plaintext](#what-stays-plaintext) before going to production.
+
 ## Configuration
 
 ### JSON-LD Configuration
@@ -496,9 +502,13 @@ are outside it by design:
   head commit and index root ids, default-context and config ids, and
   graph-source definitions including their configuration (for example a BM25
   index's query, or an Iceberg or R2RML source's settings). They hold no
-  flakes or commit data. Under Raft the same state is also in each node's Raft
-  log and snapshots under `--raft-storage-path`; put that directory on an
-  encrypted volume ([#1955](https://github.com/fluree/db/issues/1955)).
+  flakes or commit data.
+- **The Raft log and snapshots.** Under Raft the same state is also in each
+  node's Raft log and snapshots under `--raft-storage-path`, which Fluree does
+  not encrypt. Transactions and commits are written to the encrypted storage
+  and the log names them by content id, but the log and snapshots can still
+  hold values that came from writes. On an encrypted cluster, put
+  `--raft-storage-path` on an encrypted volume.
 - **Nothing else on local disk, once a build is done.** Readers of remote
   storage (S3, a peer's upstream) keep a read-through disk cache of index
   artifacts (`$TMPDIR/fluree_binary_cache` by default, or
@@ -536,22 +546,38 @@ commit runs, dictionaries and leaves in plaintext under per-session
 directories, `{data_dir}/{ledger}/tmp_import/{session}` and
 `{data_dir}/{ledger}/index/{session}`. Those directories are removed on every
 exit — success, error, or a panic in the build task — so nothing outlives the
-build. Only a process killed mid-build leaves its session directories behind;
-nothing removes those automatically, so after a crash clear both
-`{data_dir}/{ledger}/tmp_import/` and `{data_dir}/{ledger}/index/`.
+build. Only a process killed mid-build leaves its session directories behind.
+The ledger's next rebuild clears them, as does an erasure purge of the ledger;
+to remove them sooner, clear both `{data_dir}/{ledger}/tmp_import/` and
+`{data_dir}/{ledger}/index/` while the server is stopped.
 
-`data_dir` defaults to `$TMPDIR/fluree-index`. Embedders set it with
-`IndexerConfig::data_dir` through `FlureeBuilder::with_indexer_config`. The
-server has no setting for it, so its rebuilds always stage under
-`$TMPDIR/fluree-index`: for an encrypted server, set `TMPDIR` in the server's
-environment to a directory on an encrypted volume
-([#1955](https://github.com/fluree/db/issues/1955)). The rebuild logs a warning
-when encryption is on and `data_dir` is unset.
+`data_dir` defaults to `$TMPDIR/fluree-index`. On an encrypted deployment, set
+it to a directory on an encrypted volume:
 
-A bulk import stages the same kind of plaintext, but not under `data_dir`: it
-uses `$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`, or the directory
-named by `FLUREE_IMPORT_DIR`. For an encrypted deployment, point
-`FLUREE_IMPORT_DIR` at an encrypted volume too. Import removes its session
+- **Server:** `--index-staging-dir` (`FLUREE_INDEX_STAGING_DIR`, or
+  `index_staging_dir` under `[server.indexing]` in the config file).
+  Background indexing, an admin reindex, a bulk import, and under Raft the
+  leader's catch-up sweeps all stage there.
+- **Embedded:** `FlureeBuilder::with_index_staging_dir`, which also reaches
+  `Fluree::reindex`, `Fluree::build_index` and a bulk import. A `data_dir` in
+  the `IndexerConfig` given to `FlureeBuilder::with_indexer_config` does the
+  same.
+
+A build logs a warning when storage is encrypted and no directory is set.
+
+Make the directory readable only by the server's user, and give each instance
+a directory of its own, not one shared by containers or hosts on one volume.
+Crash cleanup tells a live session from a dead one by its process id, which
+only means something on one host, so on a shared directory it can keep
+another instance's crash residue or remove another host's live session.
+
+A bulk import stages the same kind of plaintext, under
+`{data_dir}/{ledger}/import/{session}` when the instance has a staging
+directory, and otherwise under
+`$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`. `FLUREE_IMPORT_DIR`
+takes precedence over both: when it is set, imports stage under
+`{FLUREE_IMPORT_DIR}/{ledger}/tmp_import/{session}`, so on an encrypted
+deployment that directory must be on an encrypted volume too. Import removes its session
 directory when it finishes, on success or error, unless `cleanup_local_files`
 is turned off. Unlike a rebuild, an import that panics or is cancelled leaves
 its session directory behind

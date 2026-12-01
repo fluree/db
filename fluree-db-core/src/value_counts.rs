@@ -123,6 +123,30 @@ impl ValueCounts {
         )
     }
 
+    /// Whether `o_type`'s `o_key` is the value itself, not an id a
+    /// dictionary or arena resolves: a table or an integer summary that
+    /// counts such a value holds the value, so an erasure must reach it.
+    pub fn key_is_value(o_type: u16) -> bool {
+        matches!(
+            OType::from_u16(o_type).decode_kind(),
+            DecodeKind::Bool
+                | DecodeKind::I64
+                | DecodeKind::F64
+                | DecodeKind::Decimal
+                | DecodeKind::Date
+                | DecodeKind::Time
+                | DecodeKind::DateTime
+                | DecodeKind::GYear
+                | DecodeKind::GYearMonth
+                | DecodeKind::GMonth
+                | DecodeKind::GDay
+                | DecodeKind::GMonthDay
+                | DecodeKind::YearMonthDuration
+                | DecodeKind::DayTimeDuration
+                | DecodeKind::GeoPoint
+        )
+    }
+
     /// Build from values in any order; `None` when any is ineligible, has a
     /// zero count or repeats, or there are more than `cap`.
     pub fn from_values(values: impl IntoIterator<Item = ValueCount>, cap: usize) -> Option<Self> {

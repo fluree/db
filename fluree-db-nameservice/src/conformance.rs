@@ -2296,6 +2296,53 @@ pub async fn a_dropped_branch_reads_as_absent<S: crate::NameServicePublisher>(st
         .is_none());
 }
 
+/// `live_head` is the commit head of the record `lookup` returns wherever
+/// that record is live, and `None` elsewhere: a dropped branch still listed,
+/// a dropped ledger, an unknown name, and a graph source.
+pub async fn live_head_agrees_with_lookup<S: crate::NameServicePublisher>(store: &S) {
+    let main = lifecycle::create_ledger(store, &id("mydb")).await.unwrap();
+    advance_commit(store, "mydb:main", main.fence, 3).await;
+    lifecycle::create_branch(store, &name("mydb"), "dev", "main", None)
+        .await
+        .unwrap();
+    lifecycle::create_branch(store, &name("mydb"), "gone", "main", None)
+        .await
+        .unwrap();
+    lifecycle::create_branch(store, &name("mydb"), "child", "gone", None)
+        .await
+        .unwrap();
+    // Deferred while it has a child: it stays listed, as dropped.
+    lifecycle::begin_drop_branch(store, &name("mydb"), "gone")
+        .await
+        .unwrap();
+    lifecycle::create_ledger(store, &id("other")).await.unwrap();
+    lifecycle::drop_ledger(store, &name("other"), false)
+        .await
+        .unwrap();
+    store
+        .publish_graph_source("source", "main", crate::GraphSourceType::Bm25, "{}", &[])
+        .await
+        .unwrap();
+
+    for (ledger_id, live) in [
+        ("mydb:main", true),
+        ("mydb:dev", true),
+        ("mydb:gone", false),
+        ("other:main", false),
+        ("unknown:main", false),
+        ("source:main", false),
+    ] {
+        let head = store.live_head(ledger_id).await.unwrap();
+        let record = store.lookup(ledger_id).await.unwrap();
+        assert_eq!(head.is_some(), live, "{ledger_id}: {record:?}");
+        let live_record = record.filter(|r| !r.retracted);
+        assert_eq!(head, live_record.map(crate::LiveHead::from), "{ledger_id}");
+    }
+    let main = store.live_head("mydb:main").await.unwrap().unwrap();
+    assert_eq!(main.commit.t, 3);
+    assert!(main.commit.id.is_some());
+}
+
 /// A sample reasoning-indexes document with one active index.
 fn sample_heads(v: i64, revision: u64) -> crate::ReasoningIndexes {
     use fluree_db_core::reasoning_index::{
@@ -2540,6 +2587,7 @@ where
     reasoning_indexes_swap_on_version(&make().await).await;
     reasoning_indexes_survive_drop_and_restore(&make().await).await;
     a_ledger_drop_takes_a_legacy_branch_with_it(&make().await).await;
+    live_head_agrees_with_lookup(&make().await).await;
 }
 
 /// The writes a purge makes, which the backends it runs on support (file,
@@ -2614,6 +2662,7 @@ macro_rules! lifecycle_conformance_tests {
             reasoning_indexes_swap_on_version,
             reasoning_indexes_survive_drop_and_restore,
             a_ledger_drop_takes_a_legacy_branch_with_it,
+            live_head_agrees_with_lookup,
         );
     };
     (@cases $make:expr; $($case:ident),* $(,)?) => {

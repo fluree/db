@@ -750,6 +750,8 @@ impl GarbagePlan {
 /// themselves may come from an older listing; see
 /// [`super::current_sibling_heads`] for what they must contain.
 ///
+/// Under a `fence_window`, releases stop once the window lapses.
+///
 /// A ledger that is gone, or has no index head, releases nothing. `None`
 /// candidates — the caller could not list — or a sibling that cannot be
 /// read defers every shared blob rather than guess.
@@ -759,6 +761,7 @@ pub async fn release_garbage_plan(
     nameservice: &(impl fluree_db_nameservice::NameServiceLookup + ?Sized),
     ledger_id: &fluree_db_core::LedgerId,
     sibling_candidates: Option<&[fluree_db_core::LedgerId]>,
+    fence_window: Option<&crate::fence::HeldWindow>,
 ) -> Result<CleanGarbageResult> {
     let record = nameservice
         .lookup(ledger_id)
@@ -806,7 +809,13 @@ pub async fn release_garbage_plan(
         None => SharedBlobPolicy::Defer,
     };
     let store = backend.content_store(&namespace);
-    plan.release(store.as_ref(), &head, &shared_blobs).await
+    match fence_window {
+        Some(window) => {
+            let gated = crate::fence::GatedStore::new(store.as_ref(), window);
+            plan.release(&gated, &head, &shared_blobs).await
+        }
+        None => plan.release(store.as_ref(), &head, &shared_blobs).await,
+    }
 }
 
 /// `policy` with the dictionary blobs of `participants`' reasoning indexes

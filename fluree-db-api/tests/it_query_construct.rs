@@ -2043,3 +2043,48 @@ async fn describe_refuses_grouping_for_every_target() {
         );
     }
 }
+
+/// A template node without an `@id` is a fresh blank node per solution, as a
+/// SPARQL `[ … ]` template node is. Its variable used to be numbered from 0
+/// again, so it took the value of the WHERE node numbered alike (acme here)
+/// and wrote `ex:alice ex:knows ex:acme` and `ex:acme ex:name "Bob"`.
+#[tokio::test]
+async fn construct_template_node_without_id_is_a_fresh_blank_node() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/construct:template-blank";
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+    let ctx = json!({"ex": "http://example.org/"});
+    let tx = json!({
+        "@context": ctx,
+        "@graph": [
+            {"@id": "ex:alice", "ex:knows": {"@id": "ex:bob"}, "ex:worksFor": {"@id": "ex:acme"}},
+            {"@id": "ex:bob", "ex:name": "Bob"},
+            {"@id": "ex:acme", "ex:name": "Acme"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &tx).await.expect("insert").ledger;
+
+    let query = json!({
+        "@context": ctx,
+        "where": [
+            {"@id": "?p", "ex:worksFor": {"ex:name": "?co"}},
+            {"@id": "?p", "ex:knows": {"ex:name": "?friend"}}
+        ],
+        "construct": [{"@id": "?p", "ex:knows": {"ex:name": "?friend"}}]
+    });
+    let result = support::query_jsonld(&fluree, &ledger, &query)
+        .await
+        .expect("query");
+    let out = normalize_construct(result.to_construct(&ledger.snapshot).expect("to_construct"));
+    let graph = out["@graph"].as_array().expect("@graph");
+    let ids: Vec<&str> = graph.iter().filter_map(|n| n["@id"].as_str()).collect();
+    assert_eq!(ids.len(), 2, "alice and one blank node: {out:#}");
+    let friend = ids[0];
+    assert!(friend.starts_with("_:"), "a fresh blank node: {out:#}");
+    assert_eq!(graph[0]["ex:name"], json!(["Bob"]), "{out:#}");
+    assert_eq!(
+        graph[1],
+        json!({"@id": "ex:alice", "ex:knows": [{"@id": friend}]}),
+        "{out:#}"
+    );
+}

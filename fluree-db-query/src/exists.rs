@@ -119,6 +119,7 @@ impl ExistsOperator {
         any_solution(
             Box::new(seed),
             &self.exists_patterns,
+            0,
             self.stats.clone(),
             &self.planning,
             ctx,
@@ -132,13 +133,14 @@ impl ExistsOperator {
 pub(crate) async fn any_solution(
     seed: BoxedOperator,
     patterns: &[Pattern],
+    slot: u32,
     stats: Option<Arc<StatsView>>,
     planning: &PlanningContext,
     ctx: &ExecutionContext<'_>,
 ) -> Result<bool> {
     let mut op = crate::analyze::adopt(
         build_where_operators_seeded(Some(seed), patterns, stats, None, planning)?,
-        0,
+        slot,
     );
     op.open(ctx).await?;
     let found = loop {
@@ -172,6 +174,7 @@ impl Operator for ExistsOperator {
             let has_result = any_solution(
                 seed,
                 &self.exists_patterns,
+                0,
                 self.stats.clone(),
                 &self.planning,
                 ctx,

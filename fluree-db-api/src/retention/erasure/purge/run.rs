@@ -304,12 +304,16 @@ impl Fluree {
             let clock = Instant::now();
             let scan = self.scan_purge(&plan, &captured).await?;
             report.timings.scan += clock.elapsed();
-            if !scan.indexed.is_empty() || !scan.dictionary.is_empty() {
+            if !scan.indexed.is_empty()
+                || !scan.dictionary.is_empty()
+                || !scan.statistics.is_empty()
+            {
                 let why = format!(
                     "rebuilt indexes still hold erased values: {:?}",
                     scan.indexed
                         .iter()
                         .chain(&scan.dictionary)
+                        .chain(&scan.statistics)
                         .collect::<BTreeSet<_>>()
                 );
                 return self.block(&jobs, report, why).await;
@@ -714,10 +718,7 @@ impl Fluree {
         }
         // Scratch outside the storage: what crashed imports and rebuilds of
         // the holders, and crashed proving steps, left.
-        let data_dir = match &self.indexing_mode {
-            IndexingMode::Background(handle) => handle.data_dir().map(std::path::Path::to_path_buf),
-            IndexingMode::Disabled => None,
-        };
+        let data_dir = self.index_staging_dir().map(std::path::Path::to_path_buf);
         let holders = plan.rebuild.clone();
         let prover = self
             .erasure_runtime()?
@@ -736,7 +737,8 @@ impl Fluree {
                 .map_err(scratch)?;
             }
             for holder in &holders {
-                swept += crate::import::clear_import_residue(holder).map_err(scratch)?;
+                swept += crate::import::clear_import_residue(data_dir.as_deref(), holder)
+                    .map_err(scratch)?;
                 // The default spill directory, and the indexer's own.
                 swept += fluree_db_indexer::clear_rebuild_residue(None, holder).map_err(scratch)?;
                 if let Some(dir) = &data_dir {
@@ -849,7 +851,18 @@ impl Fluree {
             siblings.extend(handle.built_branches(&id.ledger_name()));
         }
         let reader = self.nameservice_mode.as_arc_reader();
-        release_garbage_plan(plan, self.backend(), reader.as_ref(), &id, Some(&siblings)).await?;
+        // Under a fence each window is also a cluster window; releases stop
+        // once the one gating them lapses.
+        let fence_window = windows.iter().find_map(|w| w.fence_window());
+        release_garbage_plan(
+            plan,
+            self.backend(),
+            reader.as_ref(),
+            &id,
+            Some(&siblings),
+            fence_window,
+        )
+        .await?;
         Ok(())
     }
 }

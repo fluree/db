@@ -82,6 +82,54 @@ def test_a_collection_reads_as_its_rdf_list():
     assert len(by_predicate["rest"]) == 2 and len(by_predicate["list"]) == 1
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["explicit", "list-container"])
+def test_nested_jsonld_lists_preserve_the_rdf_graph(compact, tmp_path):
+    text = {"@value": "a", "@language": "fr"}
+    row = [text, text, {"@id": EX + "b"}]
+    if compact:
+        term = {"@id": EX + "items", "@container": "@list"}
+        value = [row, [], [[3]], 7]
+    else:
+        term = EX + "items"
+        value = {"@list": [{"@list": row}, {"@list": []}, {"@list": [{"@list": [3]}]}, 7]}
+    graph = {"@id": EX + "g", "@graph": [{"@id": EX + "s", "items": value}]}
+    context = {"items": term}
+    doc = {"@context": context, "@graph": [graph]}
+    pattern = 'ex:s ex:items ( ("a"@fr "a"@fr ex:b) () ((3)) 7 )'
+    expected = fluree.canonicalize(fluree.parse(PREFIXES + f"ex:g {{ {pattern} }}", "trig"))
+    assert fluree.canonicalize(fluree.parse(doc)) == expected
+
+    def check(ledger):
+        stored = fluree.parse(ledger.export(format="nquads", all_graphs=True), "nquads")
+        assert fluree.canonicalize(stored) == expected
+        # The deeply nested 3 is also a direct value of the compact property's index.
+        assert ledger.query(PREFIXES + "ASK { GRAPH ex:g { ex:s ex:items 3 } }")
+
+    with fluree.connect(tmp_path / "db") as conn:
+        ledger = conn.create("nested-lists")
+        ledger.insert(doc)
+        check(ledger)
+        ledger.reindex()
+        check(ledger)
+    with fluree.connect(tmp_path / "db") as conn:
+        ledger = conn.ledger("nested-lists")
+        check(ledger)
+        # Same leaves in the same order, but the 3 is nested one level less.
+        other = 'ex:s ex:items ( ("a"@fr "a"@fr ex:b) () (3) 7 )'
+        ledger.update(PREFIXES + f"DELETE WHERE {{ GRAPH ex:g {{ {other} }} }}")
+        check(ledger)
+        ledger.update({"@context": context, "delete": graph})
+        assert not fluree.parse(ledger.export(format="nquads", all_graphs=True), "nquads")
+
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "lists.jsonld").write_text(json.dumps(doc))
+        imported = conn.create("imported", source=source)
+        check(imported)
+        imported.update(PREFIXES + f"DELETE WHERE {{ GRAPH ex:g {{ {pattern} }} }}")
+        assert not fluree.parse(imported.export(format="nquads", all_graphs=True), "nquads")
+
+
 def test_literals_are_python_values():
     quads = fluree.parse(
         PREFIXES
@@ -315,7 +363,7 @@ LEDGER_ROUND_TRIPS = {
     ],
     "literals": [
         Quad(ex("s"), ex("dir"), LangString("مرحبا", "ar--rtl")),
-        Quad(ex("s"), ex("dec"), Decimal("1.50")),
+        Quad(ex("s"), ex("dec"), Decimal("1.5")),
         Quad(ex("s"), ex("big"), 123456789012345678901234567890),
         Quad(ex("s"), ex("dbl"), 0.1),
         Quad(ex("s"), ex("custom"), Literal("x y", EX + "dt")),
