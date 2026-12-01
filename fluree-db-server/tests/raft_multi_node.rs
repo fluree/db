@@ -2144,7 +2144,7 @@ async fn every_node_journals_the_shared_root_under_its_own_log() {
 /// it by the log that holds the commit keys, abandons that log as a crash
 /// would, stops the node, and removes every commit file from the shared
 /// root. A surviving node explicitly reads a missing payload through its
-/// storage, applies the stopped node's log, and serves the data. A query alone
+/// storage and gets it back from the stopped node's log, and serves the data. A query alone
 /// may use cached state or an index without ever reading a missing commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_survivors_miss_applies_the_stopped_workers_log() {
@@ -2219,6 +2219,13 @@ async fn a_survivors_miss_applies_the_stopped_workers_log() {
     );
     let worker = workers[0];
 
+    // Lose the payloads while the worker's log is still live. Once it is
+    // abandoned, any node's miss on the shared root applies it and retires its
+    // segments; removing the files after that would lose them for good.
+    let expected_payload = std::fs::read(&commits[0]).expect("read payload before simulated loss");
+    for path in &commits {
+        std::fs::remove_file(path).expect("remove a payload the crash lost");
+    }
     let (_, probe) = probes.iter().find(|(id, _)| *id == worker).unwrap();
     probe.simulate_crash_for_test();
     let index = cluster
@@ -2227,10 +2234,6 @@ async fn a_survivors_miss_applies_the_stopped_workers_log() {
         .position(|n| n.node_id == worker)
         .expect("worker is a node");
     cluster.nodes[index].shutdown().await;
-    let expected_payload = std::fs::read(&commits[0]).expect("read payload before simulated loss");
-    for path in &commits {
-        std::fs::remove_file(path).expect("remove a payload the crash lost");
-    }
 
     // Read through a surviving node's actual storage, bypassing ledger/index
     // caches. Query success alone does not prove a storage miss occurred.
