@@ -131,11 +131,6 @@ fn compact_with<'a>(
     Cow::Borrowed(iri)
 }
 
-/// The reference that resolves against `base` (RFC 3986) back to `base`
-/// followed by `suffix`: `#suffix` under a base ending in `#`, the suffix
-/// itself under one ending in `/`, and `None` for a suffix resolution would
-/// read differently (a leading `/`, a scheme-like first segment, a dot
-/// segment).
 /// `term:suffix`, built by concatenation rather than through `format!`.
 fn prefixed(term: &str, suffix: &str) -> String {
     let mut compacted = String::with_capacity(term.len() + 1 + suffix.len());
@@ -145,6 +140,11 @@ fn prefixed(term: &str, suffix: &str) -> String {
     compacted
 }
 
+/// The reference that resolves against `base` (RFC 3986) back to `base`
+/// followed by `suffix`: `#suffix` under a base ending in `#`, the suffix
+/// itself under one ending in `/`, and `None` for a suffix resolution would
+/// read differently (a leading `/`, a scheme-like first segment, a dot
+/// segment).
 fn base_reference(base: &str, suffix: &str) -> Option<String> {
     if base.ends_with('#') {
         return Some(format!("#{suffix}"));
