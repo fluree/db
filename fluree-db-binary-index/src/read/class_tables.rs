@@ -28,7 +28,11 @@ const FETCH_WIDTH: usize = 8;
 /// been read.
 #[derive(Debug, Default, Clone)]
 pub struct ClassTables {
-    shared: Arc<Shared>,
+    /// What this store has read. A store for a root with the same class
+    /// family starts from its predecessor's ([`Self::reusing`]), and keeps
+    /// it while it reads under the same predicate keys; under others it
+    /// starts its own, leaving the predecessor's as it was.
+    slot: Arc<RwLock<Arc<Shared>>>,
     /// Graphs a drop took after the index was built: their tables are
     /// empty here, whatever the family holds.
     dropped: Arc<HashSet<GraphId>>,
@@ -37,11 +41,10 @@ pub struct ClassTables {
 #[derive(Debug, Default)]
 struct Shared {
     refs: Option<ClassStoreRefs>,
-    /// The hot object's records, once read.
-    hot: RwLock<Option<Arc<Vec<ClassRecord>>>>,
+    /// The hot object's records, read once however many ask at once.
+    hot: tokio::sync::OnceCell<Arc<Vec<ClassRecord>>>,
     tables: RwLock<HashMap<GraphId, SharedList<ClassStatEntry>>>,
-    /// The predicate keys the cached tables were keyed by; a load under
-    /// others starts the cache over.
+    /// The predicate keys `tables` are keyed by.
     keys: RwLock<HashMap<Sid, Sid>>,
 }
 
@@ -57,13 +60,40 @@ impl ClassTables {
     /// The tables of a root whose class family `refs` names; `None` when the
     /// root keeps its class tables inline.
     pub fn new(refs: Option<ClassStoreRefs>) -> Self {
+        Self::of(Arc::new(Shared {
+            refs,
+            ..Shared::default()
+        }))
+    }
+
+    fn of(shared: Arc<Shared>) -> Self {
         Self {
-            shared: Arc::new(Shared {
-                refs,
-                ..Shared::default()
-            }),
+            slot: Arc::new(RwLock::new(shared)),
             dropped: Arc::default(),
         }
+    }
+
+    fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.slot.read())
+    }
+
+    /// What this store has read under `keys`: what it shares, unless that
+    /// was keyed by others, in which case a start of its own. A predecessor
+    /// sharing it keeps its tables as they were.
+    fn keyed(&self, keys: &HashMap<Sid, Sid>) -> Arc<Shared> {
+        let current = self.shared();
+        if *current.keys.read() == *keys {
+            return current;
+        }
+        let mut slot = self.slot.write();
+        if *slot.keys.read() != *keys {
+            *slot = Arc::new(Shared {
+                refs: slot.refs.clone(),
+                keys: RwLock::new(keys.clone()),
+                ..Shared::default()
+            });
+        }
+        Arc::clone(&slot)
     }
 
     /// [`Self::new`], sharing what `prev` has read when it is the same class
@@ -71,10 +101,7 @@ impl ClassTables {
     /// again.
     pub fn reusing(refs: Option<ClassStoreRefs>, prev: Option<&ClassTables>) -> Self {
         match prev {
-            Some(prev) if refs.is_some() && prev.shared.refs == refs => Self {
-                shared: Arc::clone(&prev.shared),
-                dropped: Arc::default(),
-            },
+            Some(prev) if refs.is_some() && prev.shared().refs == refs => Self::of(prev.shared()),
             _ => Self::new(refs),
         }
     }
@@ -84,19 +111,19 @@ impl ClassTables {
         let mut dropped = (*self.dropped).clone();
         dropped.extend(g_ids.iter().copied());
         Self {
-            shared: Arc::clone(&self.shared),
+            slot: Arc::clone(&self.slot),
             dropped: Arc::new(dropped),
         }
     }
 
     /// The hot object's records, once [`Self::load`] has read it.
     pub fn hot_records(&self) -> Option<Arc<Vec<ClassRecord>>> {
-        self.shared.hot.read().clone()
+        self.shared().hot.get().cloned()
     }
 
     /// Whether the root keeps its class tables in the store.
     pub fn in_store(&self) -> bool {
-        self.shared.refs.is_some()
+        self.shared().refs.is_some()
     }
 
     /// `g_id`'s table if it has been read; `None` when it is unknown here.
@@ -104,8 +131,10 @@ impl ClassTables {
         if self.dropped.contains(&g_id) {
             return Some(SharedList::default());
         }
-        self.shared.refs.as_ref()?;
-        self.shared.tables.read().get(&g_id).cloned()
+        let shared = self.shared();
+        shared.refs.as_ref()?;
+        let table = shared.tables.read().get(&g_id).cloned();
+        table
     }
 
     /// Read the tables of `g_ids` not yet read, keying each predicate `keys`
@@ -121,19 +150,13 @@ impl ClassTables {
     ) -> io::Result<ClassLoad> {
         use futures::StreamExt;
         let mut load = ClassLoad::default();
-        let Some(refs) = &self.shared.refs else {
+        if self.shared().refs.is_none() {
             return Ok(load);
-        };
-        if *self.shared.keys.read() != *keys {
-            let mut cached = self.shared.tables.write();
-            let mut keyed = self.shared.keys.write();
-            if *keyed != *keys {
-                cached.clear();
-                *keyed = keys.clone();
-            }
         }
+        let shared = self.keyed(keys);
+        let refs = shared.refs.as_ref().expect("checked above");
         let missing: Vec<GraphId> = {
-            let tables = self.shared.tables.read();
+            let tables = shared.tables.read();
             g_ids
                 .iter()
                 .copied()
@@ -146,7 +169,7 @@ impl ClassTables {
             return Ok(load);
         }
 
-        let hot = self.hot(cs, written, refs, &mut load).await?;
+        let hot = Self::hot(&shared, cs, written, &mut load).await?;
         let covers = |i: usize, g: GraphId| {
             let seg = &refs.segments[i];
             seg.first.g_id <= g && g <= seg.last.g_id
@@ -213,7 +236,7 @@ impl ClassTables {
         }
 
         load.graphs = tables.len();
-        let mut cache = self.shared.tables.write();
+        let mut cache = shared.tables.write();
         for (g_id, mut table) in tables {
             rekey_class_predicates(&mut table, keys);
             cache.entry(g_id).or_insert_with(|| table.into());
@@ -222,27 +245,29 @@ impl ClassTables {
     }
 
     async fn hot(
-        &self,
+        shared: &Shared,
         cs: &dyn ContentStore,
         written: Option<&WrittenObjects>,
-        refs: &ClassStoreRefs,
         load: &mut ClassLoad,
     ) -> io::Result<Arc<Vec<ClassRecord>>> {
-        if let Some(hot) = self.shared.hot.read().as_ref() {
-            return Ok(Arc::clone(hot));
-        }
-        let records = match &refs.hot {
-            Some(cid) => {
-                let (records, len) = read_object(cs, written, cid, StoreObjectKind::Hot).await?;
-                load.objects_read += 1;
-                load.bytes_read += len;
-                records
-            }
-            None => Vec::new(),
-        };
-        let records = Arc::new(records);
-        *self.shared.hot.write() = Some(Arc::clone(&records));
-        Ok(records)
+        let refs = shared.refs.as_ref().expect("a class family");
+        shared
+            .hot
+            .get_or_try_init(|| async {
+                let records = match &refs.hot {
+                    Some(cid) => {
+                        let (records, len) =
+                            read_object(cs, written, cid, StoreObjectKind::Hot).await?;
+                        load.objects_read += 1;
+                        load.bytes_read += len;
+                        records
+                    }
+                    None => Vec::new(),
+                };
+                Ok(Arc::new(records))
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -278,4 +303,63 @@ async fn read_object(
         ));
     }
     Ok((object.records, bytes.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::class_store::encode_records;
+    use fluree_db_core::index_stats::ClassPropertyUsage;
+    use fluree_db_core::{ContentKind, MemoryContentStore};
+
+    async fn family(cs: &MemoryContentStore) -> ClassStoreRefs {
+        let records = vec![ClassRecord {
+            g_id: 3,
+            entry: ClassStatEntry {
+                class_sid: Sid::new(100, "Doc"),
+                count: 1,
+                properties: vec![ClassPropertyUsage {
+                    property_sid: Sid::new(101, "title"),
+                    datatypes: vec![(1, 1)],
+                    langs: Vec::new(),
+                    ref_classes: Vec::new(),
+                }],
+            },
+        }];
+        let bytes = encode_records(StoreObjectKind::Hot, &records, 1).unwrap();
+        ClassStoreRefs {
+            hot: Some(cs.put(ContentKind::StatsSketch, &bytes).await.unwrap()),
+            segments: Vec::new(),
+        }
+    }
+
+    fn property(tables: &ClassTables) -> Sid {
+        tables.cached(3).unwrap()[0].properties[0]
+            .property_sid
+            .clone()
+    }
+
+    /// A store reading under other predicate keys than the store it
+    /// succeeds starts its own tables, and leaves its predecessor's as they
+    /// were; under the same keys it reads nothing again.
+    #[tokio::test]
+    async fn a_successor_under_other_keys_leaves_its_predecessors_tables() {
+        let cs = MemoryContentStore::new();
+        let refs = family(&cs).await;
+        let older = ClassTables::new(Some(refs.clone()));
+        let none = HashMap::new();
+        older.load(&cs, None, &[3], &none).await.unwrap();
+        assert_eq!(property(&older), Sid::new(101, "title"));
+
+        let same = ClassTables::reusing(Some(refs.clone()), Some(&older));
+        let load = same.load(&cs, None, &[3], &none).await.unwrap();
+        assert_eq!(load.objects_read, 0, "shared, not read again");
+
+        let rekeyed: HashMap<Sid, Sid> = [(Sid::new(101, "title"), Sid::new(102, "title"))].into();
+        let newer = ClassTables::reusing(Some(refs), Some(&older));
+        newer.load(&cs, None, &[3], &rekeyed).await.unwrap();
+        assert_eq!(property(&newer), Sid::new(102, "title"));
+        assert_eq!(property(&older), Sid::new(101, "title"), "as it was");
+        assert_eq!(property(&same), Sid::new(101, "title"));
+    }
 }
