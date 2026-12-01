@@ -73,8 +73,18 @@ Data written before nested lists were stored compactly holds an inner list as it
 
 A ledger created with `fluree create <ledger> --lists rdf` ([`f:listStorage f:RdfLists`](../ledger-config/setting-groups.md#fdatamodel--data-model)) stores every list as the `rdf:first` / `rdf:rest` triples RDF defines, as ordinary triples that queries and writes see as RDF has them. The choice is made when the ledger is created, and holds for its life and its branches'.
 
-- `ex:recipe ex:steps ?o` binds the list's first cell, a blank node. `ex:recipe ex:steps/rdf:rest*/rdf:first ?step` reaches the members, one more `rdf:rest*/rdf:first` per level reaches those of a list of lists, and a JSON-LD crawl returns `{"@list": [...]}`.
+- `ex:recipe ex:steps ?o` binds the list's first cell, a blank node. `ex:recipe ex:steps/rdf:rest*/rdf:first ?step` reaches the members, one more `rdf:rest*/rdf:first` per level reaches those of a list of lists, and a JSON-LD crawl returns `{"@list": [...]}`. The crawl does so even for a list whose cells another statement also names ([#2504](https://github.com/fluree/db/issues/2504)), so writing a crawl's result back stores a new list beside the shared one.
 - Each write of a list writes new cells. Writing the same `( … )` twice gives the subject two lists. An upsert replaces the property's value, the first cell, and leaves the old list's cells in place. A graph sync rewrites every list's cells each time it runs.
+- To replace a flat list, delete its cells, then write the new list, as two operations of one update:
+
+  ```sparql
+  PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+  DELETE { ex:recipe ex:steps ?head . ?cell rdf:first ?first ; rdf:rest ?rest }
+  WHERE  { ex:recipe ex:steps ?head . ?head rdf:rest* ?cell . ?cell rdf:first ?first ; rdf:rest ?rest } ;
+  INSERT DATA { ex:recipe ex:steps ( "chop" "fry" ) }
+  ```
+
+  Not one `DELETE … INSERT … WHERE`: its `INSERT` template runs once for each cell the `WHERE` matches, and writes a new list each time.
 - To delete a list, delete its cells: `DELETE WHERE { ex:recipe ex:steps ( "chop" "fry" "serve" ) }` deletes the cells it matches and the statement holding the list. A JSON-LD `delete` naming a `@list` is refused.
 - Export and the Graph Store `GET` write the cells as triples.
 - JSON-LD still refuses a list of lists deeper or larger than the limits below allow; Turtle and SPARQL do not.

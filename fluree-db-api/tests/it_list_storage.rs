@@ -996,3 +996,33 @@ async fn rdf_lists_hold_across_a_reindex() {
         .unwrap();
     assert_eq!(cells(&fluree, &id).await, 2);
 }
+
+/// The documented way to replace a list in a ledger of RDF lists deletes
+/// the old list's cells and leaves only the new one's.
+#[tokio::test]
+async fn replacing_an_rdf_list_deletes_its_cells() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = rdf_ledger(&fluree, "replace").await;
+    sparql(
+        &fluree,
+        &id,
+        r#"INSERT DATA { ex:s ex:p ( "chop" "fry" "serve" ) }"#,
+    )
+    .await
+    .unwrap();
+    sparql(
+        &fluree,
+        &id,
+        r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        DELETE { ex:s ex:p ?head . ?cell rdf:first ?first ; rdf:rest ?rest }
+        WHERE  { ex:s ex:p ?head . ?head rdf:rest* ?cell . ?cell rdf:first ?first ; rdf:rest ?rest } ;
+        INSERT DATA { ex:s ex:p ( "chop" "fry" ) }"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cells(&fluree, &id).await, 2);
+    assert_eq!(
+        crawl(&fluree, &id).await,
+        serde_json::json!({"@list": ["chop", "fry"]})
+    );
+}
