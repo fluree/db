@@ -157,16 +157,18 @@ pub struct InstalledIndex {
 
 impl InstalledIndex {
     /// Whether the head `id` at `t`, at revision `seq` of its branch,
-    /// replaces this one. When both revisions are known, a later head that
-    /// names another root, or none (a cleared index), does, whatever its
-    /// `t`: a replacement repeats `t`, and a reset lowers it. Otherwise by
-    /// `t`: a newer index, or another root at the same `t` (a compaction, a
-    /// reindex), never the root this one replaced, which a record read before
-    /// the replacement still names. For any other root at equal `t`, this
-    /// assumes the caller obtained the current published head: the IDs alone
-    /// cannot order it.
+    /// replaces this one. When both revisions are known and differ, a later
+    /// head that names another root, or none (a cleared index), does,
+    /// whatever its `t`: a replacement repeats `t`, and a reset lowers it.
+    /// Otherwise by `t`: a newer index, or another root at the same `t` (a
+    /// compaction, a reindex), never the root this one replaced, which a
+    /// record read before the replacement still names. For any other root at
+    /// equal `t`, this assumes the caller obtained the current published
+    /// head: the IDs alone cannot order it. Equal revisions naming different
+    /// roots come from a writer that does not count (an older binary during a
+    /// rolling upgrade), so they too are ordered by `t`.
     pub fn is_replaced_by(&self, t: i64, id: Option<&ContentId>, seq: u64) -> bool {
-        if seq > 0 && self.seq > 0 {
+        if seq > 0 && self.seq > 0 && seq != self.seq {
             return seq > self.seq && self.id.as_ref() != id;
         }
         let Some(id) = id else {

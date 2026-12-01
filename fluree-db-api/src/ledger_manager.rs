@@ -4191,6 +4191,11 @@ mod tests {
             ..at_c.clone()
         }
         .is_replaced_by(5, Some(&a), 1));
+        // A writer that does not count moved the head without raising the
+        // revision: the same revision on another root is ordered by t.
+        let e = make_index_cid("index:6");
+        assert!(at_c.is_replaced_by(6, Some(&e), 3));
+        assert!(!at_c.is_replaced_by(4, Some(&e), 3));
         // A later root at the same t replaces C.
         let d = make_index_cid("index:5-d");
         assert_eq!(
