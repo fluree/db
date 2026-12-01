@@ -1,6 +1,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "it_client_installs_indexes.rs"]
+mod it_client_installs_indexes;
 #[path = "it_custom_datatype_limit.rs"]
 mod it_custom_datatype_limit;
 #[path = "it_delete_survives_index_build.rs"]

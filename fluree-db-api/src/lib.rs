@@ -3732,10 +3732,9 @@ impl FlureeBuilder {
         tx::IndexingMode::Disabled
     }
 
-    /// Spawn the background indexer with an already-`Arc`'d nameservice.
-    ///
-    /// Used by AWS paths where the nameservice is already type-erased behind
-    /// an `Arc<dyn ReadWriteNameService>`.
+    /// [`start_background_indexing`](Self::start_background_indexing) over a
+    /// type-erased nameservice. Pass one wrapped in `NotifyingNameService`:
+    /// cached ledgers install a new index only when its publish is announced.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_background_indexing_dyn(
         &self,
@@ -4176,12 +4175,16 @@ impl FlureeBuilder {
                 (NameServiceMode::ReadOnly(ns), tx::IndexingMode::Disabled)
             }
             None => {
-                let ns_arc: Arc<dyn NameServicePublisher> = aws_handle.nameservice_arc().clone();
-                let ns_rw: Arc<dyn fluree_db_nameservice::ReadWriteNameService> =
-                    aws_handle.nameservice_arc().clone();
+                let notifying = fluree_db_nameservice::NotifyingNameService::new(
+                    aws_handle.nameservice_arc().clone(),
+                    event_bus.clone(),
+                );
                 let indexing_mode =
-                    self.start_background_indexing_dyn(&backend, ns_rw, &ledger_manager_cell);
-                (NameServiceMode::ReadWrite(ns_arc), indexing_mode)
+                    self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
+                (
+                    NameServiceMode::ReadWrite(Arc::new(notifying)),
+                    indexing_mode,
+                )
             }
         };
         Ok(Self::finalize_with_backend(
