@@ -372,6 +372,8 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
 ) -> FastPathOperator {
     let schema: Arc<[VarId]> = Arc::from(plan.schema.clone().into_boxed_slice());
     let closure_schema = schema.clone();
+    // Only a class anchor reads the class table, and only on the clean lane.
+    let class_anchor = matches!(plan.anchor, Anchor::Class(_));
     FastPathOperator::with_schema(
         schema,
         move |ctx| {
@@ -393,7 +395,7 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
         fallback,
         "whole-graph scalar aggregates",
     )
-    .reading_class_table()
+    .reading_class_table_when(move |ctx| class_anchor && fast_path_store(ctx).is_some())
 }
 
 /// Clean-HEAD fold: subject universe and every aggregate answered from index

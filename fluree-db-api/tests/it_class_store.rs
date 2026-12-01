@@ -160,20 +160,30 @@ const CLASS_COUNT_SITE: &str = "COUNT class-property";
 
 /// The title count, and whether the class-table lane answered it.
 async fn count_titles(fluree: &Fluree) -> (serde_json::Value, bool) {
+    let (rows, fired, _) = run_traced(fluree, COUNT_TITLES, CLASS_COUNT_SITE).await;
+    (rows, fired)
+}
+
+/// `query`'s rows, whether fast-path `site` answered it, and how many times
+/// a store read class tables for it.
+async fn run_traced(fluree: &Fluree, query: &str, site: &str) -> (serde_json::Value, bool, usize) {
     let (spans, guard) = span_capture::init_test_tracing();
     let db = fluree.db(LEDGER).await.unwrap();
     let rows = fluree
-        .query(&db, COUNT_TITLES)
+        .query(&db, query)
         .await
         .unwrap()
         .to_jsonld(&db.snapshot)
         .unwrap();
     let fired = spans.find_events("fast-path outcome").iter().any(|e| {
-        e.fields.get("site").map(String::as_str) == Some(CLASS_COUNT_SITE)
+        e.fields.get("site").map(String::as_str) == Some(site)
             && e.fields.get("outcome").map(String::as_str) == Some("proceed")
     });
+    let class_reads = spans
+        .find_events("class tables read from the statistics store")
+        .len();
     drop(guard);
-    (rows, fired)
+    (rows, fired, class_reads)
 }
 
 /// The default graph's class section of ledger-info, merged with novelty
@@ -353,4 +363,56 @@ async fn a_bulk_import_past_its_budgets_publishes_class_tables_in_the_store() {
         default_graph_classes(&fluree).await,
         default_graph_classes_of(&fluree, INLINE).await
     );
+}
+
+/// A lane that never reads a class table reads none from the store, though
+/// it shares its operator with one that does.
+#[tokio::test]
+async fn lanes_that_read_no_class_table_read_none_from_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("docs.trig"), trig()).unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(path.clone())
+        .without_indexing()
+        .build()
+        .unwrap();
+    fluree
+        .create(LEDGER)
+        .import(src.path())
+        .execute()
+        .await
+        .unwrap();
+    reindex(&fluree, 1, 1 << 20).await;
+    drop(fluree);
+
+    let cold = FlureeBuilder::file(path)
+        .without_indexing()
+        .build()
+        .unwrap();
+    // A star of two ordinary predicates: the count planner, no rdf:type leg.
+    let (rows, fired, reads) = run_traced(
+        &cold,
+        "PREFIX ex: <http://example.org/> \
+         SELECT (COUNT(*) AS ?n) WHERE { ?s ex:title ?t . ?s ex:author ?a }",
+        "count-plan",
+    )
+    .await;
+    assert!(fired, "{rows}");
+    assert_eq!(reads, 0);
+    // Whole-graph aggregates anchored on every subject, not a class.
+    let (rows, fired, reads) = run_traced(
+        &cold,
+        "PREFIX ex: <http://example.org/> \
+         SELECT (COUNT(?e) AS ?n) (COUNT(?t) AS ?m) \
+         WHERE { { SELECT DISTINCT ?e WHERE { ?e ?p ?o } } OPTIONAL { ?e ex:title ?t } }",
+        "whole-graph scalar aggregates",
+    )
+    .await;
+    assert!(fired, "{rows}");
+    assert_eq!(reads, 0);
+    // The class-property count does read it.
+    let (_, fired, reads) = run_traced(&cold, COUNT_TITLES, CLASS_COUNT_SITE).await;
+    assert!(fired);
+    assert_eq!(reads, 1);
 }

@@ -4651,10 +4651,15 @@ pub struct FastPathOperator {
     fallback: Option<BoxedOperator>,
     compute: Option<FastPathCompute>,
     label: &'static str,
-    /// Whether `compute` reads its graph's class table, which `open` then
+    /// When `compute` will read its graph's class table, which `open` then
     /// reads from the statistics store first when the index keeps it there.
-    reads_class_table: bool,
+    reads_class_table: Option<ClassTableGate>,
 }
+
+/// Whether a fast path will read its graph's class table on this execution:
+/// the same checks the lane makes before it reads it, so a lane that would
+/// decline first reads nothing.
+type ClassTableGate = Box<dyn Fn(&ExecutionContext<'_>) -> bool + Send + Sync>;
 
 enum FastPathSchema {
     Single(VarId),
@@ -4675,7 +4680,7 @@ impl FastPathOperator {
             fallback,
             compute: Some(Box::new(compute)),
             label,
-            reads_class_table: false,
+            reads_class_table: None,
         }
     }
 
@@ -4692,14 +4697,18 @@ impl FastPathOperator {
             fallback,
             compute: Some(Box::new(compute)),
             label,
-            reads_class_table: false,
+            reads_class_table: None,
         }
     }
 
     /// Mark `compute` as reading its graph's class table
-    /// ([`graph_class_table`]), so `open` has it read first.
-    pub fn reading_class_table(mut self) -> Self {
-        self.reads_class_table = true;
+    /// ([`graph_class_table`]) whenever `gate` says so, so `open` has it
+    /// read first.
+    pub fn reading_class_table_when(
+        mut self,
+        gate: impl Fn(&ExecutionContext<'_>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.reads_class_table = Some(Box::new(gate));
         self
     }
 }
@@ -4776,7 +4785,11 @@ impl Operator for FastPathOperator {
         }
 
         if let Some(compute) = self.compute.take() {
-            if self.reads_class_table {
+            if self
+                .reads_class_table
+                .as_ref()
+                .is_some_and(|gate| gate(ctx))
+            {
                 load_class_table(ctx, ctx.binary_g_id).await;
             }
             if let Some(batch) = compute(ctx)? {

@@ -60,7 +60,7 @@ pub(crate) fn count_plan_operator(
     fallback: Option<BoxedOperator>,
 ) -> BoxedOperator {
     let out_var = plan.out_var;
-    let folds_types = may_fold_types(&plan.root);
+    let fold_legs = type_fold_legs(&plan.root);
     let operator = FastPathOperator::new(
         out_var,
         move |ctx| {
@@ -131,26 +131,46 @@ pub(crate) fn count_plan_operator(
         fallback,
         "count-plan",
     );
-    Box::new(if folds_types {
-        operator.reading_class_table()
-    } else {
-        operator
+    Box::new(match fold_legs {
+        Some(legs) => operator.reading_class_table_when(move |ctx| folds_types(ctx, &legs)),
+        None => operator,
     })
 }
 
-/// Whether `root` sums a star of two subject-count scans, which
-/// [`try_type_star_pred_fold`] answers from the graph's class table when one
-/// leg is `rdf:type`.
-fn may_fold_types(root: &CountPlanRoot) -> bool {
-    matches!(
-        root,
-        CountPlanRoot::Scalar(ScalarNode::Sum {
-            source: StreamNode::StarJoin { children },
-        }) if children.len() == 2
-            && children
-                .iter()
-                .all(|c| matches!(c, StreamNode::SubjectCountScan { .. }))
-    )
+/// The predicates of `root`'s two subject-count scans when it sums a star of
+/// exactly those, the shape [`try_type_star_pred_fold`] answers from the
+/// graph's class table.
+fn type_fold_legs(root: &CountPlanRoot) -> Option<[Ref; 2]> {
+    let CountPlanRoot::Scalar(ScalarNode::Sum {
+        source: StreamNode::StarJoin { children },
+    }) = root
+    else {
+        return None;
+    };
+    match children.as_slice() {
+        [StreamNode::SubjectCountScan { pred: a }, StreamNode::SubjectCountScan { pred: b }] => {
+            Some([a.clone(), b.clone()])
+        }
+        _ => None,
+    }
+}
+
+/// Whether this execution reaches [`try_type_star_pred_fold`]: a base-index
+/// read the cursor gate allows, with exactly one `rdf:type` leg.
+fn folds_types(ctx: &ExecutionContext<'_>, legs: &[Ref; 2]) -> bool {
+    let Some(store) = ctx.binary_store.as_ref() else {
+        return false;
+    };
+    if !allow_cursor_fast_path(ctx)
+        || crate::fast_path_common::overlay_has_novelty(ctx)
+        || ctx.to_t != store.max_t()
+    {
+        return false;
+    }
+    let typed = |pred: &Ref| {
+        normalize_pred_sid(store, pred).is_ok_and(|sid| fluree_db_core::is_rdf_type(&sid))
+    };
+    typed(&legs[0]) != typed(&legs[1])
 }
 
 // ===========================================================================

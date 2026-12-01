@@ -131,6 +131,7 @@ pub fn class_property_count_operator(
     out_var: VarId,
     fallback: Option<BoxedOperator>,
 ) -> FastPathOperator {
+    let gate_type_pred = type_pred.clone();
     FastPathOperator::new(
         out_var,
         move |ctx| {
@@ -167,7 +168,12 @@ pub fn class_property_count_operator(
         fallback,
         "COUNT class-property",
     )
-    .reading_class_table()
+    .reading_class_table_when(move |ctx| {
+        fast_path_store(ctx).is_some_and(|store| {
+            normalize_pred_sid(store, &gate_type_pred)
+                .is_ok_and(|sid| fluree_db_core::is_rdf_type(&sid))
+        })
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
