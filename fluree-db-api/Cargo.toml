@@ -152,6 +152,7 @@ tempfile = "3.19"
 # it_import_low_fd: the re-exec'd child lowers RLIMIT_NOFILE on itself.
 libc = "0.2"
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
 fs2 = "0.4"
 # Used by import tests to produce .gz / .zst fixtures inline.
 flate2 = { workspace = true }
@@ -755,7 +756,7 @@ required-features = ["iceberg"]
 [[test]]
 name = "it_storage_s3_testcontainers"
 path = "tests/it_storage_s3_testcontainers.rs"
-required-features = ["aws-testcontainers"]
+required-features = ["aws", "aws-testcontainers"]
 
 [[test]]
 name = "it_vended_credentials_testcontainers"

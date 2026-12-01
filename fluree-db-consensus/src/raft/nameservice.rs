@@ -47,13 +47,13 @@
 //!
 //! [`LedgerState::load`]: fluree_db_ledger::LedgerState::load
 
-use crate::raft::commit_worker::{QueuePoisonError, QueuePoisonPublisher};
+use crate::raft::commit_worker::{QueueOutcomePublisher, QueuePoisonError};
 use crate::raft::staged_receipt::{AppliedReceipt, StagedReceiptMap, StashGuard};
 use crate::raft::state_machine::{
     Command as SmCommand, ConfigUpdate, DesyncReason, EntryPoisoning, FencedBranchRecord,
-    IndexState, NameServiceState, NewIndexHead, PoisonReason, RecordedTally, RefCas, RefKey,
-    ResetHeadSnapshot, Response as SmResponse, StagedHead, StoredConfig, StoredStatus,
-    VersionedJson,
+    IndexState, NameServiceState, NewIndexHead, NoOpCompletion, PoisonReason, RecordedTally,
+    RefCas, RefKey, ResetHeadSnapshot, Response as SmResponse, StagedHead, StoredConfig,
+    StoredStatus, VersionedJson,
 };
 use crate::raft::state_machine_adapter::SharedState;
 use crate::raft::{ClusterNode, NodeId, TypeConfig};
@@ -65,6 +65,7 @@ use axum::routing::post;
 use axum::Router;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id, split_persisted_ledger_id};
 use fluree_db_core::{ContentId, InstanceId, LedgerId};
+use fluree_db_indexer::fence::{BuildTicket, FenceArbiter};
 use fluree_db_nameservice::WriteBasis;
 use fluree_db_nameservice::{
     AdminPublisher, BranchLifecycle, CasResult, CommitPublisher, ConfigCasResult, ConfigLookup,
@@ -114,6 +115,9 @@ pub struct RaftNameService {
     checks_writes: std::sync::atomic::AtomicBool,
     /// The engine that proves the steps this node's leader hands it.
     prover: std::sync::OnceLock<std::sync::Weak<fluree_db_api::Fluree>>,
+    /// The arbiter a ticketed index publish is checked against while this
+    /// member leads: see [`crate::raft::index_fence`].
+    fence_arbiter: Option<Arc<FenceArbiter>>,
 }
 
 /// Per-node forwarding configuration for [`RaftNameService`]. Held as
@@ -145,7 +149,16 @@ impl RaftNameService {
             erasure: None,
             checks_writes: std::sync::atomic::AtomicBool::new(false),
             prover: std::sync::OnceLock::new(),
+            fence_arbiter: None,
         }
+    }
+
+    /// Check ticketed index publishes against `arbiter` while this member
+    /// leads. The [`RaftIndexFence`](crate::raft::index_fence::RaftIndexFence)
+    /// that issues the tickets holds the same arbiter.
+    pub fn with_fence_arbiter(mut self, arbiter: Arc<FenceArbiter>) -> Self {
+        self.fence_arbiter = Some(arbiter);
+        self
     }
 
     /// This node checks its writes against collection intents from now:
@@ -625,38 +638,10 @@ impl IndexPublisher for RaftNameService {
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let fence = basis.fence;
-        let cmd = fenced_command(
-            ledger_id,
-            build_advance_index_command(ledger_id, index_t, index_id)?,
-            fence,
-        )?;
-        let cmd = at_basis(cmd, ledger_id, &basis)?;
-        match self.raft.client_write(cmd).await {
-            Ok(resp) => {
-                check_fence_response(&resp.data, ledger_id)?;
-                check_erasure_response(&resp.data)?;
-                map_advance_index_response(resp.data)
-            }
-            // A stepped-down leader's straggling publish call. The
-            // new leader will run its own build; nothing for us to
-            // do except not propagate the error. This swallow is
-            // specific to the background indexer's re-run story —
-            // the one-shot `publish_index_allow_equal` below
-            // surfaces the same condition as an error instead.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => Ok(()),
-            // ChangeMembershipError can't surface here — this
-            // command isn't a membership change. Treat as
-            // unreachable but report rather than panic.
-            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e))) => {
-                Err(NameServiceError::storage(format!(
-                    "unexpected ChangeMembershipError on AdvanceIndexHead: {e}"
-                )))
-            }
-            Err(RaftError::Fatal(f)) => Err(NameServiceError::storage(format!(
-                "raft fatal during AdvanceIndexHead: {f}"
-            ))),
-        }
+        self.publish_index_head(IndexHeadPublish::new(
+            ledger_id, &basis, index_t, index_id, false, None,
+        ))
+        .await
     }
 }
 
@@ -669,45 +654,10 @@ impl AdminPublisher for RaftNameService {
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let fence = basis.fence;
-        let cmd = fenced_command(
-            ledger_id,
-            build_rewrite_index_command(ledger_id, index_t, index_id)?,
-            fence,
-        )?;
-        let cmd = at_basis(cmd, ledger_id, &basis)?;
-        match self.raft.client_write(cmd).await {
-            Ok(resp) => {
-                check_fence_response(&resp.data, ledger_id)?;
-                check_erasure_response(&resp.data)?;
-                map_advance_index_response(resp.data)
-            }
-            // Unlike `publish_index`, no swallow here: this trait's
-            // callers are one-shot admin operations (import's final
-            // publish, the CLI index command) with no re-run story —
-            // returning Ok would report success with no index head
-            // published. Not-leader at submission and step-down
-            // mid-propose arrive as the same error, so the outcome
-            // is unresolved: the caller retries against the current
-            // leader.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                Err(NameServiceError::propose_unresolved(
-                    "RewriteIndexHead forwarded to leader (this node is not the leader, or \
-                     stepped down mid-propose); retry against the current leader"
-                        .to_string(),
-                ))
-            }
-            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e))) => {
-                Err(NameServiceError::storage(format!(
-                    "unexpected ChangeMembershipError on RewriteIndexHead: {e}"
-                )))
-            }
-            // A fatal raft error can strike after the entry was
-            // appended; it may still replicate and commit.
-            Err(RaftError::Fatal(f)) => Err(NameServiceError::propose_unresolved(format!(
-                "raft fatal during RewriteIndexHead: {f}"
-            ))),
-        }
+        self.publish_index_head(IndexHeadPublish::new(
+            ledger_id, &basis, index_t, index_id, true, None,
+        ))
+        .await
     }
 
     async fn clear_frozen_index(&self, ledger_id: &str) -> Result<bool> {
@@ -720,6 +670,339 @@ impl AdminPublisher for RaftNameService {
                 "unexpected Response variant for ClearFrozenIndex: {other:?}"
             ))),
         }
+    }
+}
+
+impl RaftNameService {
+    /// Publish an index this member built. A member that does not lead
+    /// sends it to the leader's [`APPLY_INDEX_HEAD_PATH`], as a commit
+    /// worker sends its staged commit, so each branch's owner can index
+    /// it. A leader that steps down between the check and the propose
+    /// hands it on the same way.
+    async fn publish_index_head(&self, args: IndexHeadPublish) -> Result<()> {
+        self.index_head_publish_outcome(args)
+            .await
+            .and_then(index_head_outcome)
+    }
+
+    /// [`Self::publish_index_head`], answering with the leader's outcome
+    /// itself; `Err` when no leader could be asked.
+    pub(crate) async fn index_head_publish_outcome(
+        &self,
+        args: IndexHeadPublish,
+    ) -> Result<std::result::Result<(), ApplyIndexHeadError>> {
+        if let Some(forwarding) = &self.forwarding {
+            if !self.is_local_leader(forwarding.id).await {
+                return self.publish_index_head_via_leader(&args, forwarding).await;
+            }
+        }
+        match self.apply_index_head(args.clone()).await {
+            Err(ApplyIndexHeadError::NotLeader { .. }) if self.forwarding.is_some() => {
+                let forwarding = self.forwarding.as_ref().expect("checked by the guard");
+                self.publish_index_head_via_leader(&args, forwarding).await
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Handle the cross-node index-head RPC on the leader, or a publish
+    /// this member makes while it leads: propose `AdvanceIndexHead`, or
+    /// `RewriteIndexHead` for an admin rebuild.
+    pub async fn apply_index_head(
+        &self,
+        args: IndexHeadPublish,
+    ) -> std::result::Result<(), ApplyIndexHeadError> {
+        let basis = args.basis();
+        let IndexHeadPublish {
+            ledger_id,
+            index_t,
+            index_id,
+            rewrite,
+            ticket,
+            ..
+        } = args;
+        // A ticketed build publishes only if no window opened on its ledger
+        // since the ticket, and windows wait for it until it has applied.
+        let _admitted = match ticket {
+            Some(ticket) => Some(self.admit_ticketed_publish(&ledger_id, ticket)?),
+            None => None,
+        };
+        let cmd = if rewrite {
+            build_rewrite_index_command(&ledger_id, index_t, &index_id)
+        } else {
+            build_advance_index_command(&ledger_id, index_t, &index_id)
+        }
+        .map_err(|e| ApplyIndexHeadError::Rejected(e.to_string()))?;
+        // Presented as the member that built it loaded the branch: its
+        // fence, and its view's erasure generation.
+        let cmd = fenced_command(&ledger_id, cmd, basis.fence)
+            .map_err(|_| ApplyIndexHeadError::WriteFenced(ledger_id.clone()))?;
+        let cmd = at_basis(cmd, &ledger_id, &basis)
+            .map_err(|e| ApplyIndexHeadError::Rejected(e.to_string()))?;
+        let resp = self
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(map_propose_error::<ApplyIndexHeadError>)?;
+        if check_fence_response(&resp.data, &ledger_id).is_err() {
+            return Err(ApplyIndexHeadError::WriteFenced(ledger_id));
+        }
+        if let Some(reason) = erasure_refusal(&resp.data) {
+            return Err(ApplyIndexHeadError::Lagged(reason));
+        }
+        map_advance_index_response(resp.data).map_err(|e| match e {
+            NameServiceError::NotFound(id) => ApplyIndexHeadError::LedgerNotFound(id),
+            NameServiceError::Retracted(id) => ApplyIndexHeadError::LedgerRetracted(id),
+            other => ApplyIndexHeadError::Rejected(other.to_string()),
+        })
+    }
+
+    fn admit_ticketed_publish(
+        &self,
+        ledger_id: &str,
+        ticket: BuildTicket,
+    ) -> std::result::Result<fluree_db_indexer::fence::PublishGuard<'_>, ApplyIndexHeadError> {
+        let arbiter = self.fence_arbiter.as_ref().ok_or_else(|| {
+            ApplyIndexHeadError::Fenced("this member arbitrates no index fence".to_string())
+        })?;
+        let metrics = self.raft.metrics().borrow().clone();
+        let leads = self
+            .forwarding
+            .as_ref()
+            .is_none_or(|f| metrics.current_leader == Some(f.id));
+        if !leads {
+            return Err(ApplyIndexHeadError::NotLeader {
+                leader: metrics.current_leader,
+            });
+        }
+        let ledger_name = split_ledger_id(ledger_id)
+            .map(|(name, _)| name)
+            .map_err(|e| ApplyIndexHeadError::Rejected(e.to_string()))?;
+        arbiter
+            .begin_publish(metrics.current_term, &ledger_name, ticket)
+            .map_err(ApplyIndexHeadError::Fenced)
+    }
+
+    async fn publish_index_head_via_leader(
+        &self,
+        args: &IndexHeadPublish,
+        forwarding: &ForwardingConfig,
+    ) -> Result<std::result::Result<(), ApplyIndexHeadError>> {
+        let leader_url = self.lookup_leader_raft_url().await.ok_or_else(|| {
+            NameServiceError::propose_unresolved(
+                "no leader is known to publish the index through; retry once one is elected"
+                    .to_string(),
+            )
+        })?;
+        let target = format!(
+            "{}{}",
+            leader_url.trim_end_matches('/'),
+            APPLY_INDEX_HEAD_PATH
+        );
+        let body = postcard::to_allocvec(args)
+            .map_err(|e| NameServiceError::storage(format!("encode IndexHeadPublish: {e}")))?;
+        // A request that reached the leader may have proposed the head
+        // before its answer was lost.
+        let resp = forwarding
+            .http_client
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+            .body(body)
+            .timeout(forwarding.request_timeout)
+            .send()
+            .await
+            .map_err(|e| {
+                NameServiceError::propose_unresolved(format!(
+                    "{APPLY_INDEX_HEAD_PATH} on the leader: {e}"
+                ))
+            })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(NameServiceError::storage(format!(
+                "the leader runs a release without {APPLY_INDEX_HEAD_PATH}, so only its own \
+                 indexer publishes indexes until it is upgraded"
+            )));
+        }
+        if !status.is_success() {
+            return Err(NameServiceError::storage(format!(
+                "{APPLY_INDEX_HEAD_PATH} on the leader returned HTTP {status}"
+            )));
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            NameServiceError::propose_unresolved(format!(
+                "{APPLY_INDEX_HEAD_PATH} response body: {e}"
+            ))
+        })?;
+        postcard::from_bytes(&bytes).map_err(|e| {
+            NameServiceError::storage(format!("decode {APPLY_INDEX_HEAD_PATH} response: {e}"))
+        })
+    }
+}
+
+/// The trait-surface result of an index-head propose, wherever it ran.
+pub(crate) fn index_head_outcome(
+    outcome: std::result::Result<(), ApplyIndexHeadError>,
+) -> Result<()> {
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(ApplyIndexHeadError::LedgerNotFound(id)) => Err(NameServiceError::not_found(id)),
+        Err(ApplyIndexHeadError::LedgerRetracted(id)) => Err(NameServiceError::Retracted(id)),
+        Err(ApplyIndexHeadError::Rejected(msg) | ApplyIndexHeadError::Fenced(msg)) => {
+            Err(NameServiceError::storage(msg))
+        }
+        Err(ApplyIndexHeadError::WriteFenced(id)) => Err(NameServiceError::fenced(id)),
+        Err(ApplyIndexHeadError::Lagged(reason)) => Err(NameServiceError::apply_lagged(reason)),
+        // Not-leader at submission and step-down mid-propose arrive as
+        // the same error, and a fatal can strike after the entry was
+        // appended: the head may still land.
+        Err(e @ (ApplyIndexHeadError::NotLeader { .. } | ApplyIndexHeadError::RaftPropose(_))) => {
+            Err(NameServiceError::propose_unresolved(format!(
+                "index head publish unresolved: {e}"
+            )))
+        }
+    }
+}
+
+/// Path under [`apply_index_head_router`]'s root for the cross-node
+/// index-head RPC: a member that does not lead publishes the indexes it
+/// builds here.
+pub const APPLY_INDEX_HEAD_PATH: &str = "/apply_index_head";
+
+/// Body cap for [`APPLY_INDEX_HEAD_PATH`]: a ledger id, a content id, a
+/// `t` and a flag.
+const APPLY_INDEX_HEAD_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// An index a member built, for the leader to publish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexHeadPublish {
+    /// `name:branch`.
+    pub ledger_id: String,
+    pub index_t: i64,
+    pub index_id: ContentId,
+    /// An admin rebuild (`RewriteIndexHead`), which may publish the
+    /// current index's `t` again, rather than an advance.
+    pub rewrite: bool,
+    /// The build's index fence ticket: see [`crate::raft::index_fence`].
+    pub ticket: Option<BuildTicket>,
+    /// The [`WriteBasis`] the member presents: the branch's fence, its
+    /// view's erasure generation, and a source branch's, as it loaded them.
+    pub fence: Option<u64>,
+    pub erasure_generation: u64,
+    pub source: Option<(String, u64)>,
+}
+
+impl IndexHeadPublish {
+    pub fn new(
+        ledger_id: &str,
+        basis: &WriteBasis,
+        index_t: i64,
+        index_id: &ContentId,
+        rewrite: bool,
+        ticket: Option<BuildTicket>,
+    ) -> Self {
+        Self {
+            ledger_id: ledger_id.to_string(),
+            index_t,
+            index_id: index_id.clone(),
+            rewrite,
+            ticket,
+            fence: basis.fence.map(Fence::as_u64),
+            erasure_generation: basis.erasure_generation,
+            source: basis.source.clone(),
+        }
+    }
+
+    /// The basis this publish presents.
+    pub fn basis(&self) -> WriteBasis {
+        WriteBasis {
+            fence: self.fence.map(Fence::from_u64),
+            erasure_generation: self.erasure_generation,
+            source: self.source.clone(),
+        }
+    }
+}
+
+/// How the leader answered an [`IndexHeadPublish`]. Sent over the wire.
+#[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum ApplyIndexHeadError {
+    #[error("not the leader; current leader: {leader:?}")]
+    NotLeader { leader: Option<NodeId> },
+    #[error("raft propose failed: {0}")]
+    RaftPropose(String),
+    #[error("ledger not found: {0}")]
+    LedgerNotFound(String),
+    #[error("ledger retracted: {0}")]
+    LedgerRetracted(String),
+    /// The state machine refused the head, e.g. one past the commit head.
+    #[error("{0}")]
+    Rejected(String),
+    /// The index fence refused a ticketed build: a window opened on its
+    /// ledger since the build began.
+    #[error("index publish refused: {0}")]
+    Fenced(String),
+    /// The branch's fence refused the write: the branch was dropped or
+    /// restored since the member loaded it.
+    #[error("write fenced on {0}")]
+    WriteFenced(String),
+    /// Refused for the erasure generation it was built at; the member
+    /// loads the branch again.
+    #[error("{0}")]
+    Lagged(String),
+}
+
+impl FromRaftWriteError for ApplyIndexHeadError {
+    fn not_leader(leader: Option<NodeId>) -> Self {
+        Self::NotLeader { leader }
+    }
+    fn raft_propose(msg: String) -> Self {
+        Self::RaftPropose(msg)
+    }
+}
+
+/// Axum router exposing the cross-node index-head RPC under
+/// [`APPLY_INDEX_HEAD_PATH`], mounted beside `apply_staged_commit` with
+/// the same intra-cluster trust posture and no auth layer.
+pub fn apply_index_head_router(ns: Arc<RaftNameService>) -> Router {
+    Router::new()
+        .route(
+            APPLY_INDEX_HEAD_PATH,
+            post(handle_apply_index_head)
+                .layer(DefaultBodyLimit::max(APPLY_INDEX_HEAD_MAX_BODY_BYTES)),
+        )
+        .with_state(ns)
+}
+
+/// HTTP handler for [`APPLY_INDEX_HEAD_PATH`]: decodes a postcard
+/// [`IndexHeadPublish`] and answers a postcard
+/// `Result<(), ApplyIndexHeadError>` with HTTP 200. HTTP statuses are
+/// reserved for transport failures.
+async fn handle_apply_index_head(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let args: IndexHeadPublish = match postcard::from_bytes(&body) {
+        Ok(args) => args,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on IndexHeadPublish: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let outcome = ns.apply_index_head(args).await;
+    match postcard::to_allocvec(&outcome) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("postcard encode error on {APPLY_INDEX_HEAD_PATH} response: {e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -785,6 +1068,59 @@ fn build_apply_head_command(
         tally,
         flake_count,
     }))
+}
+
+/// The tally a transact receipt carries, as the state machine records it.
+fn transact_tally(receipt: &AppliedReceipt) -> Option<RecordedTally> {
+    match receipt {
+        AppliedReceipt::Transact(t) => t.tally.as_ref().map(RecordedTally::from),
+        _ => None,
+    }
+}
+
+fn no_op_command(ref_key: &RefKey, queue_id: u64, tally: Option<RecordedTally>) -> SmCommand {
+    SmCommand::CompleteNoOp(NoOpCompletion {
+        ledger_id: ref_key.ledger_name.clone(),
+        branch: ref_key.branch.clone(),
+        queue_id,
+        applied_at_millis: crate::raft::current_millis(),
+        tally,
+    })
+}
+
+/// A head-moving propose that did not return an apply outcome. Each case
+/// leaves the outcome unresolved except a membership error, which a
+/// propose of this kind never causes.
+fn head_propose_failure(
+    err: RaftError<NodeId, ClientWriteError<NodeId, ClusterNode>>,
+    command: &str,
+) -> NameServiceError {
+    match err {
+        // Stepped-down leader: the new leader's worker will observe the
+        // same queue entry and re-stage. This must stay an error (unlike
+        // `publish_index`) so the caller's stash cleanup runs. Returning
+        // Ok would tell the worker the head landed and leave the staged
+        // receipt in place to later override the receipt the new leader
+        // commits. If leadership was lost after the entry was accepted,
+        // it can still commit under the new leader, so the outcome is
+        // unresolved rather than failed.
+        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
+            NameServiceError::propose_unresolved(format!(
+                "{command} forwarded to leader (stepped down between stage and propose); \
+                 caller should drop the stash and let the new leader's worker re-stage"
+            ))
+        }
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(e)) => {
+            NameServiceError::storage(format!(
+                "unexpected ChangeMembershipError on {command}: {e}"
+            ))
+        }
+        // A fatal raft error can strike after the entry was appended; it
+        // may still replicate and commit.
+        RaftError::Fatal(f) => {
+            NameServiceError::propose_unresolved(format!("raft fatal during {command}: {f}"))
+        }
+    }
 }
 
 /// Translate the apply outcome into the `CommitPublisher::publish_commit`
@@ -999,6 +1335,22 @@ pub struct QueuePoison {
     pub reason: PoisonReason,
 }
 
+/// RPC payload a follower's worker sends to the current leader to complete
+/// an entry that changed nothing on a branch with no head. The leader
+/// stashes the receipt and proposes [`SmCommand::CompleteNoOp`] on the
+/// follower's behalf.
+///
+/// It has a route of its own rather than riding [`StagedCommit`]: a leader
+/// from before the command proposes an `ApplyHead` for any staged commit,
+/// which would give the branch a head, while a route it does not have
+/// answers 404 and the worker retries until the leader is upgraded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueueNoOp {
+    pub ref_key: RefKey,
+    pub queue_id: u64,
+    pub receipt: AppliedReceipt,
+}
+
 /// Errors returned by [`RaftNameService::apply_queue_poison`]. Sent
 /// to the follower over the wire — kept `Serialize`/`Deserialize` so
 /// the HTTP transport carries structured failures, not just opaque
@@ -1049,12 +1401,10 @@ impl RaftNameService {
             seen,
         } = args;
 
-        let (tally, flake_count) = match &receipt {
-            AppliedReceipt::Transact(t) => (
-                t.tally.as_ref().map(RecordedTally::from),
-                t.flake_count as u64,
-            ),
-            _ => (None, 0),
+        let tally = transact_tally(&receipt);
+        let flake_count = match &receipt {
+            AppliedReceipt::Transact(t) => t.flake_count as u64,
+            _ => 0,
         };
         let cmd = at_generation(
             SmCommand::ApplyHead(StagedHead {
@@ -1088,8 +1438,48 @@ impl RaftNameService {
             .client_write(cmd)
             .await
             .map_err(map_propose_error)?;
+        self.queue_write_outcome(&ref_key, resp.data, "ApplyHead")
+            .await
+    }
 
-        match resp.data {
+    /// Handle the cross-node no-op completion RPC: stash the ferried
+    /// receipt and propose [`SmCommand::CompleteNoOp`], as
+    /// [`Self::apply_staged_commit`] does for a staged commit.
+    pub async fn apply_queue_no_op(
+        &self,
+        args: QueueNoOp,
+    ) -> std::result::Result<ApplyStagedCommitResponse, ApplyStagedCommitError> {
+        let QueueNoOp {
+            ref_key,
+            queue_id,
+            receipt,
+        } = args;
+        let cmd = no_op_command(&ref_key, queue_id, transact_tally(&receipt));
+        let _guard = match self.staged_receipts.as_ref() {
+            Some(stash) => match StashGuard::try_stash(stash, queue_id, ref_key.clone(), receipt) {
+                Some(g) => Some(g),
+                None => return Err(ApplyStagedCommitError::AlreadyStashed { queue_id }),
+            },
+            None => None,
+        };
+        let resp = self
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(map_propose_error)?;
+        self.queue_write_outcome(&ref_key, resp.data, "CompleteNoOp")
+            .await
+    }
+
+    /// The outcome of a queue-front write a follower ferried, for the
+    /// follower to act on.
+    async fn queue_write_outcome(
+        &self,
+        ref_key: &RefKey,
+        response: SmResponse,
+        command: &str,
+    ) -> std::result::Result<ApplyStagedCommitResponse, ApplyStagedCommitError> {
+        match response {
             SmResponse::HeadApplied { commit_t, .. } => {
                 Ok(ApplyStagedCommitResponse::Applied { commit_t })
             }
@@ -1105,7 +1495,7 @@ impl RaftNameService {
                 proposed_t,
             }),
             SmResponse::QueueDesync { .. } => Ok(ApplyStagedCommitResponse::Stale {
-                current_front_queue_id: self.current_front_queue_id(&ref_key).await,
+                current_front_queue_id: self.current_front_queue_id(ref_key).await,
             }),
             response if erasure_refusal(&response).is_some() => {
                 Ok(ApplyStagedCommitResponse::ErasureMoved {
@@ -1119,7 +1509,7 @@ impl RaftNameService {
                 Err(ApplyStagedCommitError::LedgerRetracted(ledger_id))
             }
             other => Err(ApplyStagedCommitError::InvariantViolated(format!(
-                "unexpected Response variant for ApplyHead: {other:?}"
+                "unexpected Response variant for {command}: {other:?}"
             ))),
         }
     }
@@ -1319,6 +1709,46 @@ async fn handle_apply_queue_poison(
         )
             .into_response(),
     }
+}
+
+/// Path under [`apply_queue_no_op_router`]'s root for the cross-node
+/// [`SmCommand::CompleteNoOp`] RPC; see [`QueueNoOp`].
+pub const APPLY_QUEUE_NO_OP_PATH: &str = "/apply_queue_no_op";
+
+/// Axum router exposing [`APPLY_QUEUE_NO_OP_PATH`], mounted beside
+/// [`apply_queue_poison_router`] with the same trust posture and body cap.
+pub fn apply_queue_no_op_router(
+    ns: Arc<RaftNameService>,
+    network_config: &crate::raft::network::NetworkConfig,
+) -> Router {
+    Router::new()
+        .route(
+            APPLY_QUEUE_NO_OP_PATH,
+            post(handle_apply_queue_no_op).layer(DefaultBodyLimit::max(
+                network_config.apply_queue_poison_max_body_bytes,
+            )),
+        )
+        .with_state(ns)
+}
+
+/// HTTP handler for [`APPLY_QUEUE_NO_OP_PATH`]: a postcard [`QueueNoOp`]
+/// in, the outcome encoded as [`handle_apply_staged_commit`] encodes its.
+async fn handle_apply_queue_no_op(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let args: QueueNoOp = match postcard::from_bytes(&body) {
+        Ok(args) => args,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on QueueNoOp: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let outcome = ns.apply_queue_no_op(args).await;
+    encode_apply_staged_commit_response(outcome)
 }
 
 /// Path under [`erasure_report_router`]'s root for a member's erasure
@@ -1745,6 +2175,51 @@ impl RaftNameService {
         self.raft.current_leader().await == Some(id)
     }
 
+    /// POST a postcard `body` to `path` on the leader's Raft listener and
+    /// return the answer's body. `Ok(None)` when the leader does not serve
+    /// `path`: it runs an earlier release.
+    pub(crate) async fn post_to_leader(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let forwarding = self
+            .forwarding
+            .as_ref()
+            .ok_or_else(|| "this member does not forward to the leader".to_string())?;
+        let leader_url = self
+            .lookup_leader_raft_url()
+            .await
+            .ok_or_else(|| "no leader is known".to_string())?;
+        let target = format!("{}{}", leader_url.trim_end_matches('/'), path);
+        let resp = forwarding
+            .http_client
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("{path} on the leader: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!("{path} on the leader returned HTTP {status}"));
+        }
+        resp.bytes()
+            .await
+            .map(|b| Some(b.to_vec()))
+            .map_err(|e| format!("{path} response body: {e}"))
+    }
+
+    /// The per-request timeout for calls to the leader.
+    pub(crate) fn leader_request_timeout(&self) -> Option<std::time::Duration> {
+        self.forwarding.as_ref().map(|f| f.request_timeout)
+    }
+
     /// In-process propose path — used on the leader and as the
     /// legacy fallback when forwarding isn't configured. Peeks the
     /// queue front under the read lock, drops the lock before
@@ -1780,33 +2255,7 @@ impl RaftNameService {
                 check_erasure_response(&resp.data)?;
                 map_apply_head_response(resp.data)
             }
-            // Stepped-down leader: the new leader's worker will
-            // observe the same queue entry and re-stage. We must
-            // surface this as an error (unlike `publish_index`) so
-            // the caller's stash-cleanup runs — silently returning
-            // Ok would tell the worker the head landed, leaving the
-            // staged receipt in place to later override the
-            // genuinely-committed receipt from the new leader.
-            // Step-down window: if leadership was lost after the
-            // entry was accepted, it can still commit under the new
-            // leader — the outcome is unresolved, not failed.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                Err(NameServiceError::propose_unresolved(
-                    "ApplyHead forwarded to leader (stepped down between stage and propose); \
-                     caller should drop the stash and let the new leader's worker re-stage"
-                        .to_string(),
-                ))
-            }
-            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e))) => {
-                Err(NameServiceError::storage(format!(
-                    "unexpected ChangeMembershipError on ApplyHead: {e}"
-                )))
-            }
-            // A fatal raft error can strike after the entry was
-            // appended; it may still replicate and commit.
-            Err(RaftError::Fatal(f)) => Err(NameServiceError::propose_unresolved(format!(
-                "raft fatal during ApplyHead: {f}"
-            ))),
+            Err(err) => Err(head_propose_failure(err, "ApplyHead")),
         }
     }
 
@@ -1877,20 +2326,29 @@ impl RaftNameService {
             erasure_source: basis_source(basis)?,
         };
 
-        let leader_url = self.lookup_leader_raft_url().await.ok_or_else(|| {
-            NameServiceError::storage(
-                "no leader currently elected; cross-node ApplyHead deferred".to_string(),
-            )
-        })?;
-        let target = format!(
-            "{}{}",
-            leader_url.trim_end_matches('/'),
-            APPLY_STAGED_COMMIT_PATH
-        );
-
         let body = postcard::to_allocvec(&wire::StagedCommit::from(args)).map_err(|e| {
             NameServiceError::storage(format!("postcard encode of StagedCommit: {e}"))
         })?;
+        let outcome = self
+            .ferry_to_leader(APPLY_STAGED_COMMIT_PATH, body, forwarding)
+            .await?;
+        classify_apply_staged_commit_outcome(outcome, queue_id)
+    }
+
+    /// POST a queue-front write to the current leader's `path` and decode
+    /// the outcome it computed.
+    async fn ferry_to_leader(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        forwarding: &ForwardingConfig,
+    ) -> Result<std::result::Result<ApplyStagedCommitResponse, ApplyStagedCommitError>> {
+        let leader_url = self.lookup_leader_raft_url().await.ok_or_else(|| {
+            NameServiceError::storage(format!(
+                "no leader currently elected; cross-node {path} deferred"
+            ))
+        })?;
+        let target = format!("{}{}", leader_url.trim_end_matches('/'), path);
 
         let resp = forwarding
             .http_client
@@ -1904,17 +2362,16 @@ impl RaftNameService {
                 // The request may have reached the leader before the
                 // failure (timeout covers send + response read), so
                 // the propose may have committed.
-                NameServiceError::propose_unresolved(format!(
-                    "apply_staged_commit POST to leader: {e}"
-                ))
+                NameServiceError::propose_unresolved(format!("{path} POST to leader: {e}"))
             })?;
 
         if !resp.status().is_success() {
             // A non-2xx can arise before the propose (request decode
-            // rejected) or after it (post-propose handler failure);
-            // the status alone can't distinguish them.
+            // rejected, or a leader without the route) or after it
+            // (post-propose handler failure); the status alone can't
+            // distinguish them.
             return Err(NameServiceError::propose_unresolved(format!(
-                "apply_staged_commit returned HTTP {}",
+                "{path} returned HTTP {}",
                 resp.status()
             )));
         }
@@ -1922,18 +2379,64 @@ impl RaftNameService {
         let body_bytes = resp.bytes().await.map_err(|e| {
             // 2xx headers arrived, so the leader computed an outcome;
             // it was lost with the body.
-            NameServiceError::propose_unresolved(format!("read apply_staged_commit body: {e}"))
+            NameServiceError::propose_unresolved(format!("read {path} body: {e}"))
         })?;
-        let outcome: std::result::Result<ApplyStagedCommitResponse, ApplyStagedCommitError> =
-            postcard::from_bytes(&body_bytes).map_err(|e| {
-                // Outcome delivered but unreadable — includes a newer
-                // leader sending a response variant this node doesn't
-                // know yet (rolling upgrade).
-                NameServiceError::propose_unresolved(format!(
-                    "postcard decode of apply_staged_commit response: {e}"
-                ))
-            })?;
+        postcard::from_bytes(&body_bytes).map_err(|e| {
+            // Outcome delivered but unreadable — includes a newer
+            // leader sending a response variant this node doesn't
+            // know yet (rolling upgrade).
+            NameServiceError::propose_unresolved(format!("postcard decode of {path} response: {e}"))
+        })
+    }
 
+    /// Complete a no-op on a branch with no head from the leader; the
+    /// receipt is in this node's stash already.
+    async fn complete_no_op_locally(&self, ref_key: &RefKey, queue_id: u64) -> Result<()> {
+        let tally = self
+            .staged_receipts
+            .as_deref()
+            .and_then(|s| s.peek_transact_metadata(queue_id))
+            .and_then(|m| m.tally.as_ref().map(RecordedTally::from));
+        match self
+            .raft
+            .client_write(no_op_command(ref_key, queue_id, tally))
+            .await
+        {
+            Ok(resp) => map_apply_head_response(resp.data),
+            Err(err) => Err(head_propose_failure(err, "CompleteNoOp")),
+        }
+    }
+
+    /// Ferry a no-op completion to the leader's [`APPLY_QUEUE_NO_OP_PATH`],
+    /// taking the receipt from the stash as
+    /// [`Self::publish_commit_via_leader`] does.
+    async fn complete_no_op_via_leader(
+        &self,
+        ref_key: &RefKey,
+        queue_id: u64,
+        forwarding: &ForwardingConfig,
+    ) -> Result<()> {
+        let receipt = match self
+            .staged_receipts
+            .as_ref()
+            .and_then(|s| s.take_pending(ref_key))
+        {
+            Some((stashed_id, receipt)) if stashed_id == queue_id => receipt,
+            _ => AppliedReceipt::Minimal {
+                commit_id: fluree_db_transact::CommitReceipt::no_op_commit_id(),
+                commit_t: 0,
+            },
+        };
+        let args = QueueNoOp {
+            ref_key: ref_key.clone(),
+            queue_id,
+            receipt,
+        };
+        let body = postcard::to_allocvec(&args)
+            .map_err(|e| NameServiceError::storage(format!("postcard encode of QueueNoOp: {e}")))?;
+        let outcome = self
+            .ferry_to_leader(APPLY_QUEUE_NO_OP_PATH, body, forwarding)
+            .await?;
         classify_apply_staged_commit_outcome(outcome, queue_id)
     }
 
@@ -2045,7 +2548,7 @@ impl RaftNameService {
 }
 
 #[async_trait]
-impl QueuePoisonPublisher for RaftNameService {
+impl QueueOutcomePublisher for RaftNameService {
     async fn poison_queue_entry(
         &self,
         ref_key: &RefKey,
@@ -2065,6 +2568,17 @@ impl QueuePoisonPublisher for RaftNameService {
         }
         self.poison_queue_entry_locally(ref_key, queue_id, reason)
             .await
+    }
+
+    async fn complete_no_op(&self, ref_key: &RefKey, queue_id: u64) -> Result<()> {
+        if let Some(forwarding) = &self.forwarding {
+            if !self.is_local_leader(forwarding.id).await {
+                return self
+                    .complete_no_op_via_leader(ref_key, queue_id, forwarding)
+                    .await;
+            }
+        }
+        self.complete_no_op_locally(ref_key, queue_id).await
     }
 }
 
@@ -2845,33 +3359,168 @@ impl ConfigPublisher for RaftNameService {
         expected: Option<&ConfigValue>,
         new: &ConfigValue,
     ) -> Result<ConfigCasResult> {
-        // Same canonicalize-before-propose contract as `push_status`.
-        let (name, branch) = split_ledger_id(ledger_id)?;
-        let cmd = fenced_command(
+        let push = ConfigPush {
+            ledger_id: ledger_id.to_string(),
+            fence: fence.map(Fence::as_u64),
+            expected: expected.map(StoredConfig::from),
+            new: StoredConfig::from(new),
+            seen: fluree_db_api::collect::seen(),
+        };
+        // A member that does not lead sends it to the leader: retention
+        // registers a branch from whichever member builds its index.
+        let outcome = match &self.forwarding {
+            Some(forwarding) if !self.is_local_leader(forwarding.id).await => {
+                let body = postcard::to_allocvec(&push)
+                    .map_err(|e| NameServiceError::storage(format!("encode ConfigPush: {e}")))?;
+                let bytes = self
+                    .post_to_leader(APPLY_CONFIG_PUSH_PATH, body, forwarding.request_timeout)
+                    .await
+                    .map_err(NameServiceError::storage)?
+                    .ok_or_else(|| {
+                        NameServiceError::storage(format!(
+                            "the leader runs a release without {APPLY_CONFIG_PUSH_PATH}"
+                        ))
+                    })?;
+                postcard::from_bytes(&bytes).map_err(|e| {
+                    NameServiceError::storage(format!("decode {APPLY_CONFIG_PUSH_PATH}: {e}"))
+                })?
+            }
+            _ => self.apply_config_push(push).await,
+        };
+        config_push_result(outcome, ledger_id)
+    }
+}
+
+impl RaftNameService {
+    /// Propose a configuration push on this member, the leader.
+    async fn apply_config_push(&self, push: ConfigPush) -> ConfigPushOutcome {
+        let ConfigPush {
             ledger_id,
-            SmCommand::PushConfig(Box::new(ConfigUpdate {
-                ledger_id: format_ledger_id(&name, &branch),
-                expected: expected.map(StoredConfig::from),
-                new: StoredConfig::from(new),
-            })),
             fence,
-        )?;
+            expected,
+            new,
+            seen,
+        } = push;
+        // Same canonicalize-before-propose contract as `push_status`.
+        let built = split_ledger_id(&ledger_id)
+            .map_err(NameServiceError::from)
+            .and_then(|(name, branch)| {
+                fenced_command(
+                    &ledger_id,
+                    SmCommand::PushConfig(Box::new(ConfigUpdate {
+                        ledger_id: format_ledger_id(&name, &branch),
+                        expected,
+                        new,
+                    })),
+                    fence.map(Fence::from_u64),
+                )
+            });
+        let cmd = match built {
+            Ok(cmd) => cmd,
+            Err(NameServiceError::Fenced(_)) => return ConfigPushOutcome::Fenced,
+            Err(e) => return ConfigPushOutcome::Failed(e.to_string()),
+        };
         // Of what a configuration names, collection condemns only
         // registration chunks, whose updates run in scopes.
         let collecting = self.state.read().await.collect.enabled;
-        let cmd = by_writer(collecting, cmd.clone(), fluree_db_api::collect::seen()).unwrap_or(cmd);
-        let response = self.submit_lifecycle(cmd).await?;
-        check_erasure_response(&response)?;
-        check_fence_response(&response, ledger_id)?;
-        match response {
-            SmResponse::ConfigUpdated => Ok(ConfigCasResult::Updated),
-            SmResponse::ConfigConflict { actual } => Ok(ConfigCasResult::Conflict {
-                actual: actual.as_ref().map(ConfigValue::from),
-            }),
-            other => Err(NameServiceError::storage(format!(
-                "unexpected Response variant for PushConfig: {other:?}"
-            ))),
+        let cmd = by_writer(collecting, cmd.clone(), seen).unwrap_or(cmd);
+        let response = match self.submit_lifecycle(cmd).await {
+            Ok(response) => response,
+            Err(e) => return ConfigPushOutcome::Failed(e.to_string()),
+        };
+        if let Some(reason) = erasure_refusal(&response) {
+            return ConfigPushOutcome::Lagged(reason);
         }
+        if check_fence_response(&response, &ledger_id).is_err() {
+            return ConfigPushOutcome::Fenced;
+        }
+        match response {
+            SmResponse::ConfigUpdated => ConfigPushOutcome::Updated,
+            SmResponse::ConfigConflict { actual } => ConfigPushOutcome::Conflict(actual),
+            other => ConfigPushOutcome::Failed(format!(
+                "unexpected Response variant for PushConfig: {other:?}"
+            )),
+        }
+    }
+}
+
+/// Path under [`apply_config_push_router`]'s root: a member that does not
+/// lead pushes a branch's configuration here, as retention's registration
+/// does from whichever member builds the branch's index.
+pub const APPLY_CONFIG_PUSH_PATH: &str = "/apply_config_push";
+
+/// A configuration push, as a member that does not lead sends it.
+#[derive(Debug, Serialize, Deserialize)]
+struct ConfigPush {
+    ledger_id: String,
+    fence: Option<u64>,
+    expected: Option<StoredConfig>,
+    new: StoredConfig,
+    /// The collection intents the writer had loaded when its scope began.
+    seen: Option<u64>,
+}
+
+/// How the leader answered a [`ConfigPush`].
+#[derive(Debug, Serialize, Deserialize)]
+enum ConfigPushOutcome {
+    Updated,
+    Conflict(Option<StoredConfig>),
+    Fenced,
+    Lagged(String),
+    Failed(String),
+}
+
+fn config_push_result(outcome: ConfigPushOutcome, ledger_id: &str) -> Result<ConfigCasResult> {
+    match outcome {
+        ConfigPushOutcome::Updated => Ok(ConfigCasResult::Updated),
+        ConfigPushOutcome::Conflict(actual) => Ok(ConfigCasResult::Conflict {
+            actual: actual.as_ref().map(ConfigValue::from),
+        }),
+        ConfigPushOutcome::Fenced => Err(NameServiceError::fenced(ledger_id)),
+        ConfigPushOutcome::Lagged(reason) => Err(NameServiceError::apply_lagged(reason)),
+        ConfigPushOutcome::Failed(message) => Err(NameServiceError::storage(message)),
+    }
+}
+
+/// Axum router for [`APPLY_CONFIG_PUSH_PATH`], mounted beside
+/// `apply_index_head` with the same intra-cluster trust posture.
+pub fn apply_config_push_router(
+    ns: Arc<RaftNameService>,
+    network_config: &crate::raft::network::NetworkConfig,
+) -> Router {
+    Router::new()
+        .route(
+            APPLY_CONFIG_PUSH_PATH,
+            post(handle_apply_config_push).layer(DefaultBodyLimit::max(
+                network_config.apply_queue_poison_max_body_bytes,
+            )),
+        )
+        .with_state(ns)
+}
+
+async fn handle_apply_config_push(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let push: ConfigPush = match postcard::from_bytes(&body) {
+        Ok(push) => push,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on ConfigPush: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let outcome = ns.apply_config_push(push).await;
+    match postcard::to_allocvec(&outcome) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -4133,34 +4782,89 @@ mod tests {
     }
 
     /// The stub raft is never initialized, so it has no leader and
-    /// `client_write` returns `ForwardToLeader` — exactly the
-    /// condition whose handling deliberately differs between the
-    /// two index publishers. The background indexer's `publish_index`
-    /// swallows it (the new leader runs its own build); the one-shot
-    /// admin `publish_index_allow_equal` must surface it, or import
-    /// and the CLI report success with no index head published.
+    /// `client_write` returns `ForwardToLeader`. With nowhere to send
+    /// the head, neither publisher reports success: the background
+    /// indexer's waiters would be told an index landed that no record
+    /// names, and import and the CLI would report one published.
     #[tokio::test]
-    async fn publish_index_swallows_not_leader() {
+    async fn an_index_publish_without_a_leader_is_unresolved() {
         let ns = RaftNameService::new(view(&fresh_state()), stub_raft().await);
-        let fence = Some(fluree_db_nameservice::Fence::generate());
-        assert!(ns
-            .publish_index_fenced("test/db:main", WriteBasis::fenced(fence), 1, &cid(1))
-            .await
-            .is_ok());
+        let basis = WriteBasis::fenced(Some(fluree_db_nameservice::Fence::generate()));
+        for err in [
+            ns.publish_index_fenced("test/db:main", basis.clone(), 1, &cid(1))
+                .await,
+            ns.publish_index_allow_equal_fenced("test/db:main", basis.clone(), 1, &cid(1))
+                .await,
+        ]
+        .map(|outcome| outcome.expect_err("a not-leader publish must not report success"))
+        {
+            assert!(
+                matches!(err, NameServiceError::ProposeUnresolved(_)),
+                "expected ProposeUnresolved, got {err:?}"
+            );
+        }
     }
 
-    #[tokio::test]
-    async fn publish_index_allow_equal_surfaces_not_leader() {
-        let ns = RaftNameService::new(view(&fresh_state()), stub_raft().await);
-        let fence = Some(fluree_db_nameservice::Fence::generate());
-        let err = ns
-            .publish_index_allow_equal_fenced("test/db:main", WriteBasis::fenced(fence), 1, &cid(1))
-            .await
-            .expect_err("not-leader admin publish must not report success");
-        assert!(
-            matches!(err, NameServiceError::ProposeUnresolved(_)),
-            "expected ProposeUnresolved, got {err:?}"
+    #[test]
+    fn index_head_outcomes_keep_their_nameservice_meaning() {
+        assert!(index_head_outcome(Ok(())).is_ok());
+        let cases = [
+            (
+                ApplyIndexHeadError::LedgerNotFound("gone/db".into()),
+                "NotFound",
+            ),
+            (
+                ApplyIndexHeadError::LedgerRetracted("gone/db:main".into()),
+                "Retracted",
+            ),
+            (
+                ApplyIndexHeadError::Rejected("index_t=9 > commit_t=3".into()),
+                "Storage",
+            ),
+            (
+                ApplyIndexHeadError::NotLeader { leader: Some(2) },
+                "ProposeUnresolved",
+            ),
+            (
+                ApplyIndexHeadError::RaftPropose("fatal".into()),
+                "ProposeUnresolved",
+            ),
+        ];
+        for (wire, expected) in cases {
+            let err = index_head_outcome(Err(wire)).expect_err("an error stays an error");
+            assert!(
+                format!("{err:?}").starts_with(expected),
+                "expected {expected}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_head_publish_round_trips_postcard() {
+        let publish = IndexHeadPublish {
+            ledger_id: "test/db:main".into(),
+            index_t: 7,
+            index_id: cid(7),
+            rewrite: true,
+            ticket: None,
+            fence: Some(3),
+            erasure_generation: 2,
+            source: Some(("test/db:dev".into(), 1)),
+        };
+        let bytes = postcard::to_allocvec(&publish).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<IndexHeadPublish>(&bytes).unwrap(),
+            publish
         );
+        let refused: std::result::Result<(), ApplyIndexHeadError> =
+            Err(ApplyIndexHeadError::NotLeader { leader: Some(3) });
+        let bytes = postcard::to_allocvec(&refused).unwrap();
+        let decoded: std::result::Result<(), ApplyIndexHeadError> =
+            postcard::from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            decoded,
+            Err(ApplyIndexHeadError::NotLeader { leader: Some(3) })
+        ));
     }
 
     #[tokio::test]

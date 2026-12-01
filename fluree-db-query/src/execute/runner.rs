@@ -184,6 +184,11 @@ pub struct PrepareConfig<'a> {
     /// The dataset the query reads, when it names one; `db` is its primary
     /// graph. Read for the lists its graphs hold ([`crate::list_view`]).
     pub dataset: Option<&'a DataSet<'a>>,
+    /// The reader execution resolves graph sources through, when it has one.
+    /// Preparing reads nothing through it: datalog reasoning asks it only to
+    /// say, when it refuses a rule body that names a graph its rules cannot
+    /// read, that the name is a graph source.
+    pub graph_sources: Option<&'a dyn crate::r2rml::R2rmlProvider>,
 }
 
 impl<'a> PrepareConfig<'a> {
@@ -200,6 +205,7 @@ impl<'a> PrepareConfig<'a> {
             binary_scans: true,
             request: QueryRequest::default(),
             dataset: None,
+            graph_sources: None,
         }
     }
 
@@ -218,6 +224,7 @@ impl<'a> PrepareConfig<'a> {
             binary_scans: true,
             request: QueryRequest::default(),
             dataset: None,
+            graph_sources: None,
         }
     }
 
@@ -234,12 +241,20 @@ impl<'a> PrepareConfig<'a> {
             binary_scans: true,
             request: QueryRequest::default(),
             dataset: None,
+            graph_sources: None,
         }
     }
 
     /// Prepare for a query reading `dataset` (see [`Self::dataset`]).
     pub fn with_dataset(mut self, dataset: &'a DataSet<'a>) -> Self {
         self.dataset = Some(dataset);
+        self
+    }
+
+    /// Execution resolves graph sources through `provider` (see
+    /// [`Self::graph_sources`]).
+    pub fn with_graph_sources(mut self, provider: &'a dyn crate::r2rml::R2rmlProvider) -> Self {
+        self.graph_sources = Some(provider);
         self
     }
 
@@ -381,6 +396,10 @@ pub async fn prepare_execution_with_config(
                 query.reasoning.rules_source_g_id,
                 binary_store,
                 config.request,
+                crate::datalog_rules::RuleInputScope {
+                    default_graph: planning.default_graph,
+                    graph_sources: config.graph_sources,
+                },
             ))
             .await?;
             // `exact` asks for the complete answer: a capped closure is an

@@ -764,6 +764,17 @@ impl FlureeServerBuilder {
     /// raft is attached, then build `AppState` around it, then warm
     /// JWKS, preload ledgers, and build the router.
     pub async fn build(self) -> std::result::Result<FlureeServer, fluree_db_api::ApiError> {
+        // The same refusal `ServerConfig::validate` makes for
+        // `raft.enabled`, for an embedder that attaches the integration
+        // directly.
+        #[cfg(feature = "raft")]
+        if self.raft.is_some() && !self.config.indexing_enabled {
+            return Err(fluree_db_api::ApiError::config(
+                "a Raft cluster member must index; \
+                 --indexing-enabled=false leaves no process able to publish \
+                 the indexes of the branches it owns",
+            ));
+        }
         let telemetry_config = TelemetryConfig::with_server_config(&self.config);
 
         // Construct `RaftNameService` once and reuse it for both the
@@ -779,10 +790,13 @@ impl FlureeServerBuilder {
         // publishes, and the inbound `apply_staged_commit` route all
         // see one consistent picture.
         #[cfg(feature = "raft")]
-        let raft_nameservice = self
-            .raft
-            .as_ref()
-            .map(|(integration, _)| (integration.nameservice(), integration.id));
+        let raft_nameservice = self.raft.as_ref().map(|(integration, _)| {
+            (
+                integration.nameservice(),
+                integration.id,
+                integration.index_fence(),
+            )
+        });
 
         // Build `Fluree` with the right nameservice for the
         // deployment mode. Raft mode wires `RaftNameService` so
@@ -805,21 +819,26 @@ impl FlureeServerBuilder {
             .as_ref()
             .map(|(integration, _)| std::sync::Arc::clone(&integration.event_bus));
         #[cfg(feature = "raft")]
-        let (fluree, cache_stats_handle) = if let Some((raft_ns, node_id)) =
-            raft_nameservice.as_ref()
-        {
-            // RaftNameService satisfies the full
-            // `NameServicePublisher` surface (refs, admin reindex,
-            // status / config push, graph-source publish / index /
-            // retract), so it slots directly into ReadWrite.
-            let publisher: std::sync::Arc<dyn fluree_db_nameservice::NameServicePublisher> =
-                raft_ns.clone();
-            let ns_mode = fluree_db_api::NameServiceMode::ReadWrite(publisher);
-            state::build_fluree_with_nameservice(&self.config, ns_mode, raft_event_bus, *node_id)
+        let (fluree, cache_stats_handle) =
+            if let Some((raft_ns, node_id, index_fence)) = raft_nameservice.as_ref() {
+                // RaftNameService satisfies the full
+                // `NameServicePublisher` surface (refs, admin reindex,
+                // status / config push, graph-source publish / index /
+                // retract), so it slots directly into ReadWrite.
+                let publisher: std::sync::Arc<dyn fluree_db_nameservice::NameServicePublisher> =
+                    raft_ns.clone();
+                let ns_mode = fluree_db_api::NameServiceMode::ReadWrite(publisher);
+                state::build_fluree_with_nameservice(
+                    &self.config,
+                    ns_mode,
+                    raft_event_bus,
+                    *node_id,
+                    std::sync::Arc::clone(index_fence),
+                )
                 .await?
-        } else {
-            state::build_default_fluree(&self.config, raft_event_bus).await?
-        };
+            } else {
+                state::build_default_fluree(&self.config, raft_event_bus).await?
+            };
         #[cfg(not(feature = "raft"))]
         let (fluree, cache_stats_handle) = state::build_default_fluree(&self.config, None).await?;
 
@@ -847,7 +866,7 @@ impl FlureeServerBuilder {
                 let raft_ns = std::sync::Arc::clone(
                     raft_nameservice
                         .as_ref()
-                        .map(|(ns, _)| ns)
+                        .map(|(ns, _, _)| ns)
                         .expect("raft_nameservice present whenever self.raft is Some"),
                 );
                 let backend = state_inner.fluree.backend().clone();
@@ -856,23 +875,28 @@ impl FlureeServerBuilder {
                     reasoning_worker_owner(&state_inner.config, Consensus::Raft)
                         == WorkerOwner::RaftLeader;
                 let bm25_fluree = Arc::clone(&state_inner.fluree);
-                // The leader-scope worker is the one that sweeps under raft
-                // (the node-scope worker every node builds through
-                // `build_direct_fluree` has its sweeps delegated here), so the
-                // operator's catch-up interval has to reach THIS config or the
-                // flag governs nothing in a raft deployment — including `0`,
-                // which is the documented off switch.
+                // Each member's node-scope worker (built through
+                // `build_direct_fluree`) indexes the branches it owns: their
+                // commit worker triggers it once novelty reaches
+                // `--reindex-min-bytes`, and a member that does not lead
+                // publishes through the leader. The leader-scope worker only
+                // sweeps for ledgers left behind, such as a branch whose
+                // owner stopped before it built, or one owned by a member of
+                // an earlier release. It is not subscribed to commits, which
+                // would build after every one whatever the threshold.
                 //
-                // The rest of `IndexerConfig` is still defaulted here, which is
-                // pre-existing: `data_dir`, `run_budget_bytes`, the GC knobs and
-                // the fulltext / attachment / warm-cache providers that
-                // `build_direct_fluree` assembles for the node-scope worker do
-                // not reach the leader-scope one.
-                let indexer_config = fluree_db_indexer::IndexerConfig::default()
-                    .with_catchup_interval(std::time::Duration::from_secs(
-                        state_inner.config.indexer_catchup_interval_secs,
-                    ));
-                let event_bus = Arc::clone(&integration.event_bus);
+                // It runs with the node-scope worker's configuration (the
+                // catch-up interval, GC retention, staging directory, run
+                // budget, and the ledger-config and warm-cache providers),
+                // so a setting the operator gives reaches both. The node's
+                // sweeps are delegated here, so this one turns them back on.
+                // Its builds and collector passes are excluded against every
+                // member's worker, this process's own included.
+                let indexer_config = state_inner
+                    .fluree
+                    .worker_indexer_config()
+                    .with_catchup_sweeps(true)
+                    .with_fence(integration.index_fence());
                 let rotation_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_fluree = Arc::clone(&state_inner.fluree);
                 let housekeeping_options = state_inner.config.housekeeping_options();
@@ -897,7 +921,6 @@ impl FlureeServerBuilder {
                         nameservice,
                         indexer_config.clone(),
                     );
-                    let worker = worker.with_event_bus(Arc::clone(&event_bus));
                     // This worker owns catch-up, so its ticks also finish
                     // lifecycle operations a crashed leader left, and run the
                     // retention worker. Both stop with leadership.

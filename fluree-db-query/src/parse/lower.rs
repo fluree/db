@@ -554,8 +554,8 @@ fn lower_values_cell<E: IriEncoder>(cell: &UnresolvedValue, encoder: &E) -> Resu
             let initial_fv = match value {
                 LiteralValue::String(s) => FlakeValue::String(s.as_ref().to_string()),
                 LiteralValue::Long(i) => FlakeValue::Long(*i),
-                LiteralValue::Double(f) => FlakeValue::Double(*f),
-                LiteralValue::Decimal(d) => FlakeValue::Decimal(d.clone()),
+                LiteralValue::Double(f) => FlakeValue::double(*f),
+                LiteralValue::Decimal(d) => FlakeValue::decimal((**d).clone()),
                 LiteralValue::BigInt(n) => FlakeValue::BigInt(n.clone()),
                 LiteralValue::Boolean(b) => FlakeValue::Boolean(*b),
                 LiteralValue::Vector(v) => FlakeValue::Vector(v.as_slice().into()),
@@ -1576,6 +1576,13 @@ fn lower_construct_template<E: IriEncoder>(
         .filter_map(|r| r.reifier.as_var())
         .filter(|&v| vars.try_name(v).is_some_and(|n| n.starts_with("?__ann")))
         .collect();
+    // So is a template node without an `@id`.
+    out.bnode_vars.extend(
+        template
+            .blank_nodes
+            .iter()
+            .filter_map(|name| vars.get(name)),
+    );
     Ok(out)
 }
 
@@ -2140,8 +2147,8 @@ fn lower_literal(lit: &LiteralValue) -> FlakeValue {
     match lit {
         LiteralValue::String(s) => FlakeValue::String(s.to_string()),
         LiteralValue::Long(l) => FlakeValue::Long(*l),
-        LiteralValue::Double(d) => FlakeValue::Double(*d),
-        LiteralValue::Decimal(d) => FlakeValue::Decimal(d.clone()),
+        LiteralValue::Double(d) => FlakeValue::double(*d),
+        LiteralValue::Decimal(d) => FlakeValue::decimal((**d).clone()),
         LiteralValue::BigInt(n) => FlakeValue::BigInt(n.clone()),
         LiteralValue::Boolean(b) => FlakeValue::Boolean(*b),
         LiteralValue::Vector(v) => FlakeValue::Vector(v.as_slice().into()),

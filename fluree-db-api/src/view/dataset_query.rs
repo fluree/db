@@ -843,6 +843,7 @@ impl Fluree {
             prepare_config = prepare_config.without_binary_scans();
         }
         let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
             .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
@@ -1053,6 +1054,7 @@ impl Fluree {
             prepare_config = prepare_config.without_binary_scans();
         }
         let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
             .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
