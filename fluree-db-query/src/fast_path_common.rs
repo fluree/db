@@ -3870,12 +3870,75 @@ where
     }
 }
 
+/// One subject range of a predicate's PSOT leaves that novelty touches.
+pub(crate) struct TouchedRange {
+    /// Subjects `[lo, hi)`.
+    pub lo: u64,
+    pub hi: u64,
+    /// The range's slice of the predicate's (subject-sorted) overlay ops.
+    pub ops: std::ops::Range<usize>,
+    /// The predicate's leaves that hold the range's rows.
+    pub leaves: std::ops::Range<usize>,
+}
+
+/// The subject ranges of `leaves` (one predicate's PSOT leaves) that `ops`
+/// touch.
+///
+/// Leaves split by row count, so one subject's rows can span several. Ranges
+/// are therefore cut only between leaves no subject straddles: each range's
+/// rows sit in exactly its `leaves`, which is what a subject-bounded cursor
+/// over `[lo, hi)` reads and what a manifest row count covers. The first
+/// range starts at subject 0 and the last ends at `u64::MAX`, so novelty
+/// outside the indexed subjects lands in a range.
+pub(crate) fn touched_subject_ranges(
+    leaves: &[fluree_db_binary_index::format::branch::LeafEntry],
+    ops: &[fluree_db_binary_index::read::types::OverlayOp],
+) -> Vec<TouchedRange> {
+    let n = leaves.len();
+    let mut touched = Vec::new();
+    let mut op_idx = 0usize;
+    let mut first = 0usize;
+    while first < n {
+        let mut end = first + 1;
+        while end < n && leaves[end - 1].last_key.s_id >= leaves[end].first_key.s_id {
+            end += 1;
+        }
+        let lo = if first == 0 {
+            0
+        } else {
+            leaves[first].first_key.s_id.as_u64()
+        };
+        let hi = if end < n {
+            leaves[end].first_key.s_id.as_u64()
+        } else {
+            u64::MAX
+        };
+        while op_idx < ops.len() && ops[op_idx].s_id < lo {
+            op_idx += 1;
+        }
+        let start = op_idx;
+        while op_idx < ops.len() && ops[op_idx].s_id < hi {
+            op_idx += 1;
+        }
+        if op_idx > start {
+            touched.push(TouchedRange {
+                lo,
+                hi,
+                ops: start..op_idx,
+                leaves: first..end,
+            });
+        }
+        first = end;
+    }
+    touched
+}
+
 /// Overlay COUNT(*) of a predicate via a **novelty-delta**, for the common
 /// live-write case (pending novelty, HEAD): `base_total − base(touched) + merged(touched)`.
 ///
 /// At HEAD the predicate count is metadata-only (instant). Under novelty the cursor
 /// path would rescan the whole predicate to fold a few uncommitted rows. Instead:
-/// only the per-leaf subject ranges that novelty actually touches are rescanned
+/// only the subject ranges that novelty actually touches are rescanned
 /// (base via the bounded iterator, merged via the bounded overlay cursor — the
 /// proven `merge_overlay_into_batch`); every untouched leaf keeps its instant
 /// manifest count (`base_total − base(touched)`). So the work is proportional to the
@@ -3910,63 +3973,31 @@ pub fn count_predicate_overlay_delta(
     }
     let to_t = ctx.to_t;
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Psot, p_id);
-
-    // Per-leaf subject ranges [lo, hi); the last extends to MAX so novelty subjects
-    // beyond the base's last leaf land in (and are scanned by) the final range.
     let mut base_touched: u64 = 0;
     let mut merged_touched: u64 = 0;
-    let mut op_idx = 0usize;
-    let n = leaves.len();
-    for i in 0..n {
-        // The first leaf's range starts at 0 (mirroring `parallel_partition_count`'s
-        // `bounds[0] == 0`) so novelty ops below the predicate's first indexed subject
-        // — a low-id subject newly gaining this predicate — fall into leaf 0's range
-        // and are merged in, rather than being skipped by the op-cursor advance below
-        // and silently undercounted.
-        let lo = if i == 0 {
-            0
-        } else {
-            leaves[i].first_key.s_id.as_u64()
-        };
-        let hi = if i + 1 < n {
-            leaves[i + 1].first_key.s_id.as_u64()
-        } else {
-            u64::MAX
-        };
-        // Ops with s_id in [lo, hi). Ops are sorted by s_id; advance the cursor.
-        while op_idx < ops.len() && ops[op_idx].s_id < lo {
-            op_idx += 1;
-        }
-        let start = op_idx;
-        let mut end = op_idx;
-        while end < ops.len() && ops[end].s_id < hi {
-            end += 1;
-        }
-        if end == start {
-            continue; // untouched leaf — its rows are covered by base_total
-        }
-        op_idx = end;
-
-        // Base count of this touched leaf: the manifest `row_count` for an interior
-        // leaf (no open); a boundary leaf (shared with an adjacent predicate) opens
-        // and sums its p_id leaflets. Only the merged pass below opens the leaf, so
-        // the worst case (novelty touching every leaf) is one full scan, not two.
-        let leaf = &leaves[i];
-        if leaf.first_key.p_id == p_id && leaf.last_key.p_id == p_id {
-            base_touched = base_touched.saturating_add(leaf.row_count);
-        } else {
-            let dir = store
-                .open_leaf_dir(&leaf.leaf_cid)
-                .map_err(|e| QueryError::from_io("leaf dir open", e))?;
-            for entry in &dir.entries {
-                if entry.row_count != 0 && entry.p_const == Some(p_id) {
-                    base_touched = base_touched.saturating_add(entry.row_count as u64);
+    for range in touched_subject_ranges(leaves, &ops) {
+        // Base count of the range's leaves: the manifest `row_count` for an
+        // interior leaf (no open); a boundary leaf (shared with an adjacent
+        // predicate) opens and sums its p_id leaflets. Only the merged pass
+        // below opens the leaves, so the worst case (novelty touching every
+        // leaf) is one full scan, not two.
+        for leaf in &leaves[range.leaves.clone()] {
+            if leaf.first_key.p_id == p_id && leaf.last_key.p_id == p_id {
+                base_touched = base_touched.saturating_add(leaf.row_count);
+            } else {
+                let dir = store
+                    .open_leaf_dir(&leaf.leaf_cid)
+                    .map_err(|e| QueryError::from_io("leaf dir open", e))?;
+                for entry in &dir.entries {
+                    if entry.row_count != 0 && entry.p_const == Some(p_id) {
+                        base_touched = base_touched.saturating_add(entry.row_count as u64);
+                    }
                 }
             }
         }
 
-        // Merged count of this range (base + this range's novelty ops).
-        let sliced = ops[start..end].to_vec();
+        // Merged count of the range (base + its novelty ops).
+        let (lo, hi) = (range.lo, range.hi);
         if let Some(mut cursor) = build_overlay_cursor_for_subject_range(
             store,
             g_id,
@@ -3974,7 +4005,7 @@ pub fn count_predicate_overlay_delta(
             cursor_projection_sid_only(),
             lo,
             hi,
-            sliced,
+            ops[range.ops].to_vec(),
             to_t,
             &ctx.tracker,
         ) {
@@ -3996,6 +4027,94 @@ pub fn count_predicate_overlay_delta(
     let total = base_total
         .saturating_sub(base_touched)
         .saturating_add(merged_touched);
+    Ok(Some(total))
+}
+
+/// A predicate's integer summary at HEAD under novelty, from the index's own
+/// summary `indexed`: `indexed − base(touched) + merged(touched)`, over the
+/// subject ranges novelty touches ([`touched_subject_ranges`], shared with
+/// [`count_predicate_overlay_delta`]). Both sides of a range come from the
+/// same subject-bounded cursor, with and without the range's novelty.
+///
+/// Novelty on other predicates leaves `indexed` as the answer. `Ok(None)`
+/// defers to the scan: novelty that failed to translate, a change whose
+/// ranges cover more than half the predicate's leaves (each covered leaf is
+/// read twice, where the scan reads every leaf once), or a correction its
+/// summary cannot hold.
+///
+/// CALLER GATE: as for [`count_predicate_overlay_delta`] — `to_t >= max_t`,
+/// a persisted `p_id`, and `indexed` the summary of the index `store` serves.
+pub(crate) fn integer_summary_overlay_delta(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    pred_sid: &Sid,
+    p_id: u32,
+    indexed: fluree_db_core::integer_summary::IntegerSummary,
+) -> Result<Option<fluree_db_core::integer_summary::IntegerSummary>> {
+    use fluree_db_core::integer_summary::IntegerSummary;
+    let Some(ops) = cached_overlay_ops(ctx, store, g_id, RunSortOrder::Psot, pred_sid)? else {
+        return Ok(None);
+    };
+    if ops.is_empty() {
+        return Ok(Some(indexed));
+    }
+    let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Psot, p_id);
+    let touched = touched_subject_ranges(leaves, &ops);
+    let touched_leaves: usize = touched.iter().map(|r| r.leaves.len()).sum();
+    if leaves.is_empty() || touched_leaves * 2 > leaves.len() {
+        return Ok(None);
+    }
+    let fold = |lo: u64,
+                hi: u64,
+                sliced: Vec<fluree_db_binary_index::read::types::OverlayOp>|
+     -> Result<Option<IntegerSummary>> {
+        let Some(mut cursor) = build_overlay_cursor_for_subject_range(
+            store,
+            g_id,
+            p_id,
+            cursor_projection_sid_otype_okey(),
+            lo,
+            hi,
+            sliced,
+            ctx.to_t,
+            &ctx.tracker,
+        ) else {
+            return Ok(None);
+        };
+        let mut summary = IntegerSummary::EMPTY;
+        while let Some(batch) = cursor
+            .next_batch()
+            .map_err(|e| QueryError::from_io("integer summary cursor", e))?
+        {
+            for r in 0..batch.row_count {
+                let s = batch.s_id.get(r);
+                if s < lo || s >= hi {
+                    continue;
+                }
+                let integer =
+                    IntegerSummary::integer_of(batch.o_type.get_or(r, 0), batch.o_key.get(r));
+                let Some(next) = summary.apply(1, integer) else {
+                    return Ok(None);
+                };
+                summary = next;
+            }
+        }
+        Ok(Some(summary))
+    };
+    let mut total = indexed;
+    for range in touched {
+        let (Some(base), Some(merged)) = (
+            fold(range.lo, range.hi, Vec::new())?,
+            fold(range.lo, range.hi, ops[range.ops].to_vec())?,
+        ) else {
+            return Ok(None);
+        };
+        let Some(next) = total.remove(base).and_then(|t| t.combine(merged)) else {
+            return Ok(None);
+        };
+        total = next;
+    }
     Ok(Some(total))
 }
 
@@ -4745,6 +4864,38 @@ impl UnionMergeHeads {
         }
         Ok(())
     }
+}
+
+/// The exact value table of `predicate` in `member`'s graph, when the index
+/// alone answers for it: no novelty, read at the index `t`, in a tree of its
+/// own, and the snapshot's stats this root's. With its `p_id`.
+pub(crate) fn exact_value_table(
+    ctx: &ExecutionContext<'_>,
+    member: &crate::index_scope::IndexMember<'_>,
+    predicate: &Ref,
+) -> Option<(u32, Arc<fluree_db_core::value_counts::ValueCounts>)> {
+    let store = member.store();
+    // The table is the snapshot's and the rows are the store's; they agree
+    // only when both are one root. Every view today takes the two from one
+    // ledger state, which swaps them together, so nothing reaches the last
+    // check: it keeps a view assembled otherwise from answering with one
+    // root's table about another root's rows.
+    if !member.index_is_current()
+        || store.is_pooled(member.g_id())
+        || ctx.active_snapshot.t != store.max_t()
+    {
+        return None;
+    }
+    let p_id = store.sid_to_p_id(&normalize_pred_sid(store, predicate).ok()?)?;
+    let table = ctx
+        .active_snapshot
+        .stats
+        .as_ref()?
+        .graph_property(member.g_id(), p_id)?
+        .values
+        .as_ref()
+        .filter(|t| t.exact)?;
+    Some((p_id, Arc::clone(&table.counts)))
 }
 
 #[cfg(test)]

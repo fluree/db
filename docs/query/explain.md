@@ -509,7 +509,9 @@ comparing each step's `details.estimate.output-rows` with its `actual.rows`:
 2. Check that step's `pattern-rows` against the data. Here the country check
    is estimated at the property's average per distinct value (60 subjects
    over 3 countries, so 20), and US holds half the subjects. An estimate
-   built from averages misses a skewed value.
+   built from averages misses a skewed value. When the index keeps a value
+   table for the property (at least 1,000 values, at most 128 distinct), a
+   constant object is estimated from that value's own row count instead.
 3. Look at the time. `inclusive-ms.total` includes the node's children, so the
    time a step itself spent is its total minus its children's. A wrong
    estimate that costs little time is not worth chasing.

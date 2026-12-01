@@ -304,12 +304,16 @@ impl Fluree {
             let clock = Instant::now();
             let scan = self.scan_purge(&plan, &captured).await?;
             report.timings.scan += clock.elapsed();
-            if !scan.indexed.is_empty() || !scan.dictionary.is_empty() {
+            if !scan.indexed.is_empty()
+                || !scan.dictionary.is_empty()
+                || !scan.statistics.is_empty()
+            {
                 let why = format!(
                     "rebuilt indexes still hold erased values: {:?}",
                     scan.indexed
                         .iter()
                         .chain(&scan.dictionary)
+                        .chain(&scan.statistics)
                         .collect::<BTreeSet<_>>()
                 );
                 return self.block(&jobs, report, why).await;

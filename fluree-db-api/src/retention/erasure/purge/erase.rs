@@ -132,7 +132,10 @@ impl Fluree {
             .iter()
             .map(|e| &e.record)
             .chain(&erasure.current);
-        if records.into_iter().any(|r| !leafwise(&root, r)) {
+        if records
+            .into_iter()
+            .any(|r| !leafwise(&root, r) || counted_in_a_segment(&root, r))
+        {
             return Ok(Erased::NeedsRebuild);
         }
         let built = match erasure.current.is_empty() {
@@ -251,8 +254,31 @@ fn leafwise(root: &IndexRoot, event: &RunRecordV2) -> bool {
     }
 }
 
+/// Whether a base segment of `root`'s statistics store may count `event`'s
+/// value: a value whose key is the value, in a table or an integer summary
+/// of its `(graph, property)` entry. A segment keeps an entry's earlier copy,
+/// shadowed by the hot object, until compaction rewrites it, and erasing
+/// leaf by leaf rewrites no segment; a rebuild writes the store afresh.
+fn counted_in_a_segment(root: &IndexRoot, event: &RunRecordV2) -> bool {
+    if !fluree_db_core::value_counts::ValueCounts::key_is_value(event.o_type) {
+        return false;
+    }
+    let Some(store) = &root.stats_store else {
+        return false;
+    };
+    let key = (event.g_id, event.p_id);
+    // The last segment starting at or before the key owns it, the first
+    // from the start of the key space, and holds it only up to its last.
+    let owner = store
+        .segments
+        .iter()
+        .rposition(|s| s.first <= key)
+        .or((!store.segments.is_empty()).then_some(0));
+    owner.is_some_and(|i| key <= store.segments[i].last)
+}
+
 /// Where `flake` is in an index.
-enum Indexed {
+pub(super) enum Indexed {
     At(RunRecordV2),
     /// A term of it is not in the index, which then holds no event of it.
     Absent,
@@ -261,7 +287,7 @@ enum Indexed {
 }
 
 /// `flake` in `index`'s ids.
-fn indexed_record(
+pub(super) fn indexed_record(
     snapshot: &LedgerSnapshot,
     index: &BinaryIndexStore,
     flake: &Flake,

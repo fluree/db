@@ -401,6 +401,15 @@ fn plan_patterns_to_json(
     (original, optimized)
 }
 
+/// What an explain knows of the view it plans for, beyond its snapshot.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ExplainScope {
+    /// The executor's semantic-elision gate for the view (root policy).
+    pub allow_semantic_elision: bool,
+    /// The index's decoded value tables, as execution's planner reads them.
+    pub value_counts: Option<std::sync::Arc<fluree_db_core::stats_view::ValueCountsByPredicate>>,
+}
+
 /// Shared explain logic operating on an already-parsed query.
 ///
 /// Both JSON-LD and SPARQL entry points parse into `(VarRegistry, Query)`
@@ -408,7 +417,7 @@ fn plan_patterns_to_json(
 /// field of the response (JSON-LD echoes the original JSON object; SPARQL echoes
 /// the raw SPARQL string).  `where_clause` is optionally included in the
 /// no-stats early-return path (only meaningful for JSON-LD).
-/// `allow_semantic_elision` must match the executor's gate for the same view
+/// `scope.allow_semantic_elision` must match the executor's gate for the same view
 /// (root policy), or the physical plan omits rewrites that execution applies.
 fn explain_from_parsed(
     snapshot: &fluree_db_core::LedgerSnapshot,
@@ -416,7 +425,7 @@ fn explain_from_parsed(
     parsed: &Query,
     query_echo: JsonValue,
     where_clause: Option<JsonValue>,
-    allow_semantic_elision: bool,
+    scope: &ExplainScope,
 ) -> Result<JsonValue> {
     let compactor = IriCompactor::new(snapshot.shared_namespaces(), &parsed.context);
 
@@ -490,10 +499,11 @@ fn explain_from_parsed(
         &normalize_term,
     );
 
-    let stats_view = snapshot
-        .stats
-        .as_ref()
-        .map(|stats| StatsView::from_db_stats_with_namespaces(stats, snapshot));
+    let stats_view = snapshot.stats.as_ref().map(|stats| {
+        let mut view = StatsView::from_db_stats_with_namespaces(stats, snapshot);
+        view.value_counts = scope.value_counts.clone();
+        view
+    });
     let stats_available = stats_view
         .as_ref()
         .map(fluree_db_core::StatsView::has_property_stats)
@@ -543,7 +553,7 @@ fn explain_from_parsed(
         // One ledger's own default graph, as the query runs over it.
         let planning = fluree_db_query::PlanningContext::current()
             .with_dataset_scope(None)
-            .with_semantic_elision(allow_semantic_elision);
+            .with_semantic_elision(scope.allow_semantic_elision);
         let stats_arc = stats_view.clone().map(std::sync::Arc::new);
         match fluree_db_query::build_operator_tree(parsed, stats_arc, &planning) {
             Ok(op) => serde_json::to_value(op.describe()).unwrap_or(JsonValue::Null),
@@ -615,7 +625,7 @@ pub async fn explain_jsonld(
         &parsed,
         query_json.clone(),
         where_clause,
-        false,
+        &ExplainScope::default(),
     )
 }
 
@@ -628,14 +638,19 @@ pub async fn explain_jsonld_with_default_context(
     query_json: &JsonValue,
     default_context: Option<&JsonValue>,
 ) -> Result<JsonValue> {
-    explain_jsonld_for_view(snapshot, query_json, default_context, false)
+    explain_jsonld_for_view(
+        snapshot,
+        query_json,
+        default_context,
+        &ExplainScope::default(),
+    )
 }
 
 pub(crate) fn explain_jsonld_for_view(
     snapshot: &fluree_db_core::LedgerSnapshot,
     query_json: &JsonValue,
     default_context: Option<&JsonValue>,
-    allow_semantic_elision: bool,
+    scope: &ExplainScope,
 ) -> Result<JsonValue> {
     let (vars, parsed) = parse_jsonld_query(query_json, snapshot, default_context, None)?;
 
@@ -650,7 +665,7 @@ pub(crate) fn explain_jsonld_for_view(
         &parsed,
         query_json.clone(),
         where_clause,
-        allow_semantic_elision,
+        scope,
     )
 }
 
@@ -662,7 +677,7 @@ pub async fn explain_sparql(
     snapshot: &fluree_db_core::LedgerSnapshot,
     sparql: &str,
 ) -> Result<JsonValue> {
-    explain_sparql_for_view(snapshot, sparql, None, None, false)
+    explain_sparql_for_view(snapshot, sparql, None, None, &ExplainScope::default())
 }
 
 /// Explain an openCypher query against a LedgerSnapshot.
@@ -677,7 +692,13 @@ pub async fn explain_cypher(
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_cypher::ParamMap>,
 ) -> Result<JsonValue> {
-    explain_cypher_for_view(snapshot, cypher, default_context, params, false)
+    explain_cypher_for_view(
+        snapshot,
+        cypher,
+        default_context,
+        params,
+        &ExplainScope::default(),
+    )
 }
 
 pub(crate) fn explain_cypher_for_view(
@@ -685,7 +706,7 @@ pub(crate) fn explain_cypher_for_view(
     cypher: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_cypher::ParamMap>,
-    allow_semantic_elision: bool,
+    scope: &ExplainScope,
 ) -> Result<JsonValue> {
     let (vars, parsed) = crate::query::helpers::parse_cypher_to_ir(
         cypher,
@@ -696,14 +717,7 @@ pub(crate) fn explain_cypher_for_view(
         None,
     )?;
 
-    explain_from_parsed(
-        snapshot,
-        &vars,
-        &parsed,
-        json!(cypher),
-        None,
-        allow_semantic_elision,
-    )
+    explain_from_parsed(snapshot, &vars, &parsed, json!(cypher), None, scope)
 }
 
 /// Explain a SPARQL query against a LedgerSnapshot, using a default JSON-LD context.
@@ -715,7 +729,13 @@ pub async fn explain_sparql_with_default_context(
     sparql: &str,
     default_context: Option<&JsonValue>,
 ) -> Result<JsonValue> {
-    explain_sparql_for_view(snapshot, sparql, default_context, None, false)
+    explain_sparql_for_view(
+        snapshot,
+        sparql,
+        default_context,
+        None,
+        &ExplainScope::default(),
+    )
 }
 
 pub(crate) fn explain_sparql_for_view(
@@ -723,17 +743,10 @@ pub(crate) fn explain_sparql_for_view(
     sparql: &str,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_sparql::ParamMap>,
-    allow_semantic_elision: bool,
+    scope: &ExplainScope,
 ) -> Result<JsonValue> {
     let (vars, parsed) =
         parse_sparql_to_ir(None, sparql, snapshot, default_context, params, false)?;
 
-    explain_from_parsed(
-        snapshot,
-        &vars,
-        &parsed,
-        json!(sparql),
-        None,
-        allow_semantic_elision,
-    )
+    explain_from_parsed(snapshot, &vars, &parsed, json!(sparql), None, scope)
 }

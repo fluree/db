@@ -1161,12 +1161,14 @@ pub fn build_indexes_from_commits(
         result: spot_result,
         class_stats: spot_class_stats,
         merge_duplicates,
+        integer_summaries,
     } = build_spot_index_from_commits(
         commits,
         config,
         spot_rdf_type_p_id,
         spot_class_membership,
         &fd_plan,
+        stats_hook.is_some(),
     )?;
     log_index_memory("spot_build:joined_before_secondary_phases");
 
@@ -1297,6 +1299,11 @@ pub fn build_indexes_from_commits(
         for (&(g_id, p_id, o_type, inner), &n) in &merge_duplicates {
             target_hook.discount_import_duplicates(g_id, p_id, o_type, inner, n);
         }
+        // The worker hooks' records include those duplicates; the merge's
+        // output does not.
+        if let Some(summaries) = integer_summaries {
+            target_hook.set_integer_summaries(summaries.into_summaries());
+        }
         tracing::info!(
             elapsed_ms = stats_merge_start.elapsed().as_millis(),
             "merged worker-local id stats hooks"
@@ -1354,6 +1361,16 @@ pub fn build_indexes_from_commits(
 
     let mut order_results = build_all_indexes(&build_config).map_err(index_build_err_to_io)?;
     log_index_memory("secondary_index_merge:complete");
+    // The POST build counted the graph's deduplicated live rows; the worker
+    // hooks saw duplicates.
+    if let Some(target_hook) = stats_hook.as_mut() {
+        for (_, result) in order_results
+            .iter_mut()
+            .filter(|(order, _)| *order == RunSortOrder::Post)
+        {
+            target_hook.set_value_states(config.g_id, std::mem::take(&mut result.value_counts));
+        }
+    }
     order_results.push((config.scope().spot_order(), spot_result));
 
     let _ = build_start;
@@ -1401,6 +1418,8 @@ struct SpotBuild {
     class_stats: Option<SpotClassStats>,
     /// Cross-chunk duplicate copies the SPOT merge collapsed.
     merge_duplicates: DuplicateTally,
+    /// Integer summaries of the merge's unique live facts, when collected.
+    integer_summaries: Option<crate::stats::IntegerSummaryCollector>,
 }
 
 fn build_spot_index_from_commits(
@@ -1409,6 +1428,7 @@ fn build_spot_index_from_commits(
     rdf_type_p_id: Option<u32>,
     class_membership: Option<ClassMembership>,
     fd_plan: &FdPlan,
+    collect_integers: bool,
 ) -> io::Result<SpotBuild> {
     let g_id = config.g_id;
     let index_dir = &config.index_dir;
@@ -1432,9 +1452,11 @@ fn build_spot_index_from_commits(
                 total_rows: 0,
                 index_dir: index_dir.to_path_buf(),
                 elapsed: t0.elapsed(),
+                value_counts: Vec::new(),
             },
             class_stats: None,
             merge_duplicates: FxHashMap::default(),
+            integer_summaries: None,
         });
     }
 
@@ -1460,6 +1482,8 @@ fn build_spot_index_from_commits(
     let mut class_stats_collector =
         rdf_type_p_id.map(|p_id| SpotClassStatsCollector::new(p_id, class_membership));
     let mut merge_duplicates: DuplicateTally = FxHashMap::default();
+    let mut integer_summaries =
+        collect_integers.then(crate::stats::IntegerSummaryCollector::default);
 
     let total_rows = if commits.len() <= fd_plan.spot_fan_in {
         // Flat merge: one long-lived reader per chunk, all open at once.
@@ -1472,6 +1496,7 @@ fn build_spot_index_from_commits(
             &mut writer,
             restamp,
             class_stats_collector.as_mut(),
+            integer_summaries.as_mut(),
             progress.as_deref(),
             &mut merge_duplicates,
         )?
@@ -1534,6 +1559,7 @@ fn build_spot_index_from_commits(
             &mut writer,
             restamp,
             class_stats_collector.as_mut(),
+            integer_summaries.as_mut(),
             progress.as_deref(),
             &mut merge_duplicates,
         )?;
@@ -1563,9 +1589,11 @@ fn build_spot_index_from_commits(
             total_rows,
             index_dir: index_dir.to_path_buf(),
             elapsed: t0.elapsed(),
+            value_counts: Vec::new(),
         },
         class_stats: class_stats_collector.map(SpotClassStatsCollector::finish),
         merge_duplicates,
+        integer_summaries,
     })
 }
 
@@ -1717,6 +1745,7 @@ fn pump_spot_merge<T, F>(
     writer: &mut PersistingLeafWriter,
     restamp: Option<fluree_db_core::GraphId>,
     mut class_stats_collector: Option<&mut SpotClassStatsCollector>,
+    mut integer_summaries: Option<&mut crate::stats::IntegerSummaryCollector>,
     progress: Option<&AtomicU64>,
     duplicates: &mut DuplicateTally,
 ) -> io::Result<u64>
@@ -1753,6 +1782,13 @@ where
         }
         if let Some(g_id) = restamp {
             record.g_id = g_id;
+        }
+        if let Some(summaries) = integer_summaries.as_deref_mut() {
+            summaries.record(
+                record.g_id,
+                record.p_id,
+                crate::stats::id_hook::integer_value(record.o_type, record.o_key),
+            );
         }
         if let Some(collector) = class_stats_collector.as_deref_mut() {
             collector.on_record(&record);
@@ -2170,7 +2206,7 @@ mod tests {
                 pool: None,
             };
             std::fs::create_dir_all(&config.run_dir).unwrap();
-            build_spot_index_from_commits(&commits, &config, None, None, plan)
+            build_spot_index_from_commits(&commits, &config, None, None, plan, false)
                 .unwrap()
                 .result
         };
@@ -2310,8 +2346,15 @@ mod tests {
                 pool: None,
             };
             std::fs::create_dir_all(&config.run_dir).unwrap();
-            build_spot_index_from_commits(&commits, &config, Some(TYPE_P), Some(membership), plan)
-                .unwrap()
+            build_spot_index_from_commits(
+                &commits,
+                &config,
+                Some(TYPE_P),
+                Some(membership),
+                plan,
+                false,
+            )
+            .unwrap()
         };
 
         let unlimited = plan_fd_usage(FdBudget::unlimited(), 1, IMPORT_CONCURRENT_ORDERS);

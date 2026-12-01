@@ -3129,40 +3129,20 @@ pub fn build_where_operators_seeded_with_needed(
                                 continue;
                             };
                             // An EQUALITY bound pins the object to one value, so
-                            // the triple's effective cardinality is the per-value
-                            // row count (count/ndv) — the same estimate a
-                            // bound-object pattern gets — not the full property
-                            // scan the bare triple estimate assumes. Without
-                            // this, a handful of novelty rows on the bounded
-                            // predicate nudge its scan estimate past the class
-                            // anchor's and flip a point lookup (`WHERE n.id =
-                            // $id`) into a full-class probe join.
-                            let equality_value = match (&bounds.lower, &bounds.upper) {
-                                (Some((lo, true)), Some((hi, true))) if lo == hi => {
-                                    Some(lo.clone())
-                                }
-                                _ => None,
-                            };
-                            let est = match equality_value {
-                                Some(v) => {
-                                    let bound_tp = TriplePattern {
-                                        s: tp.s.clone(),
-                                        p: tp.p.clone(),
-                                        o: Term::Value(v),
-                                        dtc: tp.dtc.clone(),
-                                    };
-                                    crate::planner::estimate_triple_row_count(
-                                        &bound_tp,
-                                        &bound_vars,
-                                        stats_ref,
-                                    )
-                                }
-                                None => crate::planner::estimate_triple_row_count(
-                                    tp,
-                                    &bound_vars,
-                                    stats_ref,
-                                ),
-                            };
+                            // the triple's effective cardinality is that value's
+                            // rows — the same estimate a bound-object pattern
+                            // gets — not the full property scan the bare triple
+                            // estimate assumes. Without this, a handful of novelty
+                            // rows on the bounded predicate nudge its scan
+                            // estimate past the class anchor's and flip a point
+                            // lookup (`WHERE n.id = $id`) into a full-class probe
+                            // join. A range takes its tabled values' rows.
+                            let est = crate::planner::estimate_bounded_triple_row_count(
+                                tp,
+                                bounds,
+                                &bound_vars,
+                                stats_ref,
+                            );
                             if est < best_est {
                                 best_est = est;
                                 best_idx = Some(idx);

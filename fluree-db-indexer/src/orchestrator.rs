@@ -2633,6 +2633,7 @@ impl BackgroundIndexerWorker {
                 }
             }
         }
+        let colocated = job_config.warm_cache_source.clone();
         let result = crate::build_index_for_record_with_tracker(
             content_store.clone(),
             build_tracker.clone(),
@@ -2642,7 +2643,7 @@ impl BackgroundIndexerWorker {
         .await;
 
         match result {
-            Ok(index_result) => {
+            Ok(mut index_result) => {
                 if let Some(observer) = &observer {
                     if let Err(e) = observer.before_publish(&record, &index_result).await {
                         warn!(ledger_id = %ledger_id, error = %e, "build observer failed; publish deferred");
@@ -2651,6 +2652,7 @@ impl BackgroundIndexerWorker {
                     }
                 }
                 // Try to publish
+                let mut offered = false;
                 let published = match crate::refuse_build_off_the_line(
                     self.nameservice.as_ref(),
                     content_store.as_ref(),
@@ -2658,22 +2660,42 @@ impl BackgroundIndexerWorker {
                 )
                 .await
                 {
-                    Ok(()) => match ticket.as_mut().and_then(TicketGuard::take) {
-                        Some((fence, ticket)) => {
-                            publish_fenced(&content_store, fence.as_ref(), ticket, &index_result)
+                    Ok(()) => {
+                        if let (Some(handoff), Some(colocated)) =
+                            (index_result.handoff.take(), &colocated)
+                        {
+                            colocated.offer_index(
+                                &index_result.ledger_id,
+                                &index_result.root_id,
+                                handoff,
+                            );
+                            offered = true;
+                        }
+                        match ticket.as_mut().and_then(TicketGuard::take) {
+                            Some((fence, ticket)) => {
+                                publish_fenced(
+                                    &content_store,
+                                    fence.as_ref(),
+                                    ticket,
+                                    &index_result,
+                                )
                                 .await
+                            }
+                            None => {
+                                crate::publish_index_result(
+                                    &content_store,
+                                    self.nameservice.as_ref(),
+                                    &index_result,
+                                )
+                                .await
+                            }
                         }
-                        None => {
-                            crate::publish_index_result(
-                                &content_store,
-                                self.nameservice.as_ref(),
-                                &index_result,
-                            )
-                            .await
-                        }
-                    },
+                    }
                     Err(e) => Err(e),
                 };
+                if let (true, Err(_), Some(colocated)) = (offered, &published, &colocated) {
+                    colocated.withdraw_index(&index_result.ledger_id, &index_result.root_id);
+                }
                 if let Err(crate::error::IndexerError::FenceRefused(reason)) = &published {
                     // Not a failure of the build: it may name a blob the
                     // release removed. Discarded, and built again.
@@ -4540,6 +4562,7 @@ mod tests {
             fuel: None,
             basis: fluree_db_nameservice::WriteBasis::default(),
             retention_input_from_t: None,
+            handoff: None,
         };
         let store = fluree_db_core::MemoryContentStore::new();
         let outcome = publish_fenced(&store, fence.as_ref(), ticket, &result).await;
