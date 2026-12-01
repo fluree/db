@@ -188,6 +188,10 @@ pub struct LedgerSnapshot {
     /// them. `None` when the snapshot wasn't loaded from a root, or was
     /// decoded by [`Self::from_root_bytes`] without one.
     index_root_id: Option<ContentId>,
+    /// The predicates the stats were re-keyed by as they entered
+    /// ([`Self::with_canonical_predicate_keys`]): what class tables read
+    /// later from the index's statistics store are re-keyed by too.
+    stats_predicate_keys: Arc<HashMap<Sid, Sid>>,
 }
 
 impl Clone for LedgerSnapshot {
@@ -212,6 +216,7 @@ impl Clone for LedgerSnapshot {
             has_list_meta: self.has_list_meta,
             prev_index: self.prev_index.clone(),
             index_root_id: self.index_root_id.clone(),
+            stats_predicate_keys: self.stats_predicate_keys.clone(),
         }
     }
 }
@@ -277,6 +282,7 @@ impl LedgerSnapshot {
             has_list_meta: Some(false),
             prev_index: None,
             index_root_id: None,
+            stats_predicate_keys: Arc::default(),
         }
     }
 
@@ -328,10 +334,12 @@ impl LedgerSnapshot {
             has_list_meta: meta.has_list_meta,
             prev_index: meta.prev_index,
             index_root_id: meta.index_root_id,
+            stats_predicate_keys: Arc::default(),
         };
-        snapshot.stats = meta
+        let stats = meta
             .stats
             .map(|stats| snapshot.with_canonical_predicate_keys(stats));
+        snapshot.stats = stats;
         Ok(snapshot)
     }
 
@@ -366,7 +374,9 @@ impl LedgerSnapshot {
 
     /// Take the stats of the index root `root_id`, keeping the two together.
     pub fn set_index_root_stats(&mut self, stats: Option<Arc<IndexStats>>, root_id: ContentId) {
-        self.stats = stats.map(|stats| self.with_canonical_predicate_keys(stats));
+        self.stats_predicate_keys = Arc::default();
+        let stats = stats.map(|stats| self.with_canonical_predicate_keys(stats));
+        self.stats = stats;
         self.index_root_id = Some(root_id);
     }
 
@@ -379,7 +389,7 @@ impl LedgerSnapshot {
     /// reads its lookup miss as an absent predicate, and novelty's counts for
     /// it land in a second entry. Every predicate a class usage names has a
     /// property entry, so the property table is the whole key set.
-    fn with_canonical_predicate_keys(&self, stats: Arc<IndexStats>) -> Arc<IndexStats> {
+    fn with_canonical_predicate_keys(&mut self, stats: Arc<IndexStats>) -> Arc<IndexStats> {
         let keys: HashMap<Sid, Sid> = stats
             .properties
             .iter()
@@ -391,11 +401,41 @@ impl LedgerSnapshot {
             })
             .collect();
         if keys.is_empty() {
+            self.stats_predicate_keys = Arc::default();
             return stats;
         }
         let mut stats = Arc::unwrap_or_clone(stats);
         stats.rekey_predicates(&keys);
+        self.stats_predicate_keys = Arc::new(keys);
         Arc::new(stats)
+    }
+
+    /// The predicates the stats were re-keyed by as they entered, stored Sid
+    /// to canonical. Class tables read later from the index's statistics
+    /// store need the same ([`crate::index_stats::rekey_class_predicates`]).
+    pub fn stats_predicate_keys(&self) -> &HashMap<Sid, Sid> {
+        &self.stats_predicate_keys
+    }
+
+    /// Whether the ledger-wide class union is kept in the index's statistics
+    /// store and not yet read from it.
+    pub fn needs_class_union(&self) -> bool {
+        self.stats.as_ref().is_some_and(|s| {
+            s.class_placement == crate::index_stats::ClassPlacement::AllInStore
+                && s.classes.is_none()
+        })
+    }
+
+    /// Fill the ledger-wide class union read from the index's statistics
+    /// store, re-keyed as the rest of the stats were.
+    pub fn fill_class_union(&mut self, mut classes: Vec<crate::index_stats::ClassStatEntry>) {
+        if !self.needs_class_union() {
+            return;
+        }
+        crate::index_stats::rekey_class_predicates(&mut classes, &self.stats_predicate_keys);
+        if let Some(stats) = self.stats.as_mut() {
+            Arc::make_mut(stats).classes = Some(classes);
+        }
     }
 
     /// Attach a range provider for binary index queries.

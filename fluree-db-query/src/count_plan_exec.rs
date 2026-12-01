@@ -60,7 +60,8 @@ pub(crate) fn count_plan_operator(
     fallback: Option<BoxedOperator>,
 ) -> BoxedOperator {
     let out_var = plan.out_var;
-    Box::new(FastPathOperator::new(
+    let folds_types = may_fold_types(&plan.root);
+    let operator = FastPathOperator::new(
         out_var,
         move |ctx| {
             // Strategy (b) gate: the subject-keyed shapes route through the
@@ -129,7 +130,27 @@ pub(crate) fn count_plan_operator(
         },
         fallback,
         "count-plan",
-    ))
+    );
+    Box::new(if folds_types {
+        operator.reading_class_table()
+    } else {
+        operator
+    })
+}
+
+/// Whether `root` sums a star of two subject-count scans, which
+/// [`try_type_star_pred_fold`] answers from the graph's class table when one
+/// leg is `rdf:type`.
+fn may_fold_types(root: &CountPlanRoot) -> bool {
+    matches!(
+        root,
+        CountPlanRoot::Scalar(ScalarNode::Sum {
+            source: StreamNode::StarJoin { children },
+        }) if children.len() == 2
+            && children
+                .iter()
+                .all(|c| matches!(c, StreamNode::SubjectCountScan { .. }))
+    )
 }
 
 // ===========================================================================
@@ -1983,21 +2004,12 @@ fn try_type_star_pred_fold(children: &[StreamNode], ec: &ExecCtx<'_, '_>) -> Res
         _ => return Ok(None),
     };
 
-    let Some(stats) = ec.ctx.active_snapshot.stats.as_ref() else {
-        return Ok(None);
-    };
-    let Some(graphs) = stats.graphs.as_ref() else {
-        return Ok(None);
-    };
-    let Some(graph) = graphs.iter().find(|g| g.g_id == ec.g_id) else {
-        return Ok(None);
-    };
-    let Some(classes) = graph.classes.as_ref() else {
+    let Some(classes) = crate::fast_path_common::graph_class_table(ec.ctx, ec.g_id) else {
         return Ok(None);
     };
 
     let mut total: u128 = 0;
-    for class in classes {
+    for class in &classes {
         if let Some(prop) = class
             .properties
             .iter()

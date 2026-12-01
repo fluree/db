@@ -22,7 +22,8 @@
 //! |--------------------|----------|
 //! | magic              | `FSC1`   |
 //! | kind               | u8: 0 segment, 1 hot |
-//! | reserved           | 3 bytes, zero |
+//! | flags              | u8: bit 0, holds union records |
+//! | reserved           | 2 bytes, zero |
 //! | record count       | u32      |
 //! | body length        | u32, decompressed |
 //! | body frame length  | u32      |
@@ -42,6 +43,21 @@ use super::stats_store::{
 
 const MAGIC: [u8; 4] = *b"FSC1";
 const HEADER_LEN: usize = 20;
+/// Header flag: the object holds [`UNION_GRAPH`] records, which an install
+/// reads; it reads no other class object.
+const FLAG_UNION: u8 = 1;
+
+/// Whether `bytes` are a class object that holds union records: one an
+/// install reads, unlike the per-graph detail it reads on demand.
+pub fn holds_union(bytes: &[u8]) -> bool {
+    bytes.get(..4) == Some(MAGIC.as_slice())
+        && bytes.get(5).is_some_and(|flags| flags & FLAG_UNION != 0)
+}
+
+/// Whether `bytes` are a class object.
+pub fn is_class_object(bytes: &[u8]) -> bool {
+    bytes.get(..4) == Some(MAGIC.as_slice())
+}
 
 /// The graph id the ledger-wide union's records are kept under.
 pub const UNION_GRAPH: GraphId = fluree_db_core::index_stats::CLASS_UNION_GRAPH;
@@ -136,8 +152,9 @@ impl ClassObject {
             1 => StoreObjectKind::Hot,
             k => return Err(malformed(format!("unknown class object kind {k}"))),
         };
-        if take(3)? != [0; 3] {
-            return Err(malformed("reserved class object header bytes set"));
+        let flags = take(1)?[0];
+        if flags & !FLAG_UNION != 0 || take(2)? != [0; 2] {
+            return Err(malformed("reserved class object header bits set"));
         }
         let u32_at = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
         let records = u32_at(take(4)?);
@@ -162,6 +179,11 @@ impl ClassObject {
                 }
                 out.push(record);
             }
+        }
+        if (flags & FLAG_UNION != 0) != out.iter().any(|r| r.g_id == UNION_GRAPH) {
+            return Err(malformed(
+                "class object union flag disagrees with its records",
+            ));
         }
         if out.len() != records {
             return Err(malformed(format!(
@@ -214,7 +236,9 @@ pub fn encode_records(
     let mut out = Vec::with_capacity(HEADER_LEN + frame.len());
     out.extend_from_slice(&MAGIC);
     out.push(kind as u8);
-    out.extend_from_slice(&[0; 3]);
+    let union = records.last().is_some_and(|r| r.g_id == UNION_GRAPH);
+    out.push(if union { FLAG_UNION } else { 0 });
+    out.extend_from_slice(&[0; 2]);
     out.extend_from_slice(&len(records.len(), "record count")?.to_le_bytes());
     out.extend_from_slice(&len(body.len(), "body")?.to_le_bytes());
     out.extend_from_slice(&len(frame.len(), "body frame")?.to_le_bytes());
@@ -269,7 +293,9 @@ mod tests {
                 kind,
                 records: records.clone(),
             };
-            let decoded = ClassObject::decode(&object.encode(3).unwrap()).unwrap();
+            let bytes = object.encode(3).unwrap();
+            assert!(holds_union(&bytes));
+            let decoded = ClassObject::decode(&bytes).unwrap();
             assert_eq!(decoded, object);
             assert!(decoded.records[2].is_tombstone());
             assert!(!decoded.records[1].is_tombstone());
@@ -301,7 +327,11 @@ mod tests {
             }],
         };
         let bytes = object.encode(1).unwrap();
+        assert!(is_class_object(&bytes) && !holds_union(&bytes));
         assert!(ClassObject::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut wrong_flag = bytes.clone();
+        wrong_flag[5] = FLAG_UNION;
+        assert!(ClassObject::decode(&wrong_flag).is_err());
         let mut wrong_count = bytes.clone();
         wrong_count[8] = 2;
         assert!(ClassObject::decode(&wrong_count).is_err());

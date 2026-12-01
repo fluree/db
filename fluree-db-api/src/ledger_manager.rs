@@ -1044,7 +1044,6 @@ impl LedgerHandle {
             None
         };
         let handed_off = written.is_some();
-        drop(written);
         drop(prev_store);
 
         // Build metadata-only LedgerSnapshot from FIR6 root.
@@ -1060,6 +1059,8 @@ impl LedgerHandle {
                 db.fill_graph_stats(graphs);
             }
         }
+        fill_class_union(&mut db, &store, index_id, written.as_ref()).await;
+        drop(written);
 
         // Exclusive lock: apply snapshot (trims novelty, rebuilds dict_novelty),
         // then wire up range_provider with the correct dict_novelty.
@@ -1696,6 +1697,9 @@ async fn attach_binary_store_only(
         }
     }
     fill_graph_stats(state, &store, root.stats_store.as_ref(), &index_cid, prev).await;
+    if state.snapshot.needs_class_union() && state.snapshot.index_root_id() == Some(&index_cid) {
+        fill_class_union(Arc::make_mut(&mut state.snapshot), &store, &index_cid, None).await;
+    }
     state.dict_novelty = Arc::new(DictNovelty::with_watermarks(
         state.snapshot.subject_watermarks.clone(),
         state.snapshot.string_watermark,
@@ -1770,6 +1774,40 @@ async fn fill_graph_stats(
     }
     if let Some(graphs) = read_graph_stats(store, refs, index_cid, prev, None).await {
         Arc::make_mut(&mut state.snapshot).fill_graph_stats(graphs);
+    }
+}
+
+/// Fill the snapshot's ledger-wide class union from its root's statistics
+/// store, when the root keeps it there. Like the per-graph stats it serves
+/// estimates only, so an unreadable store leaves it unknown.
+async fn fill_class_union(
+    snapshot: &mut LedgerSnapshot,
+    store: &BinaryIndexStore,
+    index_cid: &ContentId,
+    written: Option<&fluree_db_binary_index::read::written::WrittenObjects>,
+) {
+    use fluree_db_binary_index::format::class_store::UNION_GRAPH;
+    if !snapshot.needs_class_union() {
+        return;
+    }
+    // Keyed when it enters the snapshot, as the rest of the stats were.
+    let keys = std::collections::HashMap::new();
+    let union = match store
+        .load_class_tables(&[UNION_GRAPH], &keys, written)
+        .await
+    {
+        Ok(()) => store.class_table(UNION_GRAPH),
+        Err(e) => {
+            tracing::warn!(
+                index = %index_cid,
+                error = %e,
+                "class store unreadable; class union left unknown"
+            );
+            None
+        }
+    };
+    if let Some(union) = union {
+        snapshot.fill_class_union(union.to_vec());
     }
 }
 

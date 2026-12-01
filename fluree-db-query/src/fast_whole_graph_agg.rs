@@ -393,6 +393,7 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
         fallback,
         "whole-graph scalar aggregates",
     )
+    .reading_class_table()
 }
 
 /// Clean-HEAD fold: subject universe and every aggregate answered from index
@@ -905,21 +906,14 @@ fn overlay_minmax_numeric(
 }
 
 /// The per-graph class stats entry for `class_sid`, if present.
-fn class_stats<'a>(
-    ctx: &'a crate::context::ExecutionContext<'_>,
+fn class_stats(
+    ctx: &crate::context::ExecutionContext<'_>,
     class_sid: &Sid,
-) -> Option<&'a fluree_db_core::index_stats::ClassStatEntry> {
-    ctx.active_snapshot
-        .stats
-        .as_ref()?
-        .graphs
-        .as_ref()?
-        .iter()
-        .find(|g| g.g_id == ctx.binary_g_id)?
-        .classes
-        .as_ref()?
+) -> Option<fluree_db_core::index_stats::ClassStatEntry> {
+    crate::fast_path_common::graph_class_table(ctx, ctx.binary_g_id)?
         .iter()
         .find(|c| &c.class_sid == class_sid)
+        .cloned()
 }
 
 /// `GROUP BY ?prop COUNT(*)`: per-value counts from a POST run-length pass

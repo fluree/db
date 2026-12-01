@@ -4651,6 +4651,9 @@ pub struct FastPathOperator {
     fallback: Option<BoxedOperator>,
     compute: Option<FastPathCompute>,
     label: &'static str,
+    /// Whether `compute` reads its graph's class table, which `open` then
+    /// reads from the statistics store first when the index keeps it there.
+    reads_class_table: bool,
 }
 
 enum FastPathSchema {
@@ -4672,6 +4675,7 @@ impl FastPathOperator {
             fallback,
             compute: Some(Box::new(compute)),
             label,
+            reads_class_table: false,
         }
     }
 
@@ -4688,7 +4692,57 @@ impl FastPathOperator {
             fallback,
             compute: Some(Box::new(compute)),
             label,
+            reads_class_table: false,
         }
+    }
+
+    /// Mark `compute` as reading its graph's class table
+    /// ([`graph_class_table`]), so `open` has it read first.
+    pub fn reading_class_table(mut self) -> Self {
+        self.reads_class_table = true;
+        self
+    }
+}
+
+/// The class table of graph `g_id` as the index stats hold it: in the
+/// snapshot's stats when they keep it, else in the store's cache of the
+/// statistics store's class family once read ([`load_class_table`]).
+/// `None` when unknown, which a reader declines on; empty when the graph has
+/// no classes.
+pub(crate) fn graph_class_table(
+    ctx: &ExecutionContext<'_>,
+    g_id: GraphId,
+) -> Option<fluree_db_core::index_stats::SharedList<fluree_db_core::index_stats::ClassStatEntry>> {
+    let stats = ctx.active_snapshot.stats.as_ref()?;
+    if stats.class_placement.detail_in_store() {
+        return ctx.binary_store.as_ref()?.class_table(g_id);
+    }
+    let graphs = stats.graphs.as_ref()?;
+    graphs.iter().find(|g| g.g_id == g_id)?.classes.clone()
+}
+
+/// Read graph `g_id`'s class table from the statistics store into the
+/// store's cache, when the index keeps the tables there and it is not read
+/// yet. A table that cannot be read stays unknown: it serves fast paths
+/// only, which then decline.
+pub(crate) async fn load_class_table(ctx: &ExecutionContext<'_>, g_id: GraphId) {
+    let Some(stats) = ctx.active_snapshot.stats.as_ref() else {
+        return;
+    };
+    if !stats.class_placement.detail_in_store() {
+        return;
+    }
+    let Some(store) = ctx.binary_store.as_ref() else {
+        return;
+    };
+    if store.class_table(g_id).is_some() {
+        return;
+    }
+    if let Err(e) = store
+        .load_class_tables(&[g_id], ctx.active_snapshot.stats_predicate_keys(), None)
+        .await
+    {
+        tracing::warn!(g_id, error = %e, "class table unreadable; left unknown");
     }
 }
 
@@ -4722,6 +4776,9 @@ impl Operator for FastPathOperator {
         }
 
         if let Some(compute) = self.compute.take() {
+            if self.reads_class_table {
+                load_class_table(ctx, ctx.binary_g_id).await;
+            }
             if let Some(batch) = compute(ctx)? {
                 // Kept for existing span-capture consumers (it_minmax_fast_path_fired
                 // asserts on this message + `label`).

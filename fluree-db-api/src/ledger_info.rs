@@ -644,7 +644,25 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     // Determine graph display name
     let graph_name = graph_display_name(g_id, binary_store.as_deref());
 
-    let indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    let mut indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    // A graph's class table the index keeps in its statistics store: read
+    // it, so the merge below has the base to file novelty onto.
+    if let Some(store) = binary_store
+        .as_deref()
+        .filter(|_| indexed.class_placement.detail_in_store())
+    {
+        match store
+            .load_class_tables(&[g_id], ledger.snapshot.stats_predicate_keys(), None)
+            .await
+        {
+            Ok(()) => {
+                if let Some(classes) = store.class_table(g_id) {
+                    Arc::make_mut(&mut indexed).put_graph_classes(g_id, classes);
+                }
+            }
+            Err(e) => tracing::warn!(g_id, error = %e, "class table unreadable; left unknown"),
+        }
+    }
     let stats_lookup = LedgerInfoStatsLookup {
         store: binary_store.as_deref(),
         runtime_small_dicts: Some(&ledger.runtime_small_dicts),

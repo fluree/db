@@ -36,7 +36,7 @@ fn classes_sorted(classes: &[ClassStatEntry]) -> bool {
 }
 
 /// Put `classes` and their nested lists in canonical order.
-fn sort_classes(classes: &mut [ClassStatEntry]) {
+pub fn sort_classes(classes: &mut [ClassStatEntry]) {
     classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
     for class in classes {
         class
@@ -495,6 +495,34 @@ impl IndexStats {
         self.distribute_total_size_by_flakes(self.size);
     }
 
+    /// Hold `classes` as graph `g_id`'s class table, read apart from these
+    /// stats (from the statistics store's class family): in its graph's
+    /// entry once [`Self::graphs`] is filled, else with the tables held for
+    /// the fill.
+    pub fn put_graph_classes(&mut self, g_id: GraphId, classes: SharedList<ClassStatEntry>) {
+        if let Some(held) = self.graph_classes.as_mut() {
+            match held.binary_search_by_key(&g_id, |(g, _)| *g) {
+                Ok(i) => held[i].1 = classes,
+                Err(i) => held.insert(i, (g_id, classes)),
+            }
+            return;
+        }
+        let graphs = self.graphs.get_or_insert_with(Vec::new);
+        match graphs.binary_search_by_key(&g_id, |g| g.g_id) {
+            Ok(i) => graphs[i].classes = Some(classes),
+            Err(i) => graphs.insert(
+                i,
+                GraphStatsEntry {
+                    g_id,
+                    flakes: 0,
+                    size: 0,
+                    properties: SharedList::default(),
+                    classes: Some(classes),
+                },
+            ),
+        }
+    }
+
     /// The per-graph class tables, wherever they are held: in
     /// [`Self::graphs`] once filled, else in [`Self::graph_classes`].
     pub fn per_graph_classes(&self) -> impl Iterator<Item = (GraphId, &[ClassStatEntry])> {
@@ -543,19 +571,35 @@ impl IndexStats {
             .filter(|classes| names_key(classes))
             .flat_map(|classes| classes.make_mut().iter_mut());
         for class in self.classes.iter_mut().flatten().chain(graph_classes) {
-            let mut rekeyed = false;
-            for usage in &mut class.properties {
-                if let Some(to) = keys.get(&usage.property_sid) {
-                    usage.property_sid = to.clone();
-                    rekeyed = true;
-                }
-            }
-            if rekeyed {
-                class
-                    .properties
-                    .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
-            }
+            rekey_class(class, keys);
         }
+    }
+}
+
+/// Key each predicate `keys` names by the Sid it maps to in `classes`'
+/// property usages: [`IndexStats::rekey_predicates`] for a class table read
+/// apart from the rest of the stats.
+pub fn rekey_class_predicates(classes: &mut [ClassStatEntry], keys: &HashMap<Sid, Sid>) {
+    if keys.is_empty() {
+        return;
+    }
+    for class in classes {
+        rekey_class(class, keys);
+    }
+}
+
+fn rekey_class(class: &mut ClassStatEntry, keys: &HashMap<Sid, Sid>) {
+    let mut rekeyed = false;
+    for usage in &mut class.properties {
+        if let Some(to) = keys.get(&usage.property_sid) {
+            usage.property_sid = to.clone();
+            rekeyed = true;
+        }
+    }
+    if rekeyed {
+        class
+            .properties
+            .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
     }
 }
 

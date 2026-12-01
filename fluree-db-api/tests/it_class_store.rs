@@ -2,6 +2,7 @@
 //! class family: a full rebuild past each budget writes them there, and they
 //! read back exactly as the inline build's.
 
+use crate::support::span_capture;
 use fluree_db_api::{Fluree, FlureeBuilder, ReindexOptions};
 use fluree_db_binary_index::format::class_store::{ClassObject, ClassRecord, UNION_GRAPH};
 use fluree_db_binary_index::IndexRoot;
@@ -10,10 +11,18 @@ use fluree_db_core::{ContentStore as _, GraphId};
 use fluree_db_indexer::{IndexerConfig, StatsCompactionPolicy};
 
 const LEDGER: &str = "it/class-store:main";
+/// The same data, its class tables always inline.
+const INLINE: &str = "it/class-store-inline:main";
 
-/// Six named graphs of typed documents and people, in one TriG file.
+/// Six named graphs of typed documents and people, and four documents in
+/// the default graph, in one TriG file.
 fn trig() -> String {
     let mut out = String::from("@prefix ex: <http://example.org/> .\n");
+    for d in 0..4 {
+        out.push_str(&format!(
+            "ex:root-{d} a ex:Document ; ex:title \"r{d}\" ; ex:author ex:p0-0 .\n"
+        ));
+    }
     for g in 0..6 {
         out.push_str(&format!("ex:g{g} {{\n"));
         for d in 0..5 {
@@ -27,9 +36,9 @@ fn trig() -> String {
     out
 }
 
-async fn root(fluree: &Fluree) -> IndexRoot {
-    let record = fluree.nameservice().lookup(LEDGER).await.unwrap().unwrap();
-    let cs = fluree.branched_content_store(LEDGER).await.unwrap();
+async fn root_of(fluree: &Fluree, ledger: &str) -> IndexRoot {
+    let record = fluree.nameservice().lookup(ledger).await.unwrap().unwrap();
+    let cs = fluree.branched_content_store(ledger).await.unwrap();
     IndexRoot::decode(
         &cs.get(record.index_head_id.as_ref().unwrap())
             .await
@@ -53,6 +62,10 @@ async fn stored_records(fluree: &Fluree, root: &IndexRoot) -> Vec<ClassRecord> {
 }
 
 async fn reindex(fluree: &Fluree, detail: usize, union: usize) -> IndexRoot {
+    reindex_ledger(fluree, LEDGER, detail, union).await
+}
+
+async fn reindex_ledger(fluree: &Fluree, ledger: &str, detail: usize, union: usize) -> IndexRoot {
     let config = IndexerConfig::default().with_stats_compaction(StatsCompactionPolicy {
         class_detail_inline_bytes: detail,
         class_union_inline_bytes: union,
@@ -60,12 +73,12 @@ async fn reindex(fluree: &Fluree, detail: usize, union: usize) -> IndexRoot {
     });
     fluree
         .reindex(
-            LEDGER,
+            ledger,
             ReindexOptions::default().with_indexer_config(config),
         )
         .await
         .unwrap();
-    root(fluree).await
+    root_of(fluree, ledger).await
 }
 
 #[tokio::test]
@@ -137,4 +150,138 @@ async fn class_tables_past_their_budgets_move_to_the_store_and_read_back() {
     let back = reindex(&fluree, 1 << 20, 1 << 20).await;
     assert_eq!(back.stats.unwrap().class_placement, ClassPlacement::Inline);
     assert!(back.class_store.is_none());
+}
+
+/// `COUNT(*)` of document titles in the default graph: the class-property
+/// count lane, answered from the graph's class table.
+const COUNT_TITLES: &str = "PREFIX ex: <http://example.org/> \
+     SELECT (COUNT(*) AS ?c) WHERE { ?s a ex:Document . ?s ex:title ?t }";
+const CLASS_COUNT_SITE: &str = "COUNT class-property";
+
+/// The title count, and whether the class-table lane answered it.
+async fn count_titles(fluree: &Fluree) -> (serde_json::Value, bool) {
+    let (spans, guard) = span_capture::init_test_tracing();
+    let db = fluree.db(LEDGER).await.unwrap();
+    let rows = fluree
+        .query(&db, COUNT_TITLES)
+        .await
+        .unwrap()
+        .to_jsonld(&db.snapshot)
+        .unwrap();
+    let fired = spans.find_events("fast-path outcome").iter().any(|e| {
+        e.fields.get("site").map(String::as_str) == Some(CLASS_COUNT_SITE)
+            && e.fields.get("outcome").map(String::as_str) == Some("proceed")
+    });
+    drop(guard);
+    (rows, fired)
+}
+
+/// The default graph's class section of ledger-info, merged with novelty
+/// by the fast merge and by the full one.
+async fn default_graph_classes(fluree: &Fluree) -> [serde_json::Value; 2] {
+    default_graph_classes_of(fluree, LEDGER).await
+}
+
+async fn default_graph_classes_of(fluree: &Fluree, ledger: &str) -> [serde_json::Value; 2] {
+    let mut out = [serde_json::Value::Null, serde_json::Value::Null];
+    for (i, realtime) in [false, true].into_iter().enumerate() {
+        let info = fluree
+            .ledger_info(ledger)
+            .with_realtime_property_details(realtime)
+            .execute()
+            .await
+            .unwrap();
+        out[i] = info["stats"]["classes"].clone();
+    }
+    out
+}
+
+async fn insert_document(fluree: &Fluree, ledger: &str) {
+    let handle = fluree.ledger_cached(ledger).await.unwrap();
+    fluree
+        .stage(&handle)
+        .sparql_update(
+            "PREFIX ex: <http://example.org/> \
+             INSERT DATA { ex:new a ex:Document ; ex:title \"n\"@en ; ex:author ex:p0-0 }",
+        )
+        .execute()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn class_tables_in_the_store_serve_queries_ledger_info_and_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("docs.trig"), trig()).unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(path.clone())
+        .without_indexing()
+        .build()
+        .unwrap();
+    for ledger in [LEDGER, INLINE] {
+        fluree
+            .create(ledger)
+            .import(src.path())
+            .execute()
+            .await
+            .unwrap();
+    }
+
+    reindex(&fluree, 1 << 20, 1 << 20).await;
+    let (count, fired) = count_titles(&fluree).await;
+    assert!(fired, "the class-table lane answers inline");
+    let classes = default_graph_classes(&fluree).await;
+    assert!(
+        classes[0]["http://example.org/Document"].is_object(),
+        "{classes:?}"
+    );
+
+    // Per-graph tables in the store: the lane reads the default graph's
+    // table from there, and ledger-info shows what it showed inline.
+    reindex(&fluree, 1, 1 << 20).await;
+    assert_eq!(count_titles(&fluree).await, (count.clone(), true));
+    assert_eq!(default_graph_classes(&fluree).await, classes);
+
+    // Novelty onto a table in the store merges as onto one inline, and the
+    // reconciled fast merge to what indexing it gives. (The full merge
+    // attributes a subject typed in the window twice, inline or not.)
+    insert_document(&fluree, LEDGER).await;
+    insert_document(&fluree, INLINE).await;
+    let merged = default_graph_classes(&fluree).await;
+    assert_ne!(merged, classes, "the new document counts");
+    assert_eq!(merged, default_graph_classes_of(&fluree, INLINE).await);
+    reindex(&fluree, 1 << 20, 1 << 20).await;
+    let indexed = default_graph_classes(&fluree).await;
+    assert_eq!(merged[0], indexed[0]);
+    let (count, _) = count_titles(&fluree).await;
+    let union = |fluree: &Fluree| {
+        let fluree = fluree.clone();
+        async move {
+            let ledger = fluree.ledger(LEDGER).await.unwrap();
+            let stats = ledger.snapshot.stats.clone().unwrap();
+            (stats.class_placement, stats.classes.clone())
+        }
+    };
+    let (_, inline_union) = union(&fluree).await;
+    assert!(inline_union.is_some());
+
+    // Everything in the store: the install that follows the build, and a
+    // cold one, read the union back from there, and the lane still answers.
+    reindex(&fluree, 1, 1).await;
+    assert_eq!(
+        union(&fluree).await,
+        (ClassPlacement::AllInStore, inline_union.clone())
+    );
+    drop(fluree);
+    let cold = FlureeBuilder::file(path)
+        .without_indexing()
+        .build()
+        .unwrap();
+    assert_eq!(
+        union(&cold).await,
+        (ClassPlacement::AllInStore, inline_union)
+    );
+    assert_eq!(count_titles(&cold).await, (count, true));
+    assert_eq!(default_graph_classes(&cold).await, indexed);
 }
