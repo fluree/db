@@ -1049,7 +1049,13 @@ impl Fluree {
             &db.snapshot,
             query_json,
             db.default_context.as_ref(),
-            db.is_root(),
+            &crate::explain::ExplainScope {
+                allow_semantic_elision: db.is_root(),
+                value_counts: db
+                    .binary_store
+                    .as_ref()
+                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
+            },
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1073,7 +1079,13 @@ impl Fluree {
             sparql,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &crate::explain::ExplainScope {
+                allow_semantic_elision: db.is_root(),
+                value_counts: db
+                    .binary_store
+                    .as_ref()
+                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
+            },
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1138,7 +1150,13 @@ impl Fluree {
             cypher,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &crate::explain::ExplainScope {
+                allow_semantic_elision: db.is_root(),
+                value_counts: db
+                    .binary_store
+                    .as_ref()
+                    .and_then(|store| fluree_db_query::value_counts_for_root(&db.snapshot, store)),
+            },
         )
         .map(|result| explain_policy_notice(result, &db))
     }

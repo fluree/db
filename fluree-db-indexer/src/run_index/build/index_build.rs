@@ -149,6 +149,9 @@ pub struct IndexBuildResult {
     pub total_rows: u64,
     pub index_dir: PathBuf,
     pub elapsed: Duration,
+    /// An import's dedicated POST build only: each property's value
+    /// frequencies over the graph's live rows, by `p_id`.
+    pub value_counts: Vec<(u32, fluree_db_core::value_counts::ValueState)>,
 }
 
 // ============================================================================
@@ -192,6 +195,7 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
             total_rows: 0,
             index_dir: config.index_dir.clone(),
             elapsed: t0.elapsed(),
+            value_counts: Vec::new(),
         });
     }
 
@@ -229,6 +233,11 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
     let mut progress_batch: u64 = 0;
     let mut import_duplicates_dropped: u64 = 0;
 
+    // An import's live rows are final here, in POST order: count each
+    // property's values as they pass.
+    let mut value_counter = (config.import_unique_asserts && order == RunSortOrder::Post)
+        .then(|| crate::stats::PostValueCounter::new(crate::stats::value_counts_cap()));
+
     // Scratch: one identity's full event log, reused across identities.
     let mut events: Vec<(RunRecordV2, u8)> = Vec::new();
 
@@ -246,6 +255,9 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
             progress_batch += import_duplicates_dropped - dropped_before;
             if op == 0 {
                 continue;
+            }
+            if let Some(counter) = value_counter.as_mut() {
+                counter.record(record.p_id, record.o_type, record.o_key);
             }
             writer.push_record(record)?;
             total_rows += 1;
@@ -312,6 +324,9 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
         total_rows,
         index_dir: config.index_dir.clone(),
         elapsed: t0.elapsed(),
+        value_counts: value_counter
+            .map(crate::stats::PostValueCounter::finish)
+            .unwrap_or_default(),
     })
 }
 

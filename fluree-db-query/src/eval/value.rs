@@ -93,23 +93,27 @@ impl ArithmeticOp {
 
         match (left, right) {
             // Long <op> Long
+            // xsd:integer is unbounded: a result past i64 is a BigInt, not an
+            // error that would unbind the row.
             (ComparableValue::Long(a), ComparableValue::Long(b)) => match self {
-                ArithmeticOp::Add => Ok(ComparableValue::Long(
-                    a.checked_add(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Add => Ok(a.checked_add(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) + b)),
+                    ComparableValue::Long,
                 )),
-                ArithmeticOp::Sub => Ok(ComparableValue::Long(
-                    a.checked_sub(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Sub => Ok(a.checked_sub(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) - b)),
+                    ComparableValue::Long,
                 )),
-                ArithmeticOp::Mul => Ok(ComparableValue::Long(
-                    a.checked_mul(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Mul => Ok(a.checked_mul(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) * b)),
+                    ComparableValue::Long,
                 )),
                 ArithmeticOp::Mod => {
                     if b == 0 {
                         return Err(ArithmeticError::DivideByZero);
                     }
-                    Ok(ComparableValue::Long(
-                        a.checked_rem(b).ok_or(ArithmeticError::Overflow)?,
-                    ))
+                    // Only `i64::MIN % -1` wraps, and its remainder is 0.
+                    Ok(ComparableValue::Long(a.wrapping_rem(b)))
                 }
                 // Per XPath op:numeric-divide, xsd:integer / xsd:integer yields
                 // xsd:decimal (e.g. 10 / 4 = 2.5), not a truncated integer.

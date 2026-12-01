@@ -135,7 +135,16 @@ pub struct StatsView {
     /// Inner predicate SID -> live `rdf:reifies` links whose triple term has
     /// it. `None` when the stats carry no link counts.
     pub links: Option<HashMap<Sid, u64>>,
+    /// Predicate SID -> live rows per object value, ledger-wide, for the
+    /// predicates every graph of which holds a value table. Estimates only:
+    /// the tables are the published index's, and novelty is not netted
+    /// against them. Values that decode equal (`"1"^^xsd:int` and
+    /// `"1"^^xsd:integer`) share one count.
+    pub value_counts: Option<Arc<ValueCountsByPredicate>>,
 }
+
+/// See [`StatsView::value_counts`].
+pub type ValueCountsByPredicate = HashMap<Sid, HashMap<crate::value::FlakeValue, u64>>;
 
 /// Per-property statistics within a graph, keyed by numeric IDs.
 #[derive(Debug, Clone)]
@@ -348,6 +357,29 @@ impl StatsView {
         view
     }
 
+    /// Live rows of `p` whose object is `value`, when `p` has value tables
+    /// ([`Self::value_counts_of`]): zero for a value they do not hold. `None`
+    /// when `p` has none.
+    pub fn value_count(&self, p: &Sid, value: &crate::value::FlakeValue) -> Option<u64> {
+        let counts = self.value_counts_of(p)?;
+        Some(counts.get(value).copied().unwrap_or(0))
+    }
+
+    /// `p`'s value tables, unless novelty has grown `p` well past the rows
+    /// they count. The tables are the published index's, so a value written
+    /// in bulk since would read as no rows: past a quarter more rows than
+    /// they count, `p` is estimated without them.
+    pub fn value_counts_of(&self, p: &Sid) -> Option<&HashMap<crate::value::FlakeValue, u64>> {
+        let counts = self.value_counts.as_deref()?.get(p)?;
+        if let Some(property) = self.get_property(p) {
+            let tabled: u64 = counts.values().sum();
+            if property.count > tabled.saturating_add(tabled / 4) {
+                return None;
+            }
+        }
+        Some(counts)
+    }
+
     /// Live `rdf:reifies` links whose triple term has inner predicate `p`;
     /// `None` when the stats carry no link counts.
     pub fn link_count(&self, p: &Sid) -> Option<u64> {
@@ -494,6 +526,7 @@ mod tests {
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {
+            graph_classes: None,
             flakes: 1,
             size: 10,
             properties: Some(vec![PropertyStatEntry {
@@ -549,6 +582,7 @@ mod tests {
     #[test]
     fn test_empty_stats() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
@@ -565,6 +599,7 @@ mod tests {
     #[test]
     fn test_property_lookup() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: Some(vec![PropertyStatEntry {
@@ -596,6 +631,7 @@ mod tests {
     fn test_class_lookup() {
         let class_sid = Sid::new(2, "Person");
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: None,

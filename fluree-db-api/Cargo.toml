@@ -501,6 +501,26 @@ name = "it_datetime_component_presence"
 path = "tests/it_datetime_component_presence.rs"
 
 [[test]]
+name = "it_integer_overflow_aggregates"
+path = "tests/it_integer_overflow_aggregates.rs"
+
+[[test]]
+name = "it_integer_summary_collection"
+path = "tests/it_integer_summary_collection.rs"
+
+[[test]]
+name = "it_integer_summary_queries"
+path = "tests/it_integer_summary_queries.rs"
+
+[[test]]
+name = "it_value_table_queries"
+path = "tests/it_value_table_queries.rs"
+
+[[test]]
+name = "it_integer_summary_init"
+path = "tests/it_integer_summary_init.rs"
+
+[[test]]
 name = "it_timezone_accessors"
 path = "tests/it_timezone_accessors.rs"
 required-features = ["native"]

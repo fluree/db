@@ -57,6 +57,7 @@ pub mod graph_registry;
 pub mod ids;
 pub mod index_schema;
 pub mod index_stats;
+pub mod integer_summary;
 pub mod io_stats;
 pub mod ledger_config;
 pub mod ledger_id;
@@ -96,6 +97,7 @@ pub mod topk;
 pub mod tracking;
 pub mod triple_term;
 pub mod value;
+pub mod value_counts;
 pub mod value_id;
 pub mod vec_bi_dict;
 pub mod vector;
@@ -155,7 +157,7 @@ pub use ids::{
 pub use index_schema::{IndexSchema, SchemaPredicateInfo, SchemaPredicates};
 pub use index_stats::{
     ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
-    IndexStats, LinkStatEntry, PropertyStatEntry,
+    IndexStats, LinkStatEntry, PropertyStatEntry, SharedList,
 };
 pub use ledger_id::{
     format_ledger_id, normalize_ledger_id, parse_ledger_id_with_time, parse_time_travel_spec,

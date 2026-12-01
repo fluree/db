@@ -15,6 +15,7 @@
 //! to a pre-aggregation `BIND` of the expression into a synthetic var, then
 //! `SUM(?synthetic)`; the [`SumExprI64`] variants encode the supported shapes.
 
+use crate::aggregate::NumericAcc;
 use crate::binding::{Batch, Binding};
 use crate::error::{QueryError, Result};
 use crate::fast_path_common::{
@@ -28,6 +29,7 @@ use crate::var_registry::VarId;
 use chrono::Datelike;
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
+use fluree_db_binary_index::read::column_types::ColumnData;
 use fluree_db_binary_index::{BinaryIndexStore, ColumnProjection, ColumnSet};
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::temporal::{CalendarField, TemporalKind};
@@ -73,40 +75,23 @@ impl SumExprI64 {
         }
     }
 
-    fn eval_i64(self, o_type: u16, o_key: u64) -> Option<i64> {
+    /// One row's contribution, widened so that `?o + ?o` and `ABS(?o)` of an
+    /// extreme i64 are exact rather than an overflow.
+    fn eval(self, o_type: u16, o_key: u64) -> Option<i128> {
+        let integer = || {
+            (OType::from_u16(o_type).decode_kind() == DecodeKind::I64)
+                .then(|| i128::from(ObjKey::from_u64(o_key).decode_i64()))
+        };
         match self {
-            Self::Identity => {
-                let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::I64 {
-                    return None;
-                }
-                Some(ObjKey::from_u64(o_key).decode_i64())
-            }
-            Self::AddSelf => {
-                let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::I64 {
-                    return None;
-                }
-                // Use saturating_mul instead of checked_mul to avoid silently
-                // dropping rows (returning None) on overflow. The outer loop
-                // already uses saturating_add, so clamping to i64::MAX/MIN is
-                // consistent with the overall overflow strategy.
-                Some(ObjKey::from_u64(o_key).decode_i64().saturating_mul(2))
-            }
-            Self::DateComponent(component) => {
-                component_from_otype_okey(o_type, o_key, component).sum_contribution()
-            }
-            Self::NumericUnary(func) => {
-                let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::I64 {
-                    return None;
-                }
-                let v = ObjKey::from_u64(o_key).decode_i64();
-                match func {
-                    NumericUnaryFn::Abs => v.checked_abs(),
-                    NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round => Some(v),
-                }
-            }
+            Self::Identity => integer(),
+            Self::AddSelf => integer().map(|v| v * 2),
+            Self::DateComponent(component) => component_from_otype_okey(o_type, o_key, component)
+                .sum_contribution()
+                .map(i128::from),
+            Self::NumericUnary(NumericUnaryFn::Abs) => integer().map(i128::abs),
+            Self::NumericUnary(
+                NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round,
+            ) => integer(),
         }
     }
 
@@ -138,7 +123,7 @@ impl SumExprI64 {
 pub enum ScalarAggKind {
     /// `SUM(expr(?o))` — folds i64, supports the [`SumExprI64`] expression set.
     Sum(SumExprI64),
-    /// `AVG(?o)` over a homogeneous numeric predicate — Kahan-summed f64.
+    /// `AVG(?o)` over a homogeneous integer predicate — exact, as `xsd:decimal`.
     AvgNumeric,
     /// `COUNT(DISTINCT ?o)` over IRI-ref objects — adjacent-dedup on POST order.
     CountDistinctObject,
@@ -171,6 +156,12 @@ pub fn predicate_scalar_agg_operator(
             if !predicate_fast_path_allowed(ctx, store, &predicate)? {
                 return Ok(None);
             }
+            if let Some(output) = integer_summary_answer(ctx, &predicate, kind)? {
+                return Ok(Some(output.into_batch(out_var)?));
+            }
+            if let Some(output) = value_table_answer(ctx, &predicate, kind) {
+                return Ok(Some(output.into_batch(out_var)?));
+            }
             // No-overlay HEAD reads take the leaflet-metadata scan (with its
             // constant-folding / directory shortcuts). An uncommitted overlay or
             // `to_t < max_t` would make that scan stale, so fold the same
@@ -198,12 +189,175 @@ pub fn predicate_scalar_agg_operator(
     )
 }
 
+/// `fast-path outcome` site of the answer from an entry's integer summary.
+pub const INTEGER_SUMMARY_SITE: &str = "integer summary";
+/// `fast-path outcome` site of the answer from an entry's integer summary
+/// corrected for novelty on its predicate.
+pub const INTEGER_SUMMARY_NOVELTY_SITE: &str = "integer summary + novelty";
+
+/// `SUM(?o)`, `SUM(?o + ?o)`, a SUM of a rounding of `?o`, or `AVG(?o)`
+/// from the exact integer summary the index keeps for
+/// the predicate's entry in this graph, with no scan: as indexed, or
+/// corrected for novelty on the predicate
+/// ([`crate::fast_path_common::integer_summary_overlay_delta`]). `None`
+/// defers to the scan: any other aggregate, a read the index cannot be the
+/// base of (time travel below it, policy, several graphs, a pooled graph),
+/// stats that are not that index's, an entry without a summary, a novelty
+/// correction that declines, or a live value outside the integer family.
+/// The result goes through the generic aggregate's own finalize.
+fn integer_summary_answer(
+    ctx: &crate::context::ExecutionContext<'_>,
+    predicate: &Ref,
+    kind: ScalarAggKind,
+) -> Result<Option<AggOutput>> {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+    // Over integers alone a rounding is the value itself.
+    let (finalize, factor): (fn(NumericAcc) -> Binding, i32) = match kind {
+        ScalarAggKind::Sum(
+            SumExprI64::Identity
+            | SumExprI64::NumericUnary(
+                NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round,
+            ),
+        ) => (NumericAcc::finalize_sum, 1),
+        ScalarAggKind::Sum(SumExprI64::AddSelf) => (NumericAcc::finalize_sum, 2),
+        ScalarAggKind::AvgNumeric => (NumericAcc::finalize_avg, 1),
+        _ => return Ok(None),
+    };
+    let declined = || {
+        stamp_fast_path(
+            INTEGER_SUMMARY_SITE,
+            FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+        );
+        Ok(None)
+    };
+    let Some(crate::index_scope::IndexScope::One(member)) = ctx.index_scope() else {
+        return declined();
+    };
+    let store = member.store();
+    // At or above the index (novelty corrects it), its stats this root's.
+    // The last check is unreached today: every view takes its snapshot and
+    // store from one ledger state, which swaps them together (see
+    // `exact_value_table`).
+    if store.is_pooled(member.g_id())
+        || ctx.to_t < store.max_t()
+        || ctx.active_snapshot.t != store.max_t()
+    {
+        return declined();
+    }
+    let indexed = (|| {
+        let pred_sid = normalize_pred_sid(store, predicate).ok()?;
+        let p_id = store.sid_to_p_id(&pred_sid)?;
+        let entry = ctx
+            .active_snapshot
+            .stats
+            .as_ref()?
+            .graph_property(member.g_id(), p_id)?;
+        Some((pred_sid, p_id, **entry.integers.as_ref()?))
+    })();
+    let Some((pred_sid, p_id, indexed)) = indexed else {
+        return declined();
+    };
+    let (summary, site) = if member.index_is_current() {
+        (Some(indexed), INTEGER_SUMMARY_SITE)
+    } else {
+        (
+            crate::fast_path_common::integer_summary_overlay_delta(
+                ctx,
+                store,
+                member.g_id(),
+                &pred_sid,
+                p_id,
+                indexed,
+            )?,
+            INTEGER_SUMMARY_NOVELTY_SITE,
+        )
+    };
+    let Some(summary) =
+        summary.filter(fluree_db_core::integer_summary::IntegerSummary::all_integers)
+    else {
+        return declined();
+    };
+    stamp_fast_path(site, FastPathOutcome::Proceed);
+    let acc = NumericAcc::from_exact_total(
+        bigdecimal::BigDecimal::from(summary.sum) * bigdecimal::BigDecimal::from(factor),
+        summary.integers,
+        false,
+    );
+    Ok(Some(AggOutput::Binding(finalize(acc))))
+}
+
+/// `fast-path outcome` site of `COUNT(DISTINCT ?o)` read from an entry's
+/// exact value table.
+pub const VALUE_TABLE_DISTINCT_SITE: &str = "value table distinct";
+/// `fast-path outcome` site of `SUM(ABS(?o))` read from an entry's exact
+/// value table.
+pub const VALUE_TABLE_ABS_SUM_SITE: &str = "value table abs sum";
+
+/// An aggregate the exact value table the index keeps for the predicate's
+/// entry in this graph answers, when the index alone answers for the read
+/// (see [`crate::fast_path_common::exact_value_table`]):
+/// - `COUNT(DISTINCT ?o)` as the table's length. A table counts each
+///   `(o_type, o_key)`, as the lead-group walk it replaces does.
+/// - `SUM(ABS(?o))` as each value's magnitude times its count, when every
+///   value is an integer.
+///
+/// `None` defers to the scan.
+fn value_table_answer(
+    ctx: &crate::context::ExecutionContext<'_>,
+    predicate: &Ref,
+    kind: ScalarAggKind,
+) -> Option<AggOutput> {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+    let site = match kind {
+        ScalarAggKind::CountDistinctObject => VALUE_TABLE_DISTINCT_SITE,
+        ScalarAggKind::Sum(SumExprI64::NumericUnary(NumericUnaryFn::Abs)) => {
+            VALUE_TABLE_ABS_SUM_SITE
+        }
+        _ => return None,
+    };
+    let table = match ctx.index_scope() {
+        Some(crate::index_scope::IndexScope::One(member)) => {
+            crate::fast_path_common::exact_value_table(ctx, &member, predicate)
+        }
+        _ => None,
+    };
+    let output = table.and_then(|(_, table)| match kind {
+        ScalarAggKind::CountDistinctObject => Some(AggOutput::Integer(table.len() as i64)),
+        _ => abs_sum_of(&table),
+    });
+    let Some(output) = output else {
+        stamp_fast_path(
+            site,
+            FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+        );
+        return None;
+    };
+    stamp_fast_path(site, FastPathOutcome::Proceed);
+    Some(output)
+}
+
+/// `SUM(ABS(?o))` over the rows a value table counts, finalized as the
+/// generic SUM is. `None` when a value is not an integer, or past the i128
+/// range.
+fn abs_sum_of(table: &fluree_db_core::value_counts::ValueCounts) -> Option<AggOutput> {
+    let mut total: i128 = 0;
+    for value in table.values() {
+        let v =
+            fluree_db_core::integer_summary::IntegerSummary::integer_of(value.o_type, value.o_key)?;
+        let weighted = i128::from(v.unsigned_abs()).checked_mul(i128::from(value.count))?;
+        total = total.checked_add(weighted)?;
+    }
+    let acc =
+        NumericAcc::from_exact_total(bigdecimal::BigDecimal::from(total), table.rows()?, false);
+    Some(AggOutput::Binding(acc.finalize_sum()))
+}
+
 /// The folded result of a scalar aggregate, before batch construction.
 pub(crate) enum AggOutput {
     /// `xsd:integer` value (SUM, COUNT-DISTINCT, and the empty-group identity 0
     /// for AVG).
     Integer(i64),
-    /// A pre-built binding (a non-empty AVG result, `xsd:double`).
+    /// A pre-built binding (a SUM or non-empty AVG result).
     Binding(Binding),
 }
 
@@ -229,23 +383,22 @@ impl AggOutput {
 
 /// Per-variant accumulator carried across the shared POST scan.
 enum AggState {
+    // SUM and AVG fold into the generic aggregate's own accumulator, so the
+    // lanes share one fold and one finalize: the result type, the empty
+    // identity and AVG's precision (differential harness FD-1).
     Sum {
         scalar: SumExprI64,
-        sum: i64,
+        acc: NumericAcc,
     },
     Avg {
         required_otype: Option<u16>,
-        // Only the integer lane fast-paths. It sums exactly in i64 (checked;
-        // falls back on overflow) and finalizes via BigDecimal division, so the
-        // output is byte-identical to the generic pipeline's finalize_avg
-        // (SPARQL: AVG over integers is xsd:decimal; differential harness FD-1).
+        // Only integers fast-path.
         // xsd:double and other numeric encodings decline in fold_row: f64
         // addition is non-associative and this lane folds in POST (value) order
         // while the generic pipeline folds in scan order, so a fast double sum
         // is NOT guaranteed to match the generic one (harness `avg_double`).
         // Integer arithmetic is exact and order-free, so it is safe to fast-path.
-        int_sum: i64,
-        count: u64,
+        acc: NumericAcc,
     },
     CountDistinct {
         prev_okey: Option<u64>,
@@ -256,11 +409,13 @@ enum AggState {
 impl AggState {
     fn new(kind: ScalarAggKind) -> Self {
         match kind {
-            ScalarAggKind::Sum(scalar) => AggState::Sum { scalar, sum: 0 },
+            ScalarAggKind::Sum(scalar) => AggState::Sum {
+                scalar,
+                acc: NumericAcc::new(),
+            },
             ScalarAggKind::AvgNumeric => AggState::Avg {
                 required_otype: None,
-                int_sum: 0,
-                count: 0,
+                acc: NumericAcc::new(),
             },
             ScalarAggKind::CountDistinctObject => AggState::CountDistinct {
                 prev_okey: None,
@@ -271,27 +426,8 @@ impl AggState {
 
     fn finalize(self) -> Result<AggOutput> {
         Ok(match self {
-            AggState::Sum { sum, .. } => AggOutput::Integer(sum),
-            AggState::Avg { int_sum, count, .. } => {
-                if count == 0 {
-                    // AVG of the empty multiset is the identity `"0"^^xsd:integer`
-                    // (SPARQL 1.1 §18.5.1.4), matching the generic aggregate path.
-                    AggOutput::Integer(0)
-                } else {
-                    // Only the integer lane accumulates (fold_row declines every
-                    // other numeric encoding), so the result is always exact
-                    // xsd:decimal — byte-identical to the generic finalize_avg
-                    // for integer inputs (differential harness FD-1).
-                    let avg = (bigdecimal::BigDecimal::from(int_sum)
-                        / bigdecimal::BigDecimal::from(count as i64))
-                    .with_prec(crate::aggregate::AVG_DECIMAL_PRECISION)
-                    .normalized();
-                    AggOutput::Binding(Binding::lit(
-                        FlakeValue::Decimal(Box::new(avg)),
-                        Sid::xsd_decimal(),
-                    ))
-                }
-            }
+            AggState::Sum { acc, .. } => AggOutput::Binding(acc.finalize_sum()),
+            AggState::Avg { acc, .. } => AggOutput::Binding(acc.finalize_avg()),
             AggState::CountDistinct { distinct, .. } => {
                 AggOutput::Integer(count_to_i64(distinct, "COUNT(DISTINCT)")?)
             }
@@ -304,8 +440,8 @@ impl AggState {
     /// for a homogeneous leaflet's `o_type`, the whole leaflet folds with no
     /// column IO. No-op for non-SUM kinds (which never request a constant fold).
     fn fold_constant_sum(&mut self, val: i64, count: u32) {
-        if let AggState::Sum { sum, .. } = self {
-            *sum = sum.saturating_add(val.saturating_mul(i64::from(count)));
+        if let AggState::Sum { acc, .. } = self {
+            acc.add_integer(i128::from(val) * i128::from(count), u64::from(count));
         }
     }
 
@@ -316,18 +452,119 @@ impl AggState {
     /// Returns `Ok(false)` when the value is unsupported for this aggregate (a
     /// non-numeric/heterogeneous `o_type`, or a non-IRI object for
     /// COUNT(DISTINCT)) and the caller must fall back to the planned pipeline.
-    fn fold_row(&mut self, o_type: u16, o_key: u64) -> Result<bool> {
+    /// Fold a batch whose rows all have the integer datatype `o_type`, from
+    /// their keys alone, when this state's fold of such rows is the plain
+    /// integer total, doubled or of magnitudes (`SUM(?o)`, `SUM(?o + ?o)`,
+    /// `SUM(ABS(?o))`, the roundings, `AVG(?o)`). `false` leaves
+    /// the batch to [`Self::fold_batch`].
+    #[inline]
+    fn fold_integer_keys(&mut self, o_type: u16, keys: &[u64]) -> bool {
+        let (factor, acc) = match self {
+            AggState::Sum {
+                scalar: SumExprI64::Identity,
+                acc,
+            } => (1, acc),
+            AggState::Sum {
+                scalar: SumExprI64::AddSelf,
+                acc,
+            } => (2, acc),
+            AggState::Sum {
+                scalar: SumExprI64::NumericUnary(NumericUnaryFn::Abs),
+                acc,
+            } => {
+                acc.add_integer(sum_abs_integer_keys(keys), keys.len() as u64);
+                return true;
+            }
+            AggState::Sum {
+                scalar:
+                    SumExprI64::NumericUnary(
+                        NumericUnaryFn::Ceil | NumericUnaryFn::Floor | NumericUnaryFn::Round,
+                    ),
+                acc,
+            } => (1, acc),
+            AggState::Avg {
+                required_otype,
+                acc,
+            } => {
+                if !OType::from_u16(o_type).is_numeric() {
+                    return false;
+                }
+                match *required_otype {
+                    None => *required_otype = Some(o_type),
+                    Some(existing) if existing != o_type => return false,
+                    Some(_) => {}
+                }
+                (1, acc)
+            }
+            _ => return false,
+        };
+        acc.add_integer(sum_integer_keys(keys) * factor, keys.len() as u64);
+        true
+    }
+
+    /// [`Self::fold_row`] over `rows` rows. SUM and AVG total the batch
+    /// locally and add it to the accumulator once: a batch's widened values
+    /// cannot overflow an i128, and the per-row accumulator bookkeeping is
+    /// what the scan would otherwise pay on every row.
+    #[inline]
+    fn fold_batch(&mut self, rows: usize, row: impl Fn(usize) -> (u16, u64)) -> Result<bool> {
         match self {
-            AggState::Sum { scalar, sum } => {
-                let Some(v) = scalar.eval_i64(o_type, o_key) else {
-                    return Ok(false);
-                };
-                *sum = sum.saturating_add(v);
+            AggState::Sum { scalar, acc } => {
+                let mut total: i128 = 0;
+                for r in 0..rows {
+                    let (o_type, o_key) = row(r);
+                    let Some(v) = scalar.eval(o_type, o_key) else {
+                        return Ok(false);
+                    };
+                    total += v;
+                }
+                acc.add_integer(total, rows as u64);
+                return Ok(true);
             }
             AggState::Avg {
                 required_otype,
-                int_sum,
-                count,
+                acc,
+            } => {
+                let mut total: i128 = 0;
+                for r in 0..rows {
+                    let (o_type, o_key) = row(r);
+                    let ot = OType::from_u16(o_type);
+                    // As `fold_row`: one integer datatype throughout.
+                    if !ot.is_numeric() || ot.decode_kind() != DecodeKind::I64 {
+                        return Ok(false);
+                    }
+                    match *required_otype {
+                        None => *required_otype = Some(o_type),
+                        Some(existing) if existing != o_type => return Ok(false),
+                        Some(_) => {}
+                    }
+                    total += i128::from(ObjKey::from_u64(o_key).decode_i64());
+                }
+                acc.add_integer(total, rows as u64);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        for r in 0..rows {
+            let (o_type, o_key) = row(r);
+            if !self.fold_row(o_type, o_key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn fold_row(&mut self, o_type: u16, o_key: u64) -> Result<bool> {
+        match self {
+            AggState::Sum { scalar, acc } => {
+                let Some(v) = scalar.eval(o_type, o_key) else {
+                    return Ok(false);
+                };
+                acc.add_integer(v, 1);
+            }
+            AggState::Avg {
+                required_otype,
+                acc,
             } => {
                 if !OType::from_u16(o_type).is_numeric() {
                     return Ok(false);
@@ -339,13 +576,7 @@ impl AggState {
                 }
                 match OType::from_u16(o_type).decode_kind() {
                     DecodeKind::I64 => {
-                        // Exact, order-free integer accumulation; overflow →
-                        // generic pipeline (which sums in BigDecimal).
-                        let Some(next) = int_sum.checked_add(ObjKey::from_u64(o_key).decode_i64())
-                        else {
-                            return Ok(false);
-                        };
-                        *int_sum = next;
+                        acc.add_integer(i128::from(ObjKey::from_u64(o_key).decode_i64()), 1);
                     }
                     // xsd:double and every other numeric encoding decline to the
                     // generic pipeline. f64 addition is non-associative and this
@@ -355,7 +586,6 @@ impl AggState {
                     // integer lane is order-free and safe to fast-path.
                     _ => return Ok(false),
                 }
-                *count = count.saturating_add(1);
             }
             AggState::CountDistinct {
                 prev_okey,
@@ -463,12 +693,25 @@ pub(crate) fn scan_predicate_scalar_agg(
                 RunSortOrder::Post,
                 tracker,
             )?;
-            for row in 0..batch.row_count {
-                let o_key = batch.o_key.get(row);
-                let o_type = const_otype.unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                if !state.fold_row(o_type, o_key)? {
-                    return Ok(None);
+            // A leaflet of one integer datatype: its keys alone carry the values.
+            let integer_keys = match (const_otype, &batch.o_key) {
+                (Some(ot), ColumnData::Block(keys))
+                    if OType::from_u16(ot).decode_kind() == DecodeKind::I64
+                        && keys.len() == batch.row_count =>
+                {
+                    Some((ot, &keys[..]))
                 }
+                _ => None,
+            };
+            let folded = match integer_keys {
+                Some((ot, keys)) if state.fold_integer_keys(ot, keys) => true,
+                _ => state.fold_batch(batch.row_count, |row| {
+                    let o_type = const_otype.unwrap_or_else(|| batch.o_type.get_or(row, 0));
+                    (o_type, batch.o_key.get(row))
+                })?,
+            };
+            if !folded {
+                return Ok(None);
             }
         }
     }
@@ -559,16 +802,47 @@ pub(crate) fn scan_predicate_scalar_agg_overlay(
         .next_batch()
         .map_err(|e| QueryError::from_io("scalar-agg cursor", e))?
     {
-        for row in 0..batch.row_count {
-            let o_type = batch.o_type.get_or(row, 0);
-            let o_key = batch.o_key.get(row);
-            if !state.fold_row(o_type, o_key)? {
-                return Ok(None);
-            }
+        let folded = state.fold_batch(batch.row_count, |row| {
+            (batch.o_type.get_or(row, 0), batch.o_key.get(row))
+        })?;
+        if !folded {
+            return Ok(None);
         }
     }
 
     Ok(Some(state.finalize()?))
+}
+
+/// The exact sum of the integers `keys` encode. Each value's high and low 32
+/// bits are summed in separate `i64` lanes, which vectorize where an `i128`
+/// running total does not; a chunk of 2^30 rows cannot overflow either lane.
+fn sum_integer_keys(keys: &[u64]) -> i128 {
+    keys.chunks(1 << 30)
+        .map(|chunk| {
+            let (mut high, mut low) = (0i64, 0i64);
+            for &key in chunk {
+                let v = ObjKey::from_u64(key).decode_i64();
+                high += v >> 32;
+                low += v & 0xffff_ffff;
+            }
+            (i128::from(high) << 32) + i128::from(low)
+        })
+        .sum()
+}
+
+/// [`sum_integer_keys`] of the values' magnitudes.
+fn sum_abs_integer_keys(keys: &[u64]) -> i128 {
+    keys.chunks(1 << 30)
+        .map(|chunk| {
+            let (mut high, mut low) = (0u64, 0u64);
+            for &key in chunk {
+                let v = ObjKey::from_u64(key).decode_i64().unsigned_abs();
+                high += v >> 32;
+                low += v & 0xffff_ffff;
+            }
+            (i128::from(high) << 32) + i128::from(low)
+        })
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -677,5 +951,25 @@ fn component_from_otype_okey(o_type: u16, o_key: u64, component: DateComponentFn
             DateComponentFn::Day => day,
         }),
         None => ComponentFold::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_key_sums_are_exact_at_the_i64_extremes() {
+        let values = [i64::MAX, i64::MAX, i64::MIN, -1, 0, 1, i64::MIN, 42];
+        let keys: Vec<u64> = values
+            .iter()
+            .map(|&v| ObjKey::encode_i64(v).as_u64())
+            .collect();
+        let expected: i128 = values.iter().map(|&v| i128::from(v)).sum();
+        assert_eq!(sum_integer_keys(&keys), expected);
+        assert_eq!(sum_integer_keys(&[]), 0);
+        let magnitudes: i128 = values.iter().map(|&v| i128::from(v).abs()).sum();
+        assert_eq!(sum_abs_integer_keys(&keys), magnitudes);
+        assert_eq!(sum_abs_integer_keys(&[]), 0);
     }
 }
