@@ -33,10 +33,11 @@ use crate::raft::erasure::ErasureNode;
 use crate::raft::{
     admin as raft_admin,
     forward::LeaderForwarder,
+    index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
     nameservice::{
-        apply_queue_no_op_router, apply_queue_poison_router, apply_staged_commit_router,
-        RaftNameService,
+        apply_index_head_router, apply_queue_no_op_router, apply_queue_poison_router,
+        apply_staged_commit_router, RaftNameService,
     },
     network::{self as raft_network, HttpRaftNetworkFactory, NetworkConfig},
     runtime,
@@ -116,6 +117,9 @@ pub struct RaftIntegration {
     /// What this node has installed of the erasure activations; see
     /// [`crate::raft::erasure`].
     pub erasure: Arc<ErasureNode>,
+    /// The fence this member's indexer workers build and release through;
+    /// it arbitrates while this member leads.
+    index_fence: Arc<RaftIndexFence>,
     /// One-shot slot holding the [`ReleaseReceiver`] half of the
     /// adapter's CAS release channel. Server startup
     /// [`take_release_receiver`](Self::take_release_receiver)s the
@@ -200,12 +204,20 @@ impl RaftIntegration {
             LeaderForwarder::new(Arc::clone(&raft), id, http_client.clone())
                 .with_max_body_bytes(network_config.transport.forward_max_body_bytes),
         );
+        let fence_arbiter = Arc::new(fluree_db_indexer::fence::FenceArbiter::default());
         let nameservice = Arc::new(
             RaftNameService::new(shared_state.clone(), Arc::clone(&raft))
                 .with_staged_receipts(Arc::clone(&staged_receipts))
                 .with_forwarding(id, http_client, network_config.cross_node_propose_timeout)
-                .with_erasure_node(Arc::clone(&erasure)),
+                .with_erasure_node(Arc::clone(&erasure))
+                .with_fence_arbiter(Arc::clone(&fence_arbiter)),
         );
+        let index_fence = Arc::new(RaftIndexFence::new(
+            Arc::clone(&raft),
+            id,
+            fence_arbiter,
+            Arc::clone(&nameservice),
+        ));
         Self {
             raft,
             id,
@@ -217,6 +229,7 @@ impl RaftIntegration {
             network_config,
             nameservice,
             erasure,
+            index_fence,
             release_rx: Arc::new(Mutex::new(Some(release_rx))),
             ledger_manager,
             adoption: None,
@@ -362,6 +375,19 @@ impl RaftIntegration {
             .merge(crate::raft::nameservice::read_index::read_index_router(
                 Arc::clone(&self.nameservice),
             ))
+            .merge(apply_index_head_router(Arc::clone(&self.nameservice)))
+            .merge(crate::raft::nameservice::apply_config_push_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(index_fence_router(Arc::clone(&self.index_fence)))
+    }
+
+    /// The fence every indexer worker in this member must be built with,
+    /// so builds and releases across the cluster exclude each other: see
+    /// [`crate::raft::index_fence`].
+    pub fn index_fence(&self) -> Arc<dyn fluree_db_indexer::fence::IndexFence> {
+        Arc::clone(&self.index_fence) as _
     }
 
     /// Borrow the shared [`RaftNameService`] handle. The integration

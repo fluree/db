@@ -908,8 +908,10 @@ impl Fluree {
     /// A governed source honors its model's override control: the model
     /// ledger's own resolved `f:overrideControl` for its policy defaults
     /// governs whether a request may replace the source's policy defaults, as
-    /// a native ledger's does for it. A model that sets none leaves the
-    /// default (overrides allowed). No other model setting is taken.
+    /// a native ledger's does for it, including what naming none means. A
+    /// model with no policy defaults at all leaves a source registered
+    /// without a default-allow open to overrides, as a native ledger with no
+    /// policy defaults is. No other model setting is taken.
     ///
     /// Also returns the model version the override control was read at, for
     /// the view to carry: the source's policies are then read at that version
@@ -936,9 +938,18 @@ impl Fluree {
                 policy.model.as_deref(),
                 config.as_mut().and_then(|c| c.policy.as_mut()),
             ) {
-                let (override_control, read_at) =
-                    Box::pin(self.model_override_control(model, model_heads, current)).await?;
-                defaults.override_control = override_control;
+                let (model_defaults, read_at) =
+                    Box::pin(self.model_policy_defaults(model, model_heads, current)).await?;
+                defaults.override_control = match model_defaults {
+                    Some(model_defaults) => model_defaults.override_control,
+                    // A model with no policy defaults writes nothing for a
+                    // request to weaken, as a native ledger with none does
+                    // not; the source's registered default-allow does.
+                    None if defaults.default_allow.is_none() => {
+                        Some(fluree_db_core::ledger_config::OverrideControl::AllowAll)
+                    }
+                    None => None,
+                };
                 version = read_at;
             }
             Ok((config, version))
@@ -950,24 +961,24 @@ impl Fluree {
         }
     }
 
-    /// The override control the model ledger `model` configures for its
-    /// policy defaults, and the model version it was read at: its head in
-    /// `model_heads`, or else `current`, the version its nameservice record
-    /// names, as for every cross-ledger reference. A model that is not a
-    /// ledger yet resolves to the default, at no version: the source's policy
+    /// The policy defaults the model ledger `model` configures, and the model
+    /// version they were read at: its head in `model_heads`, or else
+    /// `current`, the version its nameservice record names, as for every
+    /// cross-ledger reference. `None` when it configures none. A model that
+    /// is not a ledger yet configures none, at no version: the source's policy
     /// cannot be read from it either, so a governed request fails there.
     ///
     /// The cached model does not name the version. A request for a governed
     /// source does not name its model, so nothing else in the request brings
     /// this instance's copy up to another instance's commits.
     #[cfg(feature = "iceberg")]
-    async fn model_override_control(
+    async fn model_policy_defaults(
         &self,
         model: &str,
         model_heads: &ModelHeads,
         current: Option<ModelVersion>,
     ) -> Result<(
-        fluree_db_core::ledger_config::OverrideControl,
+        Option<fluree_db_core::ledger_config::PolicyDefaults>,
         Option<ModelVersion>,
     )> {
         let id = LedgerId::parse(model)?;
@@ -977,19 +988,17 @@ impl Fluree {
                 self.catch_up_cached_model(&current).await;
                 current
             }
-            (None, None) => return Ok((Default::default(), None)),
+            (None, None) => return Ok((None, None)),
         };
         // Serves the cached model only at that commit.
         let view = self
             .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
             .await?;
         let view = self.resolve_and_attach_config(view).await?;
-        let override_control = view
+        let defaults = view
             .resolved_config()
-            .and_then(|config| config.policy.as_ref())
-            .map(|policy| policy.override_control.clone())
-            .unwrap_or_default();
-        Ok((override_control, Some((id, head))))
+            .and_then(|config| config.policy.clone());
+        Ok((defaults, Some((id, head))))
     }
 
     /// Bring a cached copy of the model behind `version` up to it, so the
@@ -1289,7 +1298,7 @@ impl Fluree {
         // config has not been attached yet (for example GraphQL read-back).
         let mut view = self.resolve_and_attach_config(view).await?;
         let effective_opts = if let Some(ref resolved) = view.resolved_config {
-            config_resolver::merge_policy_opts(resolved, opts)
+            config_resolver::merge_policy_opts(resolved, opts)?
         } else {
             opts.clone()
         };
@@ -1325,18 +1334,19 @@ impl Fluree {
             // The class-filter chain, identity contract (bind-only, never a
             // rule selector), and PolicyRules dispatch all live in the shared
             // helper so read and write paths can't drift. The config's
-            // policy_class is passed separately: merge_policy_opts keeps the
-            // request's own policy inputs when the request carries any and
-            // override is permitted, so an identity-only request would
-            // otherwise never see the config's f:policyClass.
+            // policy_class is passed separately: where the ledger lets the
+            // request override, merge_policy_opts keeps the request's own
+            // policy inputs, so an identity-only request would otherwise never
+            // see the config's f:policyClass. (Where it does not, the merge
+            // applies the configured classes itself.)
             //
             // f:defaultAllow used to need the same sidecar and no longer does —
             // it is tri-state, so merge_policy_opts fills an unset request from
             // config. policy_class could follow, but folding it into the merge
             // would also start applying config's f:policyClass to
-            // identity-carrying requests on the *local* path, which this sidecar
-            // never did. That is a behavior change, not a refactor; left alone
-            // deliberately.
+            // identity-carrying requests a ledger lets override on the *local*
+            // path, which this sidecar never did. That is a behavior change,
+            // not a refactor; left alone deliberately.
             let config_policy_class = view
                 .resolved_config
                 .as_ref()
