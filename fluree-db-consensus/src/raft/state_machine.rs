@@ -1932,8 +1932,8 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
         .as_ref()
         .map(|(key, _)| state.refs.get(key).and_then(|r| r.index.clone()));
     let response = apply_fenced(state, command, log_index);
-    if let (Some((key, purges)), Some(before)) = (index_key, index_before) {
-        note_index_change(state, key, purges, before, log_index);
+    if let (Some((key, ends)), Some(before)) = (index_key, index_before) {
+        note_index_change(state, key, ends, before, log_index);
     }
     let imported = importing
         .is_some_and(|(key, before)| state.refs.get(&key).map(|r| &r.head) != before.as_ref());
@@ -1961,7 +1961,8 @@ fn apply_fenced(state: &mut NameServiceState, command: Command, log_index: u64) 
 }
 
 /// The branch whose index head `command` may change, and whether the
-/// command purges it.
+/// command ends the branch (a drop or a purge). A branch deleted outright
+/// forgets its revision in `delete_branch`.
 fn index_branch(command: &Command) -> Option<(RefKey, bool)> {
     match command {
         Command::Fenced { command, .. } => index_branch(command),
@@ -1970,11 +1971,11 @@ fn index_branch(command: &Command) -> Option<(RefKey, bool)> {
         }
         Command::ResetHead {
             ledger_id, branch, ..
-        }
-        | Command::DropBranch {
-            ledger_id, branch, ..
         } => Some((RefKey::new(ledger_id, branch), false)),
-        Command::PurgeBranch {
+        Command::DropBranch {
+            ledger_id, branch, ..
+        }
+        | Command::PurgeBranch {
             ledger_id, branch, ..
         } => Some((RefKey::new(ledger_id, branch), true)),
         Command::CompareAndSetRef(args) => {
@@ -1988,17 +1989,18 @@ fn index_branch(command: &Command) -> Option<(RefKey, bool)> {
 
 /// Record that `key`'s index head changed from `before` at `log_index` in
 /// [`NameServiceState::index_seqs`]. A reset to an unborn branch, which
-/// removes its ref, is a change like any other; only a purge forgets the
-/// branch's revision.
+/// removes its ref, is a change like any other; a drop or purge that
+/// removes the branch's ref forgets its revision, which a branch created
+/// again under the name does not need: its revisions are later log indexes.
 fn note_index_change(
     state: &mut NameServiceState,
     key: RefKey,
-    purges: bool,
+    ends: bool,
     before: Option<IndexState>,
     log_index: u64,
 ) {
     let after = state.refs.get(&key).and_then(|r| r.index.clone());
-    if purges && !state.refs.contains_key(&key) {
+    if ends && !state.refs.contains_key(&key) {
         state.index_seqs.remove(&key);
     } else if after != before {
         state.index_seqs.insert(key, log_index);
@@ -2356,6 +2358,7 @@ fn delete_branch(
     state.status.remove(&full);
     state.config.remove(&full);
     state.reasoning_indexes.remove(&full);
+    state.index_seqs.remove(&key);
     if let Some(ledger) = state.ledgers.get_mut(&key.ledger_name) {
         ledger.branches.retain(|b| b != &key.branch);
         if ledger.branches.is_empty() {
@@ -4920,6 +4923,37 @@ mod tests {
             12,
         );
         assert_eq!(early.index_seqs.get(&key), Some(&12));
+    }
+
+    /// A dropped branch takes its index head revision with it, so no
+    /// snapshot keeps an entry for a branch that is gone.
+    #[test]
+    fn a_dropped_branch_forgets_its_index_head_revision() {
+        let mut state = ledger_with_commit_at_t10();
+        apply(
+            &mut state,
+            create_branch_cmd_helper("test/db", "feature", "main", None),
+            2,
+        );
+        seed_head(&mut state, "test/db", "feature", cid(1), 10);
+        apply(
+            &mut state,
+            advance_index("test/db", "feature", cid(42), 10),
+            4,
+        );
+        let key = RefKey::new("test/db", "feature");
+        assert_eq!(state.index_seqs.get(&key), Some(&4));
+        apply(
+            &mut state,
+            Command::DropBranch {
+                ledger_id: "test/db".into(),
+                branch: "feature".into(),
+                applied_at_millis: 0,
+            },
+            5,
+        );
+        assert!(!state.refs.contains_key(&key));
+        assert!(!state.index_seqs.contains_key(&key));
     }
 
     #[test]
