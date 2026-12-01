@@ -156,18 +156,22 @@ pub struct InstalledIndex {
 }
 
 impl InstalledIndex {
-    /// Whether the head `id` at `t`, `seq`th of its branch, replaces this
-    /// one. When both counts are known, a later head that names another
-    /// root does, whatever its `t`: a replacement repeats `t`, and a reset
-    /// lowers it. Otherwise by `t`: a newer index, or another root at the
-    /// same `t` (a compaction, a reindex), never the root this one replaced,
-    /// which a record read before the replacement still names. For any
-    /// other root at equal `t`, this assumes the caller obtained the current
-    /// published head: the IDs alone cannot order it.
-    pub fn is_replaced_by(&self, t: i64, id: &ContentId, seq: u64) -> bool {
+    /// Whether the head `id` at `t`, at revision `seq` of its branch,
+    /// replaces this one. When both revisions are known, a later head that
+    /// names another root, or none (a cleared index), does, whatever its
+    /// `t`: a replacement repeats `t`, and a reset lowers it. Otherwise by
+    /// `t`: a newer index, or another root at the same `t` (a compaction, a
+    /// reindex), never the root this one replaced, which a record read before
+    /// the replacement still names. For any other root at equal `t`, this
+    /// assumes the caller obtained the current published head: the IDs alone
+    /// cannot order it.
+    pub fn is_replaced_by(&self, t: i64, id: Option<&ContentId>, seq: u64) -> bool {
         if seq > 0 && self.seq > 0 {
-            return seq > self.seq && self.id.as_ref() != Some(id);
+            return seq > self.seq && self.id.as_ref() != id;
         }
+        let Some(id) = id else {
+            return t > self.t;
+        };
         match &self.id {
             Some(installed) if t == self.t => id != installed && self.replaced.as_ref() != Some(id),
             _ => t > self.t,
@@ -989,9 +993,12 @@ impl LedgerState {
         self.head_index_id = Some(index_id.clone());
 
         // Update ns_record
+        // Built here, the root's revision is not known: an earlier root's
+        // would let a head between them read as newer.
         if let Some(ref mut record) = self.ns_record {
             record.index_head_id = Some(index_id.clone());
             record.index_t = self.snapshot.t;
+            record.index_seq = 0;
         }
 
         Ok(())
@@ -1032,12 +1039,12 @@ impl LedgerState {
         let replaces = match index_id {
             Some(id) => self
                 .installed_index()
-                .is_replaced_by(new_snapshot.t, id, index_seq),
+                .is_replaced_by(new_snapshot.t, Some(id), index_seq),
             None => new_snapshot.t > current_index_t,
         };
         if !replaces {
-            if let Some(id) = index_id {
-                self.note_index_revision(id, index_seq);
+            if index_id.is_some() {
+                self.note_index_revision(index_id, index_seq);
             }
             return Ok(false);
         }
@@ -1171,23 +1178,22 @@ impl LedgerState {
             record.index_head_id = index_id.cloned();
             record.index_t = self.snapshot.t;
         }
+        // Another root: its own revision, even an unknown one, never the
+        // previous root's, which a head between the two would read past.
         if let Some(ref mut record) = self.ns_record {
-            if index_seq > record.index_seq {
-                record.index_seq = index_seq;
-            }
+            record.index_seq = index_seq;
         }
 
         Ok(true)
     }
 
-    /// Note that the installed root `id` is its branch's index head at
-    /// revision `seq`, when that is later than the revision held: a root
-    /// published again (A, then B, then A) must not be taken for its earlier
-    /// revision, or B would read as newer. Whether it did. An install from
-    /// a local build, which does not know its revision, keeps the earlier
-    /// one, so a head the branch counted later still replaces it.
-    pub fn note_index_revision(&mut self, id: &ContentId, seq: u64) -> bool {
-        if self.head_index_id.as_ref() != Some(id) {
+    /// Note that the installed root `id` (`None`: no index) is its branch's
+    /// index head at revision `seq`, when that is later than the revision
+    /// held: a head published again (A, then B, then A, or a cleared index
+    /// cleared again) must not be taken for its earlier revision, or B would
+    /// read as newer. Whether it did.
+    pub fn note_index_revision(&mut self, id: Option<&ContentId>, seq: u64) -> bool {
+        if self.head_index_id.as_ref() != id {
             return false;
         }
         match self.ns_record {

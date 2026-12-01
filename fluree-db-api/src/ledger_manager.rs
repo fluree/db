@@ -927,10 +927,11 @@ impl LedgerHandle {
     /// [`InstalledIndex::is_replaced_by`]).
     pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
         let (_, local) = self.state_metrics().await;
-        let stale = match &remote.index_head_id {
-            Some(id) => local.is_replaced_by(remote.index_t, id, remote.index_seq),
-            None => remote.index_t > local.t,
-        };
+        let stale = local.is_replaced_by(
+            remote.index_t,
+            remote.index_head_id.as_ref(),
+            remote.index_seq,
+        );
         if stale {
             FreshnessCheck::Stale
         } else {
@@ -2979,7 +2980,7 @@ impl UpdatePlan {
         // commits, so it applies equally to a local state at, ahead of, or
         // behind the record's commit head.
         let index_advance = match &ns.index_head_id {
-            Some(ns_idx) if local_index.is_replaced_by(ns.index_t, ns_idx, ns.index_seq) => {
+            Some(ns_idx) if local_index.is_replaced_by(ns.index_t, Some(ns_idx), ns.index_seq) => {
                 Some((ns_idx.clone(), ns.index_t))
             }
             _ => None,
@@ -3263,7 +3264,7 @@ impl LedgerManager {
                 && (record.index_seq == 0 || local_index.seq == 0)
                 && local_index.t == record.index_t
                 && record.index_head_id.as_ref().is_some_and(|id| {
-                    local_index.is_replaced_by(record.index_t, id, record.index_seq)
+                    local_index.is_replaced_by(record.index_t, Some(id), record.index_seq)
                 })
             {
                 continue;
@@ -3283,18 +3284,16 @@ impl LedgerManager {
                 ?plan,
                 "notify: computed update plan"
             );
-            // The installed root, published again at a later revision: the
-            // cached state takes the revision, so a head between the two
-            // does not read as newer.
+            // The installed head (a root, or none), published again at a
+            // later revision: the cached state takes the revision, so a head
+            // between the two does not read as newer.
             if !other_activation && record.index_seq > local_index.seq {
-                if let Some(id) = record.index_head_id.as_ref() {
-                    handle
-                        .inner
-                        .state
-                        .write()
-                        .await
-                        .note_index_revision(id, record.index_seq);
-                }
+                handle
+                    .inner
+                    .state
+                    .write()
+                    .await
+                    .note_index_revision(record.index_head_id.as_ref(), record.index_seq);
             }
             break (record, local_t, plan);
         };
@@ -4158,14 +4157,14 @@ mod tests {
             UpdatePlan::plan(10, &at_c, &record(&a, 5, 1)),
             UpdatePlan::Noop
         );
-        assert!(!at_c.is_replaced_by(5, &a, 1));
+        assert!(!at_c.is_replaced_by(5, Some(&a), 1));
         // Without counts, A reads as a replacement: only a read of the
         // nameservice could order it.
         assert!(InstalledIndex {
             seq: 0,
             ..at_c.clone()
         }
-        .is_replaced_by(5, &a, 1));
+        .is_replaced_by(5, Some(&a), 1));
         // A later root at the same t replaces C.
         let d = make_index_cid("index:5-d");
         assert_eq!(
