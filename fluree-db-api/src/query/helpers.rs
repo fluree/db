@@ -136,9 +136,8 @@ pub(crate) fn inject_default_prefixes(
 /// parse-then-lower wrapper over this.
 ///
 /// `rdf_list_view` reads lists as their RDF cells, for the Graph Store `GET`
-/// ([`crate::QueryExecutionOptions::with_rdf_list_view`]); SPARQL reads them
-/// so too under `# PRAGMA rdf-lists: true`, and a list's members as values
-/// otherwise.
+/// ([`crate::QueryExecutionOptions::with_rdf_list_view`]); every other query
+/// reads a list's members as values.
 pub(crate) fn lower_sparql_ast(
     mut ast: fluree_db_sparql::SparqlAst,
     snapshot: &LedgerSnapshot,
@@ -151,7 +150,7 @@ pub(crate) fn lower_sparql_ast(
     let mut vars = VarRegistry::new();
     let mut parsed =
         fluree_db_sparql::lower_sparql_with_source(&ast, snapshot, &mut vars, Some(sparql))?;
-    parsed.rdf_list_view |= rdf_list_view;
+    parsed.rdf_list_view = rdf_list_view;
     Ok((vars, parsed))
 }
 
@@ -482,10 +481,6 @@ pub(crate) fn build_query_result(
         output: parsed.output,
         batches,
         binary_graph,
-        // Default: not a graph-source result. The R2RML execution path
-        // (`query_view_with_r2rml_options`) overrides this to true so the
-        // sparql_json formatter CURIE-compacts graph-source IRIs (F9).
-        from_graph_source: false,
         reasoned_overlay: None,
         read_view: None,
         advisories: Vec::new(),

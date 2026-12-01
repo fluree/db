@@ -32,6 +32,7 @@ mod inner {
     use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
     use fluree_db_binary_index::RunRecord;
     use fluree_db_core::commit::codec::CommitCodecError;
+    use fluree_db_core::ledger_config::ListStorage;
     use fluree_db_core::subject_id::SubjectId;
     use fluree_db_core::value_id::{ObjKey, ObjKind};
     use fluree_db_core::vector::VectorError;
@@ -44,7 +45,7 @@ mod inner {
     use fluree_graph_ir::syntax::reserved_blank_label;
     use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, TermId};
     use rustc_hash::FxHashMap;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     /// An import sink's deferred failure as the import reports it: a value
@@ -132,6 +133,8 @@ mod inner {
         /// instead, when the import fills one graph of an existing ledger
         /// (see [`ImportSink::set_target_graph`]).
         pub target_graph: Option<Arc<str>>,
+        /// How the ledger stores lists (see [`ImportSink::set_list_storage`]).
+        pub list_storage: ListStorage,
     }
 
     /// Result of finishing a [`SpoolContext`] via [`SpoolContext::finish`] —
@@ -225,6 +228,8 @@ mod inner {
         list_owners: crate::lists::ClaimedOwners,
         /// `SpoolConfig::target_graph`, applied by the sink it is attached to.
         target_graph: Option<Arc<str>>,
+        /// `SpoolConfig::list_storage`, applied by the sink it is attached to.
+        list_storage: ListStorage,
     }
 
     impl SpoolContext {
@@ -262,6 +267,7 @@ mod inner {
                 saw_list_meta_shared: Arc::clone(&config.saw_list_meta),
                 list_owners: Arc::clone(&config.list_owners),
                 target_graph: config.target_graph.clone(),
+                list_storage: config.list_storage,
             })
         }
 
@@ -869,9 +875,23 @@ mod inner {
         lists: Vec<(Vec<Flake>, String)>,
         /// The list each graph, subject and predicate is adding items to.
         open_lists: HashMap<crate::lists::Owner, usize>,
+        /// The anonymous blank nodes this chunk minted, which nothing
+        /// outside their statement names: a nested `( … )`'s cells among
+        /// them.
+        anon: HashSet<Sid>,
+        /// By term id, whether the term is an anonymous node that may still
+        /// be a list's cell: checked per triple without hashing its subject.
+        anon_terms: Vec<bool>,
+        /// The chunk's `rdf:first` and `rdf:rest` triples about an anonymous
+        /// node, held until it ends so a list's inner `( … )` is folded into
+        /// it ([`crate::lists::nest_lists`]).
+        held: Vec<Flake>,
         /// The owners whose list another chunk of the import has stored
         /// compactly, when not the spool context's.
         list_owners: Option<crate::lists::ClaimedOwners>,
+        /// How the ledger stores lists: under [`ListStorage::Rdf`] each list
+        /// is written as its cells.
+        list_storage: ListStorage,
         /// Each reifier's `f:reifies*` slots seen so far, when its triple
         /// arrives as slots (see [`Self::absorb_slot`]).
         pending_links: HashMap<Sid, PendingLink>,
@@ -953,7 +973,11 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
+                anon: HashSet::new(),
+                anon_terms: Vec::new(),
+                held: Vec::new(),
                 list_owners: None,
+                list_storage: ListStorage::Compact,
                 pending_links: HashMap::new(),
                 named_graphs: Vec::new(),
                 named_graph_slots: HashMap::new(),
@@ -985,7 +1009,11 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
+                anon: HashSet::new(),
+                anon_terms: Vec::new(),
+                held: Vec::new(),
                 list_owners: None,
+                list_storage: ListStorage::Compact,
                 pending_links: HashMap::new(),
                 named_graphs: Vec::new(),
                 named_graph_slots: HashMap::new(),
@@ -1000,7 +1028,14 @@ mod inner {
             if let Some(iri) = ctx.target_graph.clone() {
                 self.set_target_graph(&iri);
             }
+            self.list_storage = ctx.list_storage;
             self.spool_ctx = Some(ctx);
+        }
+
+        /// Store lists as `list_storage` says, for a chunk that does not
+        /// spool (a spooled chunk takes its spool config's).
+        pub fn set_list_storage(&mut self, list_storage: ListStorage) {
+            self.list_storage = list_storage;
         }
 
         /// Refuse a statement whose predicate is `rdf:reifies` or one of the
@@ -1092,6 +1127,26 @@ mod inner {
                 .into_iter()
                 .map(|(members, cells)| crate::lists::PendingList::new(members, cells))
                 .collect();
+            if sink.list_storage == ListStorage::Rdf {
+                for flake in std::mem::take(&mut sink.held) {
+                    sink.write_flake(&flake);
+                }
+                for flake in lists
+                    .into_iter()
+                    .flat_map(crate::lists::PendingList::into_chain)
+                {
+                    sink.write_flake(&flake);
+                }
+                return sink.finish_output();
+            }
+            let anon = std::mem::take(&mut sink.anon);
+            let (held, lists) =
+                crate::lists::nest_lists(lists, std::mem::take(&mut sink.held), |sid| {
+                    anon.contains(sid)
+                });
+            for flake in &held {
+                sink.write_flake(flake);
+            }
             if !lists.is_empty() {
                 let owners = sink
                     .list_owners
@@ -1102,14 +1157,18 @@ mod inner {
                     sink.write_flake(&flake);
                 }
             }
-            if let Some(err) = sink.encode_error {
+            sink.finish_output()
+        }
+
+        fn finish_output(self) -> Result<ImportSinkOutput, TransactError> {
+            if let Some(err) = self.encode_error {
                 return Err(err);
             }
             Ok(ImportSinkOutput {
-                writer: sink.writer,
-                prefix_map: sink.prefix_map,
-                spool_ctx: sink.spool_ctx,
-                named_graphs: sink.named_graphs.into_iter().map(|(_, g)| g).collect(),
+                writer: self.writer,
+                prefix_map: self.prefix_map,
+                spool_ctx: self.spool_ctx,
+                named_graphs: self.named_graphs.into_iter().map(|(_, g)| g).collect(),
             })
         }
 
@@ -1283,7 +1342,11 @@ mod inner {
                 ),
             };
             if list_index.is_none() {
-                self.write_flake(&flake);
+                if self.holds_for_lists(subject, &flake) {
+                    self.held.push(flake);
+                } else {
+                    self.write_flake(&flake);
+                }
                 return;
             }
             let owner = (flake.g.clone(), flake.s.clone(), flake.p.clone());
@@ -1303,6 +1366,44 @@ mod inner {
                 }
             };
             self.lists[list].0.push(flake);
+        }
+
+        /// Whether `flake`, about `subject`, waits for the chunk's end to be
+        /// folded into a list: an `rdf:first` or `rdf:rest` of an anonymous
+        /// node of this chunk. Any other triple about one, or a triple term
+        /// naming one, rules it out as a cell, and is written straight away.
+        fn holds_for_lists(&mut self, subject: TermId, flake: &Flake) -> bool {
+            // A ledger of RDF lists folds nothing: every triple is written as
+            // it comes.
+            if self.list_storage == ListStorage::Rdf {
+                return false;
+            }
+            if let FlakeValue::TripleTerm(term) = &flake.o {
+                if !self.anon.is_empty() {
+                    self.anon.remove(&term.s);
+                    if let FlakeValue::Ref(o) = &term.o {
+                        self.anon.remove(o);
+                    }
+                }
+            }
+            let Some(anon) = self.anon_terms.get_mut(subject.index() as usize) else {
+                return false;
+            };
+            if !*anon {
+                return false;
+            }
+            let p = &flake.p;
+            if p.namespace_code == fluree_vocab::namespaces::RDF
+                && matches!(
+                    p.name.as_ref(),
+                    fluree_vocab::predicates::RDF_FIRST | fluree_vocab::predicates::RDF_REST
+                )
+            {
+                return true;
+            }
+            *anon = false;
+            self.anon.remove(&flake.s);
+            false
         }
 
         /// Write `flake` to the commit, and to the spool once encoded.
@@ -1490,7 +1591,14 @@ mod inner {
                         format_args!("{}-{}", self.sub_chunk, self.blank_counter),
                     );
                     let sid = self.skolemize(&label);
-                    self.add_term(ResolvedTerm::Sid(sid))
+                    self.anon.insert(sid.clone());
+                    let id = self.add_term(ResolvedTerm::Sid(sid));
+                    let i = id.index() as usize;
+                    if self.anon_terms.len() <= i {
+                        self.anon_terms.resize(i + 1, false);
+                    }
+                    self.anon_terms[i] = true;
+                    id
                 }
             }
         }
@@ -1752,6 +1860,7 @@ mod inner {
                 saw_list_meta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 list_owners: Default::default(),
                 target_graph: None,
+                list_storage: ListStorage::Compact,
             }
         }
 

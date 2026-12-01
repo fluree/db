@@ -1,6 +1,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "it_client_installs_indexes.rs"]
+mod it_client_installs_indexes;
 #[path = "it_custom_datatype_limit.rs"]
 mod it_custom_datatype_limit;
 #[path = "it_delete_survives_index_build.rs"]
@@ -15,6 +17,8 @@ mod it_fwd_pack_compaction;
 mod it_index_halt;
 #[path = "it_index_root_reads.rs"]
 mod it_index_root_reads;
+#[path = "it_index_staging_dir.rs"]
+mod it_index_staging_dir;
 #[path = "it_index_sweep.rs"]
 mod it_index_sweep;
 #[path = "it_indexing_fuel.rs"]
