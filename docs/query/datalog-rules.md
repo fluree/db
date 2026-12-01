@@ -345,9 +345,9 @@ Rejected:
   (`fromNamed`, `FROM NAMED`) does not change this: rule bodies read the
   ledger the rules run against, not the query's dataset.
 - **A body `GRAPH <iri>` naming a graph the rules cannot read**: a graph the
-  ledger does not have as of the query's `t`, another ledger, a graph source,
-  or a system graph (see [Named graphs](#named-graphs)). The error names the
-  rule and the graph and says which it is.
+  ledger has never had or has dropped by the query's `t`, another ledger, a
+  graph source, or a system graph (see [Named graphs](#named-graphs)). The
+  error names the rule and the graph and says which it is.
 - **A default graph of several graphs.** A query whose default graph merges
   more than one graph (`from` naming two ledgers, or two graphs of one, or a
   ledger's [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph))
@@ -555,8 +555,8 @@ ledger has. The ledger's own address, in any spelling, names its default
 graph. `GRAPH ?g { … }` ranges over the ledger's named graphs.
 
 A body naming anything else fails the query, naming the rule and the graph:
-a graph the ledger does not have as of `t` (a typo'd IRI, say), another
-ledger, a graph source, or a system graph. In a plain query such a `GRAPH`
+a graph the ledger has never had (a typo'd IRI, say) or has dropped by `t`,
+another ledger, a graph source, or a system graph. In a plain query such a `GRAPH`
 matches nothing, which is SPARQL's answer for a graph outside the dataset;
 in a rule it would be a wrong one, because under a negation an empty input
 reads as "absent for everyone", so a wiring mistake would derive a full set
@@ -565,7 +565,9 @@ way.
 
 One consequence: a rule set written before the graph it reads has any data
 fails until the graph exists. Transact into the graph first, or add the rule
-once its input is there.
+once its input is there. The check asks whether the ledger has the graph now,
+not whether it had it at `t`: once the graph exists, a query at a `t` before
+its first write runs the rules and reads the graph as empty there.
 
 Rules run over one graph, so a query whose default graph merges several
 (`"from": ["a:main", "b:main"]`, two `FROM` clauses, two graphs of one
