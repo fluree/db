@@ -16,13 +16,16 @@ const LEDGER: &str = "it/class-store-race:main";
 const G1: &str = "http://example.org/g1";
 
 /// Holds the first index install at its wait for the ledger's write lock,
-/// signalling `arrived`, until `release`.
+/// signalling `arrived`, until `release`. Shared by every worker thread.
+#[derive(Clone)]
 struct PauseInstall(
-    std::sync::Mutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            std::sync::mpsc::Receiver<()>,
-        )>,
+    std::sync::Arc<
+        std::sync::Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
     >,
 );
 
@@ -71,11 +74,15 @@ fn dropping_the_default_graph_during_an_install_stays_out_of_the_union() {
 fn drop_during_install(data: &str, drop: &str) {
     let (arrived, at_lock) = tokio::sync::oneshot::channel();
     let (release, go) = std::sync::mpsc::channel();
-    let pause = tracing::Dispatch::new(PauseInstall(std::sync::Mutex::new(Some((arrived, go)))));
+    let pause = PauseInstall(std::sync::Arc::new(std::sync::Mutex::new(Some((
+        arrived, go,
+    )))));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
-        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&pause)))
+        .on_thread_start(move || {
+            std::mem::forget(fluree_test_support::scoped_default(pause.clone()))
+        })
         .build()
         .unwrap();
     runtime.block_on(async move {
