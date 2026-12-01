@@ -64,14 +64,22 @@ pub enum ReasoningModePrecedence {
     #[default]
     DefaultUnlessQueryOverrides,
 
-    /// Always use wrapper modes, ignoring query-specified reasoning.
+    /// Always use wrapper modes, ignoring the reasoning modes the query names
+    /// (`"reasoning"`, `# PRAGMA reasoning:`, `"none"` included).
     ///
     /// Use this for server-policy enforcement where reasoning modes
     /// should not be overridable by clients.
     ///
+    /// What a query brings besides modes (query-time `rules`, a `rulesFrom`,
+    /// an inline `ontology`) is refused with a 400 rather than ignored:
+    /// dropped, a query reading what they derive would come back as if they
+    /// had derived nothing. Rules the wrapper's own modes carry run, and are
+    /// not judged as the caller's (a view policy or `f:allowQueryTimeRules
+    /// false` refuses only rules the query brings).
+    ///
     /// When the ledger's config sets this (its `f:reasoningDefaults` under an
     /// `f:overrideControl` that does not allow the request), a query that
-    /// asks for other reasoning is refused instead of ignored.
+    /// names other modes is refused too, instead of ignored.
     Force,
 }
 
@@ -962,6 +970,8 @@ impl GraphDb {
     ///
     /// * `modes` - The reasoning modes to apply
     /// * `precedence` - How to resolve conflicts with query-specified reasoning
+    ///   ([`ReasoningModePrecedence::Force`] overrides the query's modes and
+    ///   refuses its own rules, `rulesFrom` and ontology)
     ///
     /// # Example
     ///

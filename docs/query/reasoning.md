@@ -117,6 +117,15 @@ is never refused. Ask with an identity the override control allows to
 change the reasoning, or leave the key out. See
 [Override control](../ledger-config/override-control.md).
 
+An application embedding Fluree can fix a view's reasoning too, with a
+`Force` wrapper in the Rust API
+(`GraphDb::with_reasoning_precedence(modes, ReasoningModePrecedence::Force)`).
+The query's modes are then overridden without a word, but query-time
+`rules`, a `rulesFrom` or an inline `ontology` it brings are refused with a
+400 saying the application fixed the request's reasoning: dropped, a query
+reading what they derive would come back as if they had derived nothing.
+Rules the wrapper itself carries run, under a view policy too.
+
 > **Behavior change**: versions prior to this release auto-enabled RDFS when a
 > schema hierarchy existed in the data (though for imported ledgers the
 > auto-detection often silently failed). If you relied on automatic subclass /

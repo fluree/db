@@ -8840,11 +8840,110 @@ async fn datalog_the_config_turns_off_is_refused_when_the_query_asks_for_it() {
     );
 }
 
+/// A view of `ledger_id` under the caller's own reasoning wrapper of `modes`
+/// at `precedence` (not the ledger's config), policy-wrapped first under
+/// `policy`.
+async fn caller_wrapped_view(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    modes: fluree_db_query::ir::reasoning::ReasoningModes,
+    precedence: fluree_db_api::ReasoningModePrecedence,
+    policy: Option<&GovernanceOptions>,
+) -> (fluree_db_api::GraphDb, fluree_db_api::LedgerState) {
+    let ledger_state = fluree.ledger(ledger_id).await.expect("load ledger");
+    let mut db = fluree_db_api::GraphDb::from_ledger_state(&ledger_state);
+    if let Some(policy) = policy {
+        db = fluree.wrap_policy(db, policy).await.expect("wrap policy");
+        assert!(!db.is_root(), "a non-root view policy");
+    }
+    (
+        db.with_reasoning_precedence(modes, precedence),
+        ledger_state,
+    )
+}
+
+/// JSON-LD under the caller's own reasoning wrapper (see
+/// [`caller_wrapped_view`]).
+async fn answer_caller_wrapped(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    modes: fluree_db_query::ir::reasoning::ReasoningModes,
+    precedence: fluree_db_api::ReasoningModePrecedence,
+    policy: Option<&GovernanceOptions>,
+    query: &serde_json::Value,
+) -> Result<serde_json::Value, fluree_db_api::ApiError> {
+    let (db, ledger_state) =
+        caller_wrapped_view(fluree, ledger_id, modes, precedence, policy).await;
+    let result = fluree.query(&db, query).await?;
+    Ok(result.to_jsonld(&ledger_state.snapshot).expect("to_jsonld"))
+}
+
+/// JSON-LD under the caller's own `Force` wrapper.
+async fn answer_caller_forced(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    modes: fluree_db_query::ir::reasoning::ReasoningModes,
+    policy: Option<&GovernanceOptions>,
+    query: &serde_json::Value,
+) -> Result<serde_json::Value, fluree_db_api::ApiError> {
+    let force = fluree_db_api::ReasoningModePrecedence::Force;
+    answer_caller_wrapped(fluree, ledger_id, modes, force, policy, query).await
+}
+
+/// A 400 that says the caller's `Force` wrapper refused `asked`.
+#[track_caller]
+fn assert_caller_forced<T: std::fmt::Debug>(
+    result: Result<T, fluree_db_api::ApiError>,
+    asked: &str,
+    what: &str,
+) {
+    let err = result.expect_err(what);
+    assert_eq!(err.status_code(), 400, "{what}: {err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(CALLER_FORCED) && msg.contains(asked),
+        "{what}: {msg}"
+    );
+}
+
+/// SPARQL under the caller's own `Force` wrapper: the number of rows.
+async fn sparql_caller_forced(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    modes: fluree_db_query::ir::reasoning::ReasoningModes,
+    prologue: &str,
+) -> Result<usize, fluree_db_api::ApiError> {
+    let sparql = format!(
+        "{prologue}PREFIX ex: <http://example.org/>
+         SELECT ?v WHERE {{ ex:alice ex:name ?v }}"
+    );
+    let force = fluree_db_api::ReasoningModePrecedence::Force;
+    let (db, ledger_state) = caller_wrapped_view(fluree, ledger_id, modes, force, None).await;
+    let result = fluree.query(&db, &sparql).await?;
+    let json = result
+        .to_sparql_json(&ledger_state.snapshot)
+        .expect("to_sparql_json");
+    Ok(support::normalize_sparql_bindings(&json).len())
+}
+
+/// A rule deriving `ex:label` from `ex:childName`.
+fn label_rule() -> serde_json::Value {
+    json!({
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": "?s", "ex:childName": "?n"},
+        "insert": {"@id": "?s", "ex:label": "?n"}
+    })
+}
+
+/// What the caller's own `Force` refusal says: the application serving the
+/// request fixed its reasoning, not the ledger's config.
+const CALLER_FORCED: &str = "the reasoning for this request is fixed by the application serving it";
+
 /// A caller's own `Force` wrapper is not the ledger's config: it keeps its
-/// documented behavior and ignores the query's modes.
+/// documented behavior and overrides the query's modes without a word,
+/// `"none"` and a mode it does not run alike, on JSON-LD and SPARQL.
 #[tokio::test]
 async fn a_callers_force_wrapper_still_ignores_the_querys_modes() {
-    use fluree_db_api::ReasoningModePrecedence;
     use fluree_db_query::ir::reasoning::ReasoningModes;
 
     let ledger_id = "it/config-reasoning-caller-force:main";
@@ -8854,18 +8953,241 @@ async fn a_callers_force_wrapper_still_ignores_the_querys_modes() {
         REASONING_OVERRIDE_NONE,
     )
     .await;
-    let ledger_state = fluree.ledger(ledger_id).await.expect("load ledger");
-    let db = fluree_db_api::GraphDb::from_ledger_state(&ledger_state)
-        .with_reasoning_precedence(ReasoningModes::rdfs(), ReasoningModePrecedence::Force);
     for reasoning in ["none", "datalog"] {
-        let result = fluree
-            .query(&db, &entailment_query(json!({"reasoning": reasoning})))
-            .await
-            .unwrap_or_else(|e| panic!("{reasoning}: {e}"));
         assert_eq!(
-            result.to_jsonld(&ledger_state.snapshot).expect("to_jsonld"),
+            answer_caller_forced(
+                &fluree,
+                ledger_id,
+                ReasoningModes::rdfs(),
+                None,
+                &entailment_query(json!({"reasoning": reasoning}))
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{reasoning}: {e}")),
             json!(["Alice"]),
             "{reasoning}: the caller's forced rdfs runs"
+        );
+        assert_eq!(
+            sparql_caller_forced(
+                &fluree,
+                ledger_id,
+                ReasoningModes::rdfs(),
+                &format!("# PRAGMA reasoning: {reasoning}\n")
+            )
+            .await
+            .unwrap_or_else(|e| panic!("SPARQL {reasoning}: {e}")),
+            1,
+            "SPARQL {reasoning}: the caller's forced rdfs runs"
+        );
+    }
+
+    // Nor is a mode the query names held against it by the config: where
+    // `f:datalogEnabled false` switches the wrapper's datalog off, a query
+    // naming datalog is not refused for asking, since its modes do not count.
+    let datalog_off = "it/config-reasoning-caller-force-datalog-off:main";
+    let fluree = seed_reasoning_defaults_with(
+        datalog_off,
+        "<urn:config:reasoning> f:reasoningModes f:rdfs .",
+        r"
+            <urn:config:main> f:datalogDefaults <urn:config:datalog> .
+            <urn:config:datalog> f:datalogEnabled false .
+            <urn:config:datalog> f:overrideControl f:OverrideNone .",
+    )
+    .await;
+    assert_eq!(
+        answer_caller_forced(
+            &fluree,
+            datalog_off,
+            ReasoningModes::rdfs().with_datalog(),
+            None,
+            &entailment_query(json!({"reasoning": "datalog"}))
+        )
+        .await
+        .expect("the caller's forced modes, datalog switched off by the config"),
+        json!(["Alice"])
+    );
+}
+
+/// Under a caller's own `Force` wrapper, what a query brings besides modes
+/// (query-time `rules`, a `rulesFrom`, an inline `ontology`) is refused
+/// rather than dropped: dropped, a query reading what they derive came back
+/// as if they had derived nothing. It does not matter whether the forced
+/// modes run datalog. The refusal is the caller's, not the config's.
+#[tokio::test]
+async fn a_callers_force_wrapper_refuses_the_querys_rules_rules_from_and_ontology() {
+    use fluree_db_query::ir::reasoning::ReasoningModes;
+
+    let ledger_id = "it/config-reasoning-caller-force-refuse:main";
+    let fluree = seed_reasoning_defaults_with(
+        ledger_id,
+        "<urn:config:reasoning> f:reasoningModes f:rdfs .",
+        "",
+    )
+    .await;
+    let rules_from = "it/config-reasoning-caller-force-rules:main#http://example.org/rules";
+    for forced in [
+        ReasoningModes::rdfs(),
+        ReasoningModes::default().with_datalog(),
+    ] {
+        let names = forced.mode_names();
+        for (extra, asked) in [
+            (
+                json!({"rules": [label_rule()]}),
+                "so a query cannot add query-time rules.",
+            ),
+            (
+                json!({"rulesFrom": rules_from}),
+                "so a query cannot name its own rules with rulesFrom.",
+            ),
+            (
+                json!({"reasoning": "rdfs", "ontology": {
+                    "@context": {
+                        "ex": "http://example.org/",
+                        "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+                    },
+                    "@id": "ex:nickname",
+                    "rdfs:subPropertyOf": {"@id": "ex:name"}
+                }}),
+                "so a query cannot add an inline ontology.",
+            ),
+        ] {
+            let what = format!("{names:?}: {asked}");
+            let result = answer_caller_forced(
+                &fluree,
+                ledger_id,
+                forced.clone(),
+                None,
+                &entailment_query(extra),
+            )
+            .await;
+            assert_caller_forced(result, asked, &what);
+        }
+        let result = sparql_caller_forced(
+            &fluree,
+            ledger_id,
+            forced.clone(),
+            &format!("# PRAGMA rules-from: {rules_from}\n"),
+        )
+        .await;
+        assert_caller_forced(
+            result,
+            "so a query cannot name its own rules with rulesFrom.",
+            &format!("{names:?}: SPARQL rules-from"),
+        );
+    }
+}
+
+/// The rules a caller's own wrapper brings are the caller's to bring, not
+/// query-time rules: they run on a view under a policy and where the ledger's
+/// config denies query-time rules to the request, which a query's own rules
+/// may not. They used to be refused there as if the query had sent them.
+#[tokio::test]
+async fn a_callers_wrapper_runs_its_own_rules() {
+    use fluree_db_api::ReasoningModePrecedence;
+    use fluree_db_query::ir::reasoning::ReasoningModes;
+
+    let ledger_id = "it/config-reasoning-caller-wrapper-rules:main";
+    let fluree = seed_reasoning_defaults_with(
+        ledger_id,
+        "<urn:config:reasoning> f:reasoningModes f:rdfs .",
+        r"
+            <urn:config:main> f:datalogDefaults <urn:config:datalog> .
+            <urn:config:datalog> f:allowQueryTimeRules false .
+            <urn:config:datalog> f:overrideControl f:OverrideNone .",
+    )
+    .await;
+    let policy = GovernanceOptions {
+        policy: Some(json!([{"f:action": "f:view", "f:allow": true}])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let label = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": "?v",
+        "where": {"@id": "ex:alice", "ex:label": "?v"}
+    });
+    let wrapper = ReasoningModes::default().with_rules(vec![label_rule()]);
+    for precedence in [
+        ReasoningModePrecedence::Force,
+        ReasoningModePrecedence::DefaultUnlessQueryOverrides,
+    ] {
+        for (policy, what) in [
+            (None, "config denies query-time rules"),
+            (Some(&policy), "and a view policy"),
+        ] {
+            let what = format!("{precedence:?}, {what}");
+            assert_eq!(
+                answer_caller_wrapped(
+                    &fluree,
+                    ledger_id,
+                    wrapper.clone(),
+                    precedence,
+                    policy,
+                    &label
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}")),
+                json!(["Alice"]),
+                "{what}: the wrapper's rule runs"
+            );
+        }
+    }
+
+    // The query's own rules are still refused there, the wrapper's beside them
+    // or not.
+    let mut own = label.clone();
+    own["rules"] = json!([label_rule()]);
+    let err = answer_caller_wrapped(
+        &fluree,
+        ledger_id,
+        wrapper,
+        ReasoningModePrecedence::DefaultUnlessQueryOverrides,
+        Some(&policy),
+        &own,
+    )
+    .await
+    .expect_err("a restricted caller's own rules");
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not allow query-time datalog rules for this request"),
+        "{err}"
+    );
+}
+
+/// A restricted caller's own rules under a `Force` wrapper are refused, not
+/// dropped by the wrapper before the policy gate could see them.
+#[tokio::test]
+async fn a_restricted_callers_rules_under_a_force_wrapper_are_refused() {
+    use fluree_db_query::ir::reasoning::ReasoningModes;
+
+    let ledger_id = "it/config-reasoning-caller-force-policy:main";
+    let fluree = seed_reasoning_defaults_with(
+        ledger_id,
+        "<urn:config:reasoning> f:reasoningModes f:rdfs .",
+        "",
+    )
+    .await;
+    let policy = GovernanceOptions {
+        policy: Some(json!([{"f:action": "f:view", "f:allow": true}])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let query = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": "?v",
+        "where": {"@id": "ex:alice", "ex:label": "?v"},
+        "rules": [label_rule()]
+    });
+    for forced in [
+        ReasoningModes::rdfs(),
+        ReasoningModes::default().with_datalog(),
+    ] {
+        let what = format!("{:?}: refused, not dropped", forced.mode_names());
+        assert_caller_forced(
+            answer_caller_forced(&fluree, ledger_id, forced, Some(&policy), &query).await,
+            "so a query cannot add query-time rules.",
+            &what,
         );
     }
 }

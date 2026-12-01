@@ -1719,12 +1719,17 @@ impl Fluree {
     /// reasoning on, query-time rules or an inline ontology under them, and
     /// datalog where `f:datalogEnabled false` applies. A mode the config's
     /// own defaults supply is not the query's doing and is not refused.
+    /// Under the caller's own `Force` wrapper the query's modes are overridden
+    /// without a word, but its rules, `rulesFrom` and ontology are refused
+    /// as under the config's.
     ///
     /// `under_view_policy` is true when a non-root view policy applies —
     /// `!db.is_root()` for a single view, `dataset.any_non_root_policy()`
     /// for a dataset. A query that supplies rules there, or names a
     /// `rulesFrom`, is refused; config-sourced rules attach afterwards
-    /// because they're admin-controlled.
+    /// because they're admin-controlled, and so do rules a reasoning wrapper
+    /// carries. The gates judge the rules the query itself brought, read
+    /// before a wrapper replaces its modes.
     ///
     /// Which stored rules run is settled here, into the executable's
     /// `ReasoningConfig` and nowhere else: the ledger's own (its query
@@ -1748,8 +1753,14 @@ impl Fluree {
         // What the query itself asked for, before the view's and the config's
         // defaults have their say: a mode the config then won't run is
         // refused below rather than dropped.
-        let asked = executable.reasoning.modes.mode_names();
+        let mut asked = executable.reasoning.modes.mode_names();
         let asked_none = executable.reasoning.modes.is_disabled();
+        // The rules the query itself brings, read before a wrapper replaces
+        // its modes: the gates below judge the caller's own rules, so a
+        // restricted caller's are refused rather than replaced away, and rules
+        // a wrapper carries (the embedding application's) are not taken for
+        // the caller's.
+        let caller_rules = CallerRules::of(&executable.reasoning.modes);
         let mut config_forced = false;
 
         // Apply wrapper reasoning if applicable
@@ -1764,23 +1775,37 @@ impl Fluree {
             // survives is decided below by `ConfigReasoningBudget::apply`
             // (override control), not by mode precedence.
             if let Some(effective) = db.effective_reasoning(query_has_reasoning, query_disabled) {
-                if db.config_forces_reasoning() {
-                    // The config decides this request's reasoning. Rules or
-                    // axioms the query brings would be replaced with it, so
-                    // the query is refused rather than answered without them.
+                if db.reasoning_precedence() == crate::view::ReasoningModePrecedence::Force {
+                    // The wrapper decides this request's reasoning: the
+                    // ledger's config, or the application serving the request.
+                    // Rules or axioms the query brings would be replaced with
+                    // it, so the query is refused rather than answered without
+                    // them. Its modes are refused only where the config forces
+                    // them (below); a caller's own wrapper overrides them
+                    // without a word, as it documents.
+                    let from_config = db.config_forces_reasoning();
+                    let refuse = |asked: &str| {
+                        if from_config {
+                            reasoning_set_by_config(effective, asked)
+                        } else {
+                            reasoning_set_by_caller(asked)
+                        }
+                    };
                     if !executable.reasoning.modes.rules.is_empty() {
-                        return Err(reasoning_set_by_config(effective, "add query-time rules"));
+                        return Err(refuse("add query-time rules"));
                     }
                     if executable.reasoning.modes.rules_from.is_some() {
-                        return Err(reasoning_set_by_config(
-                            effective,
-                            "name its own rules with rulesFrom",
-                        ));
+                        return Err(refuse("name its own rules with rulesFrom"));
                     }
                     if executable.reasoning.modes.ontology.is_some() {
-                        return Err(reasoning_set_by_config(effective, "add an inline ontology"));
+                        return Err(refuse("add an inline ontology"));
                     }
-                    config_forced = true;
+                    config_forced = from_config;
+                    if !from_config {
+                        // The query's modes do not count under the caller's
+                        // wrapper, so no later check holds them against it.
+                        asked.clear();
+                    }
                 }
                 // Every field the query set that is not a mode selection has
                 // to be carried across the mode replacement: wrapper modes
@@ -1846,14 +1871,12 @@ impl Fluree {
                 // or a rulesFrom, which turn it on) is refused; datalog a
                 // reasoning default turned on is switched off without a word.
                 if asked.contains(&"datalog") && executable.reasoning.modes.datalog {
-                    return Err(datalog_not_allowed(CallerRules::of(
-                        &executable.reasoning.modes,
-                    )));
+                    return Err(datalog_not_allowed(caller_rules));
                 }
                 executable.reasoning.modes.datalog = false;
             }
             if !db.query_time_rules_allowed() {
-                if let Some(rules) = CallerRules::of(&executable.reasoning.modes) {
+                if let Some(rules) = caller_rules {
                     return Err(query_time_rules_not_allowed(rules));
                 }
             }
@@ -1871,9 +1894,10 @@ impl Fluree {
         // predicate came back empty, which reads as "the rules derived nothing".
         //
         // A `rulesFrom` is the same grant: the caller picks the rules, here
-        // by naming where they are stored.
+        // by naming where they are stored. Rules a reasoning wrapper carries
+        // are the embedding application's, not the caller's.
         if under_view_policy {
-            if let Some(rules) = CallerRules::of(&executable.reasoning.modes) {
+            if let Some(rules) = caller_rules {
                 return Err(query_time_rules_under_policy(rules));
             }
         }
@@ -2431,6 +2455,21 @@ fn reasoning_set_by_config(config: &fluree_db_query::ir::ReasoningModes, asked: 
          under an f:overrideControl that does not allow this request to change it), so a \
          query cannot {asked}. Leave it out of the query, or ask with an identity the \
          override control allows"
+    ))
+}
+
+/// The refusal for what a query brings besides modes (query-time `rules`, a
+/// `rulesFrom`, an inline `ontology`, as `asked` says) under the caller's own
+/// `Force` reasoning wrapper
+/// ([`ReasoningModePrecedence::Force`](crate::view::ReasoningModePrecedence::Force)):
+/// the application serving the request fixed its reasoning. The query's
+/// modes are overridden without a word, as that wrapper documents; these
+/// went with them, and a query reading what they derive came back as if
+/// they had derived nothing.
+fn reasoning_set_by_caller(asked: &str) -> ApiError {
+    ApiError::invalid_query(format!(
+        "the reasoning for this request is fixed by the application serving it (a Force \
+         reasoning wrapper on the view), so a query cannot {asked}. Leave it out of the query"
     ))
 }
 
