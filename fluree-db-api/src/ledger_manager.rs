@@ -926,7 +926,16 @@ impl LedgerHandle {
     /// remote index replaces the installed one (see
     /// [`InstalledIndex::is_replaced_by`]).
     pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
-        let (_, local) = self.state_metrics().await;
+        let (local, instance) = {
+            let state = self.inner.state.read().await;
+            let instance = state.ns_record.as_ref().and_then(NsRecord::instance);
+            (state.installed_index(), instance)
+        };
+        // Another ledger under the name: its revisions start again, so they
+        // cannot say the cache is current.
+        if matches!((&remote.instance, &instance), (Some(a), Some(b)) if a != b) {
+            return FreshnessCheck::Stale;
+        }
         let stale = local.is_replaced_by(
             remote.index_t,
             remote.index_head_id.as_ref(),
@@ -1222,6 +1231,10 @@ pub struct RemoteWatermark {
     /// (`NsRecord::index_seq`), `0` when the remote does not count: a
     /// watermark that is not later than the installed head is not stale.
     pub index_seq: u64,
+    /// The ledger the heads belong to, when the remote says: heads of
+    /// another (one re-created under the name) are not comparable, and its
+    /// revisions start again.
+    pub instance: Option<fluree_db_core::InstanceId>,
     /// When this watermark was last updated
     pub updated_at: Instant,
 }
@@ -3830,6 +3843,7 @@ mod tests {
             index_t: 8,
             index_head_id: None,
             index_seq: 0,
+            instance: None,
             updated_at: Instant::now(),
         };
 

@@ -1775,6 +1775,60 @@ async fn race_reload_with_reindex(collect_old_roots: bool) {
     assert_eq!(handle.state_metrics().await.1.id, Some(latest.root_id));
 }
 
+/// A peer watermark of a ledger re-created under the name is stale against a
+/// cache of the earlier one, though its revision is lower: revisions start
+/// again with the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watermark_of_a_recreated_ledger_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger_id = "recreate:main";
+    let create = || {
+        let writer = &writer;
+        async move {
+            let ledger = writer.create_ledger(ledger_id).await.unwrap();
+            writer
+                .insert(
+                    ledger,
+                    &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "alice"}),
+                )
+                .await
+                .unwrap();
+            writer.reindex(ledger_id, Default::default()).await.unwrap();
+        }
+    };
+    create().await;
+    writer.reindex(ledger_id, Default::default()).await.unwrap();
+    let (peer, _lookup) = peer_with_paused_lookup(&dir, ledger_id, false);
+    let handle = peer.ledger_cached(ledger_id).await.unwrap();
+
+    writer
+        .drop_ledger("recreate", fluree_db_api::DropMode::Hard)
+        .await
+        .unwrap();
+    create().await;
+    let record = writer
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.index_seq > 0);
+    assert!(record.index_seq < handle.state_metrics().await.1.seq);
+    let watermark = fluree_db_api::RemoteWatermark {
+        commit_t: record.commit_t,
+        index_t: record.index_t,
+        index_head_id: record.index_head_id.clone(),
+        index_seq: record.index_seq,
+        instance: record.instance(),
+        updated_at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        handle.check_freshness(&watermark).await,
+        fluree_db_api::FreshnessCheck::Stale
+    );
+}
+
 /// A reload that read a later index revision with earlier commits does not
 /// drop a commit the cache took during the load: the revision says the index
 /// moved, not that the commits were reset, and the nameservice holds the

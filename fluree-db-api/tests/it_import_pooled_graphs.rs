@@ -3377,6 +3377,7 @@ async fn a_cached_reader_follows_a_reset_back() {
         index_t: 0,
         index_head_id: None,
         index_seq: first_clear.index_seq,
+        instance: None,
         updated_at: std::time::Instant::now(),
     };
     assert_eq!(
@@ -3646,6 +3647,7 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         index_t: root.index_t,
         index_head_id: Some(compacted_root.clone()),
         index_seq: compacted_seq,
+        instance: None,
         updated_at: std::time::Instant::now(),
     };
     assert_eq!(

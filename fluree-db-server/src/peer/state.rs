@@ -382,6 +382,7 @@ impl fluree_db_api::FreshnessSource for PeerState {
                 .as_deref()
                 .and_then(|s| s.parse::<fluree_db_core::ContentId>().ok()),
             index_seq: w.index_seq,
+            instance: w.instance.clone(),
             updated_at: w.last_updated,
         })
     }
