@@ -283,7 +283,18 @@ impl FlakeValue {
     /// the trailing zeros it was written with, so `1.50` is `1.5`, as the
     /// index keys it. Arithmetic keeps the scale it computes.
     pub fn decimal(value: BigDecimal) -> Self {
-        FlakeValue::Decimal(Box::new(value.normalized()))
+        use num_traits::{ToPrimitive, Zero};
+        // Most decimals have no trailing zero to strip, and `normalized()`
+        // round-trips the digits through base 10 even then.
+        let normalize = {
+            let (digits, scale) = value.as_bigint_and_scale();
+            if digits.is_zero() {
+                scale != 0
+            } else {
+                digits.magnitude().to_u64().is_none_or(|m| m % 10 == 0)
+            }
+        };
+        FlakeValue::Decimal(Box::new(if normalize { value.normalized() } else { value }))
     }
 
     /// A double read from text or a number, as it is stored: `-0.0` as `0.0`,
@@ -1900,6 +1911,38 @@ mod tests {
         // String that exceeds i64
         let val = parse_integer(&serde_json::json!("99999999999999999999")).unwrap();
         assert!(matches!(val, FlakeValue::BigInt(_)));
+    }
+
+    #[test]
+    fn decimal_is_built_as_its_normalized_value() {
+        use std::str::FromStr;
+        for text in [
+            "1.50",
+            "100.00",
+            "-0.00",
+            "0",
+            "0.0",
+            "1.5",
+            "-1.5",
+            "123",
+            "1E+2",
+            "-120",
+            "0.000100",
+            "18446744073709551615",
+            "184467440737095516150.0",
+            "-1844674407370955161500",
+        ] {
+            let value = BigDecimal::from_str(text).unwrap();
+            let FlakeValue::Decimal(built) = FlakeValue::decimal(value.clone()) else {
+                unreachable!()
+            };
+            let normalized = value.normalized();
+            assert_eq!(
+                built.as_bigint_and_scale(),
+                normalized.as_bigint_and_scale(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
