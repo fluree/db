@@ -188,11 +188,14 @@ pub struct NsRecord {
     /// Transaction time of latest index
     pub index_t: i64,
 
-    /// How many times this branch's index head has changed: each publish, a
-    /// replacement at the same `t`, a reset and a cleared head add one.
-    /// Readers order two heads of a branch by it alone, since `index_t` can
-    /// repeat (a replacement) or fall (a reset). `0` when no change was
-    /// recorded with a sequence; such a head is ordered by `index_t`.
+    /// The revision of this branch's index head. It rises with every change
+    /// of the head (a publish, a replacement at the same `t`, a
+    /// compare-and-set, a reset, a cleared head) and may rise on a write that
+    /// leaves the head as it was. Readers order two heads of a branch by it
+    /// alone, since `index_t` can repeat (a replacement) or fall (a reset),
+    /// and take a later revision naming the root they hold as that head.
+    /// `0` when the head's revision is not known; such a head is ordered by
+    /// `index_t`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub index_seq: u64,
 
