@@ -608,13 +608,14 @@ fn lit_to_comparable(
     }
 }
 
-/// Whether a datatype constraint is exactly xsd:float.
+/// Whether a datatype constraint is exactly xsd:float: the one test
+/// FILTER and bound pushdown share
+/// ([`fluree_db_core::datatypes::is_xsd_float_datatype`]), so the two cannot
+/// disagree on which values round to single precision.
 pub(crate) fn is_xsd_float(dtc: &DatatypeConstraint) -> bool {
     matches!(
         dtc,
-        DatatypeConstraint::Explicit(sid)
-            if sid.namespace_code == fluree_vocab::namespaces::XSD
-                && sid.name.as_ref() == fluree_vocab::xsd_names::FLOAT
+        DatatypeConstraint::Explicit(sid) if fluree_db_core::datatypes::is_xsd_float_datatype(sid)
     )
 }
 
