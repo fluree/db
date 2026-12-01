@@ -147,9 +147,8 @@ small named graphs share keeps the same four with the graph compared last
 object, its leaflets are segmented by `o_type`: IRI references form one
 contiguous partition and each literal type forms its own. This makes both reverse
 traversal (`?s ?p <iri>`, with `o_type = IRI_REF` pinned) and bound-literal scans
-inexpensive. For example, `fast_string_prefix_count_all` answers `COUNT(*)` with
-`FILTER(STRSTARTS(?o,"Com"))` by scanning OPST slices bounded by the string
-dictionary ID range for that prefix. `BinaryScanOperator` therefore prefers OPST
+inexpensive. For example, a scan with `FILTER(STRSTARTS(?o,"Com"))` can read
+only the OPST slices bounded by the string dictionary ID range for that prefix. `BinaryScanOperator` therefore prefers OPST
 when only the object is bound (subject and predicate unbound), with one exception
 described under [Limits](#limits-and-deliberate-trade-offs).
 
@@ -571,7 +570,7 @@ planned and executed paths can be compared without a lock on the hot path.
 |---|---|---|
 | [`fast_post_order_limit`](../../fluree-db-query/src/fast_post_order_limit.rs) | `ORDER BY DESC(?o) LIMIT k`, optionally with `?s a <Class>` | POST is ordered `(p_id, o_type, o_key, o_i, s_id)`, so for an order-preserving `o_type` the end of the predicate range holds the top-k. Leaves are read backward, only surviving rows are decoded, and reading stops at `OFFSET+LIMIT`. Separate base and overlay-merging variants |
 | [`fast_string_fold`](../../fluree-db-query/src/fast_string_fold.rs) | `COUNT(*)` with `REGEX`/`CONTAINS`; `SUM(STRLEN(?o))` and variants | POST places equal strings adjacently, so the function is evaluated once per distinct value (`O(distinct)` rather than `O(rows)`), reading the dictionary in ascending ID order |
-| [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges and bounded OPST slices instead of a full partition scan; elsewhere, or with unindexed novelty, it declines |
+| [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges: POST leaflets wholly inside them are counted from their directories, and only boundary leaflets and leaflets novelty touches are decoded, novelty reconciled by full fact identity. Elsewhere it declines |
 | [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects OPST subject lists for each constant constraint, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
 
 ### Fused aggregates
@@ -756,9 +755,11 @@ where the query allows it.
 **Fast paths have preconditions.** All require single-ledger execution, no
 `from_t`, and a graph with index trees of its own; a small named graph in the
 pooled tree takes the generic pipeline. Most require root or no policy; single-predicate fast paths also run
-under a policy that provably does not cover their predicate. Fast paths that
-read only the index directory need a current index, with no unindexed novelty.
-Cursor-based ones tolerate novelty, and the count planner and `+`-path counts
+under a policy that provably does not cover their predicate. Most fast paths
+that read only the index directory need a current index, with no unindexed
+novelty; the string-prefix and numeric-range counts reconcile novelty on the
+predicate block by block, and the string folds run under novelty that does not
+touch their predicate. Cursor-based ones tolerate novelty, and the count planner and `+`-path counts
 also answer a `to_t` before the index point by replaying the history sidecar.
 Where a precondition fails, the generic pipeline returns the same results,
 without the fast-path speedup.
