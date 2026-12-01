@@ -317,6 +317,41 @@ fn types_per_subject_edge(stats: &IndexStats, predicate_sids: &[Sid]) -> HashMap
     let mut typed: HashMap<&Sid, u64> = HashMap::new();
     let mut facts: HashMap<&Sid, u64> = HashMap::new();
     let graphs = stats.graphs.as_deref().unwrap_or_default();
+    // Per-graph tables in the statistics store, none here: the union, which
+    // forgetting a graph takes its table out of, over the graphs left.
+    if let Some(union) = stats
+        .classes
+        .as_deref()
+        .filter(|_| stats.class_placement.detail_in_store())
+    {
+        let untabled = properties_in(
+            graphs
+                .iter()
+                .filter(|g| !crate::graph_registry::drop_may_take(g.g_id)),
+            predicate_sids,
+        );
+        for p in graphs
+            .iter()
+            .flat_map(|g| g.properties.iter())
+            .filter(|p| p.count > 0)
+        {
+            if let Some(sid) = predicate_sids.get(p.p_id as usize) {
+                *facts.entry(sid).or_insert(0) += p.count;
+            }
+        }
+        for usage in union.iter().flat_map(|c| &c.properties) {
+            *typed.entry(&usage.property_sid).or_insert(0) +=
+                usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+        }
+        return facts
+            .into_iter()
+            .filter(|(sid, _)| !untabled.contains(sid))
+            .map(|(sid, count)| {
+                let typed = typed.get(sid).copied().unwrap_or(0);
+                (sid.clone(), typed as f64 / count as f64)
+            })
+            .collect();
+    }
     let untabled = untabled_properties(graphs, predicate_sids);
     for graph in graphs {
         let Some(classes) = graph.classes.as_deref() else {
@@ -862,6 +897,8 @@ mod tests {
             );
             stats.class_placement = crate::index_stats::ClassPlacement::DetailInStore;
             let wide = derive_types_per_subject_edge(&stats, &sids);
+            let by_graph = derive_types_per_subject_edge_by_graph(&stats, &sids);
+            assert_eq!(wide, by_graph, "the two derivations agree");
             (wide.get(&p).copied(), wide.get(&q).copied())
         };
         let user_graphs = || {

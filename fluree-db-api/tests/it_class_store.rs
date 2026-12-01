@@ -557,6 +557,44 @@ async fn a_dropped_graph_leaves_the_union_whichever_way_it_is_kept() {
         "{dropped:?}"
     );
     assert_eq!(unions(&fluree, LEDGER).await, dropped);
+    // The planner's types-per-edge ratios, derived graph by graph after a
+    // drop, read the same with the tables in the store.
+    let ratios = |ledger: &'static str| {
+        let fluree = fluree.clone();
+        async move {
+            let state = fluree
+                .ledger_cached(ledger)
+                .await
+                .unwrap()
+                .clone_state()
+                .await;
+            let store = state
+                .binary_store
+                .as_ref()
+                .and_then(|te| {
+                    std::sync::Arc::clone(&te.0)
+                        .downcast::<fluree_db_binary_index::BinaryIndexStore>()
+                        .ok()
+                })
+                .unwrap();
+            let ratios = fluree_db_core::stats_view::derive_types_per_subject_edge_by_graph(
+                state.snapshot.stats.as_ref().unwrap(),
+                store.p_sid_table(),
+            );
+            let mut ratios: Vec<_> = ratios
+                .into_iter()
+                .map(|(sid, r)| (sid.name.to_string(), r))
+                .collect();
+            ratios.sort_by(|a, b| a.0.cmp(&b.0));
+            ratios
+        }
+    };
+    let inline_ratios = ratios(INLINE).await;
+    assert!(
+        inline_ratios.iter().any(|(name, _)| name == "v"),
+        "{inline_ratios:?}"
+    );
+    assert_eq!(ratios(LEDGER).await, inline_ratios);
 
     for ledger in [LEDGER, INLINE] {
         update(
