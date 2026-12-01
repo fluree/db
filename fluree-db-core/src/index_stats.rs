@@ -531,24 +531,6 @@ impl IndexStats {
         }
     }
 
-    /// Graph `g_id`'s class table as these stats hold it: in its graph's
-    /// entry, or with the tables held for the fill.
-    pub fn held_graph_classes(&self, g_id: GraphId) -> Option<&SharedList<ClassStatEntry>> {
-        let filled = self
-            .graphs
-            .iter()
-            .flatten()
-            .find(|g| g.g_id == g_id)
-            .and_then(|g| g.classes.as_ref());
-        filled.or_else(|| {
-            self.graph_classes
-                .iter()
-                .flatten()
-                .find(|(g, _)| *g == g_id)
-                .map(|(_, c)| c)
-        })
-    }
-
     /// The per-graph class tables, wherever they are held: in
     /// [`Self::graphs`] once filled, else in [`Self::graph_classes`].
     pub fn per_graph_classes(&self) -> impl Iterator<Item = (GraphId, &[ClassStatEntry])> {

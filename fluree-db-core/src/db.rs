@@ -720,7 +720,12 @@ impl LedgerSnapshot {
     /// union as it was, as before tables left it at all, until a later call
     /// finds it read.
     pub fn forget_graph_stats(&mut self, g_ids: &[crate::GraphId]) {
-        self.forget_class_union(g_ids);
+        if g_ids.is_empty() {
+            return;
+        }
+        // A whole-ledger drop names every graph: membership by set.
+        let g_ids: std::collections::HashSet<crate::GraphId> = g_ids.iter().copied().collect();
+        self.forget_class_union(&g_ids);
         let Some(stats) = self.stats.as_mut() else {
             return;
         };
@@ -754,27 +759,41 @@ impl LedgerSnapshot {
         stats.size = stats.size.saturating_sub(size);
     }
 
-    fn forget_class_union(&mut self, g_ids: &[crate::GraphId]) {
+    fn forget_class_union(&mut self, g_ids: &std::collections::HashSet<crate::GraphId>) {
         let Some(stats) = self.stats.as_ref().filter(|s| s.classes.is_some()) else {
             return;
         };
-        let in_store = stats.class_placement.detail_in_store();
+        let pending = g_ids
+            .iter()
+            .filter(|g| !self.class_union_forgotten.contains(g));
         let mut forgotten = Vec::new();
         let mut tables = Vec::new();
-        for &g_id in g_ids {
-            if self.class_union_forgotten.contains(&g_id) || forgotten.contains(&g_id) {
-                continue;
+        if stats.class_placement.detail_in_store() {
+            for &g_id in pending {
+                let Some(table) = self.class_tables.as_ref().and_then(|s| s.class_table(g_id))
+                else {
+                    continue;
+                };
+                forgotten.push(g_id);
+                tables.extend((!table.is_empty()).then_some(table));
             }
-            let table = if in_store {
-                match self.class_tables.as_ref().and_then(|s| s.class_table(g_id)) {
-                    Some(table) => Some(table),
-                    None => continue,
+        } else {
+            forgotten.extend(pending.copied());
+            // One pass over the graphs, not a search per dropped graph.
+            let held = stats
+                .graphs
+                .iter()
+                .flatten()
+                .filter_map(|g| g.classes.as_ref().map(|c| (g.g_id, c)))
+                .chain(stats.graph_classes.iter().flatten().map(|(g, c)| (*g, c)));
+            for (g_id, table) in held {
+                if g_ids.contains(&g_id)
+                    && !self.class_union_forgotten.contains(&g_id)
+                    && !table.is_empty()
+                {
+                    tables.push(table.clone());
                 }
-            } else {
-                stats.held_graph_classes(g_id).cloned()
-            };
-            forgotten.push(g_id);
-            tables.extend(table.filter(|t| !t.is_empty()));
+            }
         }
         if forgotten.is_empty() {
             return;
