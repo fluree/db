@@ -230,14 +230,51 @@ impl SparseClassMembership {
 }
 
 const CLASS_MEMBERSHIP_BUCKETS: usize = 256;
-/// A type entry (`.types` sidecar record, class-membership partition entry):
-/// `[g_id: u32 LE][subject: u64 LE][class: u64 LE]`.
-pub(crate) const TYPES_RECORD_BYTES: usize = 20;
-const CLASS_MEMBERSHIP_ENTRY_BYTES: usize = TYPES_RECORD_BYTES;
+/// A `.types` sidecar record, one `rdf:type` event of a chunk:
+/// `[g_id: u32 LE][subject: u64 LE][class: u64 LE][t: u32 LE][op: u8]`.
+pub(crate) const TYPES_RECORD_BYTES: usize = 25;
+/// A class-membership partition entry: `[g_id: u32 LE][subject: u64 LE][class: u64 LE]`.
+const CLASS_MEMBERSHIP_ENTRY_BYTES: usize = 20;
 
-/// Decode one [`TYPES_RECORD_BYTES`] record as `(g_id, subject, class)`.
+/// One `rdf:type` event from a `.types` sidecar.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypeEvent {
+    pub g_id: fluree_db_core::GraphId,
+    pub subject: u64,
+    pub class: u64,
+    pub t: u32,
+    /// 1 asserts the type, 0 retracts it.
+    pub op: u8,
+}
+
+/// Append `record`'s `rdf:type` event to a `.types` sidecar.
+pub(crate) fn write_type_event(
+    w: &mut impl std::io::Write,
+    record: &fluree_db_binary_index::format::run_record::RunRecord,
+) -> io::Result<()> {
+    w.write_all(&record.g_id.to_le_bytes())?;
+    w.write_all(&record.s_id.as_u64().to_le_bytes())?;
+    w.write_all(&record.o_key.to_le_bytes())?;
+    w.write_all(&record.t.to_le_bytes())?;
+    w.write_all(&[record.op])
+}
+
+/// Decode one [`TYPES_RECORD_BYTES`] sidecar record.
 #[inline]
-pub(crate) fn decode_types_record(chunk: &[u8]) -> (fluree_db_core::GraphId, u64, u64) {
+pub(crate) fn decode_types_record(chunk: &[u8]) -> TypeEvent {
+    TypeEvent {
+        g_id: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+        subject: u64::from_le_bytes(chunk[4..12].try_into().unwrap()),
+        class: u64::from_le_bytes(chunk[12..20].try_into().unwrap()),
+        t: u32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+        op: chunk[24],
+    }
+}
+
+/// Decode one [`CLASS_MEMBERSHIP_ENTRY_BYTES`] partition entry as
+/// `(g_id, subject, class)`.
+#[inline]
+fn decode_type_entry(chunk: &[u8]) -> (fluree_db_core::GraphId, u64, u64) {
     (
         u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
         u64::from_le_bytes(chunk[4..12].try_into().unwrap()),
@@ -311,7 +348,7 @@ fn read_type_entries(path: &Path) -> io::Result<Vec<TypeEntry>> {
     file.read_exact(&mut bytes)?;
     let mut entries = Vec::with_capacity(len / CLASS_MEMBERSHIP_ENTRY_BYTES);
     for chunk in bytes.chunks_exact(CLASS_MEMBERSHIP_ENTRY_BYTES) {
-        let (g_id, subject, class) = decode_types_record(chunk);
+        let (g_id, subject, class) = decode_type_entry(chunk);
         entries.push(TypeEntry {
             g_id,
             subject,
@@ -602,7 +639,17 @@ impl ClassMembership {
 
             for _ in 0..entry_count {
                 reader.read_exact(&mut buf)?;
-                let (g_id, s_local, c_local) = decode_types_record(&buf);
+                // An import asserts; it carries no retraction to net.
+                let TypeEvent {
+                    g_id,
+                    subject: s_local,
+                    class: c_local,
+                    op,
+                    ..
+                } = decode_types_record(&buf);
+                if op != 1 {
+                    continue;
+                }
                 let s_global = remap.get(s_local as usize)?;
                 let c_global = remap.get(c_local as usize)?;
                 distinct_classes.insert(c_global);
@@ -750,35 +797,65 @@ impl ClassMembership {
     /// Used by the full rebuild path (`rebuild.rs`) where `.types` sidecars are
     /// written after chunk-local → global remapping (no `MmapSubjectRemap` needed).
     ///
+    /// A subject holds a class whose latest type event asserts it, and at one
+    /// `t` the assertion, as the rebuild's merge decides which fact the index
+    /// holds: a type retracted later is no longer the subject's. Only the
+    /// facts some event retracts are netted, so a history without
+    /// retractions streams as an import does.
+    ///
     /// Wire format: [`TYPES_RECORD_BYTES`] per entry.
     pub fn build_from_global_types(types_paths: &[PathBuf]) -> io::Result<Option<Self>> {
-        use std::io::{BufReader, Read};
-
-        let mut builder = ClassMembershipBuilder::new();
-        let mut saw_sidecar = false;
-        let mut buf = [0u8; TYPES_RECORD_BYTES];
-
-        for types_path in types_paths {
-            if !types_path.exists() {
-                continue;
-            }
-            saw_sidecar = true;
-            let file = std::fs::File::open(types_path)?;
-            let entry_count = file.metadata()?.len() / TYPES_RECORD_BYTES as u64;
-            let mut reader = BufReader::new(file);
-
-            for _ in 0..entry_count {
-                reader.read_exact(&mut buf)?;
-                let (g_id, s_global, c_global) = decode_types_record(&buf);
-                builder.add(g_id, s_global, c_global);
-            }
-        }
-
-        if !saw_sidecar {
+        let paths: Vec<&PathBuf> = types_paths.iter().filter(|p| p.exists()).collect();
+        if paths.is_empty() {
             return Ok(None);
+        }
+        type Fact = (fluree_db_core::GraphId, u64, u64);
+        // Each retracted fact's latest retraction.
+        let mut retracted: FxHashMap<Fact, u32> = FxHashMap::default();
+        for_each_type_event(&paths, |e| {
+            if e.op == 0 {
+                let t = retracted.entry((e.g_id, e.subject, e.class)).or_insert(0);
+                *t = (*t).max(e.t);
+            }
+        })?;
+        let mut builder = ClassMembershipBuilder::new();
+        // A retracted fact's latest assertion.
+        let mut reasserted: FxHashMap<Fact, u32> = FxHashMap::default();
+        for_each_type_event(&paths, |e| {
+            if e.op != 1 {
+                return;
+            }
+            let fact = (e.g_id, e.subject, e.class);
+            if retracted.contains_key(&fact) {
+                let t = reasserted.entry(fact).or_insert(0);
+                *t = (*t).max(e.t);
+            } else {
+                builder.add(e.g_id, e.subject, e.class);
+            }
+        })?;
+        for (fact, asserted_t) in reasserted {
+            if asserted_t >= retracted[&fact] {
+                builder.add(fact.0, fact.1, fact.2);
+            }
         }
         Ok(Some(builder.finish()))
     }
+}
+
+/// Every type event in the `.types` sidecars `paths`, in file order.
+fn for_each_type_event(paths: &[&PathBuf], mut f: impl FnMut(TypeEvent)) -> io::Result<()> {
+    use std::io::{BufReader, Read};
+    let mut buf = [0u8; TYPES_RECORD_BYTES];
+    for path in paths {
+        let file = std::fs::File::open(path)?;
+        let entry_count = file.metadata()?.len() / TYPES_RECORD_BYTES as u64;
+        let mut reader = BufReader::new(file);
+        for _ in 0..entry_count {
+            reader.read_exact(&mut buf)?;
+            f(decode_types_record(&buf));
+        }
+    }
+    Ok(())
 }
 
 /// Accumulates subject→class membership, starting on the compact 64-class
@@ -2382,18 +2459,64 @@ mod tests {
         assert_eq!(flat_stats.class_prop_refs, hier_stats.class_prop_refs);
     }
 
-    /// Helper: write `.types` sidecar entries (g_id, s_id, class_sid64).
+    /// Helper: write `.types` sidecar entries (g_id, s_id, class_sid64), each
+    /// asserted at `t` 1.
     fn write_types_sidecar(
         path: &std::path::Path,
         entries: &[(fluree_db_core::GraphId, u64, u64)],
     ) {
+        let events: Vec<_> = entries.iter().map(|&(g, s, c)| (g, s, c, 1, 1)).collect();
+        write_type_events(path, &events);
+    }
+
+    /// Helper: write `.types` sidecar events (g_id, s_id, class_sid64, t, op).
+    fn write_type_events(
+        path: &std::path::Path,
+        events: &[(fluree_db_core::GraphId, u64, u64, u32, u8)],
+    ) {
         use std::io::Write;
         let mut file = std::fs::File::create(path).unwrap();
-        for (g_id, s_id, c_id) in entries {
+        for &(g_id, s_id, c_id, t, op) in events {
             file.write_all(&g_id.to_le_bytes()).unwrap();
             file.write_all(&s_id.to_le_bytes()).unwrap();
             file.write_all(&c_id.to_le_bytes()).unwrap();
+            file.write_all(&t.to_le_bytes()).unwrap();
+            file.write_all(&[op]).unwrap();
         }
+    }
+
+    /// A subject holds a class whose latest type event asserts it, across
+    /// sidecars: a type retracted later is gone, one asserted again after
+    /// its retraction is back, and at one `t` the assertion holds.
+    #[test]
+    fn class_membership_nets_retracted_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (1000, 2000, 3000);
+        let first = dir.path().join("chunk_00000.types");
+        let second = dir.path().join("chunk_00001.types");
+        // Subject 1: A asserted, then retracted. Subject 2: B asserted,
+        // retracted, asserted again. Subject 3: C retracted and asserted at
+        // one t.
+        write_type_events(&first, &[(0, 1, a, 1, 1), (0, 2, b, 1, 1), (0, 3, c, 2, 1)]);
+        write_type_events(
+            &second,
+            &[
+                (0, 1, a, 2, 0),
+                (0, 2, b, 2, 0),
+                (0, 2, b, 3, 1),
+                (0, 3, c, 2, 0),
+            ],
+        );
+        let membership = ClassMembership::build_from_global_types(&[first, second])
+            .unwrap()
+            .unwrap();
+        let mut buf = Vec::new();
+        membership.collect_classes(0, 1, &mut buf);
+        assert!(buf.is_empty(), "retracted later");
+        membership.collect_classes(0, 2, &mut buf);
+        assert_eq!(buf, vec![b], "asserted again");
+        membership.collect_classes(0, 3, &mut buf);
+        assert_eq!(buf, vec![c], "the assertion holds at one t");
     }
 
     fn write_identity_subject_remap(path: &std::path::Path, len: u64) {

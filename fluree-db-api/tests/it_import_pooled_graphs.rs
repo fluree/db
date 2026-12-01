@@ -1002,6 +1002,9 @@ const DIFFERENTIAL_QUERIES: &[&str] = &[
     "SELECT ?s WHERE { GRAPH ex:g1 { ?s a ex:C } }",
     "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ex:g1 { ?s a ex:C } }",
     "SELECT ?s ?o WHERE { GRAPH ex:g1 { ?s ex:knows+ ?o } }",
+    // A bound end reads its frontier through the batched lookups.
+    "SELECT ?o WHERE { GRAPH ex:g1 { ex:a ex:knows+ ?o } }",
+    "SELECT ?s WHERE { GRAPH ex:g1 { ?s ex:knows+ ex:a } }",
     "SELECT ?s WHERE { GRAPH ex:g1 { ?s ex:val ?v FILTER(?v > 1) } }",
     "SELECT ?s ?l WHERE { GRAPH ex:g1 { ?s ex:val ?v OPTIONAL { ?s ex:label ?l } } }",
     "SELECT ?s WHERE { GRAPH ex:g1 { ?s a ex:C FILTER NOT EXISTS { ?s ex:label \"A\" } } }",
