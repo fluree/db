@@ -1,5 +1,7 @@
 # PR-F9 — virtual formatter CURIE alignment — DESIGN SKETCH
 
+> **Superseded by #2505:** every result writer renders a node through `render_node`, so a graph-source IRI compacts like any other node. `from_graph_source`, `with_graph_source_iri_compaction` and the `FLUREE_R2RML_CURIE_ALIGN` switch described below no longer exist.
+
 **Branch:** `fix/f9-virtual-curie` (off `perf/r2rml-pr5-scan-topk`)
 **Status:** SKETCH — **STOP for lead RE-review** (the approved Option B is refuted by the code; corrected mechanism + fix below, no engine code until re-approved).
 **Substrate:** `04-findings-register.md` F9 + AJ's product decision (VIRTUAL aligns to NATIVE CURIE-compaction; native output must NOT change; SPARQL-1.1 results-JSON conformance deferred).
