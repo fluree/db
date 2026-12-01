@@ -2686,6 +2686,9 @@ pub(crate) async fn index_novelty(
     if base_root.stats.is_some() {
         use crate::stats;
         let ms = |since: Instant| since.elapsed().as_millis() as u64;
+        // A drop of every named graph purges them all: membership by set.
+        let purged: std::collections::HashSet<fluree_db_core::GraphId> =
+            novelty.purged_graphs.iter().copied().collect();
         let phase3b_cost_started = Instant::now();
         // The base's statistics store: the hot object and, for each key a
         // record names that hot lacks, the segment owning it. A drop this
@@ -2731,7 +2734,7 @@ pub(crate) async fn index_novelty(
         // from nothing: what the store counted of it the drop took. The
         // stored NDV floors the finalized estimate.
         let mut prior_properties = prior_properties;
-        prior_properties.retain(|key, _| !novelty.purged_graphs.contains(&key.g_id));
+        prior_properties.retain(|key, _| !purged.contains(&key.g_id));
         let integer_init_started = Instant::now();
         let (integers_initialized, integers_deferred) = initialize_integer_summaries(
             &content_store,
@@ -2880,7 +2883,7 @@ pub(crate) async fn index_novelty(
                 let before = loaded
                     .prior
                     .get(&e.summary.key)
-                    .filter(|_| !novelty.purged_graphs.contains(&e.summary.key.g_id))
+                    .filter(|_| !purged.contains(&e.summary.key.g_id))
                     .map(|p| stats::AggregateInput::from(&p.summary));
                 let after = stats::AggregateInput::from(&e.summary);
                 total_flakes += i128::from(after.count);
@@ -2980,11 +2983,11 @@ pub(crate) async fn index_novelty(
             };
             let mut graph_classes: Vec<(fluree_db_core::GraphId, Vec<is::ClassStatEntry>)> =
                 match &class_base {
-                    Some(base) => novelty_graphs_read(base, &novelty.purged_graphs),
+                    Some(base) => novelty_graphs_read(base, &purged),
                     None => base_stats
                         .map(|s| {
                             s.per_graph_classes()
-                                .filter(|(g_id, _)| !novelty.purged_graphs.contains(g_id))
+                                .filter(|(g_id, _)| !purged.contains(g_id))
                                 .map(|(g_id, c)| (g_id, c.to_vec()))
                                 .collect()
                         })
@@ -6758,7 +6761,7 @@ pub fn predicate_sids<'a>(
 /// purged graphs': what it attributes its window onto.
 fn novelty_graphs_read(
     base: &crate::stats::class_store_update::ClassBase,
-    purged: &[fluree_db_core::GraphId],
+    purged: &std::collections::HashSet<fluree_db_core::GraphId>,
 ) -> Vec<(
     fluree_db_core::GraphId,
     Vec<fluree_db_core::index_stats::ClassStatEntry>,
