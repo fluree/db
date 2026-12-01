@@ -133,9 +133,9 @@ async fn constant_overflow_iris_match_in_novelty_and_the_index() {
         .await
         .expect("explain");
     let estimate = &explained["plan"]["logical"][0]["estimate"]["row-count"];
-    if *estimate != json!(1) {
+    if *estimate != json!(2) {
         failures.push(format!(
-            "indexed estimate for <{OLD_P}>: {estimate}, want 1"
+            "estimate for <{OLD_P}>: {estimate}, want 2 (1 indexed, 1 novel)"
         ));
     }
     let merged = fluree_db_core::StatsView::from_db_stats_with_namespaces(

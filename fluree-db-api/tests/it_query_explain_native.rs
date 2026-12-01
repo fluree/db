@@ -338,3 +338,173 @@ async fn explain_includes_inputs_fields_and_flags() {
         })
         .await;
 }
+
+/// The predicate each view of `plan` puts first: the logical and optimized
+/// summaries' first pattern, and the physical plan's first join step.
+fn first_predicates(plan: &serde_json::Value) -> (String, String, String) {
+    fn first_step(node: &serde_json::Value) -> Option<String> {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(step) = first_step(&child["node"]) {
+                return Some(step);
+            }
+        }
+        let details = &node["details"];
+        ["right", "probe", "pattern"]
+            .iter()
+            .find_map(|k| details[*k].as_str().map(str::to_string))
+    }
+    let text = |v: &serde_json::Value| v.to_string();
+    (
+        text(&plan["logical"][0]["pattern"]["property"]),
+        text(&plan["optimized"][0]["pattern"]["property"]),
+        first_step(&plan["physical"]).expect("a physical join step"),
+    )
+}
+
+/// The first join step of the tree EXPLAIN ANALYZE measured: where the
+/// query started.
+fn analyzed_start(report: &serde_json::Value) -> Option<String> {
+    fn first(node: &serde_json::Value) -> Option<String> {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(step) = first(child) {
+                return Some(step);
+            }
+        }
+        let details = &node["details"];
+        ["right", "probe", "pattern"]
+            .iter()
+            .find_map(|k| details[*k].as_str().map(str::to_string))
+    }
+    report["analyze"]["roots"]
+        .as_array()?
+        .iter()
+        .find_map(first)
+}
+
+#[tokio::test]
+async fn explain_orders_a_small_limit_as_execution_does() {
+    // Kind `Big` (10 product types) is the most selective single triple, so the
+    // greedy start takes it; starting from the 12 makers in JP produces far fewer
+    // rows through the chain, so an unlimited plan takes that start instead. A
+    // `LIMIT 1` plan keeps the greedy start. Every explain view must report the
+    // order execution plans for the query's own limit.
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(IndexingMode::Background(handle.clone()));
+
+    local
+        .run_until(async move {
+            let ledger0 = fluree
+                .create_ledger("test/explain-row-goal:main")
+                .await
+                .expect("create ledger");
+            let index_cfg = IndexConfig {
+                reindex_min_bytes: 0,
+                reindex_max_bytes: 10_000_000,
+            };
+            let mut nodes = Vec::new();
+            for t in 0..20 {
+                let kind = if t < 10 { "ex:Big" } else { "ex:Small" };
+                nodes.push(json!({"@id": format!("ex:pt{t}"), "ex:kind": {"@id": kind}}));
+            }
+            for m in 0..100 {
+                let country = if m < 12 {
+                    "ex:JP".to_string()
+                } else {
+                    format!("ex:C{}", m % 8)
+                };
+                nodes.push(json!({"@id": format!("ex:maker{m}"), "ex:country": {"@id": country}}));
+            }
+            for p in 0..1000 {
+                nodes.push(json!({
+                    "@id": format!("ex:product{p}"),
+                    "ex:ptype": {"@id": format!("ex:pt{}", p % 20)},
+                    "ex:maker": {"@id": format!("ex:maker{}", (p / 20 + p) % 100)}
+                }));
+            }
+            let txn = json!({"@context": {"ex": "http://example.org/"}, "@graph": nodes});
+            let r = fluree
+                .insert_with_opts(
+                    ledger0,
+                    &txn,
+                    TxnOpts::default(),
+                    CommitOpts::default(),
+                    &index_cfg,
+                )
+                .await
+                .expect("insert");
+            let ledger = index_and_load_db(&fluree, &handle, r.ledger, r.receipt.t).await;
+            let db = graphdb_from_ledger(&ledger);
+
+            let body =
+                "?pt ex:kind ex:Big . ?p ex:ptype ?pt . ?p ex:maker ?m . ?m ex:country ex:JP";
+            for (limit, expected) in [("", "country"), (" LIMIT 1", "kind")] {
+                let sparql = format!(
+                    "PREFIX ex: <http://example.org/>\nSELECT ?p WHERE {{ {body} }}{limit}"
+                );
+                let resp = fluree
+                    .explain_sparql(&db, &sparql)
+                    .await
+                    .expect("explain_sparql");
+                let (logical, optimized, physical) = first_predicates(&resp["plan"]);
+                for (view, first) in [
+                    ("logical", &logical),
+                    ("optimized", &optimized),
+                    ("physical", &physical),
+                ] {
+                    assert!(
+                        first.contains(expected),
+                        "SPARQL{limit}: the {view} plan starts at {first}, expected ex:{expected}"
+                    );
+                }
+                // And the run starts there, as EXPLAIN ANALYZE measures it.
+                let analyzed = fluree
+                    .explain_analyze(
+                        &db,
+                        sparql.as_str(),
+                        fluree_db_api::QueryExecutionOptions::default(),
+                    )
+                    .await
+                    .expect("explain_analyze");
+                let ran = analyzed_start(&analyzed).expect("an analyzed start");
+                assert!(
+                    ran.contains(expected),
+                    "SPARQL{limit}: the run starts at {ran}, expected ex:{expected}"
+                );
+
+                let mut q = json!({
+                    "@context": {"ex": "http://example.org/"},
+                    "select": ["?p"],
+                    "where": [
+                        {"@id": "?pt", "ex:kind": {"@id": "ex:Big"}},
+                        {"@id": "?p", "ex:ptype": "?pt"},
+                        {"@id": "?p", "ex:maker": "?m"},
+                        {"@id": "?m", "ex:country": {"@id": "ex:JP"}}
+                    ]
+                });
+                if !limit.is_empty() {
+                    q["limit"] = json!(1);
+                }
+                let resp = fluree.explain(&db, &q).await.expect("explain");
+                let (logical, optimized, physical) = first_predicates(&resp["plan"]);
+                for (view, first) in [
+                    ("logical", &logical),
+                    ("optimized", &optimized),
+                    ("physical", &physical),
+                ] {
+                    assert!(
+                        first.contains(expected),
+                        "JSON-LD{limit}: the {view} plan starts at {first}, expected ex:{expected}"
+                    );
+                }
+            }
+        })
+        .await;
+}
