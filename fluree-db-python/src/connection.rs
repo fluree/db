@@ -363,14 +363,38 @@ impl Connection {
         })
     }
 
-    #[pyo3(signature = (ledger, source = None))]
-    fn create(&self, py: Python<'_>, ledger: &str, source: Option<PathBuf>) -> PyResult<String> {
+    #[pyo3(signature = (ledger, source = None, lists = None))]
+    fn create(
+        &self,
+        py: Python<'_>,
+        ledger: &str,
+        source: Option<PathBuf>,
+        lists: Option<&str>,
+    ) -> PyResult<String> {
         let id = canonical(ledger)?;
         let fluree = self.fluree.get()?;
+        let list_storage = match lists {
+            None | Some("compact") => fluree_db_api::ListStorage::Compact,
+            Some("rdf") => fluree_db_api::ListStorage::Rdf,
+            Some(other) => {
+                return Err(invalid_request(format!(
+                    "lists is \"compact\" or \"rdf\", not {other:?}"
+                )))
+            }
+        };
+        if list_storage == fluree_db_api::ListStorage::Rdf && source.is_some() {
+            return Err(invalid_request(
+                "a bulk load cannot create a ledger of RDF lists yet: create it, then transact \
+                 its data",
+            ));
+        }
         match source {
-            None => block_on(py, fluree.create_ledger(&id))?
-                .map(drop)
-                .map_err(api_error)?,
+            None => {
+                let options = fluree_db_api::CreateLedgerOptions { list_storage };
+                block_on(py, fluree.create_ledger_with(&id, options))?
+                    .map(drop)
+                    .map_err(api_error)?
+            }
             Some(source) => block_on(py, async {
                 fluree.create(&id).import(&source).execute().await.map(drop)
             })?

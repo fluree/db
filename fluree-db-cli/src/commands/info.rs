@@ -101,7 +101,10 @@ pub async fn run(
                 {
                     print_link_reindex_warning(&remote_alias);
                 }
-                if let Some(lists) = info.get("listStorage").and_then(|v| v.as_str()) {
+                if let Some(lists) = info
+                    .pointer("/dataModel/listStorage")
+                    .and_then(|v| v.as_str())
+                {
                     println!("Lists:          {lists}");
                 }
                 print_config_diagnostics(&info);

@@ -287,7 +287,9 @@ async function handle(req: Request): Promise<void> {
         reply({
           id,
           ok: true,
-          result: JSON.parse(await requirePlayground("createLedger").createLedger(req.ledger)),
+          result: JSON.parse(
+            await requirePlayground("createLedger").createLedger(req.ledger, req.lists),
+          ),
         });
         return;
       case "ledgerInfo":

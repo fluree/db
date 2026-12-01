@@ -23,10 +23,10 @@ async fn sparql(fluree: &fluree_db_api::Fluree, id: &str, body: &str) -> Result<
         .map_err(|e| e.to_string())
 }
 
-/// `listStorage` in `id`'s ledger info.
+/// `dataModel.listStorage` in `id`'s ledger info.
 async fn list_storage(fluree: &fluree_db_api::Fluree, id: &str) -> String {
     let info = fluree.ledger_info(id).execute().await.expect("ledger info");
-    info["listStorage"]
+    info["dataModel"]["listStorage"]
         .as_str()
         .unwrap_or_else(|| panic!("listStorage in {info}"))
         .to_string()

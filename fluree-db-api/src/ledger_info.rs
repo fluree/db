@@ -126,15 +126,18 @@ pub struct LedgerInfo {
     )]
     pub config_diagnostics: Vec<crate::config_resolver::ConfigDiagnostic>,
 
-    /// Native-only: how the ledger stores lists, `compact` or `rdf`
-    /// (`f:listStorage`), or `unknown` for a data model this release does not
-    /// know.
-    #[serde(
-        rename = "listStorage",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub list_storage: Option<String>,
+    /// Native-only: the ledger's data model (`f:dataModel`).
+    #[serde(rename = "dataModel", default, skip_serializing_if = "Option::is_none")]
+    pub data_model: Option<DataModelInfo>,
+}
+
+/// A ledger's data model, as ledger info reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataModelInfo {
+    /// How the ledger stores lists, `compact` or `rdf` (`f:listStorage`), or
+    /// `unknown` for a data model this release does not know.
+    #[serde(rename = "listStorage")]
+    pub list_storage: String,
 }
 
 impl LedgerInfo {
@@ -818,7 +821,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         index,
         source: None,
         config_diagnostics,
-        list_storage,
+        data_model: list_storage.map(|list_storage| DataModelInfo { list_storage }),
     }
     .into_json())
 }
@@ -2118,7 +2121,7 @@ pub fn build_virtual_ledger_info(
         source: Some(source),
         // A graph source has no config graph.
         config_diagnostics: Vec::new(),
-        list_storage: None,
+        data_model: None,
     }
 }
 

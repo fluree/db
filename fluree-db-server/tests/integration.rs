@@ -460,7 +460,8 @@ async fn create_with_rdf_lists_records_the_list_storage() {
     let (status, json) = json_body(resp).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        json.get("listStorage").and_then(|v| v.as_str()),
+        json.pointer("/dataModel/listStorage")
+            .and_then(|v| v.as_str()),
         Some("rdf"),
         "{json}"
     );

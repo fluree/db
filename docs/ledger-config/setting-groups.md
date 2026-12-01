@@ -589,7 +589,7 @@ GRAPH <urn:fluree:mydb:main#config> {
 - It belongs on the `f:LedgerConfig`, and takes no `f:overrideControl`. On an `f:GraphConfig` it is refused.
 - A field or value this release does not know, a second `f:listStorage` value, or an `f:dataModel` that is not a node is refused when written. A ledger that already holds one (a later release wrote it) can be read but not written: transactions, merges, rebases, reverts, pushes, imports and erasures are refused.
 
-Ledger info reports it as `listStorage`: `compact`, `rdf`, or `unknown`. `fluree info` prints it as `Lists:`.
+Ledger info reports it as `dataModel.listStorage`: `compact`, `rdf`, or `unknown`. `fluree info` prints it as `Lists:`.
 
 > **Note:** `f:authzSource` (an identity/relationship graph used by policy evaluation) is planned as a ledger-scoped setting but is not yet implemented. When available, it will let the config graph specify which graph contains identity data (e.g., DID→role mappings) for policy resolution.
 
