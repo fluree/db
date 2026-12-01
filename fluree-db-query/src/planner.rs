@@ -269,7 +269,7 @@ pub(crate) fn estimate_bounded_triple_row_count(
         },
         Ref::Var(_) => return bare,
     };
-    let Some(counts) = stats.value_counts.as_deref().and_then(|c| c.get(&pred)) else {
+    let Some(counts) = stats.value_counts_of(&pred) else {
         return bare;
     };
     let rows: u64 = counts
@@ -3685,6 +3685,7 @@ mod tests {
             HashMap::from([
                 (FlakeValue::Ref(Sid::new(200, "US")), 400),
                 (FlakeValue::Ref(Sid::new(200, "DE")), 7),
+                (FlakeValue::Ref(Sid::new(200, "CN")), 593),
             ]),
         )])));
         let rows = |o: Term| estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&stats));
@@ -3700,6 +3701,24 @@ mod tests {
             estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
             100.0,
             "a runtime-bound object keeps the mean"
+        );
+
+        // Novelty that grows the property well past the rows the tables
+        // count (a value written in bulk since the index) sets them aside.
+        let with_count = |count: u64, o: Term| {
+            let mut grown = stats.clone();
+            grown.properties.get_mut(&country).unwrap().count = count;
+            estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&grown))
+        };
+        assert_eq!(
+            with_count(1_249, Term::Sid(Sid::new(200, "DE"))),
+            7.0,
+            "within a quarter"
+        );
+        assert_eq!(
+            with_count(1_251, Term::Sid(Sid::new(200, "FR"))),
+            125.1,
+            "count / ndv once novelty outgrows the tables"
         );
     }
 

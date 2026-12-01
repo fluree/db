@@ -357,11 +357,27 @@ impl StatsView {
         view
     }
 
-    /// Live rows of `p` whose object is `value`, when `p` has value tables:
-    /// zero for a value they do not hold. `None` when `p` has none.
+    /// Live rows of `p` whose object is `value`, when `p` has value tables
+    /// ([`Self::value_counts_of`]): zero for a value they do not hold. `None`
+    /// when `p` has none.
     pub fn value_count(&self, p: &Sid, value: &crate::value::FlakeValue) -> Option<u64> {
-        let counts = self.value_counts.as_deref()?.get(p)?;
+        let counts = self.value_counts_of(p)?;
         Some(counts.get(value).copied().unwrap_or(0))
+    }
+
+    /// `p`'s value tables, unless novelty has grown `p` well past the rows
+    /// they count. The tables are the published index's, so a value written
+    /// in bulk since would read as no rows: past a quarter more rows than
+    /// they count, `p` is estimated without them.
+    pub fn value_counts_of(&self, p: &Sid) -> Option<&HashMap<crate::value::FlakeValue, u64>> {
+        let counts = self.value_counts.as_deref()?.get(p)?;
+        if let Some(property) = self.get_property(p) {
+            let tabled: u64 = counts.values().sum();
+            if property.count > tabled.saturating_add(tabled / 4) {
+                return None;
+            }
+        }
+        Some(counts)
     }
 
     /// Live `rdf:reifies` links whose triple term has inner predicate `p`;
