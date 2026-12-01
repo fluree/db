@@ -547,15 +547,31 @@ fn otype_unsupported_numeric(raw: u16) -> bool {
 /// order-preserving numeric type (any inline integer subtype, double/float, or
 /// inline decimal — see [`otype_okey_order_comparable`]) means every value
 /// shares that type with no arena spill and no other types, which is the base
-/// precondition for narrowing a numeric range scan by `o_key`. The caller must
-/// also require current-state reads at or after the index time and no overlay:
-/// history-only leaflets are skipped, and novelty can add a cross-type value.
+/// precondition for narrowing a numeric range scan by `o_key`.
+///
+/// `replay_to` is the read's `t` when it is below the index's. The extent
+/// describes live rows, and history newer than the read can restore a type
+/// they no longer hold, so a leaflet the read replays declines. The caller
+/// must still require no overlay, since novelty can add a cross-type value.
 pub(crate) fn predicate_uniform_o_type(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    replay_to: Option<i64>,
 ) -> Option<u16> {
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
+    if replay_to.is_some() {
+        for leaf in leaves {
+            let dir = store.open_leaf_dir(&leaf.leaf_cid).ok()?;
+            if dir
+                .entries
+                .iter()
+                .any(|e| e.p_const == Some(p_id) && e.replays_history(replay_to))
+            {
+                return None;
+            }
+        }
+    }
     match predicate_post_global_extent(store, p_id, leaves).ok()? {
         Some((min_ot, _, max_ot, _)) if min_ot == max_ot => Some(min_ot),
         _ => None,
