@@ -34,8 +34,8 @@ use crate::migration::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, snapshot_index,
-    IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, same_index,
+    snapshot_index, IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -1075,7 +1075,7 @@ impl crate::BranchLifecycle for FileNameService {
                     return Ok(CasAction::Abort(()));
                 };
                 let mut file: NsIndexFileV2 = deserialize_json(data)?;
-                if file.index.t != index.t || file.index.cid != index.cid {
+                if !same_index(Some(&file.index), Some(&index)) {
                     file.index_seq += 1;
                 }
                 file.index = index.clone();
@@ -1411,10 +1411,11 @@ impl AdminPublisher for FileNameService {
                 if !file.frozen {
                     return Ok(CasAction::Abort(false));
                 }
-                if file.index.cid.is_some() || file.index.t != 0 {
+                let cleared = IndexRef { cid: None, t: 0 };
+                if !same_index(Some(&file.index), Some(&cleared)) {
                     file.index_seq += 1;
                 }
-                file.index = IndexRef { cid: None, t: 0 };
+                file.index = cleared;
                 Ok(CasAction::Write(serialize_json(&file)?))
             })
             .await?;

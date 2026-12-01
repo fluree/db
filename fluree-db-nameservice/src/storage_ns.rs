@@ -23,8 +23,8 @@ use crate::binding::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, IndexRef, NsFileV2,
-    NsIndexFileV2, NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, same_index,
+    IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -318,7 +318,6 @@ where
         Ok(Some(record))
     }
 
-    /// Read and parse a JSON file from storage
     /// The index head the main file of `ledger_name:branch` holds, which a
     /// publish compares with until the index file holds the head.
     async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
@@ -334,6 +333,7 @@ where
         }
     }
 
+    /// Read and parse a JSON file from storage
     async fn read_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
         match self.storage.read_bytes(key).await {
             Ok(bytes) => Ok(Some(parse_record(&bytes, key)?)),
@@ -1065,7 +1065,7 @@ where
         // reset too, or the index could not move back.
         self.cas_update::<NsIndexFileV2, _>(&index_key, move |existing| {
             existing.map(|mut file| {
-                if file.index.t != index.t || file.index.cid != index.cid {
+                if !same_index(Some(&file.index), Some(&index)) {
                     file.index_seq += 1;
                 }
                 file.index = index.clone();
