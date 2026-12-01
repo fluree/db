@@ -491,7 +491,7 @@ impl Fluree {
         // 0. Tracker for fuel limits only (no tracking overhead for non-tracked
         // calls). Charge the floor up front so a sub-floor `max-fuel` is
         // rejected before we spend parse/plan work; no-op when fuel isn't tracked.
-        let fuel_limit = input_fuel_limit(&input, sparql_ast.as_ref());
+        let fuel_limit = options.fuel_limit(input_fuel_limit(&input, sparql_ast.as_ref()));
         let tracker = limits_tracker(fuel_limit);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
@@ -957,7 +957,7 @@ impl Fluree {
                 tracker
             }
             None => {
-                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref());
+                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref(), &options);
                 &limits_only
             }
         };

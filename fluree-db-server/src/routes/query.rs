@@ -1574,6 +1574,11 @@ pub async fn explain_ledger(
         None, // tenant_id not yet supported
         Some(input_format),
     );
+    // As `/query`: `analyze=true` runs the query, so it runs under the
+    // request's verified identity, timeout and disconnect handling.
+    let timeout_ms = state.config.query_timeout_ms;
+    let server_identity = headers.server_identity.clone();
+    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
     async move {
         let span = tracing::Span::current();
 
@@ -1698,9 +1703,15 @@ pub async fn explain_ledger(
             };
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
             let result = if params.analyze {
+                // The header's fuel cap, which `/query` applies through its
+                // tracker, merged with the text's `# PRAGMA max-fuel` above.
+                let mut options = params.execution_options(&state);
+                if let Some(max_fuel) = headers.to_tracking_options().max_fuel {
+                    options = options.with_max_fuel(max_fuel);
+                }
                 state
                     .fluree
-                    .explain_analyze(&db, sparql.as_str(), params.execution_options(&state))
+                    .explain_analyze(&db, sparql.as_str(), options)
                     .await
             } else {
                 state
@@ -1855,6 +1866,8 @@ pub async fn explain_ledger(
         Ok(Json(result))
     }
     .instrument(span)
+    .await
+    })
     .await
 }
 

@@ -485,10 +485,12 @@ impl<'a> TransactCore<'a> {
     pub(crate) fn tracker(&self) -> Tracker {
         match (&self.tracking, self.pending_sparql) {
             (Some(opts), _) => Tracker::new(opts.clone()),
-            (None, Some(sparql)) => crate::query::helpers::tracker_for_input_limits(
-                &crate::view::QueryInput::Sparql(sparql),
-                None,
-            ),
+            (None, Some(sparql)) => {
+                crate::query::helpers::limits_tracker(crate::query::helpers::input_fuel_limit(
+                    &crate::view::QueryInput::Sparql(sparql),
+                    None,
+                ))
+            }
             (None, None) => Tracker::disabled(),
         }
     }
