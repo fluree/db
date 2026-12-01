@@ -997,6 +997,16 @@ async fn publish_class_moves(policy: StatsCompactionPolicy, first_inline: bool) 
             let placement = first.stats.as_ref().unwrap().class_placement;
             assert_eq!(placement.detail_in_store(), spilled && !first_inline);
             states.push(class_state(&fluree, ledger, &first).await);
+            if first_inline && spilled {
+                // Tables inline in the base were within its budget, so a
+                // build that can grow none does not measure them: inline
+                // past this one until a build moves a class.
+                let neutral = index(update("INSERT DATA { ex:first-untyped ex:w 1 }").await).await;
+                assert_eq!(
+                    neutral.stats.as_ref().unwrap().class_placement,
+                    ClassPlacement::Inline
+                );
+            }
 
             // A new typed document, a retype, a class gone from a graph, a
             // new graph, and a dropped one.

@@ -2873,6 +2873,8 @@ pub(crate) async fn index_novelty(
         // planner's estimates rely on.
         let base_stats = base_root.stats.as_ref();
         let mut class_store: Option<fluree_db_binary_index::ClassStoreRefs> = None;
+        // Whether this build changed an inline class table from the base's.
+        let mut inline_class_tables_changed = false;
         let mut properties = base_stats
             .and_then(|s| s.properties.clone())
             .unwrap_or_default();
@@ -4374,6 +4376,21 @@ pub(crate) async fn index_novelty(
                 );
             }
 
+            if class_base.is_none() {
+                for (_, classes) in &mut graph_classes {
+                    fluree_db_core::index_stats::sort_classes(classes);
+                }
+                let mut base = base_stats
+                    .map(|s| s.per_graph_classes().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                base.sort_by_key(|(g_id, _)| *g_id);
+                inline_class_tables_changed = base.len() != graph_classes.len()
+                    || base
+                        .iter()
+                        .zip(&graph_classes)
+                        .any(|((g, b), (h, c))| g != h || *b != c.as_slice());
+            }
+
             // Tables in the store: write back what changed, and move the
             // union by difference. Inline: the union of every graph's.
             let (graph_classes, root_classes, placement) = match class_base {
@@ -4431,9 +4448,11 @@ pub(crate) async fn index_novelty(
             }
         };
         // Inline tables past their budget move to the store: the first
-        // spill, which stays until a full rebuild decides again.
+        // spill, which stays until a full rebuild decides again. Tables
+        // inline in the base were within the budget, so only a build that
+        // changed one measures them.
         let mut db_stats = db_stats;
-        if class_store.is_none() {
+        if class_store.is_none() && inline_class_tables_changed {
             class_store = stats::place_class_tables(
                 content_store.as_ref(),
                 &mut db_stats,
