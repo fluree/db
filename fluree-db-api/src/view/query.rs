@@ -491,7 +491,7 @@ impl Fluree {
         // 0. Tracker for fuel limits only (no tracking overhead for non-tracked
         // calls). Charge the floor up front so a sub-floor `max-fuel` is
         // rejected before we spend parse/plan work; no-op when fuel isn't tracked.
-        let fuel_limit = input_fuel_limit(&input, sparql_ast.as_ref());
+        let fuel_limit = options.fuel_limit(input_fuel_limit(&input, sparql_ast.as_ref()));
         let tracker = limits_tracker(fuel_limit);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
@@ -957,7 +957,7 @@ impl Fluree {
                 tracker
             }
             None => {
-                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref());
+                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref(), &options);
                 &limits_only
             }
         };
@@ -1076,6 +1076,49 @@ impl Fluree {
             db.is_root(),
         )
         .map(|result| explain_policy_notice(result, &db))
+    }
+
+    /// `EXPLAIN ANALYZE`: run the query as [`Self::query_with_options`] does
+    /// and report the operator tree that executed, each node with its
+    /// estimate, its actual rows, batches and calls, its inclusive elapsed
+    /// time, and the fast paths it took or declined (see
+    /// [`fluree_db_query::analyze`]). Inner trees an operator builds while it
+    /// runs, such as a subquery's body, are measured as they run.
+    ///
+    /// `query-ms` is the whole query call; `prepare-ms` the top-level
+    /// prepares in it. Results are counted and discarded, so formatting is
+    /// not measured. Root views only: under a policy the measured
+    /// cardinalities would reveal what the policy hides from estimates.
+    pub async fn explain_analyze(
+        &self,
+        db: &GraphDb,
+        q: impl Into<QueryInput<'_>>,
+        options: QueryExecutionOptions,
+    ) -> Result<JsonValue> {
+        let db = self.wrap_policy_defaults(db.clone()).await?;
+        if !db.is_root() {
+            return Err(ApiError::invalid_query(
+                "EXPLAIN ANALYZE is not available under a policy",
+            ));
+        }
+        let input = q.into();
+        let profile = fluree_db_query::analyze::QueryProfile::new();
+        let start = fluree_db_core::clock::Instant::now();
+        let result = profile
+            .scope(self.query_with_options(&db, input, options))
+            .await?;
+        let query_ms = start.elapsed().as_secs_f64() * 1e3;
+        let rows = result.row_count();
+        drop(result);
+        let mut report = profile.report();
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "query-ms".into(),
+                serde_json::json!((query_ms * 1e3).round() / 1e3),
+            );
+            obj.insert("rows".into(), serde_json::json!(rows));
+        }
+        Ok(serde_json::json!({ "analyze": report }))
     }
 
     /// Explain a Cypher query plan against a GraphDb.

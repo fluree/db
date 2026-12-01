@@ -96,6 +96,7 @@ impl FastPathOutcome {
 /// row). A new site may stamp at whichever point its gate actually decides.
 #[inline]
 pub fn stamp_fast_path(site: &'static str, outcome: FastPathOutcome) {
+    crate::analyze::note_fast_path(site, outcome.label());
     tracing::debug!(
         target: FAST_PATH_TARGET,
         site,

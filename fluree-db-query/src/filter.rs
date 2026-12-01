@@ -388,6 +388,7 @@ fn correlation_seed(batch: &Batch, row_idx: usize) -> SeedOperator {
 /// collect the non-null results into a `Binding::List`.
 async fn eval_pattern_comprehension_for_row(
     patterns: &[Pattern],
+    slot: u32,
     projection: &Expression,
     batch: &Batch,
     row_idx: usize,
@@ -395,8 +396,10 @@ async fn eval_pattern_comprehension_for_row(
     planning: &crate::temporal_mode::PlanningContext,
 ) -> Result<Binding> {
     let seed = correlation_seed(batch, row_idx);
-    let mut op =
-        build_where_operators_seeded(Some(Box::new(seed)), patterns, None, None, planning)?;
+    let mut op = crate::analyze::adopt(
+        build_where_operators_seeded(Some(Box::new(seed)), patterns, None, None, planning)?,
+        slot,
+    );
     op.open(ctx).await?;
 
     // The projection may itself hold an async subquery (a nested EXISTS or
@@ -410,8 +413,10 @@ async fn eval_pattern_comprehension_for_row(
                 continue;
             };
             let val = if projection_has_async {
+                let slots = crate::analyze::ClauseSlots::per_row();
                 let resolved =
-                    resolve_exists_for_row(projection, &result, r, ctx, None, planning).await?;
+                    resolve_exists_for_row(projection, &result, r, ctx, None, planning, &slots)
+                        .await?;
                 resolved.try_eval_to_binding(&rv, Some(ctx))?
             } else {
                 projection.try_eval_to_binding(&rv, Some(ctx))?
@@ -435,14 +440,16 @@ fn pre_resolve_uncorrelated<'a>(
     batch_schema: &'a [VarId],
     ctx: &'a ExecutionContext<'a>,
     planning: &'a crate::temporal_mode::PlanningContext,
+    slots: &'a crate::analyze::ClauseSlots,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Expression>> + Send + 'a>> {
     Box::pin(async move {
         match expr {
             Expression::Exists { patterns, negated } => {
+                let slot = slots.next();
                 if is_uncorrelated_exists(patterns, batch_schema) {
                     #[expect(clippy::box_default)]
                     let seed: BoxedOperator = Box::new(EmptyOperator::new());
-                    let found = any_solution(seed, patterns, None, planning, ctx).await?;
+                    let found = any_solution(seed, patterns, slot, None, planning, ctx).await?;
                     Ok(Expression::Const(FlakeValue::Boolean(found != *negated)))
                 } else {
                     Ok(expr.clone())
@@ -451,8 +458,9 @@ fn pre_resolve_uncorrelated<'a>(
             Expression::Call { func, args } => {
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    resolved_args
-                        .push(pre_resolve_uncorrelated(arg, batch_schema, ctx, planning).await?);
+                    resolved_args.push(
+                        pre_resolve_uncorrelated(arg, batch_schema, ctx, planning, slots).await?,
+                    );
                 }
                 Ok(Expression::Call {
                     func: func.clone(),
@@ -467,7 +475,7 @@ fn pre_resolve_uncorrelated<'a>(
                 for (k, v) in entries {
                     out.push((
                         k.clone(),
-                        pre_resolve_uncorrelated(v, batch_schema, ctx, planning).await?,
+                        pre_resolve_uncorrelated(v, batch_schema, ctx, planning, slots).await?,
                     ));
                 }
                 Ok(Expression::Map(out))
@@ -570,10 +578,14 @@ fn resolve_exists_for_row<'a>(
     ctx: &'a ExecutionContext<'a>,
     cache: Option<&'a ExistsSemijoinCache>,
     planning: &'a crate::temporal_mode::PlanningContext,
+    slots: &'a crate::analyze::ClauseSlots,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Expression>> + Send + 'a>> {
     Box::pin(async move {
         match expr {
             Expression::Exists { patterns, negated } => {
+                // Taken before any shortcut, so every row numbers its clauses
+                // alike.
+                let slot = slots.next();
                 if let Some(c) = cache {
                     if let Some(result) =
                         try_eval_simple_exists_semijoin(patterns, *negated, batch, row_idx, ctx, c)?
@@ -583,7 +595,8 @@ fn resolve_exists_for_row<'a>(
                 }
 
                 let seed = correlation_seed(batch, row_idx);
-                let found = any_solution(Box::new(seed), patterns, None, planning, ctx).await?;
+                let found =
+                    any_solution(Box::new(seed), patterns, slot, None, planning, ctx).await?;
                 Ok(Expression::Const(FlakeValue::Boolean(found != *negated)))
             }
             Expression::PatternComprehension {
@@ -591,7 +604,13 @@ fn resolve_exists_for_row<'a>(
                 projection,
             } => {
                 let list = eval_pattern_comprehension_for_row(
-                    patterns, projection, batch, row_idx, ctx, planning,
+                    patterns,
+                    slots.next(),
+                    projection,
+                    batch,
+                    row_idx,
+                    ctx,
+                    planning,
                 )
                 .await?;
                 Ok(Expression::Resolved(Box::new(list)))
@@ -600,7 +619,8 @@ fn resolve_exists_for_row<'a>(
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for arg in args {
                     resolved_args.push(
-                        resolve_exists_for_row(arg, batch, row_idx, ctx, cache, planning).await?,
+                        resolve_exists_for_row(arg, batch, row_idx, ctx, cache, planning, slots)
+                            .await?,
                     );
                 }
                 Ok(Expression::Call {
@@ -614,7 +634,8 @@ fn resolve_exists_for_row<'a>(
                 for (k, v) in entries {
                     out.push((
                         k.clone(),
-                        resolve_exists_for_row(v, batch, row_idx, ctx, cache, planning).await?,
+                        resolve_exists_for_row(v, batch, row_idx, ctx, cache, planning, slots)
+                            .await?,
                     ));
                 }
                 Ok(Expression::Map(out))
@@ -644,7 +665,8 @@ pub(crate) async fn resolve_row_exists(
     ctx: &ExecutionContext<'_>,
     planning: &crate::temporal_mode::PlanningContext,
 ) -> Result<Expression> {
-    resolve_exists_for_row(expr, batch, row_idx, ctx, None, planning).await
+    let slots = crate::analyze::ClauseSlots::per_row();
+    resolve_exists_for_row(expr, batch, row_idx, ctx, None, planning, &slots).await
 }
 
 /// Filter a batch using an expression that contains EXISTS subexpressions.
@@ -664,7 +686,9 @@ async fn filter_batch_with_exists(
     needs_metadata: bool,
 ) -> Result<Option<Batch>> {
     // Phase 1: resolve uncorrelated EXISTS once for the whole batch
-    let partially_resolved = pre_resolve_uncorrelated(expr, batch.schema(), ctx, planning).await?;
+    let batch_slots = crate::analyze::ClauseSlots::per_batch();
+    let partially_resolved =
+        pre_resolve_uncorrelated(expr, batch.schema(), ctx, planning, &batch_slots).await?;
 
     // If no EXISTS nodes remain and there are no policy-filtered metadata reads
     // to resolve, we can use the fast synchronous path.
@@ -676,9 +700,16 @@ async fn filter_batch_with_exists(
     // Phase 2: resolve remaining correlated EXISTS (and metadata) per-row
     let mut keep = Vec::with_capacity(batch.len());
     for (row_idx, row) in batch.rows().enumerate() {
-        let resolved_expr =
-            resolve_exists_for_row(&partially_resolved, &batch, row_idx, ctx, cache, planning)
-                .await?;
+        let resolved_expr = resolve_exists_for_row(
+            &partially_resolved,
+            &batch,
+            row_idx,
+            ctx,
+            cache,
+            planning,
+            &crate::analyze::ClauseSlots::per_row(),
+        )
+        .await?;
         let resolved_expr = if needs_metadata {
             crate::eval::metadata_resolve::resolve_row_metadata(&resolved_expr, &row, ctx).await?
         } else {
@@ -829,6 +860,10 @@ impl Operator for FilterOperator {
 
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

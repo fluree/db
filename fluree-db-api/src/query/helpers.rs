@@ -795,12 +795,14 @@ pub(crate) fn tracked_query_tracker(
     }
 }
 
-/// Fuel-limit tracker for an untracked query: see [`input_fuel_limit`].
+/// Fuel-limit tracker for an untracked query: the tighter of the cap
+/// `options` carries and the one the query names (see [`input_fuel_limit`]).
 pub(crate) fn tracker_for_input_limits(
     input: &QueryInput<'_>,
     sparql_ast: Option<&fluree_db_sparql::SparqlAst>,
+    options: &crate::query::QueryExecutionOptions,
 ) -> Tracker {
-    limits_tracker(input_fuel_limit(input, sparql_ast))
+    limits_tracker(options.fuel_limit(input_fuel_limit(input, sparql_ast)))
 }
 
 /// The fuel limit an untracked query names: the JSON-LD body's `max-fuel`, or

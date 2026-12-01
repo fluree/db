@@ -408,6 +408,8 @@ pub struct DatasetOperator {
     /// Whether a row has been drawn from the members since `open`; a grouped
     /// count drain answers only an undrawn input.
     drawn: bool,
+    /// The planner's estimate for this step, for `EXPLAIN` only.
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl DatasetOperator {
@@ -456,6 +458,7 @@ impl DatasetOperator {
             row_budget: None,
             topk: None,
             drawn: false,
+            step_estimate: None,
         }
     }
 
@@ -744,7 +747,15 @@ impl Operator for DatasetOperator {
         if self.dedup.is_some() {
             details.insert("default_union_set_merge".to_string(), true.into());
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut details);
+        }
         details
+    }
+
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
 
     async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {

@@ -2076,6 +2076,10 @@ fn build_sequential_join_block(
                 &hash_planner,
             ),
         };
+        let mut op = op;
+        if let Some(estimate) = hash_planner.step_estimate() {
+            op.set_step_estimate(estimate);
+        }
         let op: BoxedOperator = if folds.is_empty() {
             op
         } else {
@@ -4140,6 +4144,9 @@ fn build_sequential_triple_chain(
                 &hash_planner,
             ),
         });
+        if let (Some(op), Some(estimate)) = (operator.as_mut(), hash_planner.step_estimate()) {
+            op.set_step_estimate(estimate);
+        }
 
         // Retain the real VALUES join, including duplicates and wildcard cells.
         // Only move it past required triples, once ALL its variables are bound;

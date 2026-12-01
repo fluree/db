@@ -4584,6 +4584,9 @@ impl Operator for FastPathOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         match &self.schema {
             FastPathSchema::Single(v) => std::slice::from_ref(v),

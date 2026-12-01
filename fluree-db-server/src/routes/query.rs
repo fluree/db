@@ -220,6 +220,9 @@ pub struct SparqlParams {
     /// `QueryExecutionOptions::with_params` binds them. The SPARQL Protocol
     /// itself has no binding.
     pub params: Option<fluree_db_sparql::ParamMap>,
+    /// `analyze=true` on the explain endpoint: run the query and report the
+    /// operator tree that executed (`EXPLAIN ANALYZE`).
+    pub analyze: bool,
     /// Whether a default-context flag has been read, so a second is refused.
     default_context_seen: bool,
 }
@@ -259,6 +262,17 @@ impl SparqlParams {
                         other => {
                             return Err(ServerError::bad_request(format!(
                                 "`{key}` must be true or false; got {other:?}"
+                            )))
+                        }
+                    };
+                }
+                "analyze" => {
+                    self.analyze = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(ServerError::bad_request(format!(
+                                "`analyze` must be true or false; got {other:?}"
                             )))
                         }
                     };
@@ -328,6 +342,18 @@ impl SparqlParams {
         credential.body = axum::body::Bytes::from(sparql);
         credential.is_sparql = true;
         Ok(())
+    }
+
+    /// Refuse `analyze=true` on an endpoint that does not run it, so it is
+    /// never a silent no-op: a plan or an answer read as the measured run.
+    pub(crate) fn refuse_analyze(&self, endpoint: &str) -> Result<()> {
+        if !self.analyze {
+            return Ok(());
+        }
+        Err(ServerError::bad_request(format!(
+            "`analyze=true` is not supported on {endpoint}; it runs on a ledger's explain \
+             endpoint (/v1/fluree/explain/<ledger>) for a SPARQL query without FROM clauses"
+        )))
     }
 
     /// Whether the request names a dataset through protocol parameters.
@@ -743,6 +769,7 @@ pub async fn query(
     // Detect input format before span creation so otel.name is set at open time
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else if headers.is_cypher_query() {
@@ -1168,6 +1195,7 @@ pub async fn query_ledger(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the query endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {
@@ -1560,6 +1588,11 @@ pub async fn explain_ledger(
         None, // tenant_id not yet supported
         Some(input_format),
     );
+    // As `/query`: `analyze=true` runs the query, so it runs under the
+    // request's verified identity, timeout and disconnect handling.
+    let timeout_ms = state.config.query_timeout_ms;
+    let server_identity = headers.server_identity.clone();
+    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
     async move {
         let span = tracing::Span::current();
 
@@ -1591,6 +1624,15 @@ pub async fn explain_ledger(
             set_span_error_code(&span, "error:BadRequest");
         })?;
         let ledger = path.ledger.clone();
+        let refuse_analyze = |span: &tracing::Span| -> Result<()> {
+            if params.analyze {
+                set_span_error_code(span, "error:BadRequest");
+                return Err(ServerError::bad_request(
+                    "`analyze=true` supports a SPARQL query over this ledger without FROM clauses",
+                ));
+            }
+            Ok(())
+        };
 
         // Handle SPARQL explain
         if is_sparql_request(&headers, &credential, &params) {
@@ -1618,6 +1660,7 @@ pub async fn explain_ledger(
                 .unwrap_or_default();
             let has_dataset_clauses = !from_ids.is_empty();
             if has_dataset_clauses {
+                refuse_analyze(&span)?;
                 let base_path = crate::error::scope_id(&ledger)?;
                 for from in &from_ids {
                     let base = crate::error::scope_id(from)?;
@@ -1673,11 +1716,24 @@ pub async fn explain_ledger(
                     .map_err(ServerError::Api)?,
             };
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
-            let result = state
-                .fluree
-                .explain_sparql_with_params(&db, &sparql, params.params.as_ref())
-                .await
-                .map_err(ServerError::Api)?;
+            let result = if params.analyze {
+                // The header's fuel cap, which `/query` applies through its
+                // tracker, merged with the text's `# PRAGMA max-fuel` above.
+                let mut options = params.execution_options(&state);
+                if let Some(max_fuel) = headers.to_tracking_options().max_fuel {
+                    options = options.with_max_fuel(max_fuel);
+                }
+                state
+                    .fluree
+                    .explain_analyze(&db, sparql.as_str(), options)
+                    .await
+            } else {
+                state
+                    .fluree
+                    .explain_sparql_with_params(&db, &sparql, params.params.as_ref())
+                    .await
+            }
+            .map_err(ServerError::Api)?;
 
             tracing::info!(status = "success", query_kind = "sparql", "explain completed");
             return Ok(Json(result));
@@ -1687,6 +1743,7 @@ pub async fn explain_ledger(
         // ledger resolution and `$param` envelope handling as the Cypher
         // query path, so the reported plan matches what /query would run.
         if headers.is_cypher_query() {
+            refuse_analyze(&span)?;
             if let Some(p) = bearer.0.as_ref() {
                 if !credential.is_signed() && !p.can_read(&crate::error::scope_id(&ledger)?) {
                     set_span_error_code(&span, "error:Forbidden");
@@ -1726,6 +1783,7 @@ pub async fn explain_ledger(
         }
 
         // Handle JSON-LD explain (JSON body)
+        refuse_analyze(&span)?;
         let mut query_json: JsonValue = credential.body_json()?;
         if should_log_query_text(&state.telemetry_config) {
             if let Ok(query_text) = serde_json::to_string(&query_json) {
@@ -1822,6 +1880,8 @@ pub async fn explain_ledger(
         Ok(Json(result))
     }
     .instrument(span)
+    .await
+    })
     .await
 }
 
@@ -4289,6 +4349,7 @@ pub async fn explain(
 
     params.absorb_form_body(&mut credential)?;
     params.reject_outside_sparql(is_sparql_request(&headers, &credential, &params))?;
+    params.refuse_analyze("the connection explain endpoint")?;
     let input_format = if is_sparql_request(&headers, &credential, &params) {
         "sparql"
     } else {
