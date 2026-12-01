@@ -18,15 +18,12 @@ const G1: &str = "http://example.org/g1";
 /// Holds the first index install at its wait for the ledger's write lock,
 /// signalling `arrived`, until `release`. Shared by every worker thread.
 #[derive(Clone)]
-struct PauseInstall(
-    std::sync::Arc<
-        std::sync::Mutex<
-            Option<(
-                tokio::sync::oneshot::Sender<()>,
-                std::sync::mpsc::Receiver<()>,
-            )>,
-        >,
-    >,
+struct PauseInstall(std::sync::Arc<std::sync::Mutex<Option<Handshake>>>);
+
+/// `arrived` to signal, `release` to wait on.
+type Handshake = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
 );
 
 impl tracing::Subscriber for PauseInstall {
@@ -81,7 +78,7 @@ fn drop_during_install(data: &str, drop: &str) {
         .worker_threads(4)
         .enable_all()
         .on_thread_start(move || {
-            std::mem::forget(fluree_test_support::scoped_default(pause.clone()))
+            std::mem::forget(fluree_test_support::scoped_default(pause.clone()));
         })
         .build()
         .unwrap();
