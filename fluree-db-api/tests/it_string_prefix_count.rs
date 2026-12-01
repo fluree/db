@@ -431,3 +431,85 @@ async fn check_indexed_lists(fluree: &Fluree) {
     list_view.t += 1;
     check(fluree, &list_view, "listName", "Com", 38, true).await;
 }
+
+/// `STRSTARTS` reads a plain or language-tagged string; the other types
+/// keyed by the string dictionary (`xsd:anyURI`, `xsd:token`,
+/// `xsd:normalizedString`) are no match. A plain prefix filter on a clean
+/// index (the scan's pushdown), its count (the block lane) and a form no
+/// pushdown reads (`IF(true, ...)`) agree.
+#[tokio::test]
+async fn a_prefix_filter_reads_only_strings_and_language_strings() {
+    let _reset = Reset;
+    let db_dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    let mut ttl = String::new();
+    for (s, literal) in [
+        ("plain", "\"Com plain\"".to_string()),
+        ("uri", format!("\"Com uri\"^^<{XSD}anyURI>")),
+        ("token", format!("\"Com token\"^^<{XSD}token>")),
+        (
+            "normalized",
+            format!("\"Com normalized\"^^<{XSD}normalizedString>"),
+        ),
+        ("en", "\"Com english\"@en".to_string()),
+    ] {
+        ttl.push_str(&format!("<{EX}{s}> <{EX}name> {literal} .\n"));
+    }
+    std::fs::write(src.path().join("subtypes.ttl"), ttl).unwrap();
+    let id = "it/prefix-subtypes:main";
+    fluree
+        .create(id)
+        .import(src.path())
+        .execute()
+        .await
+        .unwrap();
+    let db = fluree.db(id).await.unwrap();
+    let pattern = format!("?s <{EX}name> ?o");
+    for (query, form) in [
+        (
+            format!("SELECT ?s WHERE {{ {pattern} FILTER STRSTARTS(?o, \"Com\") }}"),
+            "plain filter",
+        ),
+        (
+            format!(
+                "SELECT ?s WHERE {{ {pattern} FILTER IF(true, STRSTARTS(?o, \"Com\"), false) }}"
+            ),
+            "IF(true, ...)",
+        ),
+    ] {
+        for disabled in [false, true] {
+            set_fast_paths_disabled(disabled);
+            let mut rows: Vec<String> = fluree
+                .query(&db, query.as_str())
+                .await
+                .expect(&query)
+                .to_jsonld(&db.snapshot)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![format!("[\"{EX}en\"]"), format!("[\"{EX}plain\"]")],
+                "{form}, fast paths disabled: {disabled}"
+            );
+        }
+    }
+    set_fast_paths_disabled(false);
+    let count =
+        format!("SELECT (COUNT(*) AS ?n) WHERE {{ {pattern} FILTER STRSTARTS(?o, \"Com\") }}");
+    let n = fluree
+        .query(&db, count.as_str())
+        .await
+        .unwrap()
+        .to_jsonld(&db.snapshot)
+        .unwrap();
+    assert_eq!(n, json!([[2]]), "the block count");
+}
