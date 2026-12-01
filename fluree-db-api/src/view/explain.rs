@@ -117,9 +117,9 @@ impl Fluree {
         let graph_sources = crate::r2rml_provider!(self);
         let union = super::union_default_dataset(db, &executable);
         let inputs = RuleInputScope {
-            multi_default_graph: PlanningContext::current()
+            default_graph: PlanningContext::current()
                 .with_dataset_scope(union.as_ref())
-                .multi_default_graph,
+                .default_graph,
             graph_sources: Some(&graph_sources),
         };
         Ok(explain_derived_facts(

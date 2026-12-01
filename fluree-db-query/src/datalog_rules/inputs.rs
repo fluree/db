@@ -19,15 +19,17 @@ use super::DatalogRuleSet;
 use crate::context::{single_ledger_graph, SingleLedgerGraph, UnreadGraph};
 use crate::error::{QueryError, Result};
 use crate::r2rml::R2rmlProvider;
+use crate::temporal_mode::DefaultGraphShape;
 use fluree_db_core::{DatasetRef, GraphDbRef, CONFIG_GRAPH_ID, TXN_META_GRAPH_ID};
 
 /// What the query a rule program runs for reads, beyond the one graph the
 /// program runs against.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RuleInputScope<'a> {
-    /// The query's default graph merges two or more graphs (several ledgers,
-    /// or several graphs of one ledger), of which the rules would read one.
-    pub multi_default_graph: bool,
+    /// What the query's default graph is made of. The rules read one graph:
+    /// over several merged, or with no default graph and several named
+    /// graphs, they would read one of them.
+    pub default_graph: DefaultGraphShape,
     /// The reader the query resolves graph sources through, if it has one.
     /// Asked only to say, in a refusal, that a name is a graph source; the
     /// refusal does not depend on it.
@@ -53,8 +55,12 @@ pub async fn refuse_unreadable_inputs(
     if rule_set.is_empty() {
         return Ok(());
     }
-    if scope.multi_default_graph {
-        return Err(several_default_graphs(rule_set, db));
+    match scope.default_graph {
+        DefaultGraphShape::One | DefaultGraphShape::OnlyNamed(0 | 1) => {}
+        DefaultGraphShape::Several => return Err(several_default_graphs(rule_set, db)),
+        DefaultGraphShape::OnlyNamed(named) => {
+            return Err(several_named_graphs_only(rule_set, db, named))
+        }
     }
     for rule in rule_set.iter_in_order() {
         for iri in &rule.footprint.read_graphs {
@@ -149,8 +155,8 @@ async fn names_graph_source(iri: &str, graph_sources: Option<&dyn R2rmlProvider>
     }
 }
 
-/// The refusal for a rule program over a default graph of several graphs.
-fn several_default_graphs(rule_set: &DatalogRuleSet, db: GraphDbRef<'_>) -> QueryError {
+/// The first few rule names, for a refusal.
+fn rule_names(rule_set: &DatalogRuleSet) -> String {
     const NAMED: usize = 3;
     let mut names: Vec<&str> = rule_set
         .iter_in_order()
@@ -160,6 +166,33 @@ fn several_default_graphs(rule_set: &DatalogRuleSet, db: GraphDbRef<'_>) -> Quer
     if rule_set.len() > NAMED {
         names.push("…");
     }
+    names.join(", ")
+}
+
+/// The refusal for a rule program over a dataset with no default graph and
+/// several named graphs: the rules would run over the first named graph's
+/// ledger, so which graph gets reasoning would depend on the order the query
+/// named them in, and the others would get none.
+fn several_named_graphs_only(
+    rule_set: &DatalogRuleSet,
+    db: GraphDbRef<'_>,
+    named: usize,
+) -> QueryError {
+    QueryError::InvalidQuery(format!(
+        "this query has no default graph and {named} named graphs, but datalog rules ({}) \
+         run over one graph: they would run over ledger '{}', the first named, and the other \
+         named graphs would get no reasoning. Name the ledger the rules run over in `from` \
+         (SPARQL FROM) and keep the others in `fromNamed` (FROM NAMED), or name one graph. \
+         To run the query without the rules, send `\"reasoning\": \"none\"` \
+         (`# PRAGMA reasoning: none`) where the ledger's config lets a query override \
+         reasoning",
+        rule_names(rule_set),
+        db.snapshot.ledger_id
+    ))
+}
+
+/// The refusal for a rule program over a default graph of several graphs.
+fn several_default_graphs(rule_set: &DatalogRuleSet, db: GraphDbRef<'_>) -> QueryError {
     QueryError::InvalidQuery(format!(
         "this query's default graph merges several graphs, but datalog rules ({}) run over \
          one graph: they would read only one of them, in ledger '{}', and derive as if the \
@@ -170,7 +203,7 @@ fn several_default_graphs(rule_set: &DatalogRuleSet, db: GraphDbRef<'_>) -> Quer
          union-default-graph: false`). To run the query without the rules, send \
          `\"reasoning\": \"none\"` (`# PRAGMA reasoning: none`) where the ledger's config \
          lets a query override reasoning",
-        names.join(", "),
+        rule_names(rule_set),
         db.snapshot.ledger_id
     ))
 }

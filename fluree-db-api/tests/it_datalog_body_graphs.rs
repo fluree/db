@@ -584,3 +584,49 @@ async fn configured_rules_over_a_union_default_graph_are_refused_with_the_ways_o
         [json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
     );
 }
+
+/// A dataset with no default graph runs the rules over its first named
+/// graph's ledger. With one named graph that is the graph the query reads, and
+/// its candidates are derived there. With several, which graph got reasoning
+/// would depend on the order they were named in and the others would get none,
+/// so the rule set is refused in either order.
+#[tokio::test]
+async fn rules_over_several_named_graphs_and_no_default_graph_are_refused() {
+    let fluree = ledgers().await;
+    let query = |named: Value, graph: &str| {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": named,
+            "select": "?a",
+            "where": [["graph", graph, {"@id": "?a", "@type": "ex:Candidate"}]],
+            "reasoning": "datalog",
+            "rules": [candidate_rule("http://example.org/exclusions")]
+        })
+    };
+    let rows = fluree
+        .query_from()
+        .jsonld(&query(json!([DATA]), DATA))
+        .execute_formatted()
+        .await
+        .expect("one named graph");
+    let mut rows = normalize_rows(&rows);
+    rows.sort_by_key(ToString::to_string);
+    assert_eq!(rows, [json!("ex:bob"), json!("ex:carol")]);
+
+    for named in [json!([DATA, OTHER]), json!([OTHER, DATA])] {
+        let err = fluree
+            .query_from()
+            .jsonld(&query(named.clone(), DATA))
+            .execute_formatted()
+            .await
+            .expect_err("several named graphs and no default graph");
+        assert_eq!(err.status_code(), 400, "{named}: {err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("no default graph and 2 named graphs")
+                && message.contains("candidate")
+                && message.contains("`from`"),
+            "{named}: {message}"
+        );
+    }
+}

@@ -352,7 +352,8 @@ Rejected:
   more than one graph (`from` naming two ledgers, or two graphs of one, or a
   ledger's [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph))
   runs no rules: they would read one of the graphs and derive as if the
-  others' facts were absent (see [Named graphs](#named-graphs)).
+  others' facts were absent (see [Named graphs](#named-graphs)). Nor does a
+  query with no default graph and several named graphs.
 - **A head literal its datatype cannot accept.** Head literals are coerced to
   their declared datatype, the same conversion a transaction applies, so a
   derived `xsd:date` really is a date. A value the datatype rejects fails the
@@ -572,6 +573,13 @@ ledger, or a [union default graph](../concepts/datasets-and-named-graphs.md#unio
 runs no rules: it fails, naming them, rather than answering over the first
 graph alone while its plain patterns read all of them. A dataset query takes
 its rules, and its reasoning configuration, from its first ledger.
+
+A query with no default graph (only `fromNamed`, or only `FROM NAMED`) runs
+the rules over its first named graph's ledger. With one named graph, that is
+the graph the query reads, and its conclusions are there under `GRAPH`. With
+several, it fails too: which graph got reasoning would depend on the order
+they were named in, and the others would get none. Name the ledger the rules
+run over in `from` and keep the others in `fromNamed`.
 
 This holds whether the query asked for datalog or the ledger's config turned
 it on (`f:reasoningDefaults`). On a ledger whose config turns on both datalog

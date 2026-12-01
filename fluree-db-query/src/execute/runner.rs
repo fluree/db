@@ -382,7 +382,7 @@ pub async fn prepare_execution_with_config(
                 binary_store,
                 config.request,
                 crate::datalog_rules::RuleInputScope {
-                    multi_default_graph: planning.multi_default_graph,
+                    default_graph: planning.default_graph,
                     graph_sources: config.graph_sources,
                 },
             )
