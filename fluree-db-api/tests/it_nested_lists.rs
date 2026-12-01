@@ -372,6 +372,36 @@ async fn deleting_a_value_keeps_the_lists_around_it() {
     );
 }
 
+/// A targeted removal takes a value out of a nested list as a delete does,
+/// keeping the lists around it, in novelty and in the index.
+#[tokio::test]
+async fn removing_a_value_keeps_the_lists_around_it() {
+    use fluree_db_api::retention::{FactSelector, RemovalRequest};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = create(&fluree, "removal-repair").await;
+    turtle(&fluree, &id, "ex:s ex:p ((1) (2 3)) .").await;
+    let receipt = fluree
+        .remove_occurrences(
+            &id,
+            RemovalRequest {
+                occurrences: vec![],
+                matching: vec![FactSelector {
+                    subject: "http://example.org/s".into(),
+                    predicate: "http://example.org/p".into(),
+                    graph: None,
+                    object: Some(json!(2)),
+                }],
+            },
+        )
+        .await
+        .expect("remove");
+    assert!(receipt.retracted_t.is_some(), "{receipt:?}");
+    let expected = json!({"@list": [{"@list": [1]}, {"@list": [3]}]});
+    assert_eq!(crawl(&fluree, &id).await, expected, "novelty");
+    support::rebuild_and_publish_index(&fluree, &id).await;
+    assert_eq!(crawl(&fluree, &id).await, expected, "indexed");
+}
+
 /// A JSON-LD delete naming a nested list deletes the list with its shape,
 /// not another with the same values.
 #[tokio::test]
