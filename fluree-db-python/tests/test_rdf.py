@@ -130,6 +130,23 @@ def test_nested_jsonld_lists_preserve_the_rdf_graph(compact, tmp_path):
         assert not fluree.parse(imported.export(format="nquads", all_graphs=True), "nquads")
 
 
+def test_a_ledger_of_rdf_lists_stores_each_list_as_its_cells(tmp_path):
+    rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    with fluree.connect(tmp_path / "db") as conn:
+        ledger = conn.create("rdf-lists", lists="rdf")
+        assert ledger.info()["dataModel"]["listStorage"] == "rdf"
+        ledger.update(PREFIXES + "INSERT DATA { ex:s ex:p ( 1 2 ) }")
+        assert ledger.query(PREFIXES + f"ASK {{ ex:s ex:p ?head . ?head <{rdf}first> 1 }}")
+        assert conn.create("compact-lists").info()["dataModel"]["listStorage"] == "compact"
+        with pytest.raises(InvalidRequestError):
+            conn.create("shared-lists", lists="shared")
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "data.ttl").write_text(f"<{EX}s> <{EX}p> ( 1 2 ) .")
+        with pytest.raises(InvalidRequestError):
+            conn.create("imported-rdf-lists", source=source, lists="rdf")
+
+
 def test_literals_are_python_values():
     quads = fluree.parse(
         PREFIXES

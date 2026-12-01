@@ -126,13 +126,30 @@ impl Playground {
 
     /// Create a ledger. `ledger_id` is normalized to `name:branch`
     /// (`"demo"` → `"demo:main"`). Rejects with `conflict` if it exists.
+    /// `lists` is how it stores lists, fixed for its life: `"compact"` (the
+    /// default) or `"rdf"`, each list as its `rdf:first`/`rdf:rest` triples.
     /// Resolves to `{"id","t","indexT"}` as a JSON string.
     #[wasm_bindgen(js_name = createLedger)]
-    pub async fn create_ledger(&self, ledger_id: String) -> Result<String, JsValue> {
+    pub async fn create_ledger(
+        &self,
+        ledger_id: String,
+        lists: Option<String>,
+    ) -> Result<String, JsValue> {
+        let list_storage = match lists.as_deref() {
+            None | Some("compact") => fluree_db_api::ListStorage::Compact,
+            Some("rdf") => fluree_db_api::ListStorage::Rdf,
+            Some(other) => {
+                return Err(api_error(fluree_db_api::ApiError::http(
+                    400,
+                    format!("lists is \"compact\" or \"rdf\", not {other:?}"),
+                )))
+            }
+        };
+        let options = fluree_db_api::CreateLedgerOptions { list_storage };
         let state = self
             .core
             .fluree()
-            .create_ledger(&ledger_id)
+            .create_ledger_with(&ledger_id, options)
             .await
             .map_err(api_error)?;
         Ok(ledger_info_json(
