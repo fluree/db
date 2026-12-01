@@ -119,14 +119,18 @@ pub fn iri(compact_iri: &str, context: &ParsedContext, vocab: bool) -> String {
     details(compact_iri, context, vocab).0
 }
 
-/// Reject an unresolved IRI if it looks like a compact IRI with a missing prefix.
-fn guard_unresolved(value: &str) -> Result<()> {
+/// Reject an unresolved IRI if it looks like a compact IRI with a missing
+/// prefix, naming the fix when `context` defines the prefix as a term that
+/// is not one.
+fn guard_unresolved(value: &str, context: &ParsedContext) -> Result<()> {
     if let UnresolvedIriDisposition::RejectLikelyCompact { prefix } =
         iri::check_unresolved_iri(value)
     {
-        Err(JsonLdError::UnresolvedCompactIri {
-            value: value.to_string(),
-            prefix,
+        let value = value.to_string();
+        Err(if context.get(&prefix).is_some() {
+            JsonLdError::NotAPrefix { value, prefix }
+        } else {
+            JsonLdError::UnresolvedCompactIri { value, prefix }
         })
     } else {
         Ok(())
@@ -144,7 +148,7 @@ pub fn details_checked(
 ) -> Result<(String, Option<ContextEntry>)> {
     let result = details(compact_iri, context, vocab);
     if result.1.is_none() {
-        guard_unresolved(&result.0)?;
+        guard_unresolved(&result.0, context)?;
     }
     Ok(result)
 }
@@ -153,7 +157,7 @@ pub fn details_checked(
 pub fn iri_checked(compact_iri: &str, context: &ParsedContext, vocab: bool) -> Result<String> {
     let (expanded, entry) = details(compact_iri, context, vocab);
     if entry.is_none() {
-        guard_unresolved(&expanded)?;
+        guard_unresolved(&expanded, context)?;
     }
     Ok(expanded)
 }
@@ -235,7 +239,7 @@ fn resolve_type(
             Some((iri, entry)) => (iri, Some(entry)),
             None => {
                 if strict {
-                    guard_unresolved(&expanded)?;
+                    guard_unresolved(&expanded, ctx)?;
                 }
                 (expanded, None)
             }
@@ -1536,6 +1540,27 @@ mod tests {
                 Err(JsonLdError::InvalidKeywordValue { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_term_that_is_not_a_prefix_is_named_in_the_error() {
+        let ctx = ParsedContext::parse(
+            None,
+            &json!({"ex": {"@id": "http://example.org/"}, "ns": "http://example.org/ns"}),
+        )
+        .unwrap();
+        for value in ["ex:a", "ns:a"] {
+            let err = iri_checked(value, &ctx, false).unwrap_err();
+            assert!(
+                matches!(err, JsonLdError::NotAPrefix { .. }),
+                "{value}: {err}"
+            );
+            assert!(err.to_string().contains("\"@prefix\": true"), "{err}");
+        }
+        assert!(matches!(
+            iri_checked("other:a", &ctx, false).unwrap_err(),
+            JsonLdError::UnresolvedCompactIri { .. }
+        ));
     }
 
     #[test]

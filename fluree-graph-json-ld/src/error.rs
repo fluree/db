@@ -63,6 +63,12 @@ pub enum JsonLdError {
              or add the prefix to @context."
     )]
     UnresolvedCompactIri { value: String, prefix: String },
+
+    #[error(
+        "Unresolved compact IRI '{value}': '{prefix}' is defined in @context but is not a \
+             prefix. Add \"@prefix\": true to its definition, or end its IRI with '/' or '#'."
+    )]
+    NotAPrefix { value: String, prefix: String },
 }
 
 pub type Result<T> = std::result::Result<T, JsonLdError>;
