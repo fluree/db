@@ -372,10 +372,7 @@ impl Worker {
         };
         let commit_id = receipt.commit_id().clone();
         let commit_t = receipt.commit_t();
-        // An install comes with a commit this attempt staged and wrote. A
-        // push names the client's commits, and a fast-forward or no-op an
-        // existing one, which no outcome makes this worker's to release.
-        let wrote_commit = install.is_some() && !matches!(receipt, AppliedReceipt::Push(_));
+        let wrote_commit = wrote_own_commit(install.is_some(), &receipt);
         // Each member indexes the branches it owns: once novelty reaches
         // `reindex_min_bytes`, or after a fast-forward, which brings in
         // commits this worker did not weigh.
@@ -1872,6 +1869,20 @@ impl WorkerError {
 /// should run *after* the publish succeeds — never before, so a
 /// failed publish leaves this node's Fluree cache at its pre-stage
 /// head.
+/// Whether the head an attempt publishes is a commit the attempt itself
+/// wrote, and so one this worker may release if a later attempt lands
+/// instead.
+///
+/// An install comes with a commit this attempt staged and wrote, with two
+/// exceptions: a push names the client's commits, and a fast-forward rebase
+/// advances to the source branch's head. A fast-forward merge and a no-op
+/// rebase or revert have no install.
+fn wrote_own_commit(installs: bool, receipt: &AppliedReceipt) -> bool {
+    installs
+        && !matches!(receipt, AppliedReceipt::Push(_))
+        && !matches!(receipt, AppliedReceipt::Rebase(r) if r.fast_forward)
+}
+
 pub(crate) struct StagedOutcome {
     receipt: AppliedReceipt,
     install: Option<StagedStateInstall>,
@@ -2159,6 +2170,30 @@ mod tests {
                 "{commit_id} can no longer land, so it is released"
             );
         }
+    }
+
+    /// A fast-forward rebase publishes the source branch's head, which the
+    /// worker never wrote, so a later attempt landing must not release it.
+    #[test]
+    fn a_fast_forward_rebase_publishes_no_commit_of_its_own() {
+        let rebase = |fast_forward| {
+            AppliedReceipt::Rebase(crate::raft::staged_receipt::RebaseApplied {
+                commit_id: cid(2),
+                commit_t: 2,
+                fast_forward,
+                replayed: usize::from(!fast_forward),
+                skipped: 0,
+                conflicts: 0,
+                failures: 0,
+                total_commits: 1,
+                source_head_t: 2,
+                source_head_id: cid(2),
+                strategy: Default::default(),
+            })
+        };
+        assert!(!wrote_own_commit(true, &rebase(true)));
+        assert!(wrote_own_commit(true, &rebase(false)), "a replay it wrote");
+        assert!(!wrote_own_commit(false, &rebase(false)), "no install");
     }
 
     #[test]
