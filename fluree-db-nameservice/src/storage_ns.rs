@@ -30,7 +30,7 @@ use crate::{
     deserialize_json, serialize_json, AdminPublisher, BranchLifecycle, CasResult, CommitPublisher,
     ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue, GraphSourceLookup,
     GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher, LedgerHeads,
-    NameServiceError, NameServiceLookup, NsLookupResult, NsRecord, RefKind, RefLookup,
+    LiveHead, NameServiceError, NameServiceLookup, NsLookupResult, NsRecord, RefKind, RefLookup,
     RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
 };
 use async_trait::async_trait;
@@ -390,7 +390,19 @@ where
             .ok_or_else(|| {
                 NameServiceError::storage(format!("not an ns record key: {main_key}"))
             })?;
+        let Some((ledger_id, main)) = self.read_main_at(main_key).await? else {
+            return Ok(None);
+        };
 
+        // Read index file (if exists)
+        let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
+
+        main.into_record(ledger_id, index_file)
+    }
+
+    /// The main file at `main_key`, without its index file, and the ledger it
+    /// names. `None` when there is none, or it is not a ledger's main file.
+    async fn read_main_at(&self, main_key: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
         // Read the main record bytes once.
         let main_bytes = match self.storage.read_bytes(main_key).await {
             Ok(bytes) => bytes,
@@ -428,10 +440,21 @@ where
             return Ok(None);
         };
 
-        // Read index file (if exists)
-        let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
+        Ok(Some((ledger_id, main)))
+    }
 
-        main.into_record(ledger_id, index_file)
+    /// The record of `ledger_name:branch` from its main file alone. Its index
+    /// head is the one the main file holds, which may be behind the index
+    /// file's.
+    async fn load_main_record(&self, ledger_name: &str, branch: &str) -> Result<Option<NsRecord>> {
+        let Some((ledger_id, main)) = self.read_main_at(&self.ns_key(ledger_name, branch)).await?
+        else {
+            return Ok(None);
+        };
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .into_record(ledger_id, None)?
+            .filter(|r| r.name == ledger_name && r.branch == branch))
     }
 
     /// Perform an atomic read-modify-write on a JSON value.
@@ -570,6 +593,15 @@ where
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// The main file and the binding, read together: the main file holds the
+    /// commit head, and the binding says whether the record is live.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let record =
+            crate::lookup_resolved(self, &name, self.load_main_record(&name, &branch)).await?;
+        Ok(record.filter(|r| !r.retracted).map(LiveHead::from))
     }
 
     /// One LIST under the ledger's prefix and a bounded number of record
@@ -1920,12 +1952,14 @@ mod tests {
     #[derive(Debug)]
     struct MemoryCasStorage {
         data: RwLock<HashMap<String, Vec<u8>>>,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl MemoryCasStorage {
         fn new() -> Self {
             Self {
                 data: RwLock::new(HashMap::new()),
+                reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -1945,6 +1979,8 @@ mod tests {
         }
 
         async fn read_bytes(&self, address: &str) -> fluree_db_core::Result<Vec<u8>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.data
                 .read()
                 .unwrap()
@@ -2071,6 +2107,60 @@ mod tests {
 
     fn make_storage_ns() -> StorageNameService<MemoryCasStorage> {
         StorageNameService::new(MemoryCasStorage::new(), "test")
+    }
+
+    /// `live_head` reads the main file and the binding, not the index file,
+    /// with or without one, through every wrapper a server puts around the
+    /// nameservice. One that does not forward it reads all three, as a
+    /// mounted ledger, whose full record the mount localizes, does.
+    #[tokio::test]
+    async fn live_head_skips_the_index_file_through_every_wrapper() {
+        use crate::mount::{CompositeNameService, RemoteMount};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::Arc;
+        let storage = Arc::new(make_storage_ns());
+        for (ledger, index) in [("indexed:main", true), ("plain:main", false)] {
+            crate::testing::create(&*storage, ledger).await.unwrap();
+            let commit = ContentId::new(fluree_db_core::ContentKind::Commit, b"head");
+            publish_commit(&*storage, ledger, 2, &commit).await;
+            if index {
+                let root = ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"root");
+                storage.publish_index(ledger, 1, &root).await.unwrap();
+            }
+        }
+
+        let notifying = Arc::new(crate::NotifyingNameService::new(
+            Arc::clone(&storage),
+            Arc::new(crate::LedgerEventBus::new(16)),
+        ));
+        let composite = CompositeNameService::new(
+            notifying.clone(),
+            vec![RemoteMount::new("remote", notifying.clone())],
+        )
+        .unwrap();
+        let wrapped: [(&str, Arc<dyn NameServiceLookup>, &str); 4] = [
+            ("storage", storage.clone(), ""),
+            ("notifying", notifying, ""),
+            ("composite, local", Arc::new(composite.clone()), ""),
+            ("composite, mounted", Arc::new(composite), "remote/"),
+        ];
+        for (wrapper, ns, prefix) in wrapped {
+            for ledger in ["indexed:main", "plain:main"] {
+                let id = format!("{prefix}{ledger}");
+                let before = storage.storage.reads.load(Relaxed);
+                let head = ns.live_head(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                let want = if prefix.is_empty() { 2 } else { 3 };
+                assert_eq!(reads, want, "{wrapper}: {id}");
+                assert_eq!(head.ledger_id, id, "{wrapper}");
+
+                let before = storage.storage.reads.load(Relaxed);
+                let record = ns.lookup(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                assert_eq!(reads, 3, "{wrapper}: {id}, the full record");
+                assert_eq!(head, LiveHead::from(record), "{wrapper}: {id}");
+            }
+        }
     }
 
     #[tokio::test]

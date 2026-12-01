@@ -739,3 +739,133 @@ async fn a_cancelled_request_is_not_answered_from_the_cache() {
     );
     assert_eq!(cached(&fluree, &db, select).await.1, ResultCacheStatus::Hit);
 }
+
+/// A ledger with its own policies and its schema in another ledger. A view
+/// reads the schema at one version for its policy and for its query's
+/// reasoning, though the schema's ledger commits between them, and its plain
+/// queries still use the result cache. When a commit to the schema changes
+/// what the policy covers, an answer from before it is not served.
+#[tokio::test]
+async fn a_schema_in_another_ledger_is_read_at_one_version_and_cached() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let schema = "cache/schema-model:main";
+    // The policy covers employees; the reasoning query reads animals, which it
+    // does not hide.
+    let context = json!({
+        "ex": "http://example.org/ns/",
+        "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+    });
+    let axioms = json!([
+        {"@id": "ex:Manager", "rdfs:subClassOf": {"@id": "ex:Employee"}},
+        {"@id": "ex:Dog", "rdfs:subClassOf": {"@id": "ex:Animal"}}
+    ]);
+    let schema_ledger = seeded(
+        &fluree,
+        schema,
+        &json!({"@context": context, "@graph": axioms}),
+    )
+    .await;
+
+    let id = "cache/schema-data:main";
+    let ledger = seeded(
+        &fluree,
+        id,
+        &json!({
+            "@context": {"ex": "http://example.org/ns/", "f": "https://ns.flur.ee/db#"},
+            "@graph": [
+                {"@id": "ex:anita", "@type": "ex:Manager", "ex:salary": 100},
+                {"@id": "ex:rex", "@type": "ex:Dog"},
+                {"@id": "ex:hideEmployees", "@type": "f:AccessPolicy",
+                 "f:onClass": [{"@id": "ex:Employee"}],
+                 "f:action": {"@id": "f:view"}, "f:allow": false}
+            ]
+        }),
+    )
+    .await;
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            "@prefix f: <https://ns.flur.ee/db#> .
+             GRAPH <urn:fluree:{id}#config> {{
+                 <urn:cfg:main> a f:LedgerConfig ; f:reasoningDefaults <urn:cfg:reasoning> .
+                 <urn:cfg:reasoning> f:schemaSource <urn:cfg:ref> .
+                 <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                 <urn:cfg:src> f:ledger <{schema}> ; f:graphSelector f:defaultGraph .
+             }}"
+        ))
+        .execute()
+        .await
+        .expect("config");
+    let wrapped = || async {
+        let opts = GovernanceOptions {
+            policy_class: Some(vec!["https://ns.flur.ee/db#AccessPolicy".to_string()]),
+            default_allow: Some(true),
+            ..Default::default()
+        };
+        let db = fluree.db(id).await.expect("view");
+        fluree.wrap_policy(db, &opts).await.expect("policy")
+    };
+    let salaries = "SELECT ?salary WHERE { ex:anita ex:salary ?salary }";
+    let animals = json!({
+        "@context": {"ex": "http://example.org/ns/"},
+        "select": "?x",
+        "where": {"@id": "?x", "@type": "ex:Animal"},
+        "reasoning": "rdfs"
+    });
+    let animal_count = |view: GraphDb| {
+        let (fluree, animals) = (&fluree, &animals);
+        async move {
+            fluree
+                .query(&view, animals)
+                .await
+                .expect("reasoning query")
+                .row_count()
+        }
+    };
+
+    let before = wrapped().await;
+    let hidden = uncached(&fluree, &before, salaries).await;
+    assert!(!hidden.contains("100"), "{hidden}");
+    assert_eq!(
+        cached(&fluree, &before, salaries).await,
+        (hidden.clone(), ResultCacheStatus::Miss)
+    );
+    assert_eq!(
+        cached(&fluree, &wrapped().await, salaries).await,
+        (hidden.clone(), ResultCacheStatus::Hit),
+        "another request at the same versions"
+    );
+
+    // Managers are no longer employees, nor dogs animals.
+    fluree
+        .update(
+            schema_ledger,
+            &json!({"@context": context, "delete": axioms}),
+        )
+        .await
+        .expect("drop the axioms");
+
+    let after = wrapped().await;
+    assert_eq!(
+        animal_count(before.clone()).await,
+        1,
+        "reasoning reads the schema its policy was read at"
+    );
+    assert_eq!(animal_count(after.clone()).await, 0, "the new schema");
+    let shown = uncached(&fluree, &after, salaries).await;
+    assert!(shown.contains("100"), "{shown}");
+    assert_eq!(
+        cached(&fluree, &after, salaries).await,
+        (shown.clone(), ResultCacheStatus::Miss),
+        "an answer under the old schema is not served"
+    );
+    assert_eq!(
+        cached(&fluree, &after, salaries).await,
+        (shown, ResultCacheStatus::Hit)
+    );
+    assert_eq!(
+        cached(&fluree, &before, salaries).await,
+        (hidden, ResultCacheStatus::Hit),
+        "nor the new one under the old schema"
+    );
+}
