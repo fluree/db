@@ -2258,6 +2258,16 @@ pub fn reorder_patterns_with_seed(
     reorder_patterns_for_goal(patterns, stats, seed, None)
 }
 
+/// The greedy order alone, as a group that the seed look-ahead does not run
+/// on is reordered.
+pub(crate) fn reorder_patterns_greedy(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+) -> Vec<Pattern> {
+    reorder_greedy(patterns, stats, seed)
+}
+
 /// [`reorder_patterns_with_seed`] for a plan that needs only its first
 /// `row_goal` rows ([`crate::temporal_mode::PlanningContext::row_goal`]). A
 /// goal small enough to prefer startup latency
