@@ -801,6 +801,16 @@ As with front-coded subject leaves, the change is one-way within the 5.0 alphas:
 
 For Rust embedders: `LeafFormat::for_dict(dict)` is now `LeafFormat::for_tree(dict, scheme)`. `DictTreeReader::reverse_lookup`, `reverse_lookup_many` and `touched_leaf_addresses` take values and key them by the tree's own scheme; `reverse_range_scan` still takes and returns keys. `BinaryIndexStore::find_strings_by_prefix` returns ids in no particular order. `DictBranch` has `key_scheme` and `raw_groups` fields, so a struct literal needs `..Default::default()`.
 
+#### Integer arithmetic past 64 bits stays exact
+
+`xsd:integer` is unbounded, but integer `+`, `-` and `*` whose result did not fit 64 bits used to fail, which left the row unbound: `SUM(?a + ?b)` could come back short, with no error. A `SUM` answered by the fused scan stopped at 9223372036854775807 (`i64::MAX`). Negating or taking `ABS` of the smallest 64-bit integer wrapped around. Each now returns the exact `xsd:integer`, so a total that used to come back short or clipped counts every row. A client comparing answers with an earlier release can see larger totals for the same data.
+
+#### Property statistics move to a statistics store (breaking for earlier 5.0 alphas)
+
+An index this release writes keeps its per-graph property statistics in a statistics store the index root names, rather than inline in the root. Each entry can also carry an exact integer summary (count and sum) and a table of each distinct value's row count, which answer some `SUM`, `AVG` and grouped counts without a scan and sharpen the planner's estimates. A ledger with many named graphs loads much faster.
+
+The change is one-way within the 5.0 alphas. A ledger an earlier alpha indexed gets a full rebuild at its next index after the upgrade, automatically; on a large ledger that build takes as long as a reindex. `v5.0.0-alpha.4` and earlier refuse an index this release wrote when they load it, with an error such as `index root: FIR6 decode: class tail names graph 3, which the stats do not hold`. To go back to one of them, run a full reindex there ([`fluree reindex`](../cli/reindex.md)).
+
 #### Old index versions are kept by age, with a ceiling of 10
 
 Garbage collection used to keep at least 5 old index versions whatever their age, and with no upper bound every version superseded within the last 15 minutes. The floor is now 0 and a ceiling of 10 applies. A ledger that publishes slowly keeps no old version once its last one has been superseded for 15 minutes. One that publishes fast keeps at most 10 old versions, so a query still reading an older version can lose its files. Time travel does not depend on old versions. To keep a floor, set `--gc-max-old-indexes` (`FLUREE_GC_MAX_OLD_INDEXES`, `gc_max_old_indexes`). For ledgers that publish fast and serve long queries, raise `--gc-hard-max-old-indexes`. See [Index Retention](../indexing-and-search/background-indexing.md#index-retention).
