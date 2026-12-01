@@ -1297,6 +1297,154 @@ pub async fn a_mirrored_index_head_reads_and_swaps_as_one<
     );
 }
 
+/// Every change of a branch's index head raises its `index_seq`, and a write
+/// that changes nothing leaves it: a newer root, another root at the same
+/// `t`, a compare-and-set, and a reset to an older head each raise it; the
+/// same root again, or an older `t`, do not.
+pub async fn every_index_head_change_raises_its_seq<S: crate::NameServicePublisher>(store: &S) {
+    use fluree_db_core::ContentKind;
+    let created = lifecycle::create_ledger(store, &id("mydb")).await.unwrap();
+    let basis = created.write_basis();
+    // An index covers commits: the replicated backend refuses one past them.
+    advance_commit(store, "mydb:main", created.fence, 10).await;
+    let head = || async {
+        let r = store.lookup("mydb:main").await.unwrap().unwrap();
+        (r.index_head_id, r.index_t, r.index_seq)
+    };
+    let (a, b, c) = (
+        cid(ContentKind::IndexRoot, "a"),
+        cid(ContentKind::IndexRoot, "b"),
+        cid(ContentKind::IndexRoot, "c"),
+    );
+    let (_, _, start) = head().await;
+
+    store
+        .publish_index_fenced("mydb:main", basis.clone(), 5, &a)
+        .await
+        .unwrap();
+    let (id, t, after_a) = head().await;
+    assert_eq!((id.as_ref(), t), (Some(&a), 5));
+    assert!(after_a > start, "a publish: {start} -> {after_a}");
+
+    store
+        .publish_index_fenced("mydb:main", basis.clone(), 5, &a)
+        .await
+        .unwrap();
+    store
+        .publish_index_fenced("mydb:main", basis.clone(), 4, &b)
+        .await
+        .unwrap();
+    store
+        .publish_index_allow_equal_fenced("mydb:main", basis.clone(), 5, &a)
+        .await
+        .unwrap();
+    assert_eq!(head().await, (Some(a.clone()), 5, after_a), "no change");
+
+    store
+        .publish_index_allow_equal_fenced("mydb:main", basis.clone(), 5, &b)
+        .await
+        .unwrap();
+    let (id, t, after_b) = head().await;
+    assert_eq!((id.as_ref(), t), (Some(&b), 5));
+    assert!(
+        after_b > after_a,
+        "a same-t replacement: {after_a} -> {after_b}"
+    );
+
+    let current = crate::RefValue {
+        id: Some(b.clone()),
+        t: 5,
+    };
+    let next = crate::RefValue {
+        id: Some(c.clone()),
+        t: 6,
+    };
+    let swapped = store
+        .compare_and_set_ref_fenced(
+            "mydb:main",
+            basis.clone(),
+            crate::RefKind::IndexHead,
+            Some(&current),
+            &next,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(swapped, crate::CasResult::Updated), "{swapped:?}");
+    let (id, t, after_c) = head().await;
+    assert_eq!((id.as_ref(), t), (Some(&c), 6));
+    assert!(
+        after_c > after_b,
+        "a compare-and-set: {after_b} -> {after_c}"
+    );
+
+    let record = store.lookup("mydb:main").await.unwrap().unwrap();
+    let mut snapshot = crate::NsRecordSnapshot::from_record(&record);
+    snapshot.index_head_id = Some(a.clone());
+    snapshot.index_t = 5;
+    store
+        .reset_head_fenced("mydb:main", basis.clone(), snapshot)
+        .await
+        .unwrap();
+    let (id, t, after_reset) = head().await;
+    assert_eq!((id.as_ref(), t), (Some(&a), 5));
+    assert!(
+        after_reset > after_c,
+        "a reset to an older head: {after_c} -> {after_reset}"
+    );
+
+    let unborn = crate::NsRecordSnapshot {
+        commit_head_id: None,
+        commit_t: 0,
+        index_head_id: None,
+        index_t: 0,
+    };
+    store
+        .reset_head_fenced("mydb:main", basis.clone(), unborn)
+        .await
+        .unwrap();
+    let (id, _, after_unborn) = head().await;
+    assert_eq!(id, None);
+    assert!(
+        after_unborn > after_reset,
+        "a reset to an unborn branch: {after_reset} -> {after_unborn}"
+    );
+}
+
+/// A publish below a mirrored record's index head changes nothing: the
+/// head the record reads stays, and so does its revision.
+pub async fn a_publish_below_a_mirrored_head_changes_nothing<
+    S: crate::NameServicePublisher + LifecycleStore,
+>(
+    store: &S,
+) {
+    use fluree_db_core::ContentKind;
+    let origin = crate::memory::MemoryNameService::new();
+    let mut sent = lifecycle::create_ledger(&origin, &id("mydb"))
+        .await
+        .unwrap();
+    sent.commit_head_id = Some(cid(ContentKind::Commit, "c7"));
+    sent.commit_t = 7;
+    sent.index_head_id = Some(cid(ContentKind::IndexRoot, "i5"));
+    sent.index_t = 5;
+    lifecycle::mirror_record(store, &sent).await.unwrap();
+    let mirrored = store.lookup("mydb:main").await.unwrap().unwrap();
+    let older = cid(ContentKind::IndexRoot, "i3");
+
+    store
+        .publish_index_fenced("mydb:main", mirrored.write_basis(), 3, &older)
+        .await
+        .unwrap();
+    store
+        .publish_index_allow_equal_fenced("mydb:main", mirrored.write_basis(), 3, &older)
+        .await
+        .unwrap();
+    let after = store.lookup("mydb:main").await.unwrap().unwrap();
+    assert_eq!(
+        (after.index_head_id, after.index_t, after.index_seq),
+        (sent.index_head_id, 5, mirrored.index_seq)
+    );
+}
+
 fn assert_fenced<T: std::fmt::Debug>(result: crate::Result<T>, write: &str) {
     match result {
         Err(NameServiceError::Fenced(_)) => {}
@@ -2588,6 +2736,8 @@ where
     reasoning_indexes_survive_drop_and_restore(&make().await).await;
     a_ledger_drop_takes_a_legacy_branch_with_it(&make().await).await;
     live_head_agrees_with_lookup(&make().await).await;
+    every_index_head_change_raises_its_seq(&make().await).await;
+    a_publish_below_a_mirrored_head_changes_nothing(&make().await).await;
 }
 
 /// The writes a purge makes, which the backends it runs on support (file,
@@ -2663,6 +2813,8 @@ macro_rules! lifecycle_conformance_tests {
             reasoning_indexes_survive_drop_and_restore,
             a_ledger_drop_takes_a_legacy_branch_with_it,
             live_head_agrees_with_lookup,
+            every_index_head_change_raises_its_seq,
+            a_publish_below_a_mirrored_head_changes_nothing,
         );
     };
     (@cases $make:expr; $($case:ident),* $(,)?) => {

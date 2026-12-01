@@ -963,6 +963,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
   "commit_t": 42,
   "index_head_id": "bafy...indexCid",
   "index_t": 40,
+  "index_seq": 7,
   "default_context": null,
   "retracted": false,
   "config_id": "bafy...configCid"
@@ -973,6 +974,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
 |-------|-------------|
 | `ledger_id` | Canonical ledger ID (e.g., "mydb:main") |
 | `name` | Ledger name without branch (e.g., "mydb") |
+| `index_seq` | Revision of the index head: rises with every change of it, so it orders heads where `index_t` repeats or falls. `0` when not recorded |
 | `config_id` | CID of the `LedgerConfig` object (origin discovery), if set |
 
 **Status Codes:**

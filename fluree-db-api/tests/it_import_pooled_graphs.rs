@@ -3292,10 +3292,404 @@ async fn cached_state(
     handle.snapshot().await.to_ledger_state()
 }
 
+/// A reset moves a cached reader back with it: to an earlier commit and
+/// index, and to no index when the reset clears it. A cleared index is a
+/// head like a root: a peer watermark of a later clear is stale against the
+/// root before it, and a delayed root between two clears does not return.
+#[tokio::test]
+async fn a_cached_reader_follows_a_reset_back() {
+    use fluree_db_api::{FreshnessCheck, NotifyResult, NsNotify, RemoteWatermark};
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-reset:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let earlier = lookup().await;
+    sparql_update(
+        &writer,
+        ledger_id,
+        "PREFIX ex: <http://example.org/>
+         INSERT DATA { GRAPH ex:g2 { ex:z ex:val 20 . } }",
+    )
+    .await;
+    index_and_reload(&writer, ledger_id).await;
+    let later = lookup().await;
+    assert!(later.commit_t > earlier.commit_t && later.index_t > earlier.index_t);
+
+    let reader = connect();
+    reader.ledger_cached(ledger_id).await.unwrap();
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!(
+        (state.t(), state.index_t()),
+        (later.commit_t, later.index_t)
+    );
+    let notify = || {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: None,
+        })
+    };
+    let reset = |snapshot: fluree_db_nameservice::NsRecordSnapshot| async {
+        let current = lookup().await;
+        writer
+            .nameservice_mode()
+            .branch_admin()
+            .unwrap()
+            .reset_head_fenced(ledger_id, current.write_basis(), snapshot)
+            .await
+            .unwrap();
+    };
+
+    reset(fluree_db_nameservice::NsRecordSnapshot::from_record(
+        &earlier,
+    ))
+    .await;
+    assert_eq!(notify().await.unwrap(), NotifyResult::Reloaded);
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!(
+        (state.t(), state.index_t(), state.head_index_id.clone()),
+        (
+            earlier.commit_t,
+            earlier.index_t,
+            earlier.index_head_id.clone()
+        )
+    );
+
+    let mut cleared = fluree_db_nameservice::NsRecordSnapshot::from_record(&earlier);
+    cleared.index_head_id = None;
+    cleared.index_t = 0;
+    reset(cleared.clone()).await;
+    let first_clear = lookup().await;
+    let handle = reader.ledger_cached(ledger_id).await.unwrap();
+    let watermark = RemoteWatermark {
+        commit_t: first_clear.commit_t,
+        index_t: 0,
+        index_head_id: None,
+        index_seq: first_clear.index_seq,
+        instance: None,
+        updated_at: std::time::Instant::now(),
+    };
+    assert_eq!(
+        handle.check_freshness(&watermark).await,
+        FreshnessCheck::Stale
+    );
+    assert_eq!(notify().await.unwrap(), NotifyResult::Reloaded);
+    let state = cached_state(&reader, ledger_id).await;
+    assert_eq!((state.t(), state.head_index_id), (earlier.commit_t, None));
+
+    // A root published over the clear, then cleared again: the later clear
+    // reaches the reader before the record of the root.
+    writer
+        .nameservice_mode()
+        .publisher_arc()
+        .unwrap()
+        .publish_index_fenced(
+            ledger_id,
+            first_clear.write_basis(),
+            earlier.index_t,
+            earlier.index_head_id.as_ref().unwrap(),
+        )
+        .await
+        .unwrap();
+    let republished = lookup().await;
+    reset(cleared).await;
+    let second_clear = lookup().await;
+    assert!(first_clear.index_seq < republished.index_seq);
+    assert!(republished.index_seq < second_clear.index_seq);
+    let deliver = |record| {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(record),
+        })
+    };
+    assert_eq!(deliver(second_clear).await.unwrap(), NotifyResult::Current);
+    assert_eq!(deliver(republished).await.unwrap(), NotifyResult::Current);
+    assert_eq!(cached_state(&reader, ledger_id).await.head_index_id, None);
+}
+
+/// A root installed from a record that carries no revision does not take
+/// the previous root's: a delayed head between the two would read past it.
+#[tokio::test]
+async fn an_unversioned_install_drops_the_previous_revision() {
+    use fluree_db_api::{NotifyResult, NsNotify, ReindexOptions};
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-unversioned:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    // The import's own head has no revision: start the reader on a counted one.
+    writer
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .unwrap();
+    assert!(lookup().await.index_seq > 0);
+    let reader = connect();
+    reader.ledger_cached(ledger_id).await.unwrap();
+    let advance = |value: u32| {
+        let writer = &writer;
+        async move {
+            sparql_update(
+                writer,
+                ledger_id,
+                &format!(
+                    "PREFIX ex: <http://example.org/>
+                     INSERT DATA {{ GRAPH ex:g2 {{ ex:z ex:val {value} . }} }}"
+                ),
+            )
+            .await;
+            index_and_reload(writer, ledger_id).await;
+        }
+    };
+    advance(20).await;
+    let at_b = lookup().await;
+    advance(30).await;
+    let mut at_c = lookup().await;
+    assert!(at_b.index_seq < at_c.index_seq && at_b.index_t < at_c.index_t);
+    let deliver = |record| {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(record),
+        })
+    };
+    // A server that does not count delivers C.
+    at_c.index_seq = 0;
+    deliver(at_c.clone()).await.unwrap();
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_c.index_head_id
+    );
+    assert_eq!(deliver(at_b).await.unwrap(), NotifyResult::Current);
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_c.index_head_id
+    );
+}
+
+/// A branch whose revision count went back, as when an earlier writer drops
+/// it or a nameservice is restored from a copy, is ordered by `t`: a reader
+/// cached at a higher revision takes the current head through `notify`, and
+/// a reload or `follow` of it returns.
+#[tokio::test]
+async fn a_count_that_went_back_leaves_t_to_order_heads() {
+    use fluree_db_api::{NotifyResult, NsNotify, ReindexOptions};
+    use std::time::Duration;
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-count-back:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let advance = |value: u32| {
+        let writer = &writer;
+        async move {
+            sparql_update(
+                writer,
+                ledger_id,
+                &format!(
+                    "PREFIX ex: <http://example.org/>
+                     INSERT DATA {{ GRAPH ex:g2 {{ ex:z ex:val {value} . }} }}"
+                ),
+            )
+            .await;
+            index_and_reload(writer, ledger_id).await;
+        }
+    };
+    writer
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .unwrap();
+    advance(20).await;
+    advance(30).await;
+    let cached = lookup().await;
+    let (notified, reloaded, followed) = (connect(), connect(), connect());
+    for reader in [&notified, &reloaded, &followed] {
+        reader.ledger_cached(ledger_id).await.unwrap();
+    }
+
+    // Drop the count from every nameservice file, as an earlier writer
+    // leaves it: the next publish counts from 1 again.
+    fn strip_index_seq(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                strip_index_seq(&path);
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if let Some(obj) = json.as_object_mut() {
+                    if obj.remove("f:indexSeq").is_some() {
+                        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    strip_index_seq(db_dir.path());
+    advance(40).await;
+    let current = lookup().await;
+    assert!(
+        current.index_seq > 0 && current.index_seq < cached.index_seq,
+        "the count went back: {} after {}",
+        current.index_seq,
+        cached.index_seq
+    );
+    assert!(current.index_t > cached.index_t);
+
+    notified
+        .ledger_manager()
+        .unwrap()
+        .notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(current.clone()),
+        })
+        .await
+        .unwrap();
+    let state = cached_state(&notified, ledger_id).await;
+    assert_eq!(
+        (state.head_index_id.clone(), state.t()),
+        (current.index_head_id.clone(), current.commit_t)
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reloaded.ledger_manager().unwrap().reload(&id),
+    )
+    .await
+    .expect("a reload returns")
+    .unwrap();
+    assert_eq!(
+        cached_state(&reloaded, ledger_id).await.head_index_id,
+        current.index_head_id
+    );
+
+    let followed_result = tokio::time::timeout(
+        Duration::from_secs(10),
+        followed.ledger_manager().unwrap().follow(current.clone()),
+    )
+    .await
+    .expect("a follow returns")
+    .unwrap();
+    assert_ne!(followed_result, NotifyResult::Current);
+    assert_eq!(
+        cached_state(&followed, ledger_id).await.head_index_id,
+        current.index_head_id
+    );
+}
+
+/// A root published again at a later revision is the later head: a reader
+/// holding it from before takes the later revision, and a delayed record of
+/// the head between them does not take it back.
+#[tokio::test]
+async fn a_root_published_again_keeps_its_later_revision() {
+    use fluree_db_api::{MaintainIndexOptions, NotifyResult, NsNotify};
+    let db_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let ledger_id = "test/pool-republish:main";
+    let (fluree, ledger) =
+        import_trig(db_dir.path(), data_dir.path(), ledger_id, THREE_GRAPHS).await;
+    drop((fluree, ledger));
+    let connect = || {
+        FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build file-backed Fluree")
+    };
+    let writer = connect();
+    sparql_update(
+        &writer,
+        ledger_id,
+        "PREFIX ex: <http://example.org/>
+         INSERT DATA { GRAPH ex:g2 { ex:z ex:val 20 . } }",
+    )
+    .await;
+    index_and_reload(&writer, ledger_id).await;
+    let id = fluree_db_core::LedgerId::parse(ledger_id).unwrap();
+    let lookup = || async { writer.nameservice().lookup(&id).await.unwrap().unwrap() };
+    let at_a = lookup().await;
+    let reader = connect();
+    reader.ledger_cached(ledger_id).await.unwrap();
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_a.index_head_id
+    );
+
+    let compacted = writer
+        .maintain_index(ledger_id, MaintainIndexOptions::default())
+        .await
+        .expect("maintain");
+    assert!(compacted.compacted, "{compacted:?}");
+    let at_b = lookup().await;
+    writer
+        .nameservice_mode()
+        .publisher_arc()
+        .unwrap()
+        .publish_index_allow_equal_fenced(
+            ledger_id,
+            at_b.write_basis(),
+            at_a.index_t,
+            at_a.index_head_id.as_ref().unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_a_again = lookup().await;
+    assert_eq!(at_a_again.index_head_id, at_a.index_head_id);
+    assert!(at_a.index_seq < at_b.index_seq && at_b.index_seq < at_a_again.index_seq);
+
+    let notify = |record| {
+        reader.ledger_manager().unwrap().notify(NsNotify {
+            ledger_id: id.clone(),
+            record: Some(record),
+        })
+    };
+    assert_eq!(notify(at_a_again).await.unwrap(), NotifyResult::Current);
+    assert_eq!(notify(at_b).await.unwrap(), NotifyResult::Current);
+    assert_eq!(
+        cached_state(&reader, ledger_id).await.head_index_id,
+        at_a.index_head_id
+    );
+}
+
 /// A root compacted at the same `t` reaches other connections: a reader that
 /// cached the ledger before the compaction adopts it on refresh, by itself or
-/// with a commit that landed after it, which it keeps; a record read before
-/// the compaction does not take it back.
+/// with a commit that landed after it, which it keeps; a record or a peer
+/// watermark read before the compaction does not take it back, even after
+/// further replacements, and the reader tells so from its index head count
+/// without asking the nameservice.
 #[tokio::test]
 async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     use fluree_db_api::{
@@ -3357,12 +3751,26 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     assert!(compacted.compacted, "{compacted:?}");
     assert_eq!(compacted.index_t, root.index_t);
     let compacted_root = compacted.root_id.expect("root");
+    let compacted_seq = writer
+        .nameservice()
+        .lookup(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .index_seq;
+    assert!(
+        compacted_seq > before.index_seq,
+        "{compacted_seq} > {}",
+        before.index_seq
+    );
 
     // A peer's watermark naming the new root marks the cached state stale.
     let watermark = RemoteWatermark {
         commit_t: root.index_t,
         index_t: root.index_t,
         index_head_id: Some(compacted_root.clone()),
+        index_seq: compacted_seq,
+        instance: None,
         updated_at: std::time::Instant::now(),
     };
     assert_eq!(
@@ -3392,6 +3800,7 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
     assert_eq!(state.head_index_id.as_ref(), Some(&compacted_root));
     let stale_watermark = RemoteWatermark {
         index_head_id: before.index_head_id.clone(),
+        index_seq: before.index_seq,
         ..watermark
     };
     assert_eq!(
@@ -3414,10 +3823,17 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
         .unwrap();
     let read_count = reads.records_read().len();
     assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
-    assert_eq!(reads.records_read().len(), read_count + 1);
+    assert_eq!(reads.records_read().len(), read_count);
     assert_eq!(
         handle.state_metrics().await.1.id.as_ref(),
         Some(&rebuilt.root_id)
+    );
+    // Two replacements back, the original root is past what the installed
+    // root records it replaced; a peer watermark still naming it is older,
+    // and a query over this reader does not reload for it.
+    assert_eq!(
+        handle.check_freshness(&stale_watermark).await,
+        FreshnessCheck::Current
     );
 
     let store = writer.branched_content_store(ledger_id).await.unwrap();
@@ -3446,11 +3862,19 @@ async fn cached_readers_adopt_a_root_compacted_at_the_same_t() {
          INSERT DATA { GRAPH ex:g2 { ex:v ex:val 50 . } }",
     )
     .await;
-    // Replanning from the current record also applies its new commit.
-    assert_eq!(
-        notify_original().await.unwrap(),
-        NotifyResult::CommitsApplied { count: 1 }
-    );
+    // The old record is still dismissed without a read; the commit's own
+    // notification, from the current record, applies it.
+    assert_eq!(notify_original().await.unwrap(), NotifyResult::Current);
+    let notify_current = index_only
+        .ledger_manager()
+        .unwrap()
+        .notify(NsNotify {
+            ledger_id: id.clone(),
+            record: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(notify_current, NotifyResult::CommitsApplied { count: 1 });
     let refreshed = catch_up
         .refresh(ledger_id, RefreshOpts::default())
         .await

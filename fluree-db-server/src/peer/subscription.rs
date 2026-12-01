@@ -312,6 +312,7 @@ async fn apply_ledger_updates(
                 record.index_t,
                 record.commit_head_id.as_ref().map(ToString::to_string),
                 record.index_head_id.as_ref().map(ToString::to_string),
+                record.index_seq,
                 record.instance(),
             )
             .await;

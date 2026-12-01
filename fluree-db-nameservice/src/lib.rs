@@ -188,6 +188,17 @@ pub struct NsRecord {
     /// Transaction time of latest index
     pub index_t: i64,
 
+    /// The revision of this branch's index head. It rises with every change
+    /// of the head (a publish, a replacement at the same `t`, a
+    /// compare-and-set, a reset, a cleared head) and may rise on a write that
+    /// leaves the head as it was. Readers order two heads of a branch by it
+    /// alone, since `index_t` can repeat (a replacement) or fall (a reset),
+    /// and take a later revision naming the root they hold as that head.
+    /// `0` when the head's revision is not known; such a head is ordered by
+    /// `index_t`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub index_seq: u64,
+
     /// Content identifier for the default JSON-LD context blob.
     #[serde(default)]
     pub default_context: Option<ContentId>,
@@ -242,7 +253,7 @@ pub(crate) fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
-fn is_zero_u64(v: &u64) -> bool {
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -258,6 +269,7 @@ impl NsRecord {
             commit_t: 0,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -269,6 +281,18 @@ impl NsRecord {
             erasure_generation: 0,
             config_version: Some(0),
         }
+    }
+
+    /// Point the index head at `id` at `t`, adding one to
+    /// [`Self::index_seq`] when that changes it. Whether it did.
+    pub fn set_index_head(&mut self, t: i64, id: Option<ContentId>) -> bool {
+        if self.index_t == t && self.index_head_id == id {
+            return false;
+        }
+        self.index_t = t;
+        self.index_head_id = id;
+        self.index_seq += 1;
+        true
     }
 
     /// What a write made from this record presents.

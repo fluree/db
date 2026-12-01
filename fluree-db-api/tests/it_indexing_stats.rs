@@ -82,7 +82,7 @@ async fn apply_index<S: Storage + Clone + 'static>(
     db.range_provider = Some(Arc::new(provider));
 
     ledger
-        .apply_loaded_db(db, Some(root_id))
+        .apply_loaded_db(db, Some(root_id), 0)
         .expect("apply_loaded_db");
 }
 

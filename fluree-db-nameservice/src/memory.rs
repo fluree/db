@@ -353,8 +353,7 @@ impl crate::BranchLifecycle for MemoryNameService {
 
         record.commit_head_id = snapshot.commit_head_id;
         record.commit_t = snapshot.commit_t;
-        record.index_head_id = snapshot.index_head_id;
-        record.index_t = snapshot.index_t;
+        record.set_index_head(snapshot.index_t, snapshot.index_head_id);
         Ok(())
     }
 }
@@ -413,15 +412,13 @@ impl IndexPublisher for MemoryNameService {
         if let Some(record) = records.get_mut(&key) {
             // Only update if new_t > existing_t (strictly monotonic)
             if index_t > record.index_t {
-                record.index_head_id = Some(index_id.clone());
-                record.index_t = index_t;
+                record.set_index_head(index_t, Some(index_id.clone()));
             }
             // If index_t <= existing, silently ignore (monotonic guarantee)
         } else {
             // Create new record
             let mut record = NsRecord::new(key.clone());
-            record.index_head_id = Some(index_id.clone());
-            record.index_t = index_t;
+            record.set_index_head(index_t, Some(index_id.clone()));
             records.insert(key, record);
         }
 
@@ -446,15 +443,13 @@ impl AdminPublisher for MemoryNameService {
         if let Some(record) = records.get_mut(&key) {
             // Allow update when new_t >= existing_t (not strictly monotonic)
             if index_t >= record.index_t {
-                record.index_head_id = Some(index_id.clone());
-                record.index_t = index_t;
+                record.set_index_head(index_t, Some(index_id.clone()));
             }
             // If index_t < existing, silently ignore (protect time-travel invariants)
         } else {
             // Create new record (same as publish_index)
             let mut record = NsRecord::new(key.clone());
-            record.index_head_id = Some(index_id.clone());
-            record.index_t = index_t;
+            record.set_index_head(index_t, Some(index_id.clone()));
             records.insert(key, record);
         }
 
@@ -466,8 +461,7 @@ impl AdminPublisher for MemoryNameService {
         let mut records = self.records.write();
         match records.get_mut(&key) {
             Some(record) if record.frozen => {
-                record.index_head_id = None;
-                record.index_t = 0;
+                record.set_index_head(0, None);
                 Ok(true)
             }
             _ => Ok(false),
@@ -535,8 +529,7 @@ impl RefPublisher for MemoryNameService {
                         record.commit_t = new.t;
                     }
                     RefKind::IndexHead => {
-                        record.index_head_id = new.id.clone();
-                        record.index_t = new.t;
+                        record.set_index_head(new.t, new.id.clone());
                     }
                 }
                 records.insert(key, record);
@@ -581,8 +574,7 @@ impl RefPublisher for MemoryNameService {
                 record.commit_t = new.t;
             }
             RefKind::IndexHead => {
-                record.index_head_id = new.id.clone();
-                record.index_t = new.t;
+                record.set_index_head(new.t, new.id.clone());
             }
         }
 
