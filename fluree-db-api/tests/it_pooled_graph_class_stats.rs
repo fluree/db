@@ -31,8 +31,12 @@ async fn index(fluree: &Fluree) {
         .unwrap();
 }
 
-/// Graph `g_id`'s class table, as `(class, count, [(property, flakes)])`.
-async fn class_table(fluree: &Fluree, g_id: GraphId) -> Vec<(String, u64, Vec<(String, u64)>)> {
+/// A property's usage under a class: its flakes, and the classes its
+/// references point at, with their counts.
+type Usage = (String, u64, Vec<(String, u64)>);
+
+/// Graph `g_id`'s class table, as `(class, count, [usage])`.
+async fn class_table(fluree: &Fluree, g_id: GraphId) -> Vec<(String, u64, Vec<Usage>)> {
     let state = fluree.ledger(LEDGER).await.unwrap();
     let stats = state.snapshot.stats.clone().unwrap();
     let graph = stats
@@ -51,7 +55,12 @@ async fn class_table(fluree: &Fluree, g_id: GraphId) -> Vec<(String, u64, Vec<(S
                 .iter()
                 .map(|p| {
                     let flakes = p.datatypes.iter().map(|(_, n)| n).sum();
-                    (p.property_sid.name.to_string(), flakes)
+                    let refs = p
+                        .ref_classes
+                        .iter()
+                        .map(|r| (r.class_sid.name.to_string(), r.count))
+                        .collect();
+                    (p.property_sid.name.to_string(), flakes, refs)
                 })
                 .collect();
             (c.class_sid.name.to_string(), c.count, properties)
@@ -138,19 +147,28 @@ async fn a_retype_in_a_pooled_graph_moves_its_property_counts() {
          INSERT DATA { GRAPH ex:g { ex:d0 a ex:Note } }",
     )
     .await;
+    // The author retyped too: the three references to it move to its new
+    // class through the inbound lookup.
+    update(
+        &fluree,
+        "DELETE DATA { GRAPH ex:g { ex:p a ex:Person } } ; \
+         INSERT DATA { GRAPH ex:g { ex:p a ex:Agent } }",
+    )
+    .await;
     index(&fluree).await;
+    let s = |v: &str| v.to_string();
     let expected = vec![
+        (s("Agent"), 1, vec![(s("name"), 1, vec![])]),
         (
-            "Doc".to_string(),
+            s("Doc"),
             2,
-            vec![("by".to_string(), 2), ("t".to_string(), 2)],
+            vec![(s("by"), 2, vec![(s("Agent"), 2)]), (s("t"), 2, vec![])],
         ),
         (
-            "Note".to_string(),
+            s("Note"),
             1,
-            vec![("by".to_string(), 1), ("t".to_string(), 1)],
+            vec![(s("by"), 1, vec![(s("Agent"), 1)]), (s("t"), 1, vec![])],
         ),
-        ("Person".to_string(), 1, vec![("name".to_string(), 1)]),
     ];
     assert_eq!(class_table(&fluree, g_id).await, expected, "incremental");
 
@@ -219,4 +237,41 @@ async fn a_class_deny_policy_keeps_covering_a_property_added_in_a_pooled_graph()
         .await
         .unwrap();
     assert_eq!(salaries().await, hidden, "after a full rebuild");
+}
+
+/// A full rebuild attributes a reference to the classes its target holds,
+/// not to one the target held before a retraction: in the default graph as
+/// in a pooled one.
+#[tokio::test]
+async fn a_rebuild_attributes_references_to_their_targets_current_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .without_ledger_caching()
+        .build()
+        .unwrap();
+    fluree.create_ledger(LEDGER).await.unwrap();
+    update(
+        &fluree,
+        "INSERT DATA { ex:d0 a ex:Doc ; ex:by ex:p . ex:d1 a ex:Doc ; ex:by ex:p . \
+         ex:p a ex:Person . }",
+    )
+    .await;
+    update(
+        &fluree,
+        "DELETE DATA { ex:p a ex:Person } ; INSERT DATA { ex:p a ex:Agent }",
+    )
+    .await;
+    fluree
+        .reindex(LEDGER, ReindexOptions::default())
+        .await
+        .unwrap();
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        class_table(&fluree, 0).await,
+        vec![
+            (s("Agent"), 1, vec![]),
+            (s("Doc"), 2, vec![(s("by"), 2, vec![(s("Agent"), 2)])]),
+        ]
+    );
 }

@@ -1810,9 +1810,9 @@ pub struct SortedCommitInfo {
     pub string_count: u64,
     /// Path to the types-map sidecar (`.types`), if rdf:type extraction was enabled.
     ///
-    /// Contains `(g_id: u32, s_sorted_local: u64, class_sorted_local: u64)` tuples
-    /// (`TYPES_RECORD_BYTES` each) for every `rdf:type` assertion. Used after Phase B vocab merge
-    /// to build the global subject→class bitset table.
+    /// Contains `(g_id: u32, s_sorted_local: u64, class_sorted_local: u64, t: u32, op: u8)`
+    /// records (`TYPES_RECORD_BYTES` each) for every `rdf:type` assertion and retraction. Used
+    /// after Phase B vocab merge to build the global subject→class table.
     pub types_map_path: Option<PathBuf>,
     /// Duplicate statements collapsed by the within-chunk dedup (step 4b).
     /// `record_count` is the post-dedup count.
@@ -2024,11 +2024,11 @@ pub fn sort_remap_and_write_sorted_commit(
         let file = std::fs::File::create(&path)?;
         let mut bw = BufWriter::new(file);
         let mut count: u64 = 0;
+        // Retractions too, each event with its `t`: a rebuild over history
+        // nets them, so a type retracted later is not the subject's.
         for record in &records {
-            if record.p_id == tm.rdf_type_p_id && record.o_kind == ref_id && record.op == 1 {
-                bw.write_all(&record.g_id.to_le_bytes())?;
-                bw.write_all(&record.s_id.as_u64().to_le_bytes())?;
-                bw.write_all(&record.o_key.to_le_bytes())?;
+            if record.p_id == tm.rdf_type_p_id && record.o_kind == ref_id {
+                crate::run_index::build::build_from_commits::write_type_event(&mut bw, record)?;
                 count += 1;
             }
         }
@@ -2966,7 +2966,7 @@ mod tests {
         let s_remap = MmapSubjectRemap::open(&subject_path).unwrap();
         let types = std::fs::read(info.types_map_path.as_ref().unwrap()).unwrap();
         let edges: Vec<(u64, u64)> = types
-            .chunks_exact(20)
+            .chunks_exact(crate::run_index::build::build_from_commits::TYPES_RECORD_BYTES)
             .map(|e| {
                 let s = u64::from_le_bytes(e[4..12].try_into().unwrap());
                 let c = u64::from_le_bytes(e[12..20].try_into().unwrap());
