@@ -430,6 +430,11 @@ fn two_graphs() -> String {
 
 /// A ledger past both budgets and its inline twin, from [`two_graphs`].
 async fn twins(path: &str) -> Fluree {
+    twins_with(path, 1, 1).await
+}
+
+/// [`twins`] under the budgets `detail` and `union`.
+async fn twins_with(path: &str, detail: usize, union: usize) -> Fluree {
     let src = tempfile::tempdir().unwrap();
     std::fs::write(src.path().join("graphs.trig"), two_graphs()).unwrap();
     let fluree = FlureeBuilder::file(path.to_string())
@@ -444,7 +449,7 @@ async fn twins(path: &str) -> Fluree {
             .await
             .unwrap();
     }
-    reindex(&fluree, 1, 1).await;
+    reindex(&fluree, detail, union).await;
     fluree
 }
 
@@ -952,5 +957,73 @@ async fn incremental_publishes_keep_stored_class_tables_as_inline_ones() {
                 "step {step}, budgets ({detail}, {union}), first inline {first_inline}"
             );
         }
+    }
+}
+
+/// A graph imported into a ledger whose class tables are in the store
+/// writes its table there and moves the union, coming out as the same import
+/// into a ledger keeping them inline.
+#[tokio::test]
+async fn a_graph_import_writes_its_class_table_to_the_store() {
+    for (detail, union, placement) in [
+        (1, 1 << 20, ClassPlacement::DetailInStore),
+        (1, 1, ClassPlacement::AllInStore),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let fluree = twins_with(&path, detail, union).await;
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("more.ttl"),
+            "@prefix ex: <http://example.org/> .\n\
+             ex:m1 a ex:Magazine ; ex:v 7 . ex:m2 a ex:Magazine , ex:C ; ex:v 8 .\n",
+        )
+        .unwrap();
+        for ledger in [LEDGER, INLINE] {
+            fluree
+                .import_into_graph(ledger, "http://example.org/imported")
+                .import(src.path())
+                .execute()
+                .await
+                .unwrap();
+        }
+        let spilled = root_of(&fluree, LEDGER).await;
+        let stats = spilled.stats.as_ref().unwrap();
+        assert_eq!(stats.class_placement, placement);
+        let inline = root_of(&fluree, INLINE).await;
+        let expected = class_state(&fluree, INLINE, &inline).await;
+        assert!(
+            expected
+                .1
+                .iter()
+                .flatten()
+                .any(|c| c.class_sid.name.as_ref() == "Magazine"),
+            "{expected:?}"
+        );
+        assert_eq!(class_state(&fluree, LEDGER, &spilled).await, expected);
+
+        // And loaded cold, the union is the inline one.
+        drop(fluree);
+        let cold = FlureeBuilder::file(path)
+            .without_indexing()
+            .build()
+            .unwrap();
+        let union = |ledger: &'static str| {
+            let cold = cold.clone();
+            async move {
+                cold.ledger_cached(ledger)
+                    .await
+                    .unwrap()
+                    .clone_state()
+                    .await
+                    .snapshot
+                    .stats
+                    .clone()
+                    .unwrap()
+                    .classes
+                    .clone()
+            }
+        };
+        assert_eq!(union(LEDGER).await, union(INLINE).await);
     }
 }

@@ -41,8 +41,9 @@ pub(crate) struct ClassBase {
     objects_read: usize,
 }
 
-/// What an incremental build writes of the class family.
-pub(crate) struct ClassUpdate {
+/// What a build writes of the class family.
+#[derive(Debug)]
+pub struct ClassUpdate {
     pub refs: ClassStoreRefs,
     pub placement: ClassPlacement,
     /// The ledger-wide union, which the root keeps unless `placement` puts
@@ -214,6 +215,23 @@ pub(crate) async fn update_class_store(
         segments,
     };
     Ok(update)
+}
+
+/// Put graph `g_id`'s class table, `classes`, in a class family that keeps
+/// the per-graph tables, in place of whatever it held for the graph: what a
+/// graph import adds. `root_union` is the union the root keeps, when it
+/// does. The union moves by difference, and to the store past its budget.
+pub async fn put_graph_class_table(
+    cs: &dyn ContentStore,
+    refs: &ClassStoreRefs,
+    placement: ClassPlacement,
+    root_union: Option<Vec<ClassStatEntry>>,
+    g_id: GraphId,
+    classes: Vec<ClassStatEntry>,
+    policy: &StatsCompactionPolicy,
+) -> Result<ClassUpdate> {
+    let base = ClassBase::read(cs, refs, placement, [g_id]).await?;
+    update_class_store(cs, base, root_union, [(g_id, classes)].into(), policy).await
 }
 
 /// The records that take graph `g_id`'s table from `was` to `is`, both in

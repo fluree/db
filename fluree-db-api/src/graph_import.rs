@@ -334,18 +334,7 @@ pub(crate) async fn splice_graph_into_index(
     if graph.saw_list_meta {
         root.has_list_meta = Some(true);
     }
-    if root
-        .stats
-        .as_ref()
-        .is_some_and(|s| s.class_placement.detail_in_store())
-    {
-        return Err(ImportError::Upload(
-            "graph import into a ledger whose class tables are in the statistics store \
-             needs a reindex first"
-                .into(),
-        ));
-    }
-    if let Some(stats) = stats {
+    if let Some(mut stats) = stats {
         // The graph's entries go to the statistics store's hot object, and
         // move the ledger-wide aggregates as any new entries do; its class
         // table joins the root's, and its per-graph stats too when the root
@@ -361,6 +350,29 @@ pub(crate) async fn splice_graph_into_index(
         root.stats_store = Some(refs);
         let mut merged = root.stats.take().unwrap_or_default();
         merged.flakes += stats.flakes;
+        // A class family that keeps the per-graph tables takes the graph's
+        // table; the root's tables otherwise.
+        let policy = fluree_db_indexer::StatsCompactionPolicy::default();
+        let stored_classes = match &root.class_store {
+            Some(refs) if merged.class_placement.detail_in_store() => {
+                let classes = stats.classes.take().map(|c| c.to_vec()).unwrap_or_default();
+                let update = fluree_db_indexer::stats::put_graph_class_table(
+                    cs.as_ref(),
+                    refs,
+                    merged.class_placement,
+                    merged.classes.take(),
+                    stats.g_id,
+                    classes,
+                    &policy,
+                )
+                .await
+                .map_err(upload_error)?;
+                let kept: std::collections::HashSet<_> = update.refs.cids().collect();
+                replaced_cids.extend(refs.cids().filter(|c| !kept.contains(c)).cloned());
+                Some(update)
+            }
+            _ => None,
+        };
         let inputs: Vec<_> = added
             .iter()
             .map(|s| {
@@ -409,9 +421,30 @@ pub(crate) async fn splice_graph_into_index(
                 }
             }
         }
-        let tables: Vec<&[fluree_db_core::ClassStatEntry]> =
-            merged.per_graph_classes().map(|(_, c)| c).collect();
-        merged.classes = fluree_db_core::index_stats::union_class_stat_slices(&tables);
+        match stored_classes {
+            Some(update) => {
+                root.class_store = Some(update.refs);
+                merged.class_placement = update.placement;
+                merged.classes = match update.placement {
+                    fluree_db_core::index_stats::ClassPlacement::AllInStore => None,
+                    _ => update.union,
+                };
+            }
+            None => {
+                let tables: Vec<&[fluree_db_core::ClassStatEntry]> =
+                    merged.per_graph_classes().map(|(_, c)| c).collect();
+                merged.classes = fluree_db_core::index_stats::union_class_stat_slices(&tables);
+                // Past their budget, the tables move to the store here, as at
+                // any build.
+                if let Some((refs, _)) =
+                    fluree_db_indexer::stats::place_class_tables(cs.as_ref(), &mut merged, &policy)
+                        .await
+                        .map_err(upload_error)?
+                {
+                    root.class_store = Some(refs);
+                }
+            }
+        }
         root.stats = Some(merged);
     }
     if let Some(stats) = root.stats.as_mut() {
