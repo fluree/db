@@ -489,8 +489,8 @@ or as its cells where a cell holds other triples, and `rdf:rest*/rdf:first`
 walks reach their members.
 But `ex:s ex:items ?o` binds the list's first cell, a blank node, where a list
 stored as a list binds its members ([Lists](../concepts/lists.md)). Writing
-the same list again stores a second one beside it, and upserting the property
-leaves the cells behind.
+the same list of lists again stores a second one beside it (a flat list is
+restated), and upserting the property leaves the cells behind.
 
 To store them as lists, convert them once, while nothing else writes to the
 properties that hold them. Each step is safe to repeat, and a query at a `t`
