@@ -251,7 +251,18 @@ pub fn derive_types_per_subject_edge(
     ) else {
         return derive_types_per_subject_edge_by_graph(stats, predicate_sids);
     };
-    let untabled = untabled_properties(graphs, predicate_sids);
+    let untabled = if stats.class_placement.detail_in_store() {
+        // The statistics store holds a table for every graph but the system
+        // graphs, empty or not, and none of them is here.
+        properties_in(
+            graphs
+                .iter()
+                .filter(|g| !crate::graph_registry::drop_may_take(g.g_id)),
+            predicate_sids,
+        )
+    } else {
+        untabled_properties(graphs, predicate_sids)
+    };
     let mut typed: HashMap<&Sid, u64> = HashMap::new();
     for usage in classes.iter().flat_map(|c| &c.properties) {
         *typed.entry(&usage.property_sid).or_insert(0) +=
@@ -283,9 +294,18 @@ fn untabled_properties<'a>(
     graphs: &[crate::index_stats::GraphStatsEntry],
     predicate_sids: &'a [Sid],
 ) -> std::collections::HashSet<&'a Sid> {
+    properties_in(
+        graphs.iter().filter(|g| g.classes.is_none()),
+        predicate_sids,
+    )
+}
+
+/// The properties with facts in `graphs`.
+fn properties_in<'a, 'g>(
+    graphs: impl Iterator<Item = &'g crate::index_stats::GraphStatsEntry>,
+    predicate_sids: &'a [Sid],
+) -> std::collections::HashSet<&'a Sid> {
     graphs
-        .iter()
-        .filter(|g| g.classes.is_none())
         .flat_map(|g| g.properties.iter())
         .filter(|p| p.count > 0)
         .filter_map(|p| predicate_sids.get(p.p_id as usize))
@@ -802,6 +822,65 @@ mod tests {
             TypesPerSubjectEdge::default().get(&p),
             None,
             "nothing attached"
+        );
+
+        // Per-graph tables in the statistics store, none here: the union
+        // stands for every graph but the system graphs, which have none.
+        let stored = |graphs: Vec<GraphStatsEntry>| {
+            let mut totals: HashMap<u32, u64> = HashMap::new();
+            for prop in graphs.iter().flat_map(|g| g.properties.iter()) {
+                *totals.entry(prop.p_id).or_insert(0) += prop.count;
+            }
+            let mut stats = entry_with(vec![], vec![]);
+            stats.properties = Some(
+                totals
+                    .into_iter()
+                    .map(|(p_id, count)| {
+                        let sid = &sids[p_id as usize];
+                        PropertyStatEntry {
+                            sid: (sid.namespace_code, sid.name.to_string()),
+                            count,
+                            ndv_values: 1,
+                            ndv_subjects: 1,
+                            last_modified_t: 1,
+                            datatypes: vec![],
+                            observed_datatypes: vec![],
+                            historical_datatypes: vec![],
+                        }
+                    })
+                    .collect(),
+            );
+            stats.classes = crate::index_stats::union_per_graph_classes(&graphs);
+            stats.graphs = Some(
+                graphs
+                    .into_iter()
+                    .map(|mut g| {
+                        g.classes = None;
+                        g
+                    })
+                    .collect(),
+            );
+            stats.class_placement = crate::index_stats::ClassPlacement::DetailInStore;
+            let wide = derive_types_per_subject_edge(&stats, &sids);
+            (wide.get(&p).copied(), wide.get(&q).copied())
+        };
+        let user_graphs = || {
+            let mut graphs = tabled();
+            graphs[1].g_id = crate::graph_registry::FIRST_USER_GRAPH_ID;
+            graphs
+        };
+        assert_eq!(ratios(user_graphs()), (Some(7.0 / 5.0), Some(1.0)));
+        assert_eq!(stored(user_graphs()), (Some(7.0 / 5.0), Some(1.0)));
+        let mut in_txn_meta = user_graphs();
+        in_txn_meta.push(graph(
+            crate::graph_registry::TXN_META_GRAPH_ID,
+            vec![held(0, 1)],
+            None,
+        ));
+        assert_eq!(
+            stored(in_txn_meta),
+            (None, Some(1.0)),
+            "p has facts in a system graph, which has no table"
         );
     }
 
