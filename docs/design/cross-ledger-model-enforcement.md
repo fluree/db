@@ -47,7 +47,7 @@ Related docs:
 | **Model ledger** (M)        | A ledger referenced by D's `#config` to provide governance artifacts (policy / shapes / schema / rules / constraints). |
 | **Governance artifact**     | The materialized output of resolving a `f:GraphRef` for one subsystem: a policy rule set, a shape set, a schema closure, a datalog rule set, or a constraint set. |
 | **Resolved t** (`resolved_t`) | The transaction time of M at which the artifact is materialized for this request. |
-| **Canonical ledger id**     | `NsRecord.ledger_id` from `nameservice.lookup()`, never a user-typed alias. |
+| **Canonical ledger id**     | `LiveHead.ledger_id` from `nameservice.live_head()`, never a user-typed alias. |
 
 ## What "cross-ledger" means at the contract level
 
@@ -112,9 +112,13 @@ The helper performs, in order:
    storage namespace as D. Cross-instance federation is out of
    scope (see below).
 2. **Canonical id resolution.** `f:ledger` is run through
-   `nameservice.lookup()`; the returned `NsRecord.ledger_id` is used
+   `nameservice.live_head()`; the returned `LiveHead.ledger_id` is used
    for every subsequent step, never the user-typed alias. (Same
-   discipline as the default-context content store.)
+   discipline as the default-context content store.) It reads only M's
+   commit head and whether M is dropped, which on object storage is one
+   read. Each resolver context (a policy wrap, a query's preparation, a
+   transaction's staging) asks once per reference to M, also when an
+   earlier stage already captured M's head, so a dropped M is refused.
 3. **Reserved-graph guard.** Selectors that would resolve to
    `#config` or `#txn-meta` on M are rejected *before* any storage
    round-trip.
@@ -490,6 +494,11 @@ mode can be added without rewriting the failure taxonomy.
   `f:followOwlImports true` combined with a cross-ledger
   `f:schemaSource` fails closed (`ApiError::OntologyImport`)
   rather than silently reasoning over the starting graph alone.
+  Query preparation resolves the closure only when a reasoning
+  mode is in effect. A query that does not reason reads no schema
+  source, local or cross-ledger, and is not failed by one that
+  cannot be resolved. Policy class and property expansion
+  resolves a cross-ledger schema on every wrap.
 - `f:shapesSource` cross-ledger via the same shared resolver.
   M's SHACL shapes graph is projected into a wire artifact (the
   full ShapeCompiler predicate whitelist, including `sh:sparql`

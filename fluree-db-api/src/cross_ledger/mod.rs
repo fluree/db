@@ -20,8 +20,10 @@ mod types;
 
 pub use cache::GovernanceCache;
 pub use error::CrossLedgerError;
+pub(crate) use resolver::capture_model_head;
 pub use resolver::resolve_graph_ref;
 pub(crate) use resolver::resolve_rules_from;
+pub(crate) use types::ModelHeads;
 pub use types::{
     ArtifactKind, ConstraintsArtifactWire, GovernanceArtifact, ImportOrigin, ImportedRule,
     ImportedRules, ModelHead, ResolveCtx, ResolvedGraph, RuleLanguage, RulesArtifactWire,

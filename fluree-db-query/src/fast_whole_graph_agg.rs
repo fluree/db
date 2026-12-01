@@ -409,9 +409,17 @@ fn compute_clean(
             if graph_has_scan_hidden_predicates(ctx, store)? {
                 return Ok(None);
             }
-            // Distinct subjects from SPOT leaflet lead groups
-            // (SPOT key layout: s_id(8) + …).
-            count_distinct_lead_groups(store, ctx.binary_g_id, RunSortOrder::Spot, 8)?
+            // Distinct subjects from SPOT leaflet groups.
+            let Some(subjects) = count_distinct_lead_groups(
+                store,
+                ctx.binary_g_id,
+                RunSortOrder::Spot,
+                &ctx.tracker,
+            )?
+            else {
+                return Ok(None);
+            };
+            subjects
         }
         Anchor::Class(class_sid) => {
             let Some(class) = class_stats(ctx, class_sid) else {
@@ -455,7 +463,7 @@ fn compute_clean(
                 }
             }
             let Some(with_prop) =
-                count_distinct_subjects_for_predicate(store, ctx.binary_g_id, p_id)?
+                count_distinct_subjects_for_predicate(store, ctx.binary_g_id, p_id, &ctx.tracker)?
             else {
                 return Ok(None);
             };
@@ -480,6 +488,7 @@ fn compute_clean(
                     subjects,
                     accessor.as_ref(),
                     &ctx.tracker,
+                    &ctx.cancellation,
                 )?
                 else {
                     return Ok(None);
@@ -615,7 +624,10 @@ fn overlay_all_subjects_count(
         return Ok(None);
     }
     let g_id = ctx.binary_g_id;
-    let base = count_distinct_lead_groups(store, g_id, RunSortOrder::Spot, 8)?;
+    let Some(base) = count_distinct_lead_groups(store, g_id, RunSortOrder::Spot, &ctx.tracker)?
+    else {
+        return Ok(None);
+    };
 
     // Translate every novelty flake (all predicates) to V3 id space.
     let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
@@ -927,18 +939,27 @@ fn compute_histogram(
 ) -> Result<Option<Batch>> {
     // Bound the output (one batch) and guarantee the top-K walk keeps every
     // group: the directory-level distinct-object count must fit the cap.
-    match count_distinct_objects_for_predicate(store, ctx.binary_g_id, accessor.p_id)? {
+    match count_distinct_objects_for_predicate(
+        store,
+        ctx.binary_g_id,
+        accessor.p_id,
+        &ctx.tracker,
+        &ctx.cancellation,
+    )? {
         Some(distinct) if (distinct as usize) <= HISTOGRAM_MAX_GROUPS => {}
         _ => return Ok(None),
     }
-    let Ok(groups) = crate::fast_group_count_firsts::group_count_v6(
-        store,
-        ctx.binary_g_id,
-        &accessor.pred,
-        HISTOGRAM_MAX_GROUPS,
-        &ctx.cancellation,
-        &ctx.tracker,
-    ) else {
+    let Some(groups) = crate::fast_path_common::answer_or_decline(
+        crate::fast_group_count_firsts::group_count_v6(
+            store,
+            ctx.binary_g_id,
+            &accessor.pred,
+            HISTOGRAM_MAX_GROUPS,
+            &ctx.cancellation,
+            &ctx.tracker,
+        ),
+    )?
+    else {
         return Ok(None);
     };
 
@@ -1018,6 +1039,7 @@ fn compute_task(
     subjects: u64,
     accessor: Option<&AccessorCounts>,
     tracker: &fluree_db_core::Tracker,
+    cancellation: &fluree_db_core::QueryCancellation,
 ) -> Result<Option<Binding>> {
     if task.needs_accessor() && accessor.is_none() {
         return Ok(None);
@@ -1040,7 +1062,13 @@ fn compute_task(
         AggTask::CountSubjects => int(subjects),
         AggTask::CountProp => int(accessor.unwrap().rows),
         AggTask::CountDistinctProp => {
-            match count_distinct_objects_for_predicate(store, g_id, accessor.unwrap().p_id)? {
+            match count_distinct_objects_for_predicate(
+                store,
+                g_id,
+                accessor.unwrap().p_id,
+                tracker,
+                cancellation,
+            )? {
                 Some(distinct) => int(distinct),
                 None => Ok(None),
             }
@@ -1052,7 +1080,7 @@ fn compute_task(
                 MinMaxMode::Max
             };
             let p_id = accessor.unwrap().p_id;
-            if let Some(b) = minmax_numeric_post(store, g_id, p_id, mode)? {
+            if let Some(b) = minmax_numeric_post(store, g_id, p_id, mode, tracker)? {
                 return Ok(Some(b));
             }
             minmax_string_dict_post(store, g_id, p_id, mode, tracker)
@@ -1063,7 +1091,14 @@ fn compute_task(
             } else {
                 ScalarAggKind::Sum(SumExprI64::Identity)
             };
-            match scan_predicate_scalar_agg(store, g_id, &accessor.unwrap().pred, kind, tracker)? {
+            match scan_predicate_scalar_agg(
+                store,
+                g_id,
+                &accessor.unwrap().pred,
+                kind,
+                tracker,
+                cancellation,
+            )? {
                 Some(output) => Ok(Some(output.into_binding())),
                 None => Ok(None),
             }

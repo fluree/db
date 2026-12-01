@@ -5,8 +5,9 @@
 
 use crate::query::helpers::{
     build_query_result, charge_query_floor, input_fuel_limit, limits_tracker, lower_sparql_ast,
-    parse_and_validate_sparql, parse_cypher_to_ir, parse_jsonld_query, prepare_for_execution,
-    sparql_ast_has_dataset, tracked_query_tracker, tracker_for_input_limits,
+    parse_and_validate_sparql, parse_and_validate_sparql_from, parse_cypher_to_ir,
+    parse_jsonld_query, prepare_for_execution, sparql_ast_has_dataset, tracked_query_tracker,
+    tracker_for_input_limits,
 };
 use crate::view::{DataSetDb, GraphDb, QueryInput};
 use crate::{
@@ -464,7 +465,7 @@ impl Fluree {
         let parse_start = fluree_db_core::clock::Instant::now();
         let params = options.sparql_params(&input)?;
         let mut sparql_ast = match input {
-            QueryInput::Sparql(sparql) => Some(parse_and_validate_sparql(sparql, params)?),
+            QueryInput::Sparql(sparql) => Some(options.parse_sparql(sparql, params)?),
             QueryInput::JsonLd(_) => None,
         };
 
@@ -920,7 +921,7 @@ impl Fluree {
         let params = options.sparql_params(&input)?;
         let mut sparql_ast = match input {
             QueryInput::Sparql(sparql) => {
-                let ast = parse_and_validate_sparql(sparql, params)?;
+                let ast = options.parse_sparql(sparql, params)?;
                 if sparql_ast_has_dataset(&ast) {
                     return Err(single_ledger_dataset_clause_error());
                 }
@@ -1114,7 +1115,7 @@ impl Fluree {
         };
         let mut sparql_ast = None;
         if let QueryInput::Sparql(sparql) = input {
-            let ast = match parse_and_validate_sparql(sparql, params) {
+            let ast = match options.parse_sparql(sparql, params) {
                 Ok(ast) => ast,
                 Err(e) => {
                     let tracker = tracked_query_tracker(&input, &tracking_override, None);
@@ -1288,7 +1289,7 @@ impl Fluree {
         };
         let mut sparql_ast = None;
         if let QueryInput::Sparql(sparql) = input {
-            let parsed = parse_and_validate_sparql(sparql, params);
+            let parsed = options.parse_sparql(sparql, params);
             let tracker = tracked_query_tracker(&input, &tracking_override, parsed.as_ref().ok());
             let ast = match parsed {
                 Ok(ast) => ast,
@@ -1617,8 +1618,12 @@ impl Fluree {
     /// build a within-ledger dataset via
     /// [`build_within_ledger_dataset_from_ast`](Self::build_within_ledger_dataset_from_ast)
     /// and only reject cross-ledger clause IRIs.
-    pub(crate) fn validate_sparql_for_view(&self, sparql: &str) -> Result<()> {
-        let ast = parse_and_validate_sparql(sparql, None)?;
+    pub(crate) fn validate_sparql_for_view(
+        &self,
+        parsed: Option<&crate::query::helpers::SparqlParse>,
+        sparql: &str,
+    ) -> Result<()> {
+        let ast = parse_and_validate_sparql_from(parsed, sparql, None)?;
         if sparql_ast_has_dataset(&ast) {
             return Err(single_ledger_dataset_clause_error());
         }
@@ -1933,7 +1938,7 @@ impl Fluree {
         // could disagree if M advances between awaits — that breaks
         // the resolver's per-request consistency contract.
         //
-        // Seeded from `db.cross_ledger_resolved_heads` so a preceding
+        // Seeded from `db.model_heads()` so a preceding
         // `wrap_policy` call's captures carry forward: policy and
         // reasoning/rules on the same M must agree on which
         // version of M they're enforcing, even though they enter
@@ -1941,7 +1946,7 @@ impl Fluree {
         let mut ctx = crate::cross_ledger::ResolveCtx::with_resolved_heads(
             &db.as_graph_db_ref().snapshot.ledger_id,
             self,
-            (**db.cross_ledger_resolved_heads()).clone(),
+            db.model_heads(),
         );
 
         // Cross-ledger `f:rulesSource`: when M is referenced via
@@ -2076,10 +2081,12 @@ impl Fluree {
     /// raised):
     /// - The view has no resolved config.
     /// - Reasoning defaults have no `f:schemaSource`.
-    /// - The effective query reasoning is **explicitly disabled**
-    ///   (`"reasoning": "none"`). Users who opt out of reasoning must not
-    ///   be exposed to errors from an otherwise-unrelated broken ontology
-    ///   import; the bundle is a reasoning-only concern.
+    /// - No reasoning mode is in effect, whether disabled
+    ///   (`"reasoning": "none"`) or never asked for. Execution reads the
+    ///   bundle only to reason, so a query that does not reason must not
+    ///   pay for it, nor be exposed to errors from an otherwise-unrelated
+    ///   broken ontology import. Inline `opts.ontology` axioms are still
+    ///   parsed, and refused if malformed, unless reasoning is disabled.
     ///
     /// Errors with [`ApiError::OntologyImport`] only when reasoning is
     /// actually engaged and an import can't be resolved locally, or when
@@ -2098,11 +2105,14 @@ impl Fluree {
         let db_ref = db.as_graph_db_ref();
 
         // 1. Resolve the configured `f:schemaSource` (if any) into a
-        //    bundle. Either branch — cross-ledger or local — may yield
+        //    bundle, if the query reasons. Either branch — cross-ledger or local — may yield
         //    None when the field isn't configured.
-        let configured_bundle = self
-            .resolve_configured_schema_bundle(db, &db_ref, ctx)
-            .await?;
+        let configured_bundle = if executable.reasoning.modes.has_any_enabled() {
+            self.resolve_configured_schema_bundle(db, &db_ref, ctx)
+                .await?
+        } else {
+            None
+        };
 
         // 2. Parse inline `opts.ontology` axioms (if any) into a
         //    bundle. Layered on top of `configured_bundle` so a
@@ -2270,8 +2280,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
@@ -2348,8 +2359,9 @@ impl Fluree {
             allow_semantic_elision,
         );
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(r2rml.provider)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let mut prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| e.name_variables(vars))?;

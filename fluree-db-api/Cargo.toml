@@ -148,6 +148,7 @@ tempfile = "3.19"
 # it_import_low_fd: the re-exec'd child lowers RLIMIT_NOFILE on itself.
 libc = "0.2"
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
 fs2 = "0.4"
 # Used by import tests to produce .gz / .zst fixtures inline.
 flate2 = { workspace = true }
@@ -268,6 +269,14 @@ required-features = ["iceberg", "native"]
 name = "it_r2rml_set_scan"
 path = "tests/it_r2rml_set_scan.rs"
 required-features = ["iceberg", "native"]
+
+# Standalone: directory-only aggregates over leaflets whose routing keys
+# history widened; toggles the process-global fast-path switch and the
+# parallel-walk threshold, and asserts routing via span capture.
+[[test]]
+name = "it_leaflet_live_edges"
+path = "tests/it_leaflet_live_edges.rs"
+required-features = ["native"]
 
 # Standalone: re-executes itself so the child reads the host-identity policy
 # from an environment of the test's choosing (the policy is read once per
@@ -498,6 +507,12 @@ path = "tests/it_exists_semijoin_correlation.rs"
 name = "it_repeated_var_fast_path_guards"
 path = "tests/it_repeated_var_fast_path_guards.rs"
 
+# Own binary: toggles the process-global fast-path kill switch AND asserts
+# fast-path routing, so it must not share a process with either.
+[[test]]
+name = "it_fast_path_unknown_predicate"
+path = "tests/it_fast_path_unknown_predicate.rs"
+
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
 name = "it_count_star_row_multiplicity"
@@ -713,7 +728,7 @@ required-features = ["iceberg"]
 [[test]]
 name = "it_storage_s3_testcontainers"
 path = "tests/it_storage_s3_testcontainers.rs"
-required-features = ["aws-testcontainers"]
+required-features = ["aws", "aws-testcontainers"]
 
 [[test]]
 name = "it_vended_credentials_testcontainers"
@@ -825,6 +840,10 @@ harness = false
 
 [[bench]]
 name = "query_hot_values_star"
+harness = false
+
+[[bench]]
+name = "query_hot_vector_keying"
 harness = false
 
 [[bench]]

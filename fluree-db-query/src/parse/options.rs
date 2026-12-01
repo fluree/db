@@ -523,6 +523,9 @@ pub fn parse_reasoning(
 /// the top level of the query object; also accepted inside `opts`. Every
 /// reader of a request's reasoning keys takes them from here (an explanation
 /// of derived facts reads the same ones), so a key added here reaches each.
+///
+/// The transaction parser refuses the same keys on a write, which evaluates
+/// no reasoning, so a key added here is refused there too.
 pub const REASONING_KEYS: &[&str] = &[
     "reasoning",
     "rules",

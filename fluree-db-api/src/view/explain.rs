@@ -5,10 +5,11 @@ use crate::view::GraphDb;
 use crate::{ApiError, Fluree, QueryExecutionOptions, Result, Tracker};
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::{GraphDbRef, LedgerSnapshot, OverlayProvider};
-use fluree_db_query::datalog_rules::{ExplainTarget, Explanation};
+use fluree_db_query::datalog_rules::{ExplainTarget, Explanation, RuleInputScope};
 use fluree_db_query::execute::{explain_derived_facts, QueryRequest};
 use fluree_db_query::parse::IriEncoder;
 use fluree_db_query::schema_bundle::SchemaBundleOverlay;
+use fluree_db_query::temporal_mode::PlanningContext;
 use fluree_graph_json_ld::{details_with_vocab_policy, ParsedContext};
 use serde_json::{json, Map, Value as JsonValue};
 use std::sync::Arc;
@@ -115,6 +116,14 @@ impl Fluree {
             .as_ref()
             .map_or(db_ref.overlay, |o| o as &dyn OverlayProvider);
         let base = GraphDbRef::new(db_ref.snapshot, db_ref.g_id, overlay, db_ref.t);
+        let graph_sources = crate::r2rml_provider!(self);
+        let union = super::union_default_dataset(db, &executable);
+        let inputs = RuleInputScope {
+            default_graph: PlanningContext::current()
+                .with_dataset_scope(union.as_ref())
+                .default_graph,
+            graph_sources: Some(&graph_sources),
+        };
         Ok(explain_derived_facts(
             base,
             &executable.reasoning,
@@ -123,6 +132,7 @@ impl Fluree {
                 tracker,
                 cancellation: options.cancellation.as_ref(),
             },
+            inputs,
             &target,
         )
         .await?)

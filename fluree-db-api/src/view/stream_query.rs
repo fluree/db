@@ -113,8 +113,9 @@ impl Fluree {
                 )?
             }
             QueryInput::Sparql(sparql) => {
-                self.validate_sparql_for_view(sparql)?;
+                self.validate_sparql_for_view(options.sparql_parse(), sparql)?;
                 crate::query::helpers::parse_sparql_to_ir(
+                    options.sparql_parse(),
                     sparql,
                     &db.snapshot,
                     db.default_context.as_ref(),
@@ -266,10 +267,16 @@ impl Fluree {
 
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
+        // Wire R2RML so a graph-source query that routed through the
+        // single-ledger streaming path applies its mapping (parity with the
+        // buffered `execute_view_internal_with_r2rml`); no-op without `iceberg`
+        // and never consulted for plain queries.
+        let r2rml = crate::r2rml_provider!(self);
         let mut prepare_config = PrepareConfig::current(db.binary_store.as_ref());
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
-        let prepare_config =
-            prepare_config.for_request(Some(tracker), options.cancellation.as_ref());
+        let prepare_config = prepare_config
+            .with_graph_sources(&r2rml)
+            .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = fluree_db_query::execute::prepare_execution_with_config(
             db_ref,
             executable,
@@ -278,11 +285,6 @@ impl Fluree {
         .await
         .map_err(|e| e.name_variables(vars))?;
 
-        // Wire R2RML so a graph-source query that routed through the
-        // single-ledger streaming path applies its mapping (parity with the
-        // buffered `execute_view_internal_with_r2rml`); no-op without `iceberg`
-        // and never consulted for plain queries.
-        let r2rml = crate::r2rml_provider!(self);
         crate::graph_source::pin_graph_source_times([db], &r2rml)?;
         view_context_config!(
             config,
@@ -348,7 +350,24 @@ impl Fluree {
         sparql: &str,
         qc_opts: &crate::GovernanceOptions,
     ) -> Result<DataSetDb> {
-        let ast = crate::query::helpers::parse_and_validate_sparql(sparql, None)?;
+        self.build_stream_dataset_for_sparql_with_options(
+            sparql,
+            qc_opts,
+            &QueryExecutionOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Self::build_stream_dataset_for_sparql`], reading the parse `options`
+    /// hands over (see [`QueryExecutionOptions::with_sparql_parse`]) rather
+    /// than parsing the text again.
+    pub async fn build_stream_dataset_for_sparql_with_options(
+        &self,
+        sparql: &str,
+        qc_opts: &crate::GovernanceOptions,
+        options: &QueryExecutionOptions,
+    ) -> Result<DataSetDb> {
+        let ast = options.parse_sparql(sparql, None)?;
         let spec = crate::query::helpers::extract_sparql_dataset_spec(&ast)?;
         if spec.is_empty() {
             return Err(ApiError::invalid_query(
@@ -398,6 +417,7 @@ impl Fluree {
                 dataset,
             )?,
             QueryInput::Sparql(sparql) => crate::query::helpers::parse_sparql_to_ir(
+                options.sparql_parse(),
                 sparql,
                 &primary.snapshot,
                 primary.default_context.as_ref(),
