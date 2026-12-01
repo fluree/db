@@ -543,6 +543,18 @@ fn assert_shacl_rejected(status: StatusCode, json: &JsonValue, what: &str) {
     );
 }
 
+/// A requested warn the SHACL group's control does not permit is refused
+/// with a 400 naming the setting, not validated in `reject`.
+fn assert_softening_refused(status: StatusCode, json: &JsonValue, what: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {json}");
+    assert!(
+        json.to_string().contains(
+            "SHACL validation mode warn (opts.validationMode, # PRAGMA validation-mode) refused"
+        ),
+        "{what}: expected the softening refused, got {json}"
+    );
+}
+
 /// The SHACL gate reads the verified identity the route recorded, so the
 /// allow-listed bearer may soften the posture for its own write and a
 /// non-listed bearer may not.
@@ -576,7 +588,7 @@ async fn allow_listed_bearer_may_soften_shacl_posture() {
         &[auth],
     )
     .await;
-    assert_shacl_rejected(
+    assert_softening_refused(
         status,
         &json,
         "a verified identity outside the allow-list is denied",
@@ -597,7 +609,7 @@ async fn unverified_identity_does_not_soften_shacl_posture() {
         &[],
     )
     .await;
-    assert_shacl_rejected(
+    assert_softening_refused(
         status,
         &json,
         "opts.identity naming the allow-listed DID must not soften the posture",
@@ -610,7 +622,7 @@ async fn unverified_identity_does_not_soften_shacl_posture() {
         &[header],
     )
     .await;
-    assert_shacl_rejected(
+    assert_softening_refused(
         status,
         &json,
         "a fluree-identity header naming the allow-listed DID must not soften the posture",
@@ -669,7 +681,7 @@ async fn allow_listed_bearer_may_soften_shacl_posture_via_sparql_pragma() {
         format!("Bearer {}", bearer(Some(OTHER), true)),
     );
     let (status, json) = warn_mode_violating_sparql_update(&app, "ex:nameless2", "", &[auth]).await;
-    assert_shacl_rejected(
+    assert_softening_refused(
         status,
         &json,
         "a verified identity outside the allow-list is denied",
@@ -692,7 +704,7 @@ async fn unverified_pragma_identity_does_not_soften_shacl_posture() {
         &[],
     )
     .await;
-    assert_shacl_rejected(
+    assert_softening_refused(
         status,
         &json,
         "a pragma identity naming the allow-listed DID must not soften the posture",

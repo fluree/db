@@ -721,8 +721,6 @@ pub struct UnresolvedOptions {
     /// Parsed from `opts.unionDefaultGraph`. See
     /// [`crate::ir::Query::union_default_graph`].
     pub union_default_graph: Option<bool>,
-    /// Parsed from `opts.rdfLists`. See [`crate::ir::Query::rdf_list_view`].
-    pub rdf_lists: bool,
 }
 
 impl UnresolvedOptions {
@@ -746,7 +744,6 @@ impl Default for UnresolvedOptions {
             object_var_parsing: true,
             include_system_facts: false,
             union_default_graph: None,
-            rdf_lists: false,
         }
     }
 }
@@ -764,12 +761,18 @@ impl Default for UnresolvedOptions {
 pub struct UnresolvedConstructTemplate {
     /// Template patterns (only Triple patterns are valid in templates)
     pub patterns: Vec<UnresolvedPattern>,
+    /// Variables naming the template's nodes without an `@id`: no WHERE
+    /// pattern binds them, so each is a fresh blank node per solution.
+    pub blank_nodes: Vec<Arc<str>>,
 }
 
 impl UnresolvedConstructTemplate {
     /// Create a new construct template from patterns
     pub fn new(patterns: Vec<UnresolvedPattern>) -> Self {
-        Self { patterns }
+        Self {
+            patterns,
+            blank_nodes: Vec::new(),
+        }
     }
 }
 

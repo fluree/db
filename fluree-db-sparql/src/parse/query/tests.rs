@@ -3012,7 +3012,6 @@ fn test_request_option_pragmas() {
          # PRAGMA default-allow: FALSE\n\
          # PRAGMA include-system-facts: true\n\
          # PRAGMA union-default-graph: false\n\
-         # PRAGMA rdf-lists: true\n\
          SELECT * WHERE { }",
     );
     let p = &ast.pragmas;
@@ -3041,7 +3040,6 @@ fn test_request_option_pragmas() {
     assert_eq!(p.default_allow, Some(false));
     assert_eq!(p.include_system_facts, Some(true));
     assert_eq!(p.union_default_graph, Some(false));
-    assert_eq!(p.rdf_lists, Some(true));
     assert!(p.has_policy_selection());
 
     let all = assert_parses("# PRAGMA meta: true\nSELECT * WHERE { }");
@@ -3070,7 +3068,6 @@ fn test_malformed_pragma_values_rejected() {
         ("default-allow: yes", "true or false"),
         ("include-system-facts:", "true or false"),
         ("union-default-graph: yes", "true or false"),
-        ("rdf-lists: cells", "true or false"),
         ("identity: did:a did:b", "one IRI"),
         ("identity:", "one IRI"),
         ("policy-class:", "at least one IRI"),
@@ -3092,12 +3089,10 @@ fn test_update_pragmas() {
          # PRAGMA event-time: 2024-01-02T03:04:05Z\n\
          # PRAGMA validation-mode: Warn\n\
          # PRAGMA unique-properties: ex:email, <http://ex.org/ssn>\n\
-         # PRAGMA rdf-lists: true\n\
          INSERT DATA { ex:a ex:email \"a@ex.org\" }",
     );
     let p = &ast.pragmas;
     assert_eq!(p.event_time.as_deref(), Some("2024-01-02T03:04:05Z"));
-    assert_eq!(p.rdf_lists, Some(true));
     assert_eq!(p.validation_mode.as_deref(), Some("warn"));
     assert_eq!(
         p.unique_properties,
@@ -3232,6 +3227,42 @@ fn test_pragma_form_applicability() {
         errors[0]
             .message
             .contains("applies to updates, not queries"),
+        "{errors:?}"
+    );
+}
+
+/// A write evaluates no reasoning: every reasoning pragma, `none` included,
+/// is refused on an UPDATE, with a message that says so, and the AST an
+/// update lowers from never carries one. The JSON-LD twin is
+/// `writes_refuse_reasoning_keys` in fluree-db-transact.
+#[test]
+fn test_reasoning_pragmas_refused_on_update() {
+    let reasoning: Vec<&str> = crate::pragma_names()
+        .filter(|name| name.starts_with("reasoning"))
+        .collect();
+    assert_eq!(reasoning.len(), 5, "{reasoning:?}");
+    for name in reasoning {
+        let value = match name {
+            "reasoning" => "datalog",
+            "reasoning-time" => "2026-01-01T00:00:00Z",
+            _ => "10",
+        };
+        let update = format!(
+            "# PRAGMA {name}: {value}\nPREFIX ex: <http://example.org/>\n\
+             INSERT {{ ?a ex:flagged true }} WHERE {{ ?a a ex:Candidate }}"
+        );
+        let errors = pragma_errors(&update);
+        assert!(
+            errors[0]
+                .message
+                .contains(&format!("pragma `{name}` applies to queries, not updates"))
+                && errors[0].message.contains("does not evaluate reasoning"),
+            "{name}: {errors:?}"
+        );
+    }
+    let errors = pragma_errors("# PRAGMA reasoning: none\nINSERT DATA { <urn:s> <urn:p> 1 }");
+    assert!(
+        errors[0].message.contains("does not evaluate reasoning"),
         "{errors:?}"
     );
 }

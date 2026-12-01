@@ -15,9 +15,9 @@ use crate::{
     event_bus::LedgerEventBus, AdminPublisher, BranchLifecycle, CasResult, CommitPublisher,
     ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue, GraphSourceLookup,
     GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher, LedgerHeads,
-    NameServiceEvent, NameServiceLookup, NsLookupResult, NsRecord, NsRecordSnapshot, RefKind,
-    RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher,
-    StatusValue, Subscription, SubscriptionScope,
+    LiveHead, NameServiceEvent, NameServiceLookup, NsLookupResult, NsRecord, NsRecordSnapshot,
+    RefKind, RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup,
+    StatusPublisher, StatusValue, Subscription, SubscriptionScope,
 };
 
 /// Decorator that wraps a nameservice and emits events on a [`LedgerEventBus`]
@@ -106,6 +106,10 @@ where
 
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         self.inner.heads(ledger_id).await
+    }
+
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        self.inner.live_head(ledger_id).await
     }
 }
 

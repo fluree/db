@@ -547,6 +547,17 @@ pub struct ServerConfig {
     #[arg(long, env = "FLUREE_INDEXER_CATCHUP_INTERVAL_SECS", default_value_t = server_defaults::DEFAULT_INDEXER_CATCHUP_INTERVAL_SECS)]
     pub indexer_catchup_interval_secs: u64,
 
+    /// Directory index builds stage in (default: `$TMPDIR/fluree-index`)
+    ///
+    /// A full rebuild stages sorted commit runs, dictionaries and leaves here
+    /// while it runs, and removes them when it ends. They are plaintext even
+    /// when storage is encrypted, so put this directory on an encrypted volume
+    /// in that case. Applies to every build this server runs: background
+    /// indexing, an admin reindex, a bulk import (unless `FLUREE_IMPORT_DIR`
+    /// is set), and under Raft the leader's catch-up sweeps.
+    #[arg(long, env = "FLUREE_INDEX_STAGING_DIR")]
+    pub index_staging_dir: Option<std::path::PathBuf>,
+
     /// How often to sweep storage for instance folders no ledger or dropped
     /// ledger references (seconds); `0`, the default, never does
     ///
@@ -1054,6 +1065,7 @@ impl Default for ServerConfig {
             gc_min_time_mins: None,
             gc_hard_max_old_indexes: None,
             indexer_catchup_interval_secs: server_defaults::DEFAULT_INDEXER_CATCHUP_INTERVAL_SECS,
+            index_staging_dir: None,
             orphan_sweep_interval_secs: 0,
             garbage_reconcile_interval_secs: 0,
             retention_interval_secs: 15,
@@ -1460,6 +1472,19 @@ impl ServerConfig {
             if self.memory {
                 return Err("raft.enabled=true is incompatible with --memory".to_string());
             }
+            // Only a cluster member can publish an index: each branch's
+            // owner builds its own and publishes it through the leader. A
+            // separate indexer process has no way in, so a member that does
+            // not index leaves its branches' novelty to grow until writes
+            // wait.
+            if !self.indexing_enabled {
+                return Err(
+                    "raft.enabled=true is incompatible with --indexing-enabled=false: \
+                     each cluster member indexes the branches it owns, and no process \
+                     outside the cluster can publish their indexes"
+                        .to_string(),
+                );
+            }
             // The raft log + snapshot tree (raft_storage_path) and
             // the ledger content store (storage_path) both manage
             // their own directory layouts; overlapping them lets
@@ -1705,6 +1730,20 @@ mod raft_validation_tests {
         cfg.memory = true;
         let err = cfg.validate().expect_err("the log would outlive the data");
         assert!(err.contains("--memory"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn rejects_raft_without_indexing() {
+        let mut cfg = raft_enabled_base();
+        cfg.raft_storage_path = Some(PathBuf::from("/srv/raft"));
+        cfg.indexing_enabled = false;
+        let err = cfg
+            .validate()
+            .expect_err("no process outside the cluster can publish its indexes");
+        assert!(
+            err.contains("--indexing-enabled=false"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[test]

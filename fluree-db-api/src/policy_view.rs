@@ -126,7 +126,10 @@ impl<'a> PolicyWrappedView<'a> {
 
 /// Wrap a ledger state with policy based on query connection options.
 ///
-/// This is the main entry point for creating policy-wrapped views.
+/// This is the main entry point for creating policy-wrapped views. The
+/// ledger's configured policy defaults govern the request, as on every other
+/// enforcement point, and an option the config's `f:overrideControl` does not
+/// permit is refused.
 ///
 /// # Arguments
 ///
@@ -151,16 +154,15 @@ pub async fn wrap_policy_view<'a>(
     ledger: &'a LedgerState,
     opts: &GovernanceOptions,
 ) -> Result<PolicyWrappedView<'a>> {
-    let policy_graphs =
-        resolve_policy_graphs_from_config(&ledger.snapshot, ledger.novelty.as_ref(), ledger.t())
-            .await?;
+    let (opts, policy_graphs) =
+        config_governed_policy(&ledger.snapshot, ledger.novelty.as_ref(), ledger.t(), opts).await?;
 
     let policy_ctx = policy_builder::build_policy_context_from_opts(
         &ledger.snapshot,
         ledger.novelty.as_ref(),
         Some(ledger.novelty.as_ref()),
         ledger.t(),
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await?;
@@ -178,8 +180,8 @@ pub async fn wrap_policy_view_historical<'a>(
     view: &'a HistoricalLedgerView,
     opts: &GovernanceOptions,
 ) -> Result<PolicyWrappedView<'a>> {
-    let policy_graphs =
-        resolve_policy_graphs_from_config(&view.snapshot, view, view.to_t()).await?;
+    let (opts, policy_graphs) =
+        config_governed_policy(&view.snapshot, view, view.to_t(), opts).await?;
 
     // Extract novelty from the view for stats computation (needed for f:onClass)
     let novelty_for_stats: Option<&Novelty> = view.overlay().map(std::convert::AsRef::as_ref);
@@ -188,7 +190,7 @@ pub async fn wrap_policy_view_historical<'a>(
         view,
         novelty_for_stats,
         view.to_t(),
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await?;
@@ -201,10 +203,10 @@ pub async fn wrap_policy_view_historical<'a>(
 
 /// Build a policy context from options without wrapping a view.
 ///
-/// Reads the config graph to resolve `f:policySource` (if configured) so that
-/// policy rules stored in named graphs are loaded correctly. Call sites that
-/// don't go through `wrap_policy` / `GraphDb` (e.g., server transact handlers,
-/// CLI insert) use this function and still get config-driven policy graphs.
+/// Reads the config graph as every enforcement point does: the ledger's
+/// configured policy defaults govern the request, a request option its
+/// `f:overrideControl` does not permit is refused, and a configured
+/// `f:policySource` selects the graphs the policy rules are read from.
 ///
 /// Same-ledger only: a cross-ledger `f:policySource` (with `f:ledger`) fails
 /// closed here. Callers with a `Fluree` handle should use
@@ -225,14 +227,14 @@ pub async fn build_policy_context(
     to_t: i64,
     opts: &GovernanceOptions,
 ) -> Result<PolicyContext> {
-    let policy_graphs = resolve_policy_graphs_from_config(snapshot, overlay, to_t).await?;
+    let (opts, policy_graphs) = config_governed_policy(snapshot, overlay, to_t, opts).await?;
 
     policy_builder::build_policy_context_from_opts(
         snapshot,
         overlay,
         novelty_for_stats,
         to_t,
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await
@@ -295,7 +297,7 @@ pub(crate) async fn resolve_cross_ledger_policy_restrictions(
     } else if effective_opts.identity.is_none() {
         [DEFAULT_POLICY_CLASS_IRI.to_string()].into_iter().collect()
     } else if let (true, Some(identity)) = (virtual_source, effective_opts.identity.as_deref()) {
-        identity_policy_classes_in_model(ctx.fluree, source, identity)
+        identity_policy_classes_in_model(ctx, source, identity)
             .await?
             .into_iter()
             .collect()
@@ -343,8 +345,11 @@ pub(crate) async fn resolve_cross_ledger_policy_restrictions(
 /// `<identity> f:policyClass ?class` read from the model ledger's policy graph,
 /// as class IRIs. Used for virtual sources, which have no ledger of their own
 /// to hold the identity's class assignments.
+///
+/// Read at the head `ctx` reads the model at, which the policies these classes
+/// select come from too.
 async fn identity_policy_classes_in_model(
-    fluree: &crate::Fluree,
+    ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     source: &fluree_db_core::ledger_config::GraphSourceRef,
     identity: &str,
 ) -> Result<Vec<String>> {
@@ -354,11 +359,24 @@ async fn identity_policy_classes_in_model(
     let Some(model) = source.ledger.as_deref() else {
         return Ok(Vec::new());
     };
-    let view = fluree.db(model).await?;
     let selector = source
         .graph_selector
         .as_deref()
         .unwrap_or(fluree_vocab::config_iris::DEFAULT_GRAPH);
+    let captured = fluree_db_core::LedgerId::parse(model)
+        .ok()
+        .and_then(|id| ctx.resolved_heads.get_key_value(&id))
+        .map(|(id, head)| (id.clone(), head.clone()));
+    let (model_id, head) = match captured {
+        Some(captured) => captured,
+        None => {
+            let (id, head, _) = crate::cross_ledger::capture_model_head(model, selector, ctx)
+                .await
+                .map_err(crate::error::ApiError::CrossLedger)?;
+            (id, head)
+        }
+    };
+    let view = ctx.open_model_db(&model_id, &head).await?;
     let g_id = crate::cross_ledger::resolve_selector_g_id(&view.snapshot, selector, view.t)
         .map_err(crate::error::ApiError::CrossLedger)?;
     let Some(g_id) = g_id else {
@@ -440,47 +458,20 @@ pub async fn build_transact_policy_context(
         .map(|c| crate::config_resolver::resolve_effective_config(c, None));
 
     let effective_opts = match &resolved {
-        Some(r) => crate::config_resolver::merge_policy_opts(r, opts),
+        Some(r) => crate::config_resolver::merge_policy_opts(r, opts)?,
         None => opts.clone(),
     };
-
     let source = resolved
         .as_ref()
         .and_then(|r| r.policy.as_ref())
         .and_then(|p| p.policy_source.as_ref());
 
-    // Cross-ledger ontology (f:schemaSource with f:ledger), so f:onClass /
-    // f:onProperty expansion sees the model ledger's hierarchy. Resolved only
-    // where a policy context is built from it: a write that runs without
-    // policy never depends on the model ledger being there.
-    let cross_ledger_schema = || async {
-        match resolved
-            .as_ref()
-            .and_then(|r| r.reasoning.as_ref())
-            .filter(|r| r.schema_source.as_ref().is_some_and(|s| s.ledger.is_some()))
-        {
-            Some(reasoning) => {
-                let ledger_id = snapshot.ledger_id.clone();
-                let mut schema_ctx = crate::cross_ledger::ResolveCtx::new(&ledger_id, fluree);
-                crate::cross_ledger::resolve_schema_closure_bundle(
-                    reasoning,
-                    snapshot,
-                    &mut schema_ctx,
-                )
-                .await
-                .map_err(|e| {
-                    crate::error::ApiError::config(format!(
-                        "cross-ledger f:schemaSource resolution failed: {e}"
-                    ))
-                })
-            }
-            None => Ok(None),
-        }
-    };
+    // The policies and the class hierarchy they are expanded over are resolved
+    // in one context, as `wrap_policy` resolves them, so both come from one
+    // version of a model ledger that holds both.
+    let mut ctx = crate::cross_ledger::ResolveCtx::new(&snapshot.ledger_id, fluree);
 
     if let Some(source) = source.filter(|s| s.ledger.is_some()) {
-        let ledger_id = snapshot.ledger_id.clone();
-        let mut ctx = crate::cross_ledger::ResolveCtx::new(&ledger_id, fluree);
         let config_policy_class = resolved
             .as_ref()
             .and_then(|r| r.policy.as_ref())
@@ -506,10 +497,10 @@ pub async fn build_transact_policy_context(
             // in D's default graph — the probe searches [0] only.
             &[0],
             restrictions,
-            cross_ledger_schema().await?,
+            write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
         )
         .await?;
-        return Ok(Some(policy_ctx));
+        return Ok(Some(with_model_heads(policy_ctx, ctx)));
     }
 
     // Resolve (and validate) the same-ledger selector first, matching the read
@@ -530,10 +521,48 @@ pub async fn build_transact_policy_context(
         to_t,
         &effective_opts,
         &policy_graphs,
-        cross_ledger_schema().await?,
+        write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
     )
     .await?;
-    Ok(Some(policy_ctx))
+    Ok(Some(with_model_heads(policy_ctx, ctx)))
+}
+
+/// `policy`, recording the model ledger versions `ctx` read it from, for the
+/// write's other checks to read them at.
+fn with_model_heads(
+    policy: PolicyContext,
+    ctx: crate::cross_ledger::ResolveCtx<'_>,
+) -> PolicyContext {
+    if ctx.resolved_heads.is_empty() {
+        return policy;
+    }
+    let heads = ctx
+        .resolved_heads
+        .into_iter()
+        .map(|(model, head)| (model, head.into()))
+        .collect();
+    policy.with_model_heads(heads)
+}
+
+/// The cross-ledger ontology (`f:schemaSource` with `f:ledger`) of a write's
+/// policy, so `f:onClass` / `f:onProperty` expansion sees the model ledger's
+/// hierarchy. Resolved only where a policy context is built from it: a write
+/// that runs without policy never depends on the model ledger being there.
+async fn write_policy_schema(
+    resolved: Option<&fluree_db_core::ledger_config::ResolvedConfig>,
+    snapshot: &LedgerSnapshot,
+    ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
+) -> Result<Option<Arc<fluree_db_query::schema_bundle::SchemaBundleFlakes>>> {
+    let Some(reasoning) = resolved.and_then(|r| r.reasoning.as_ref()) else {
+        return Ok(None);
+    };
+    crate::cross_ledger::resolve_schema_closure_bundle(reasoning, snapshot, ctx)
+        .await
+        .map_err(|e| {
+            crate::error::ApiError::config(format!(
+                "cross-ledger f:schemaSource resolution failed: {e}"
+            ))
+        })
 }
 
 /// Resolve the raw ledger config, memoized per-ledger by the novelty
@@ -636,6 +665,34 @@ pub async fn wrap_identity_policy_view<'a>(
         ..Default::default()
     };
     wrap_policy_view(ledger, &opts).await
+}
+
+/// The options a request has under the ledger's configured policy defaults
+/// at `to_t`, and the graphs its `f:policySource` names, from one read of the
+/// config. A request option the config's `f:overrideControl` does not permit
+/// is refused, as on every other enforcement point. Same-ledger only: a
+/// cross-ledger `f:policySource` fails closed, as in
+/// [`resolve_policy_graphs_from_config`].
+async fn config_governed_policy(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    opts: &GovernanceOptions,
+) -> Result<(GovernanceOptions, Vec<fluree_db_core::GraphId>)> {
+    let config = match crate::config_resolver::resolve_ledger_config(snapshot, overlay, to_t).await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok((opts.clone(), vec![0])),
+        Err(e) => return Err(crate::error::ApiError::ConfigUnavailable(e.to_string())),
+    };
+    let resolved = crate::config_resolver::resolve_effective_config(&config, None);
+    let opts = crate::config_resolver::merge_policy_opts(&resolved, opts)?;
+    let source = resolved
+        .policy
+        .as_ref()
+        .and_then(|p| p.policy_source.as_ref());
+    let graphs = policy_builder::resolve_policy_source_g_ids(source, snapshot, to_t)?;
+    Ok((opts, graphs))
 }
 
 /// Read the config graph and resolve `f:policySource` to graph IDs.

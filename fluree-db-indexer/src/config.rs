@@ -221,16 +221,18 @@ pub struct IndexerConfig {
     /// Default: 256 MB.
     pub run_budget_bytes: usize,
 
-    /// Base directory for binary index artifacts.
+    /// Scratch directory a full rebuild stages in.
     ///
-    /// Ephemeral build artifacts (run files, dicts) are stored under:
-    /// `{data_dir}/{alias_path}/tmp_import/{session_id}/`
+    /// A rebuild writes sorted commit runs under
+    /// `{data_dir}/{name}/{branch}/tmp_import/{session}/`, and the dictionaries
+    /// and leaves it builds under `{data_dir}/{name}/{branch}/index/{session}/`.
+    /// It uploads them to the content store, which holds the index, and
+    /// removes both session directories when it ends. A process killed
+    /// mid-build leaves its sessions behind; the ledger's next rebuild clears
+    /// them, so the directory need not be persistent and does not fill up.
+    /// Over encrypted storage the staged files are plaintext.
     ///
-    /// Durable index files are stored under:
-    /// `{data_dir}/{alias_path}/index/`
-    ///
-    /// If `None`, defaults to `{system_temp_dir}/fluree-index`. For production
-    /// deployments, this should always be set to a persistent directory.
+    /// If `None`, defaults to `{system_temp_dir}/fluree-index`.
     pub data_dir: Option<PathBuf>,
 
     /// Whether incremental indexing is enabled.
@@ -380,6 +382,12 @@ pub struct IndexerConfig {
     /// writes holds the asserted state at that `t` merged with them. Only the
     /// reasoning-index worker sets it.
     pub derived_facts: Option<Arc<Vec<u8>>>,
+    /// Exclusion between this worker's builds and releases and those of other
+    /// workers sharing its storage — see [`crate::fence`]. Required wherever
+    /// more than one worker writes one storage, as in a Raft cluster. `None`
+    /// (default): this worker's own locks are the only exclusion. Not build
+    /// output, so excluded from config identity.
+    pub fence: Option<Arc<dyn crate::fence::IndexFence>>,
 }
 
 /// Default run-sort budget: 256 MB.
@@ -447,6 +455,7 @@ impl Default for IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 }
@@ -488,6 +497,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -522,6 +532,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -556,6 +567,7 @@ impl IndexerConfig {
             force_serial_commit_walk: false,
             warm_cache_source: None,
             derived_facts: None,
+            fence: None,
         }
     }
 
@@ -576,6 +588,13 @@ impl IndexerConfig {
     /// it unset (they can't reach the query server's cache).
     pub fn with_warm_cache_source(mut self, source: Arc<dyn WarmCacheSource>) -> Self {
         self.warm_cache_source = Some(source);
+        self
+    }
+
+    /// Exclude this worker's builds and releases against other workers on
+    /// the same storage through `fence`.
+    pub fn with_fence(mut self, fence: Arc<dyn crate::fence::IndexFence>) -> Self {
+        self.fence = Some(fence);
         self
     }
 

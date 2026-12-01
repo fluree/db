@@ -15,7 +15,7 @@ use fluree_db_core::ContentId;
 use fluree_db_core::{format_ledger_id, DEFAULT_BRANCH};
 use fluree_db_core::{InstanceId, LedgerId, LedgerName, StorageNamespace, StorageRoot};
 use fluree_db_indexer::{
-    current_sibling_heads, execute_sweep, nested_namespaces, nested_prefixes, plan_garbage,
+    current_sibling_heads, execute_sweep_while, nested_namespaces, nested_prefixes, plan_garbage,
     plan_sweep_with, rebuild_index_from_commits_with_tracker, release_garbage_plan,
     shared_refs_of_branches, siblings_of, BranchIndexHead, CleanGarbageConfig, MaintenanceGuard,
     SweepPlan, SweepResult,
@@ -1890,10 +1890,17 @@ impl crate::Fluree {
             let unique_dicts = self
                 .unreferenced_by_survivors(ledger_id, own_dicts, &mut report.warnings)
                 .await;
-            let failures = self
-                .content_store(&record.storage_namespace())
-                .release_many(&unique_dicts)
-                .await;
+            let store = self.content_store(&record.storage_namespace());
+            let fence_window = _quiet.as_ref().and_then(|(w, _)| w.fence_window());
+            let failures = match fence_window {
+                Some(window) => {
+                    use fluree_db_core::ContentStore as _;
+                    fluree_db_indexer::fence::GatedStore::new(store.as_ref(), window)
+                        .release_many(&unique_dicts)
+                        .await
+                }
+                None => store.release_many(&unique_dicts).await,
+            };
             let released = unique_dicts.len() - failures.len();
             report.artifacts_deleted += released;
             for (cid, error) in failures {
@@ -2855,9 +2862,9 @@ pub(crate) enum PoolCompaction {
 impl crate::Fluree {
     /// `config` for a full rebuild of `ledger_id` from its commits: with the
     /// full-text properties and graph placement its ledger config names, read
-    /// from `state`, and
-    /// the history retention suppresses, which a rebuild would otherwise
-    /// bring back.
+    /// from `state`, the history retention suppresses, which a rebuild would
+    /// otherwise bring back, and the instance's staging directory unless
+    /// `config` names one.
     pub(crate) async fn rebuild_config(
         &self,
         ledger_id: &LedgerId,
@@ -2935,7 +2942,7 @@ impl crate::Fluree {
         config.history_suppression = self
             .suppressed_history_for_index(ledger_id.as_str())
             .await?;
-        Ok(config)
+        Ok(self.fill_index_staging_dir(config))
     }
 
     /// Full offline reindex from commit history
@@ -3023,7 +3030,6 @@ impl crate::Fluree {
             track_fuel: true,
             ..Default::default()
         });
-        crate::warn_if_staging_plaintext(&self.backend, &indexer_config);
         // Branch-aware: a branch's history runs through its source's commits.
         let store = self
             .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
@@ -3171,6 +3177,7 @@ impl crate::Fluree {
                         gc_nameservice.as_ref(),
                         &gc_ledger_id,
                         siblings.as_deref(),
+                        _window.as_ref().and_then(|w| w.fence_window()),
                     )
                     .await
                     .map(|_| ())
@@ -3315,7 +3322,8 @@ pub(crate) async fn hold_branch_quiesced<'a>(
 ) -> Result<MaintenanceGuard> {
     handle.hold_quiesced(ledger_id).await.ok_or_else(|| {
         ApiError::BranchConflict(format!(
-            "another maintenance operation holds {ledger_id}; retry when it completes"
+            "another maintenance operation or index build holds {ledger_id}; retry when it \
+             completes"
         ))
     })
 }
@@ -3510,7 +3518,7 @@ impl crate::Fluree {
         // whole ledger: a sweep is ledger-wide because dict blobs are shared.
         let ledger_name = parse_whole_ledger_input(ledger_name, WholeLedgerOperation::Sweep)?;
         let storage = self.sweepable_storage()?;
-        let (_guards, _indexes_hold, branches, extra, root, nested) =
+        let (guards, _indexes_hold, branches, extra, root, nested) =
             self.hold_ledger_for_maintenance(&ledger_name).await?;
 
         let plan =
@@ -3522,7 +3530,9 @@ impl crate::Fluree {
             live = plan.live,
             "Reclaiming orphaned index artifacts"
         );
-        Ok(execute_sweep(&storage, &plan).await)
+        // Under a fence, a hold can lapse; deletes stop with it.
+        let held = || guards.iter().all(MaintenanceGuard::held);
+        Ok(execute_sweep_while(&storage, &plan, &held).await)
     }
 }
 
