@@ -349,14 +349,18 @@ impl StorelessStatsCache {
 }
 
 /// The value tables of `db`'s index root, decoded through `store` into
-/// [`StatsView::value_counts`]: once per root, held by the root's store
-/// ([`BinaryIndexStore::decoded_value_counts`]), since a view is rebuilt on
-/// every commit but the tables change only with the root. `None` when the
-/// root has no tables or no id to hold them by.
+/// [`StatsView::value_counts`]: once per root, since a view is rebuilt on
+/// every commit but the tables change only with the root. The root's store
+/// holds them ([`BinaryIndexStore::decoded_value_counts`]), so a process
+/// serving many ledgers decodes each root once; a store loaded afresh for
+/// the same root (a historical read loads its own) takes them from a few
+/// recent roots' kept here. `None` when the root has no tables or no id to
+/// hold them by.
 pub fn value_counts_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
+    static RECENT: RecentRoots = RecentRoots::new();
     let stats = snapshot.stats.as_deref()?;
     let graphs = stats.graphs.as_deref()?;
     if !graphs
@@ -366,7 +370,51 @@ pub fn value_counts_for_root(
         return None;
     }
     let root = snapshot.index_root_id()?;
-    store.decoded_value_counts(root, || Some(decode_value_counts(graphs, store)))
+    store.decoded_value_counts(root, || {
+        let mut key = Xxh3::new();
+        key.update(b"value-counts\0");
+        key.update(snapshot.ledger_id.as_str().as_bytes());
+        key.update(&[0]);
+        key.update(root.as_cid().hash().digest());
+        Some(RECENT.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
+    })
+}
+
+/// A few recent roots' decoded value tables, most recent last.
+struct RecentRoots {
+    slots: parking_lot::Mutex<
+        Vec<(
+            u128,
+            Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+        )>,
+    >,
+}
+
+impl RecentRoots {
+    const CAPACITY: usize = 16;
+
+    const fn new() -> Self {
+        Self {
+            slots: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        key: u128,
+        build: impl FnOnce() -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+    ) -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate> {
+        if let Some((_, counts)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
+            return Arc::clone(counts);
+        }
+        let counts = build();
+        let mut slots = self.slots.lock();
+        if slots.len() >= Self::CAPACITY {
+            slots.remove(0);
+        }
+        slots.push((key, Arc::clone(&counts)));
+        counts
+    }
 }
 
 /// Each predicate's tables, merged across its graphs, decoded to values. A
