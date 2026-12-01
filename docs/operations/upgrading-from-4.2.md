@@ -494,7 +494,10 @@ leaves the cells behind.
 
 To store them as lists, convert them once, while nothing else writes to the
 properties that hold them. Each step is safe to repeat, and a query at a `t`
-before the conversion still reads the triples.
+before the conversion still reads the triples. Run the steps as an identity
+that sees every value: the upsert replaces a property with what the query
+returned. They read and write the default graph; repeat them for each named
+graph that holds such lists, naming it in the query and the upsert.
 
 1. **Find the properties that hold them.**
 
@@ -518,6 +521,7 @@ before the conversion still reads the triples.
      "@context": {
        "ex": "http://example.org/",
        "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+       "xsd": "http://www.w3.org/2001/XMLSchema#",
        "cellOrMember": {"@path": "(rdf:rest|rdf:first)*"}
      },
      "selectDistinct": {"?s": ["@id", "ex:items"]},
@@ -543,11 +547,16 @@ before the conversion still reads the triples.
    prefixes:
 
    ```bash
-   fluree query mydb -f lists-query.json > lists.json
-   jq '{"@context": {"ex": "http://example.org/", "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#"}, "@graph": .}' \
+   fluree query mydb -f lists-query.json --format typed-json > lists.json
+   jq '{"@context": {"ex": "http://example.org/", "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "xsd": "http://www.w3.org/2001/XMLSchema#"}, "@graph": .}' \
      lists.json > lists-upsert.json
    fluree upsert mydb -f lists-upsert.json
    ```
+
+   `--format typed-json` writes each value with its datatype, so the upsert
+   stores it as it was. The default JSON output writes an `xsd:decimal` or a
+   large `xsd:integer` as a string and an `xsd:long` as a bare number, which
+   the upsert would store as an `xsd:string` and an `xsd:integer`.
 
    The upsert replaces each subject's `ex:items` with the crawl's values,
    which are all the values the property held, lists and others alike. For
@@ -578,7 +587,10 @@ before the conversion still reads the triples.
 
    It keeps a list whose cells carry other triples or are named twice.
 
-Over HTTP, send the same requests to [`/query`](../api/endpoints.md#post-query),
+Over HTTP, `/query` writes the default JSON, so send step 2's query to
+[`/multi-query`](../api/multi-query.md#over-http) as one alias's `query`, with
+the header `Fluree-Output-Format: typed-json`, and upsert that alias's entry
+in `results`. Send the others to [`/query`](../api/endpoints.md#post-query),
 [`/upsert`](../api/endpoints.md#post-upsert) and
 [`/update`](../api/endpoints.md#post-update).
 
