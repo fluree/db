@@ -108,7 +108,8 @@ pub use stage::{
 };
 pub use staged_dicts::{
     attach_binary_provider, attach_staged_dicts, detach_binary_provider, graphs_to_hide,
-    hide_dropped_graphs, staged_dicts, store_without_dropped_graphs, StagedDicts,
+    hide_dropped_graphs, read_dropped_class_tables, staged_dicts, store_without_dropped_graphs,
+    StagedDicts,
 };
 pub use template_sink::{RdfTextParts, TemplateSink};
 pub mod ttl_input;

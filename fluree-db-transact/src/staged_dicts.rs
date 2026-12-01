@@ -34,7 +34,7 @@ use fluree_db_query::BinaryRangeProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn provider_of(state: &LedgerState) -> Option<&BinaryRangeProvider> {
+pub(crate) fn provider_of(state: &LedgerState) -> Option<&BinaryRangeProvider> {
     state
         .snapshot
         .range_provider
@@ -168,6 +168,32 @@ pub fn store_without_dropped_graphs(
         store
     } else {
         store.without_graphs(&hidden)
+    }
+}
+
+/// Read the class tables of `g_ids` from `store`'s statistics store, when the
+/// index keeps them there, so dropping those graphs takes their tables out of
+/// the ledger-wide union ([`fluree_db_core::LedgerSnapshot::forget_graph_stats`]).
+/// Call before applying the drops; a table that cannot be read leaves the
+/// union as it was.
+pub async fn read_dropped_class_tables(
+    state: &LedgerState,
+    store: &BinaryIndexStore,
+    g_ids: &[fluree_db_core::GraphId],
+) {
+    let spilled = state
+        .snapshot
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store());
+    if !spilled || g_ids.is_empty() {
+        return;
+    }
+    if let Err(e) = store
+        .load_class_tables(g_ids, state.snapshot.stats_predicate_keys(), None)
+        .await
+    {
+        tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");
     }
 }
 

@@ -416,3 +416,122 @@ async fn lanes_that_read_no_class_table_read_none_from_the_store() {
     assert!(fired);
     assert_eq!(reads, 1);
 }
+
+const G1: &str = "http://example.org/g1";
+
+/// The ledger-wide union as the cached head's snapshot holds it, and merged
+/// with novelty.
+async fn unions(fluree: &Fluree, ledger: &str) -> [Option<Vec<ClassStatEntry>>; 2] {
+    let state = fluree
+        .ledger_cached(ledger)
+        .await
+        .unwrap()
+        .clone_state()
+        .await;
+    let indexed = state.snapshot.stats.clone().unwrap();
+    let merged = fluree_db_novelty::assemble_fast_stats(
+        &indexed,
+        &state.snapshot,
+        state.novelty.as_ref(),
+        state.t(),
+        None,
+    );
+    [indexed.classes.clone(), merged.classes]
+}
+
+async fn update(fluree: &Fluree, ledger: &str, sparql: &str) {
+    let handle = fluree.ledger_cached(ledger).await.unwrap();
+    fluree
+        .stage(&handle)
+        .sparql_update(sparql)
+        .execute()
+        .await
+        .unwrap();
+}
+
+/// Dropping a graph takes its classes out of a union the store keeps as
+/// out of one kept inline: at the drop, when the graph is written again
+/// before the next index, and on a cold load replaying the drop.
+#[tokio::test]
+async fn a_dropped_graph_leaves_the_union_whichever_way_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        src.path().join("graphs.trig"),
+        format!(
+            "@prefix ex: <http://example.org/> .\n\
+             <{G1}> {{ ex:a1 a ex:A ; ex:v 1 . ex:c1 a ex:C ; ex:v 2 . }}\n\
+             ex:g2 {{ ex:b1 a ex:B ; ex:v 3 . ex:c2 a ex:C ; ex:v 4 . ex:c3 a ex:C . }}\n"
+        ),
+    )
+    .unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(path.clone())
+        .without_indexing()
+        .build()
+        .unwrap();
+    for ledger in [LEDGER, INLINE] {
+        fluree
+            .create(ledger)
+            .import(src.path())
+            .execute()
+            .await
+            .unwrap();
+    }
+    reindex(&fluree, 1, 1 << 20).await;
+    assert_eq!(
+        root_of(&fluree, LEDGER)
+            .await
+            .stats
+            .unwrap()
+            .class_placement,
+        ClassPlacement::DetailInStore
+    );
+    let before = unions(&fluree, INLINE).await;
+    assert_eq!(unions(&fluree, LEDGER).await, before);
+
+    for ledger in [LEDGER, INLINE] {
+        update(&fluree, ledger, &format!("DROP GRAPH <{G1}>")).await;
+        update(
+            &fluree,
+            ledger,
+            "PREFIX ex: <http://example.org/> INSERT DATA { ex:x ex:w 1 }",
+        )
+        .await;
+    }
+    let dropped = unions(&fluree, INLINE).await;
+    assert_ne!(dropped, before);
+    let has = |u: &Option<Vec<ClassStatEntry>>, name: &str| {
+        u.iter()
+            .flatten()
+            .any(|c| c.class_sid.name.as_ref() == name)
+    };
+    assert!(
+        !has(&dropped[1], "A") && has(&dropped[1], "C"),
+        "{dropped:?}"
+    );
+    assert_eq!(unions(&fluree, LEDGER).await, dropped);
+
+    for ledger in [LEDGER, INLINE] {
+        update(
+            &fluree,
+            ledger,
+            &format!(
+                "PREFIX ex: <http://example.org/> \
+                 INSERT DATA {{ GRAPH <{G1}> {{ ex:a2 a ex:A ; ex:v 5 }} }}"
+            ),
+        )
+        .await;
+    }
+    let recreated = unions(&fluree, INLINE).await;
+    assert!(has(&recreated[1], "A"));
+    assert_eq!(unions(&fluree, LEDGER).await, recreated);
+
+    drop(fluree);
+    let cold = FlureeBuilder::file(path)
+        .without_indexing()
+        .build()
+        .unwrap();
+    assert_eq!(unions(&cold, LEDGER).await, unions(&cold, INLINE).await);
+    assert_eq!(unions(&cold, LEDGER).await[1], recreated[1]);
+}

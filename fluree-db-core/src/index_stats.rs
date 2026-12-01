@@ -531,6 +531,24 @@ impl IndexStats {
         }
     }
 
+    /// Graph `g_id`'s class table as these stats hold it: in its graph's
+    /// entry, or with the tables held for the fill.
+    pub fn held_graph_classes(&self, g_id: GraphId) -> Option<&SharedList<ClassStatEntry>> {
+        let filled = self
+            .graphs
+            .iter()
+            .flatten()
+            .find(|g| g.g_id == g_id)
+            .and_then(|g| g.classes.as_ref());
+        filled.or_else(|| {
+            self.graph_classes
+                .iter()
+                .flatten()
+                .find(|(g, _)| *g == g_id)
+                .map(|(_, c)| c)
+        })
+    }
+
     /// The per-graph class tables, wherever they are held: in
     /// [`Self::graphs`] once filled, else in [`Self::graph_classes`].
     pub fn per_graph_classes(&self) -> impl Iterator<Item = (GraphId, &[ClassStatEntry])> {
@@ -580,6 +598,70 @@ impl IndexStats {
             .flat_map(|classes| classes.make_mut().iter_mut());
         for class in self.classes.iter_mut().flatten().chain(graph_classes) {
             rekey_class(class, keys);
+        }
+    }
+}
+
+/// Where a snapshot finds a graph's class table when its stats do not hold
+/// it: the index's statistics store, through what its store has read.
+pub trait ClassTableSource: Send + Sync {
+    /// `g_id`'s table if it has been read; `None` when unknown here.
+    fn class_table(&self, g_id: GraphId) -> Option<SharedList<ClassStatEntry>>;
+}
+
+/// Take `tables`' counts out of `union`, which sums them among others: the
+/// inverse of [`union_class_stat_slices`] for tables leaving it. A class or
+/// property left counting nothing goes. `union` is in canonical order
+/// ([`sort_classes`]), and stays so.
+pub fn subtract_class_tables(union: &mut Vec<ClassStatEntry>, tables: &[&[ClassStatEntry]]) {
+    fn subtract<K: PartialEq>(into: &mut Vec<(K, u64)>, from: &[(K, u64)]) {
+        for (key, count) in from {
+            if let Some(i) = into.iter().position(|(k, _)| k == key) {
+                into[i].1 = into[i].1.saturating_sub(*count);
+                if into[i].1 == 0 {
+                    into.remove(i);
+                }
+            }
+        }
+    }
+    for table in tables {
+        for entry in *table {
+            let Ok(i) = union.binary_search_by(|u| u.class_sid.cmp(&entry.class_sid)) else {
+                continue;
+            };
+            let class = &mut union[i];
+            class.count = class.count.saturating_sub(entry.count);
+            for usage in &entry.properties {
+                let Ok(j) = class
+                    .properties
+                    .binary_search_by(|p| p.property_sid.cmp(&usage.property_sid))
+                else {
+                    continue;
+                };
+                let held = &mut class.properties[j];
+                subtract(&mut held.datatypes, &usage.datatypes);
+                subtract(&mut held.langs, &usage.langs);
+                for target in &usage.ref_classes {
+                    if let Some(k) = held
+                        .ref_classes
+                        .iter()
+                        .position(|r| r.class_sid == target.class_sid)
+                    {
+                        let r = &mut held.ref_classes[k];
+                        r.count = r.count.saturating_sub(target.count);
+                        if r.count == 0 {
+                            held.ref_classes.remove(k);
+                        }
+                    }
+                }
+                if held.datatypes.is_empty() && held.langs.is_empty() && held.ref_classes.is_empty()
+                {
+                    class.properties.remove(j);
+                }
+            }
+            if class.count == 0 && class.properties.is_empty() {
+                union.remove(i);
+            }
         }
     }
 }

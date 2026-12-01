@@ -992,6 +992,18 @@ impl BinaryIndexStore {
         self.class_tables.cached(g_id)
     }
 
+    /// Where a snapshot of this store's root finds the class tables read
+    /// from its statistics store (`LedgerSnapshot::set_class_table_source`):
+    /// this store's, sharing what it reads. `None` when the root keeps them
+    /// inline.
+    pub fn class_table_source(
+        &self,
+    ) -> Option<Arc<dyn fluree_db_core::index_stats::ClassTableSource>> {
+        self.class_tables
+            .in_store()
+            .then(|| Arc::new(self.class_tables.clone()) as _)
+    }
+
     /// Whether this store's root keeps its per-graph class tables in its
     /// statistics store.
     pub fn class_tables_in_store(&self) -> bool {

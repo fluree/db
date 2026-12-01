@@ -24,8 +24,9 @@ use crate::ClassStoreRefs;
 const FETCH_WIDTH: usize = 8;
 
 /// One store's class tables: the root's class family, what has been read of
-/// it, and the graphs the store no longer serves.
-#[derive(Debug, Default)]
+/// it, and the graphs the store no longer serves. Clones share what has
+/// been read.
+#[derive(Debug, Default, Clone)]
 pub struct ClassTables {
     shared: Arc<Shared>,
     /// Graphs a drop took after the index was built: their tables are
@@ -214,6 +215,12 @@ impl ClassTables {
         let records = Arc::new(records);
         *self.shared.hot.write() = Some(Arc::clone(&records));
         Ok(records)
+    }
+}
+
+impl fluree_db_core::index_stats::ClassTableSource for ClassTables {
+    fn class_table(&self, g_id: GraphId) -> Option<SharedList<ClassStatEntry>> {
+        self.cached(g_id)
     }
 }
 
