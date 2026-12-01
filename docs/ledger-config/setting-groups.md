@@ -585,7 +585,7 @@ GRAPH <urn:fluree:mydb:main#config> {
 }
 ```
 
-- Only the ledger's first transaction sets it, and only when that transaction writes nothing but config. After that, a write that would change it is refused: setting it, retracting it, retracting the `f:LedgerConfig` that holds it, or a merge, rebase, revert or push that would do any of these. Restating it is accepted.
+- Only the ledger's first transaction sets it, and only when that transaction writes nothing but config. After that, a write that would change it is refused: setting it, retracting it, retracting the `f:LedgerConfig` that holds it, or a merge, rebase, revert, push, targeted removal or erasure that would do any of these. Restating it is accepted.
 - It belongs on the `f:LedgerConfig`, and takes no `f:overrideControl`. On an `f:GraphConfig` it is refused.
 - A field or value this release does not know, a second `f:listStorage` value, or an `f:dataModel` that is not a node is refused when written. A ledger that already holds one (a later release wrote it) can be read but not written: transactions, merges, rebases, reverts, pushes, imports and erasures are refused.
 

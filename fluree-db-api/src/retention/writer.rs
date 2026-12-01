@@ -226,6 +226,9 @@ impl Fluree {
             fluree_db_transact::lists::repair_trees(&state, &retractions, state.t() + 1).await?;
         retractions.extend(repairs);
         let view = StagedLedger::new(state, retractions, &reverse_graph)?;
+        crate::config_guard::check_retention_lists(&view)
+            .await
+            .map_err(|e| TransactError::from(crate::tx::StagedWriteError::from(e)))?;
         let ns_registry = NamespaceRegistry::from_db(view.db());
         let mut txn_meta = vec![super::retention_control_marker()];
         txn_meta.extend(control);

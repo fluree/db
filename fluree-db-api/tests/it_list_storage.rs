@@ -933,3 +933,53 @@ async fn an_unknown_data_model_refuses_an_erasure() {
         vec![vec!["1".to_string()]]
     );
 }
+
+/// A removal or an erasure of the setting is refused: neither changes a
+/// ledger's list storage, as no transaction does.
+#[tokio::test]
+async fn a_removal_or_erasure_keeps_the_list_storage() {
+    use fluree_db_api::retention::erasure::{ErasureConfig, ErasureRequest, Verifier};
+    use fluree_db_api::retention::{FactSelector, RemovalRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .with_erasure(ErasureConfig {
+            prover: std::sync::Arc::new(fluree_db_erasure::testing::NativeProver::default()),
+            verifier: std::sync::Arc::new(Verifier::accepting_dev_receipts()),
+            retry_ms: 10,
+        })
+        .build()
+        .unwrap();
+    let id = rdf_ledger(&fluree, "removal").await;
+    let (config, _, model) = names(&id);
+    let setting = || FactSelector {
+        subject: model.trim_matches(['<', '>']).to_string(),
+        predicate: "https://ns.flur.ee/db#listStorage".into(),
+        graph: Some(config.trim_matches(['<', '>']).to_string()),
+        object: Some(serde_json::json!({"@id": "https://ns.flur.ee/db#RdfLists"})),
+    };
+    let removal = fluree
+        .remove_occurrences(
+            &id,
+            RemovalRequest {
+                occurrences: vec![],
+                matching: vec![setting()],
+            },
+        )
+        .await
+        .expect_err("a removal changed the list storage");
+    assert!(removal.to_string().contains("fixed"), "{removal}");
+    let erasure = fluree
+        .erase_occurrences(
+            &id,
+            ErasureRequest {
+                matching: vec![setting()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("an erasure changed the list storage");
+    assert!(erasure.to_string().contains("fixed"), "{erasure}");
+    assert_eq!(list_storage(&fluree, &id).await, "rdf");
+}

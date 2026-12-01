@@ -388,6 +388,19 @@ pub(crate) async fn check_pushed_lists(
     Ok(stored)
 }
 
+/// R4 for a retention commit staged as `view`: a removal or erasure may not
+/// change the ledger's list storage. Reads the data model only when the
+/// commit retracts from the config graph.
+pub(crate) async fn check_retention_lists(view: &StagedLedger) -> Result<(), GuardError> {
+    let writes_config = view
+        .staged_flakes_by_graph()
+        .any(|(g_id, _)| g_id == CONFIG_GRAPH_ID);
+    if writes_config {
+        list_storage_after(view, false, "the removal").await?;
+    }
+    Ok(())
+}
+
 /// The branch (and the graph's role, `config` or `txn-meta`) when `iri`
 /// names one of this ledger's system graphs for a branch other than
 /// `ledger_id`'s: `urn:fluree:<name>:<branch>#config` or `…#txn-meta`. The
