@@ -3000,6 +3000,59 @@ async fn override_control_none_blocks() {
     assert!(err.to_string().contains("default-allow"), "{err}");
 }
 
+/// A control mode this release does not recognize (one a newer release
+/// wrote) reads as naming no control: the group's configured policy holds,
+/// and a request that would weaken it is refused.
+#[tokio::test]
+async fn an_unrecognized_override_control_mode_names_no_control() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/config-override-unknown:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+
+    let config_iri = config_graph_iri(ledger_id);
+    let trig = format!(
+        r"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig .
+            <urn:config:main> f:policyDefaults <urn:config:policy> .
+            <urn:config:policy> f:defaultAllow false .
+            <urn:config:policy> f:overrideControl <urn:config:oc> .
+            <urn:config:oc> f:controlMode <http://example.org/SomethingNew> .
+        }}
+    "
+    );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("config write");
+
+    let view = fluree.db(ledger_id).await.unwrap();
+    let resolved = view.resolved_config().expect("resolved config");
+    assert!(
+        resolved
+            .policy
+            .as_ref()
+            .expect("policy")
+            .override_control
+            .is_none(),
+        "an unrecognized mode names no control"
+    );
+    let err = config_resolver::merge_policy_opts(
+        resolved,
+        &GovernanceOptions {
+            default_allow: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect_err("an unrecognized control mode lets no request weaken the configured policy");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+}
+
 // =============================================================================
 // Test 8: override_control_identity_restricted
 // =============================================================================
