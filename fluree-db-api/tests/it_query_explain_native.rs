@@ -361,6 +361,26 @@ fn first_predicates(plan: &serde_json::Value) -> (String, String, String) {
     )
 }
 
+/// The first join step of the tree EXPLAIN ANALYZE measured: where the
+/// query started.
+fn analyzed_start(report: &serde_json::Value) -> Option<String> {
+    fn first(node: &serde_json::Value) -> Option<String> {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(step) = first(child) {
+                return Some(step);
+            }
+        }
+        let details = &node["details"];
+        ["right", "probe", "pattern"]
+            .iter()
+            .find_map(|k| details[*k].as_str().map(str::to_string))
+    }
+    report["analyze"]["roots"]
+        .as_array()?
+        .iter()
+        .find_map(first)
+}
+
 #[tokio::test]
 async fn explain_orders_a_small_limit_as_execution_does() {
     // Kind `Big` (10 product types) is the most selective single triple, so the
@@ -444,6 +464,20 @@ async fn explain_orders_a_small_limit_as_execution_does() {
                         "SPARQL{limit}: the {view} plan starts at {first}, expected ex:{expected}"
                     );
                 }
+                // And the run starts there, as EXPLAIN ANALYZE measures it.
+                let analyzed = fluree
+                    .explain_analyze(
+                        &db,
+                        sparql.as_str(),
+                        fluree_db_api::QueryExecutionOptions::default(),
+                    )
+                    .await
+                    .expect("explain_analyze");
+                let ran = analyzed_start(&analyzed).expect("an analyzed start");
+                assert!(
+                    ran.contains(expected),
+                    "SPARQL{limit}: the run starts at {ran}, expected ex:{expected}"
+                );
 
                 let mut q = json!({
                     "@context": {"ex": "http://example.org/"},

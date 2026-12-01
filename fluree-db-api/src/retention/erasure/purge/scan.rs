@@ -7,7 +7,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use fluree_db_binary_index::BinaryIndexStore;
+use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
+use fluree_db_binary_index::format::stats_store::{StatsEntry, StoreObject};
+use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
+use fluree_db_core::value_counts::{ValueCounts, ValueState};
 use fluree_db_core::{
     load_commit_by_id, range, ContentId, ContentStore, FlakeValue, IndexType, RangeMatch,
     RangeOptions, RangeTest,
@@ -15,6 +18,7 @@ use fluree_db_core::{
 use fluree_db_nameservice::NsRecord;
 use serde::{Deserialize, Serialize};
 
+use super::erase::{indexed_record, Indexed};
 use super::{Captured, PurgePlan};
 use crate::retention::state::{FactKey, Schedule};
 use crate::{ApiError, Fluree, Result};
@@ -35,6 +39,12 @@ pub struct PurgeScan {
     /// Holders whose dictionaries hold a captured value that no surviving
     /// occurrence uses.
     pub dictionary: Vec<String>,
+    /// Holders whose statistics store may still count a captured value that
+    /// no surviving occurrence uses, whose key is the value: a value table
+    /// holding it, or a base segment's copy of its entry that the hot object
+    /// shadows.
+    #[serde(default)]
+    pub statistics: Vec<String>,
     /// Index files and dictionaries a dropped holder still has, soft-dropped
     /// or retracted, and full-text or vector index files their heads no
     /// longer use, which the purge releases.
@@ -51,6 +61,7 @@ impl PurgeScan {
             && self.schedules.is_empty()
             && self.indexed.is_empty()
             && self.dictionary.is_empty()
+            && self.statistics.is_empty()
             && self.unreleased.is_empty()
     }
 }
@@ -92,6 +103,9 @@ impl Fluree {
         // its replacement, whether or not its original's file is still
         // stored. What no history reaches is the garbage collector's.
         let mut in_use: Vec<&FlakeValue> = Vec::new();
+        // The same, with the property using it: a statistics table counts a
+        // value per property.
+        let mut property_values_in_use: HashSet<(fluree_db_core::Sid, FlakeValue)> = HashSet::new();
         let mut facts_in_use: Vec<FactKey> = Vec::new();
         // The dictionary strings of erased values, and those a surviving
         // occurrence interns too, whatever its type.
@@ -122,6 +136,7 @@ impl Fluree {
                     if !in_use.contains(&&c.flake.o) {
                         in_use.push(&c.flake.o);
                     }
+                    property_values_in_use.insert((flake.p.clone(), flake.o.clone()));
                     let key = FactKey::of(flake);
                     if captured.iter().any(|c| FactKey::of(&c.flake) == key)
                         && !facts_in_use.contains(&key)
@@ -176,6 +191,7 @@ impl Fluree {
         // dictionaries no captured value that nothing still uses.
         let mut indexed = BTreeSet::new();
         let mut dictionary = BTreeSet::new();
+        let mut statistics = BTreeSet::new();
         for (record, store, live) in &holders {
             if !live || record.index_head_id.is_none() {
                 continue;
@@ -217,6 +233,7 @@ impl Fluree {
                     indexed.insert(record.ledger_id.to_string());
                 }
             }
+            let content = store;
             let Some(store) = state
                 .binary_store
                 .as_ref()
@@ -224,6 +241,23 @@ impl Fluree {
             else {
                 continue;
             };
+            // Each erased value whose key is the value, and whether a
+            // surviving occurrence of its property still uses it.
+            let mut erased_keys: Vec<(RunRecordV2, bool)> = Vec::new();
+            for c in own.as_slice() {
+                if let Indexed::At(r) = indexed_record(snapshot, store, &c.flake)? {
+                    if ValueCounts::key_is_value(r.o_type) {
+                        let used = property_values_in_use
+                            .contains(&(c.flake.p.clone(), c.flake.o.clone()));
+                        erased_keys.push((r, used));
+                    }
+                }
+            }
+            if let Some(root_id) = record.index_head_id.as_ref() {
+                if counts_an_erased_value(content.as_ref(), root_id, &erased_keys).await? {
+                    statistics.insert(record.ledger_id.to_string());
+                }
+            }
             for string in erased_strings.difference(&strings_in_use) {
                 let held = store
                     .find_string_id(string)
@@ -238,6 +272,7 @@ impl Fluree {
             schedules: schedules.into_iter().collect(),
             indexed: indexed.into_iter().collect(),
             dictionary: dictionary.into_iter().collect(),
+            statistics: statistics.into_iter().collect(),
             unreleased: {
                 let mut files = self.dropped_index_files(&plan.commits).await?;
                 files.extend(self.retracted_index_files(&plan.retracted).await?);
@@ -247,4 +282,67 @@ impl Fluree {
             in_use: in_use.len(),
         })
     }
+}
+
+/// Whether the statistics store of the index at `root_id` may still count
+/// one of `erased`: a base segment's copy of its entry that the hot object
+/// shadows (a table or summary there may include it), or, when no surviving
+/// occurrence of its property uses the value (the `bool`), a table holding
+/// its key.
+async fn counts_an_erased_value(
+    content: &dyn ContentStore,
+    root_id: &ContentId,
+    erased: &[(RunRecordV2, bool)],
+) -> Result<bool> {
+    if erased.is_empty() {
+        return Ok(false);
+    }
+    let bytes = content.get(root_id).await?;
+    // A v4 index has no statistics store.
+    if !fluree_db_binary_index::format::index_root::is_current_format(&bytes) {
+        return Ok(false);
+    }
+    let root = IndexRoot::decode(&bytes)
+        .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
+    let Some(refs) = root.stats_store else {
+        return Ok(false);
+    };
+    let decode = |cid: &ContentId, bytes: &[u8]| {
+        StoreObject::decode(bytes)
+            .map_err(|e| ApiError::internal(format!("statistics object {cid}: {e}")))
+    };
+    let holds = |entry: &StatsEntry| {
+        let key = (entry.summary.key.g_id, entry.summary.key.p_id);
+        let ValueState::Exact(table) = &entry.summary.values else {
+            return false;
+        };
+        erased.iter().any(|(r, used)| {
+            !used && (r.g_id, r.p_id) == key && table.count_of(r.o_type, r.o_key) > 0
+        })
+    };
+    let keys: HashSet<(u32, u32)> = erased.iter().map(|(r, _)| (r.g_id, r.p_id)).collect();
+    let mut hot_keys = HashSet::new();
+    if let Some(hot) = &refs.hot {
+        for entry in decode(hot, &content.get(hot).await?)?.entries {
+            if holds(&entry) {
+                return Ok(true);
+            }
+            hot_keys.insert((entry.summary.key.g_id, entry.summary.key.p_id));
+        }
+    }
+    for segment in &refs.segments {
+        for entry in decode(&segment.cid, &content.get(&segment.cid).await?)?.entries {
+            let key = (entry.summary.key.g_id, entry.summary.key.p_id);
+            if !keys.contains(&key) {
+                continue;
+            }
+            let shadowed = hot_keys.contains(&key)
+                && (entry.summary.integers.is_some()
+                    || matches!(entry.summary.values, ValueState::Exact(_)));
+            if shadowed || holds(&entry) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

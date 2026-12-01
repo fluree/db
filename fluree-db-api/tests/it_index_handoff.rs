@@ -341,3 +341,41 @@ async fn an_install_without_the_handoff_reads_them_from_storage() {
     assert!(store.handed_over > 0);
     assert!(store.stats > 0, "the install fills them from the store");
 }
+
+/// An offer no install will take is not held: one for a root the build
+/// never published is dropped once the handle installs a root as far, and a
+/// withdrawn offer (its publish failed) is dropped at once.
+#[tokio::test]
+async fn an_offer_nothing_installs_is_dropped() {
+    let ns = Arc::new(MemoryNameService::new());
+    let fluree = FlureeBuilder::memory().without_indexing().build_with(
+        WatchedReads::default(),
+        NameServiceMode::ReadWrite(ns as Arc<dyn fluree_db_nameservice::NameServicePublisher>),
+    );
+    let ledger_id = "it/index-handoff-dropped:main";
+    support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let handle = fluree.ledger_cached(ledger_id).await.expect("cache");
+    let manager = fluree.ledger_manager().expect("ledger caching");
+    let config = IndexerConfig::default().with_warm_cache_source(Arc::new(Colocated));
+    let unpublished = ContentId::new(
+        fluree_db_core::ContentKind::IndexRoot,
+        b"a root whose publish failed",
+    );
+
+    insert_people(&fluree, ledger_id, 0, 40).await;
+    let mut built = build(&fluree, ledger_id, config.clone()).await;
+    let handoff = built.handoff.take().expect("a handoff");
+    manager.offer_index(&built.ledger_id, &unpublished, Arc::clone(&handoff));
+    assert!(handle.holds_index_offer());
+    manager.withdraw_index(&built.ledger_id, &built.root_id);
+    assert!(handle.holds_index_offer(), "another root's withdrawal");
+    manager.withdraw_index(&built.ledger_id, &unpublished);
+    assert!(!handle.holds_index_offer(), "withdrawn");
+
+    // Offered under an id nothing publishes, then a root as far installed.
+    manager.offer_index(&built.ledger_id, &unpublished, handoff);
+    support::publish_built_index(&fluree, ledger_id, built.index_t, &built.root_id).await;
+    notify(&fluree, ledger_id).await.expect("install");
+    assert_eq!(handle.snapshot().await.snapshot.t, built.index_t);
+    assert!(!handle.holds_index_offer(), "dropped by the install");
+}

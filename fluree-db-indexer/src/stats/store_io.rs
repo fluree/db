@@ -395,15 +395,23 @@ pub fn encode_stats_segments(
     Ok(chunks.into_iter().flatten().collect())
 }
 
-/// Encode `refs` as one segment, or as halves while it encodes past the byte
-/// cap.
+/// Encode `refs` as one segment, or, when it encodes past the byte cap, as
+/// as many even pieces as its size calls for, with room to spare: each
+/// entry is encoded about twice rather than once per halving. A piece that
+/// still encodes past the cap is split again.
 fn encode_capped(refs: &[EntryRef<'_>], out: &mut Vec<EncodedSegment>) -> Result<()> {
     let bytes = encode_entries(StoreObjectKind::Segment, refs, &[], SEGMENT_ZSTD_LEVEL)
         .map_err(|e| IndexerError::StorageWrite(format!("stats segment: {e}")))?;
     if bytes.len() > SEGMENT_MAX_BYTES && refs.len() > 1 {
-        let (front, back) = refs.split_at(refs.len() / 2);
-        encode_capped(front, out)?;
-        return encode_capped(back, out);
+        // Aim each piece at three quarters of the cap.
+        let pieces = (bytes.len() * 4)
+            .div_ceil(SEGMENT_MAX_BYTES * 3)
+            .clamp(2, refs.len());
+        let per_piece = refs.len().div_ceil(pieces);
+        for piece in refs.chunks(per_piece) {
+            encode_capped(piece, out)?;
+        }
+        return Ok(());
     }
     let first = &refs[0].summary.key;
     let last = &refs[refs.len() - 1].summary.key;
@@ -875,6 +883,50 @@ mod tests {
             values: [0; 256],
             subjects: [0; 256],
         }
+    }
+
+    /// A chunk past the byte cap is cut into pieces under it, in key order,
+    /// every entry in exactly one.
+    #[test]
+    fn a_chunk_past_the_byte_cap_is_cut_into_pieces_under_it() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = || {
+            let mut r = [0u8; 256];
+            for reg in &mut r {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *reg = state as u8;
+            }
+            r
+        };
+        let entries: Vec<StatsEntry> = (0..6000)
+            .map(|p_id| {
+                let mut e = entry(1, p_id, 10, 1);
+                e.values = noise();
+                e.subjects = noise();
+                e
+            })
+            .collect();
+        let refs: Vec<EntryRef<'_>> = entries
+            .iter()
+            .map(|e| EntryRef {
+                summary: &e.summary,
+                values: &e.values,
+                subjects: &e.subjects,
+            })
+            .collect();
+        let mut out = Vec::new();
+        encode_capped(&refs, &mut out).unwrap();
+        assert!(out.len() >= 3, "{} pieces", out.len());
+        let mut next = 0u32;
+        for seg in &out {
+            assert!(seg.bytes.len() <= SEGMENT_MAX_BYTES, "{}", seg.bytes.len());
+            assert_eq!(seg.first, (1, next));
+            next += seg.entries;
+            assert_eq!(seg.last, (1, next - 1));
+        }
+        assert_eq!(next, 6000);
     }
 
     fn policy(threshold: usize, ceiling: usize, target: usize) -> StatsCompactionPolicy {

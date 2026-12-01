@@ -13,6 +13,7 @@
 // plain `allow` is the only annotation correct across every binary.
 #![allow(dead_code)]
 
+pub mod client_index_install;
 pub mod hooked_storage;
 pub mod placement;
 pub mod reasoning_lanes;

@@ -167,6 +167,13 @@ where
         .ok_or(IndexerError::NoCommits)?;
 
     let ledger_dir = session_root(config.data_dir.as_deref(), ledger_id);
+    // A crashed rebuild's sessions stay on a persistent directory until
+    // something clears them, so clear this ledger's before staging another.
+    match clear_rebuild_residue(config.data_dir.as_deref(), ledger_id) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "cleared crashed rebuild sessions"),
+        Err(e) => tracing::warn!(%e, "failed to clear crashed rebuild sessions"),
+    }
     // Named for this process, so another can tell a crash's left behind.
     let session_id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
     let run_dir = ledger_dir.join("tmp_import").join(&session_id);

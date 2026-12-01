@@ -4941,6 +4941,11 @@ pub(crate) fn exact_value_table(
     predicate: &Ref,
 ) -> Option<(u32, Arc<fluree_db_core::value_counts::ValueCounts>)> {
     let store = member.store();
+    // The table is the snapshot's and the rows are the store's; they agree
+    // only when both are one root. Every view today takes the two from one
+    // ledger state, which swaps them together, so nothing reaches the last
+    // check: it keeps a view assembled otherwise from answering with one
+    // root's table about another root's rows.
     if !member.index_is_current()
         || store.is_pooled(member.g_id())
         || ctx.active_snapshot.t != store.max_t()

@@ -99,6 +99,9 @@ pub struct PlanningContext {
     ///
     /// [`ExecutionContext::scope_kind`]: crate::context::ExecutionContext::scope_kind
     pub index_scope_kind: ScopeKind,
+    /// What the query's default graph is made of ([`DefaultGraphShape::of`]),
+    /// for a reader that runs over one graph: datalog rules.
+    pub default_graph: DefaultGraphShape,
     /// Whether the query's dataset spans ledgers. Such a dataset reads every
     /// graph through the range scan (the query path attaches no binary store),
     /// so [`Self::reads_one_graph_index`] is false whatever its default graph.
@@ -118,6 +121,44 @@ pub struct PlanningContext {
     pub scan_order: crate::r2rml::ScanOrder,
 }
 
+/// What a query's default graph is made of, for a reader that runs over one
+/// graph of one ledger (datalog rules), which can read it faithfully only when
+/// it is [`One`](Self::One).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub enum DefaultGraphShape {
+    /// One graph: the ledger's own default graph, or a dataset's single
+    /// default-graph member.
+    #[default]
+    One,
+    /// Two or more graphs merged: several ledgers or graphs in `from`, or a
+    /// ledger's union default graph.
+    Several,
+    /// No default graph: the dataset names only named graphs, this many.
+    OnlyNamed(usize),
+}
+
+impl DefaultGraphShape {
+    /// Whether rules that run over one graph read this default graph whole:
+    /// it is one graph, or there is none and at most one named graph, which
+    /// the rules run over and the query reads under `GRAPH`.
+    pub fn rules_read_it_whole(self) -> bool {
+        matches!(self, Self::One | Self::OnlyNamed(0 | 1))
+    }
+
+    /// The shape of the default graph a query over `dataset` reads (`None`:
+    /// the ledger's own default graph).
+    pub fn of(dataset: Option<&crate::dataset::DataSet<'_>>) -> Self {
+        let Some(dataset) = dataset else {
+            return Self::One;
+        };
+        match dataset.default_graphs().len() {
+            0 => Self::OnlyNamed(dataset.named_graph_count()),
+            1 => Self::One,
+            _ => Self::Several,
+        }
+    }
+}
+
 impl PlanningContext {
     /// Construct a planning context for a current-state query.
     #[inline]
@@ -128,6 +169,7 @@ impl PlanningContext {
             multi_default_graph: false,
             default_graph_union: false,
             index_scope_kind: ScopeKind::None,
+            default_graph: DefaultGraphShape::One,
             spans_ledgers: false,
             unmatched_optional: UnmatchedOptional::Unbound,
             row_goal: None,
@@ -144,6 +186,7 @@ impl PlanningContext {
             multi_default_graph: false,
             default_graph_union: false,
             index_scope_kind: ScopeKind::None,
+            default_graph: DefaultGraphShape::One,
             spans_ledgers: false,
             unmatched_optional: UnmatchedOptional::Unbound,
             row_goal: None,
@@ -183,6 +226,7 @@ impl PlanningContext {
         let mut planning =
             self.with_multi_default_graph(dataset.is_some_and(|ds| ds.default_graphs().len() >= 2));
         planning.index_scope_kind = ScopeKind::of(&crate::dataset::ActiveGraph::Default, dataset);
+        planning.default_graph = DefaultGraphShape::of(dataset);
         planning.spans_ledgers =
             dataset.is_some_and(crate::dataset::DataSet::spans_multiple_ledgers);
         planning

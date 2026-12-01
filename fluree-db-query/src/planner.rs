@@ -269,7 +269,7 @@ pub(crate) fn estimate_bounded_triple_row_count(
         },
         Ref::Var(_) => return bare,
     };
-    let Some(counts) = stats.value_counts.as_deref().and_then(|c| c.get(&pred)) else {
+    let Some(counts) = stats.value_counts_of(&pred) else {
         return bare;
     };
     let rows: u64 = counts
@@ -2258,6 +2258,16 @@ pub fn reorder_patterns_with_seed(
     reorder_patterns_for_goal(patterns, stats, seed, None)
 }
 
+/// The greedy order alone, as a group that the seed look-ahead does not run
+/// on is reordered.
+pub(crate) fn reorder_patterns_greedy(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+) -> Vec<Pattern> {
+    reorder_greedy(patterns, stats, seed)
+}
+
 /// [`reorder_patterns_with_seed`] for a plan that needs only its first
 /// `row_goal` rows ([`crate::temporal_mode::PlanningContext::row_goal`]). A
 /// goal small enough to prefer startup latency
@@ -2294,10 +2304,11 @@ const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 /// blind to what that start costs the steps after it: a small class whose
 /// members fan out can lose to a larger but selective start. For a short,
 /// connected group of plain triples with nothing bound on entry, complete
-/// the greedy order from each of the cheapest starting triples, today's
-/// among them, and keep the order whose steps are estimated to produce the
-/// fewest rows in all ([`chain_rows`]), when that is at most half of
-/// today's ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
+/// the greedy order from each of the cheapest anchored starting triples
+/// ([`anchored`]), today's among them, and keep the order whose steps are
+/// estimated to produce the fewest rows in all ([`chain_rows`]), when that
+/// is at most half of today's ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise
+/// today's order stands.
 ///
 /// Each candidate completes from the query's own order without it, so the
 /// greedy tie-breaks read the written positions, as they do for today's.
@@ -2327,7 +2338,7 @@ fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView
     let mut starts: Vec<(f64, usize)> = triples
         .iter()
         .enumerate()
-        .filter(|&(_, tp)| Some(*tp) != today_start)
+        .filter(|&(_, tp)| Some(*tp) != today_start && anchored(tp))
         .map(|(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
         .collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -2351,6 +2362,15 @@ fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView
         }
     }
     best.map_or(greedy, |(_, order)| order)
+}
+
+/// Whether `tp` is anchored by a constant subject or object, so its own
+/// estimate comes from a value table or a class count. Only such a start may
+/// replace today's: an unanchored scan is weighed by averages (rows per
+/// class, types per edge) that a typed chain can miss several times over in
+/// either direction, past [`SEED_LOOKAHEAD_MIN_GAIN`].
+fn anchored(tp: &TriplePattern) -> bool {
+    tp.s.as_var().is_none() || !matches!(tp.o, Term::Var(_))
 }
 
 /// Whether a start estimated to produce `rows` in all replaces today's,
@@ -3944,6 +3964,7 @@ mod tests {
             HashMap::from([
                 (FlakeValue::Ref(Sid::new(200, "US")), 400),
                 (FlakeValue::Ref(Sid::new(200, "DE")), 7),
+                (FlakeValue::Ref(Sid::new(200, "CN")), 593),
             ]),
         )])));
         let rows = |o: Term| estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&stats));
@@ -3959,6 +3980,24 @@ mod tests {
             estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
             100.0,
             "a runtime-bound object keeps the mean"
+        );
+
+        // Novelty that grows the property well past the rows the tables
+        // count (a value written in bulk since the index) sets them aside.
+        let with_count = |count: u64, o: Term| {
+            let mut grown = stats.clone();
+            grown.properties.get_mut(&country).unwrap().count = count;
+            estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&grown))
+        };
+        assert_eq!(
+            with_count(1_249, Term::Sid(Sid::new(200, "DE"))),
+            7.0,
+            "within a quarter"
+        );
+        assert_eq!(
+            with_count(1_251, Term::Sid(Sid::new(200, "FR"))),
+            125.1,
+            "count / ndv once novelty outgrows the tables"
         );
     }
 
@@ -3997,6 +4036,7 @@ mod tests {
                     HashMap::from([(FlakeValue::Ref(sid("JP")), country_rows)]),
                 ),
             ])));
+            complete_tables(&mut stats);
             stats
         };
         let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
@@ -4078,6 +4118,7 @@ mod tests {
             sid("country"),
             HashMap::from([(FlakeValue::Ref(sid("JP")), 50)]),
         )])));
+        complete_tables(&mut stats);
         let prefixes = HashMap::from([(100u16, "http://ex.org/".to_string())]);
         stats.iri_encoder = Some(
             fluree_db_core::stats_view::StatsIriEncoder::from_namespace_codes(
@@ -4176,6 +4217,7 @@ mod tests {
                 (sid("reviewer"), 1.0),
                 (sid("country"), 1.0),
             ]));
+        complete_tables(&mut stats);
         stats
     }
 
@@ -4226,6 +4268,28 @@ mod tests {
         corrected_step_rows(last, &bound, &reached, stats)
     }
 
+    /// `stats`' value tables completed as a build writes them, counting
+    /// every row of their property: the rows the test does not name, under
+    /// one other value. A table counting far fewer rows than its property
+    /// reads as outgrown by novelty and is set aside.
+    fn complete_tables(stats: &mut StatsView) {
+        let Some(tables) = stats.value_counts.as_deref() else {
+            return;
+        };
+        let mut tables = tables.clone();
+        for (p, counts) in &mut tables {
+            let tabled: u64 = counts.values().sum();
+            let rest = stats
+                .properties
+                .get(p)
+                .map_or(0, |d| d.count.saturating_sub(tabled));
+            if rest > 0 {
+                counts.insert(FlakeValue::String("rest".into()), rest);
+            }
+        }
+        stats.value_counts = Some(Arc::new(tables));
+    }
+
     fn stat(count: u64, ndv_values: u64, ndv_subjects: u64) -> PropertyStatData {
         PropertyStatData {
             count,
@@ -4248,6 +4312,7 @@ mod tests {
             sid("tag"),
             HashMap::from([(FlakeValue::Ref(sid("C")), 50)]),
         )])));
+        complete_tables(&mut stats);
         let (y, x) = (VarId(0), VarId(1));
         let knows = |p: &str| TriplePattern::new(Ref::Var(y), Ref::Sid(sid(p)), Term::Var(x));
         let check = TriplePattern::new(Ref::Var(x), Ref::Sid(sid("tag")), Term::Sid(sid("C")));
@@ -4351,6 +4416,55 @@ mod tests {
             let q = bsbm_q1(pair.0, pair.1);
             assert_eq!(seed_start(&q, &stats), start, "{pair:?}");
         }
+    }
+
+    /// A start no constant anchors is estimated from averages a typed chain
+    /// can miss by several times either way: members of a bound class
+    /// variable by `rdf:type` facts per class, types of a subject reached as
+    /// an object by the global ratio. On BSBM 100M this chain ran 3.6x
+    /// slower from the vendor scan the look-ahead estimated cheaper than
+    /// today's `rdfs:subClassOf` start, so only an anchored start may
+    /// replace today's.
+    #[test]
+    fn seed_look_ahead_keeps_todays_start_over_an_unanchored_scan() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for (p, count, ndv_values, ndv_subjects) in [
+            ("vendor", 5_696_520, 2_935, 5_193_770),
+            ("product", 5_696_520, 319_507, 5_193_770),
+            ("subClassOf", 2_010, 810, 1_921),
+        ] {
+            stats.properties.insert(
+                sid(p),
+                PropertyStatData {
+                    count,
+                    ndv_values,
+                    ndv_subjects,
+                },
+            );
+        }
+        stats.properties.insert(
+            rdf_type(),
+            PropertyStatData {
+                count: 10_458_238,
+                ndv_values: 2_005,
+                ndv_subjects: 8_948_288,
+            },
+        );
+        stats.classes.insert(sid("ProductType"), 2_011);
+        let (v0, v1, v2, v3, v4) = (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        let triple = |s: VarId, p: Sid, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(p), o))
+        };
+        let chain = vec![
+            triple(v1, sid("vendor"), Term::Var(v0)),
+            triple(v3, rdf_type(), Term::Sid(sid("ProductType"))),
+            triple(v1, sid("product"), Term::Var(v2)),
+            triple(v3, sid("subClassOf"), Term::Var(v4)),
+            triple(v4, rdf_type(), Term::Sid(sid("ProductType"))),
+            triple(v2, rdf_type(), Term::Var(v3)),
+        ];
+        assert_eq!(seed_start(&chain, &stats), "subClassOf");
     }
 
     /// A FILTER-bounded object estimates from the tabled values the bounds

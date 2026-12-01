@@ -139,6 +139,14 @@ impl Fluree {
     }
 }
 
+/// Whether any query on `view` can read a union default graph: a native
+/// ledger's default graph with a named graph to union with.
+pub(crate) fn may_read_union_default_graph(view: &GraphDb) -> bool {
+    view.graph_id == DEFAULT_GRAPH_ID
+        && view.graph_source_id.is_none()
+        && user_graphs(view).next().is_some()
+}
+
 /// The runtime dataset a query on `view` executes against when `executable`
 /// reads the union default graph, or `None` when it reads `view`'s graph
 /// alone. [`Fluree::build_executable_for_view`] settles which.
@@ -148,14 +156,6 @@ impl Fluree {
 /// and `urn:default` still name the default graph alone, as without the union:
 /// the dataset is [implicit](DataSet::implicit), so only default-graph patterns
 /// read it differently.
-/// Whether any query on `view` can read a union default graph: a native
-/// ledger's default graph with a named graph to union with.
-pub(crate) fn may_read_union_default_graph(view: &GraphDb) -> bool {
-    view.graph_id == DEFAULT_GRAPH_ID
-        && view.graph_source_id.is_none()
-        && user_graphs(view).next().is_some()
-}
-
 pub(crate) fn union_default_dataset<'a>(
     view: &'a GraphDb,
     executable: &ExecutableQuery,

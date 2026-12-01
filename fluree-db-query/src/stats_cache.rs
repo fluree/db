@@ -356,14 +356,17 @@ impl StorelessStatsCache {
 
 /// The value tables of `db`'s index root, decoded through `store` into
 /// [`StatsView::value_counts`]: once per root, since a view is rebuilt on
-/// every commit but the tables change only with the root. `None` when the
-/// root has no tables or no id to cache them by.
+/// every commit but the tables change only with the root. The root's store
+/// holds them ([`BinaryIndexStore::decoded_value_counts`]), so a process
+/// serving many ledgers decodes each root once; a store loaded afresh for
+/// the same root (a historical read loads its own) takes them from a few
+/// recent roots' kept here. `None` when the root has no tables or no id to
+/// hold them by.
 pub fn value_counts_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-    static DECODED: RootCache<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> =
-        RootCache::new();
+    static RECENT: RecentRoots = RecentRoots::new();
     let stats = snapshot.stats.as_deref()?;
     let graphs = stats.graphs.as_deref()?;
     if !graphs
@@ -373,12 +376,51 @@ pub fn value_counts_for_root(
         return None;
     }
     let root = snapshot.index_root_id()?;
-    let mut key = Xxh3::new();
-    key.update(b"value-counts\0");
-    key.update(snapshot.ledger_id.as_str().as_bytes());
-    key.update(&[0]);
-    key.update(root.as_cid().hash().digest());
-    Some(DECODED.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
+    store.decoded_value_counts(root, || {
+        let mut key = Xxh3::new();
+        key.update(b"value-counts\0");
+        key.update(snapshot.ledger_id.as_str().as_bytes());
+        key.update(&[0]);
+        key.update(root.as_cid().hash().digest());
+        Some(RECENT.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
+    })
+}
+
+/// A few recent roots' decoded value tables, most recent last.
+struct RecentRoots {
+    slots: parking_lot::Mutex<
+        Vec<(
+            u128,
+            Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+        )>,
+    >,
+}
+
+impl RecentRoots {
+    const CAPACITY: usize = 16;
+
+    const fn new() -> Self {
+        Self {
+            slots: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        key: u128,
+        build: impl FnOnce() -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+    ) -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate> {
+        if let Some((_, counts)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
+            return Arc::clone(counts);
+        }
+        let counts = build();
+        let mut slots = self.slots.lock();
+        if slots.len() >= Self::CAPACITY {
+            slots.remove(0);
+        }
+        slots.push((key, Arc::clone(&counts)));
+        counts
+    }
 }
 
 /// Types per subject edge for `snapshot`'s index root, read from its
@@ -397,9 +439,10 @@ fn types_per_subject_edge_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<RootTypesPerSubjectEdge>> {
+    // Weak: a cell lives as long as a view holding it, so live entries are
+    // bounded by live views and need no cap of their own.
     static CELLS: parking_lot::Mutex<Vec<(u128, std::sync::Weak<RootTypesPerSubjectEdge>)>> =
         parking_lot::Mutex::new(Vec::new());
-    const CAPACITY: usize = 16;
     let stats = snapshot.stats.as_ref()?;
     let root = snapshot.index_root_id()?;
     let mut key = Xxh3::new();
@@ -431,9 +474,6 @@ fn types_per_subject_edge_for_root(
         by_graph,
     });
     cells.retain(|(k, cell)| *k != key && cell.strong_count() > 0);
-    if cells.len() >= CAPACITY {
-        cells.remove(0);
-    }
     cells.push((key, Arc::downgrade(&cell)));
     Some(cell)
 }
@@ -508,35 +548,6 @@ fn decode_value_counts(
             .filter_map(|(p_id, counts)| Some((sids.get(p_id as usize)?.clone(), counts?)))
             .collect(),
     )
-}
-
-/// A few roots' derived values (decoded value tables, types per edge), most
-/// recent last.
-struct RootCache<T> {
-    slots: parking_lot::Mutex<Vec<(u128, T)>>,
-}
-
-impl<T: Clone> RootCache<T> {
-    const CAPACITY: usize = 16;
-
-    const fn new() -> Self {
-        Self {
-            slots: parking_lot::Mutex::new(Vec::new()),
-        }
-    }
-
-    fn get_or_build(&self, key: u128, build: impl FnOnce() -> T) -> T {
-        if let Some((_, value)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
-            return value.clone();
-        }
-        let value = build();
-        let mut slots = self.slots.lock();
-        if slots.len() >= Self::CAPACITY {
-            slots.remove(0);
-        }
-        slots.push((key, value.clone()));
-        value
-    }
 }
 
 #[cfg(test)]

@@ -727,7 +727,8 @@ async fn novelty_corrects_the_summary_over_the_ranges_it_touches() {
 /// correction covers every leaf the touched subjects' rows sit in, counted
 /// once — for SUM and for the count lane that shares the partition — and a
 /// change to the spanning subject, whose correction would read most leaves
-/// twice, falls back to the scan.
+/// twice, falls back to the scan. An ordinary multi-valued property, whose
+/// subjects cross leaf boundaries, counts each inserted row once too.
 #[tokio::test(flavor = "current_thread")]
 async fn novelty_on_a_subject_spanning_leaves_is_corrected_once() {
     let _guard = FastPathGuard::acquire();
@@ -800,6 +801,56 @@ async fn novelty_on_a_subject_spanning_leaves_is_corrected_once() {
         &mut failures,
     )
     .await;
+
+    // An ordinary multi-valued property: 40 subjects with three values each
+    // in eight-row leaves, so most subjects' rows cross a leaf boundary. One
+    // insert per step; the count lane's correction must count each once.
+    // (The subjects are ones whose new row does not sort between two leaves:
+    // the generic cursor loses such a row, which is the cursor's, not this
+    // lane's.)
+    let id = "intsum-tags:main";
+    fluree.create_ledger(id).await.expect("create");
+    let tags: Vec<String> = (1..=40)
+        .flat_map(|i| (0..3).map(move |k| format!("ex:s{i} ex:p {} .", i * 10 + k)))
+        .collect();
+    insert(
+        &fluree,
+        id,
+        &format!(
+            "@prefix ex: <http://example.org/ns/> .\n{}",
+            tags.join("\n")
+        ),
+    )
+    .await;
+    let eight_row_leaves = fluree_db_api::IndexerConfig::small()
+        .with_leaflet_rows(2)
+        .with_leaf_rows(8);
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(eight_row_leaves),
+        )
+        .await
+        .expect("reindex");
+    for (step, subject) in [3, 11, 17, 21, 33, 39].into_iter().enumerate() {
+        update(
+            &fluree,
+            id,
+            &format!("INSERT DATA {{ ex:s{subject} ex:p {} }}", 1000 + step),
+        )
+        .await;
+        let expected: &'static str = Box::leak(format!("[[{}]]", 121 + step).into_boxed_str());
+        check(
+            &fluree,
+            id,
+            None,
+            "multi-valued",
+            &[(case("multi-valued", "COUNT", expected), Lane::NotSummary)],
+            &store,
+            &mut failures,
+        )
+        .await;
+    }
 
     drop(tracing_guard);
     assert!(

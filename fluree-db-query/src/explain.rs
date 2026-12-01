@@ -124,6 +124,21 @@ pub fn explain_patterns_for_goal(
     stats: Option<&StatsView>,
     row_goal: Option<usize>,
 ) -> ExplainPlan {
+    explain_patterns_of_group(patterns, stats, row_goal, true)
+}
+
+/// [`explain_patterns_for_goal`] for triples collected from a query whose
+/// patterns are `one_group` or not: exactly one group's, all triples, which
+/// execution reorders as one list. Triples gathered from several groups, or
+/// from a group with other patterns beside them, are never ordered as one
+/// list, and execution's seed look-ahead does not run on such a group: they
+/// get the greedy order.
+pub fn explain_patterns_of_group(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+    one_group: bool,
+) -> ExplainPlan {
     // Check both property and class stats
     let statistics_available = stats
         .map(|s| s.has_property_stats() || s.has_class_stats())
@@ -143,7 +158,12 @@ pub fn explain_patterns_for_goal(
         patterns.to_vec()
     } else {
         let wrapped: Vec<Pattern> = patterns.iter().cloned().map(Pattern::Triple).collect();
-        reorder_patterns_for_goal(&wrapped, stats, &SeedVars::default(), row_goal)
+        let order = if one_group {
+            reorder_patterns_for_goal(&wrapped, stats, &SeedVars::default(), row_goal)
+        } else {
+            crate::planner::reorder_patterns_greedy(&wrapped, stats, &SeedVars::default())
+        };
+        order
             .into_iter()
             .filter_map(|p| match p {
                 Pattern::Triple(tp) => Some(tp),
