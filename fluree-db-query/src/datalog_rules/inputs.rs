@@ -162,9 +162,14 @@ fn several_default_graphs(rule_set: &DatalogRuleSet, db: GraphDbRef<'_>) -> Quer
     }
     QueryError::InvalidQuery(format!(
         "this query's default graph merges several graphs, but datalog rules ({}) run over \
-         one graph: they would read only ledger '{}' and derive as if the other graphs' \
-         facts were absent. Run the rules over a default graph of one graph; a rule body can \
-         read the same ledger's named graphs with GRAPH <iri>",
+         one graph: they would read only one of them, in ledger '{}', and derive as if the \
+         others' facts were absent. This holds when the ledger's config turns datalog on, too. \
+         To run the rules over one graph, name one ledger in `from` (SPARQL FROM) and the others \
+         in `fromNamed` (FROM NAMED), read with GRAPH; on a ledger whose union default graph is \
+         on, send `\"opts\": {{\"unionDefaultGraph\": false}}` (`# PRAGMA \
+         union-default-graph: false`). To run the query without the rules, send \
+         `\"reasoning\": \"none\"` (`# PRAGMA reasoning: none`) where the ledger's config \
+         lets a query override reasoning",
         names.join(", "),
         db.snapshot.ledger_id
     ))

@@ -349,9 +349,10 @@ Rejected:
   or a system graph (see [Named graphs](#named-graphs)). The error names the
   rule and the graph and says which it is.
 - **A default graph of several graphs.** A query whose default graph merges
-  more than one graph (`from` naming two ledgers, or two graphs of one) runs
-  no rules: they would read one of the graphs and derive as if the others'
-  facts were absent (see [Named graphs](#named-graphs)).
+  more than one graph (`from` naming two ledgers, or two graphs of one, or a
+  ledger's [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph))
+  runs no rules: they would read one of the graphs and derive as if the
+  others' facts were absent (see [Named graphs](#named-graphs)).
 - **A head literal its datatype cannot accept.** Head literals are coerced to
   their declared datatype, the same conversion a transaction applies, so a
   derived `xsd:date` really is a date. A value the datatype rejects fails the
@@ -566,10 +567,23 @@ fails until the graph exists. Transact into the graph first, or add the rule
 once its input is there.
 
 Rules run over one graph, so a query whose default graph merges several
-(`"from": ["a:main", "b:main"]`, two `FROM` clauses, or two graphs of one
-ledger) runs no rules: it fails, naming them, rather than answering over the
-first graph alone while its plain patterns read all of them. A dataset query
-takes its rules, and its reasoning configuration, from its first ledger.
+(`"from": ["a:main", "b:main"]`, two `FROM` clauses, two graphs of one
+ledger, or a [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph))
+runs no rules: it fails, naming them, rather than answering over the first
+graph alone while its plain patterns read all of them. A dataset query takes
+its rules, and its reasoning configuration, from its first ledger.
+
+This holds whether the query asked for datalog or the ledger's config turned
+it on (`f:reasoningDefaults`). On a ledger whose config turns on both datalog
+and the union default graph (`f:unionDefaultGraph`), and which has stored
+rules and a named graph, every query fails this way until it chooses:
+
+- `"opts": {"unionDefaultGraph": false}` (SPARQL
+  `# PRAGMA union-default-graph: false`) runs the rules over the default graph
+  alone; read the named graphs with `GRAPH`. A query can always do this.
+- `"reasoning": "none"` (`# PRAGMA reasoning: none`) runs the query without
+  the rules, where the ledger's `f:overrideControl` lets the query override
+  reasoning.
 
 To compare what rules derive with another ledger (outcome labels kept apart
 from the data the rules read, say), keep that ledger out of the default graph:

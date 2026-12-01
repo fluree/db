@@ -491,3 +491,96 @@ async fn rules_run_over_the_default_graph_while_the_query_reads_another_ledger_b
         .collect();
     assert_eq!(bound, ["http://example.org/bob"], "{rows}");
 }
+
+/// A ledger whose config turns datalog on and reads a union default graph
+/// runs its stored rules over a default graph of several graphs on every
+/// query, including one that asks for no reasoning. Each such query is
+/// refused, and the refusal names the ways out, which work: the union switched
+/// off for the query, or reasoning switched off where overrides are allowed.
+#[tokio::test]
+async fn configured_rules_over_a_union_default_graph_are_refused_with_the_ways_out() {
+    let fluree = ledgers().await;
+    let ledger = fluree.ledger(DATA).await.expect("load");
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": {"f": "https://ns.flur.ee/db#"},
+                "@id": "http://example.org/candidate",
+                "f:rule": {"@type": "@json",
+                           "@value": candidate_rule("http://example.org/exclusions")}
+            }),
+        )
+        .await
+        .expect("store rule")
+        .ledger;
+    fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": {"f": "https://ns.flur.ee/db#"},
+                "@id": "urn:config:main",
+                "@type": "f:LedgerConfig",
+                "@graph": "config",
+                "f:reasoningDefaults": {"@id": "urn:config:reasoning",
+                                        "f:reasoningModes": {"@id": "f:datalog"}},
+                "f:queryDefaults": {"@id": "urn:config:query", "f:unionDefaultGraph": true}
+            }),
+        )
+        .await
+        .expect("config");
+
+    let run = |query: Value| {
+        let fluree = &fluree;
+        async move {
+            let rows = fluree
+                .graph(DATA)
+                .query()
+                .jsonld(&query)
+                .execute_formatted()
+                .await?;
+            let mut rows = normalize_rows(&rows);
+            rows.sort_by_key(ToString::to_string);
+            Ok::<_, ApiError>(rows)
+        }
+    };
+    let ctx = json!({"ex": "http://example.org/"});
+    let accounts = json!({"@context": ctx, "select": "?a",
+                          "where": {"@id": "?a", "@type": "ex:Account"}});
+    let err = run(accounts.clone())
+        .await
+        .expect_err("configured rules over the union default graph");
+    assert_eq!(err.status_code(), 400, "{err}");
+    let message = err.to_string();
+    for way_out in [
+        "default graph merges several graphs",
+        "config turns datalog on",
+        "\"unionDefaultGraph\": false",
+        "\"reasoning\": \"none\"",
+        "fromNamed",
+    ] {
+        assert!(message.contains(way_out), "{way_out}: {message}");
+    }
+
+    let mut one_graph = json!({"@context": ctx, "select": "?a",
+                               "where": {"@id": "?a", "@type": "ex:Candidate"},
+                               "opts": {"unionDefaultGraph": false}});
+    assert_eq!(
+        run(one_graph.clone()).await.expect("the union off"),
+        [json!("ex:bob"), json!("ex:carol")]
+    );
+    one_graph["opts"] = json!({"unionDefaultGraph": false, "reasoning": "datalog"});
+    assert_eq!(
+        run(one_graph)
+            .await
+            .expect("the union off, datalog asked for"),
+        [json!("ex:bob"), json!("ex:carol")]
+    );
+
+    let mut no_rules = accounts;
+    no_rules["reasoning"] = json!("none");
+    assert_eq!(
+        run(no_rules).await.expect("reasoning off"),
+        [json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
+    );
+}
