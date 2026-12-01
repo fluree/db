@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, next]
+    branches: [main, next, "maintenance/**"]
   pull_request:
-    branches: [main, next]
+    branches: [main, next, "maintenance/**"]
 
 # Superseded pushes to main should cancel stale CI just like PR updates do.
 # Cache note: `save-if: main` still fires on a cancelled main job, because
