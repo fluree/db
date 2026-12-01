@@ -1028,9 +1028,6 @@ impl Fluree {
         Ok(result)
     }
 
-    /// Explain may show query structure, but a scoped caller must not learn
-    /// unrestricted cardinalities.
-    /// Keep the normal snapshot on the root path; only governed explains clone.
     /// What an explain of `view` plans with: for a root view, the planner
     /// stats execution reads and its semantic-elision gate, so the reported
     /// plans are the ones that run. A governed view plans without statistics
@@ -1050,6 +1047,9 @@ impl Fluree {
         })
     }
 
+    /// Explain may show query structure, but a scoped caller must not learn
+    /// unrestricted cardinalities.
+    /// Keep the normal snapshot on the root path; only governed explains clone.
     async fn prepare_explain_view(&self, db: &GraphDb) -> Result<GraphDb> {
         let mut view = self.wrap_policy_defaults(db.clone()).await?;
         if !view.is_root() {
