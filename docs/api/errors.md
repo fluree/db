@@ -569,6 +569,7 @@ of them indicate a fault in the request. The `@type` identifies the cause:
 | `err:db/CommitContention` | Every commit attempt the server made lost its race with other writers to the same ledger. Nothing was committed; the same request can succeed once the other writers ease off. |
 | `err:db/ReplicaNotCurrent` | A locally applied erasure is not installed yet, or a fetched [removal journal](../transactions/history-retention.md#clusters) is older than a revision this node has learned. Retry after local installation or replication catches up. Write-side erasure coordination also uses this error when leader catch-up fails; ordinary reads make no leader round trip. |
 | `err:db/IndexNotLoaded` | The server has not loaded the ledger's index: it failed to load, or the one the server holds is older than the ledger's. The write was refused before it read or committed anything; the same request can succeed once the index loads. |
+| `err:db/LeaderChanged` | A Raft cluster's leadership changed while the write was in flight: the node it reached was no longer the leader, or a new leader's snapshot replaced the state the write was waiting on. Retry with the same `Idempotency-Key`: the write may have committed. |
 | `err:system/InternalError` | Status passthrough from the consensus committer's admission control ("committer overloaded; in-flight operation cap reached") — still retryable capacity, but without a dedicated code yet. |
 
 **Example:**
@@ -589,8 +590,7 @@ Retry-After: 5
 **How to Fix:**
 - Wait at least `Retry-After` seconds, then retry the same request
 - Idempotent retries are safe: replay the request with the same
-  `Idempotency-Key` — a novelty or index-not-loaded refusal does not
-  consume the key
+  `Idempotency-Key` — no 503 consumes the key
 - Keep your own exponential backoff as the outer bound for repeated 503s
 - If a ledger 503s persistently, check indexer health and
   `--reindex-max-bytes` sizing; for `err:db/IndexNotLoaded`, check the

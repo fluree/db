@@ -846,7 +846,18 @@ impl Fluree {
             siblings.extend(handle.built_branches(&id.ledger_name()));
         }
         let reader = self.nameservice_mode.as_arc_reader();
-        release_garbage_plan(plan, self.backend(), reader.as_ref(), &id, Some(&siblings)).await?;
+        // Under a fence each window is also a cluster window; releases stop
+        // once the one gating them lapses.
+        let fence_window = windows.iter().find_map(|w| w.fence_window());
+        release_garbage_plan(
+            plan,
+            self.backend(),
+            reader.as_ref(),
+            &id,
+            Some(&siblings),
+            fence_window,
+        )
+        .await?;
         Ok(())
     }
 }

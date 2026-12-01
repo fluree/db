@@ -119,6 +119,84 @@ See [lists inside subject expansions](../query/jsonld-query.md#select).
   and `fluree memory import memories.json` after; import now writes the `.ttl`
   files.
 
+### For ledger configuration
+
+**Configured policy and SHACL now hold against requests that would change
+them** ([details](../ledger-config/override-control.md#policy-fpolicydefaults)):
+
+- **A `f:policyDefaults` group with no `f:overrideControl`** meant
+  `f:OverrideAll` in 4.2. Now its `f:policyClass` and `f:defaultAllow` are the
+  policy a request gets. A request's identity still binds, and selects its own
+  classes where the config sets no `f:policyClass`; `default-allow: false`
+  still narrows. A request that sends a different `policy-class`, an inline
+  `policy`, `policy-values`, or `default-allow: true` over a configured deny is
+  refused with a 400 naming the option, where 4.2 applied it. This includes a
+  server's default policy class and a credential's selected classes when they
+  differ from the ledger's, and a governed Iceberg, SQL or Delta source whose
+  model ledger has policy defaults without a control.
+- **A graph source registered with `--default-allow` and no model ledger**
+  holds its registration the same way: a request policy option other than a
+  matching `default-allow`, or `default-allow: false`, is refused with a 400,
+  where 4.2 applied it. Register the source without `--default-allow` to let
+  requests choose, or with a model whose policy defaults name a control.
+- **A `f:policyDefaults` group with `f:OverrideNone`, or an
+  `f:IdentityRestricted` list that does not name the caller's verified
+  identity,** already held in 4.2, but by dropping the request's options and
+  answering under the configured policy. Those requests are now refused with
+  the same 400.
+- **A `f:shaclDefaults` group with no `f:overrideControl`** no longer lets
+  `opts.validationMode: "warn"` (or `# PRAGMA validation-mode: warn`) soften a
+  configured `reject`. Such a transaction is refused with a 400 naming
+  `validationMode`, where 4.2 applied it; under `f:OverrideNone`, or an
+  allow-list without the caller, 4.2 validated it in `reject` mode instead.
+  Inline shapes are still accepted.
+- Ledgers with no policy config, and reasoning, datalog, full-text and
+  transact groups, are unchanged.
+
+A caller that meant to use the ledger's configured policy keeps working by
+removing the refused option from its requests. An application that selects
+policy for its requests keeps doing so by delegating policy on the ledgers it
+configures, to every request or to its own verified identity. For a ledger
+named `mydb:main`, run this with `fluree update mydb:main` (or `POST
+/v1/fluree/update`). It finds the ledger's policy group, blank node or not, and
+names the control on it:
+
+```sparql
+PREFIX f: <https://ns.flur.ee/db#>
+
+INSERT {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?policy f:overrideControl f:OverrideAll .
+  }
+}
+WHERE {
+  GRAPH <urn:fluree:mydb:main#config> {
+    ?config a f:LedgerConfig ;
+            f:policyDefaults ?policy .
+  }
+}
+```
+
+To delegate only to the application's verified identity, name an allow-list
+instead:
+
+```sparql
+    ?policy f:overrideControl [
+      f:controlMode f:IdentityRestricted ;
+      f:allowedIdentities <did:key:z6Mk...>
+    ] .
+```
+
+A group that already names a control is refused a second one; change it with
+`DELETE`/`INSERT` as in [Updating config](../ledger-config/writing-config.md#updating-config).
+A per-graph policy group that names no control takes the ledger-wide one, so
+naming it once covers them.
+
+Delegating policy does not delegate SHACL. A deployment whose writers must be
+able to soften `reject` to `warn` for their own transactions names a control
+on `f:shaclDefaults` too: `f:IdentityRestricted` for the writers that need it,
+or `f:OverrideAll` for every writer.
+
 ### For API clients
 
 | Change | Where |
@@ -247,7 +325,15 @@ see [A ledger a 4.2 process created on DynamoDB](#a-ledger-a-42-process-created-
 [Rolling upgrades](raft-clusters.md#rolling-upgrades)). The upgrade runs on the
 first leader elected on this release, through commands a 4.2 node cannot read,
 so finish upgrading the followers before an upgraded node leads: upgrade the
-leader last, as that procedure says.
+leader last, as that procedure says. Until that leader binds the ledgers, an
+upgraded follower answers `404` to queries for them, so send reads to the
+nodes not yet upgraded, and holds the writes it owns at the front of their
+queues, to commit once the ledgers are bound. Each voter owns about an equal
+share of the branches, so with one of three voters upgraded about a third of
+the branches hold their writes, and with two about two thirds, until an
+upgraded node leads. A client whose write waits
+longer than 60 seconds behind a follower's forward gets `504`; retry with the
+same `Idempotency-Key`.
 
 ## Deployments that cannot stop at once
 
