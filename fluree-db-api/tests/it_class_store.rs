@@ -1027,3 +1027,28 @@ async fn a_graph_import_writes_its_class_table_to_the_store() {
         assert_eq!(union(LEDGER).await, union(INLINE).await);
     }
 }
+
+/// A graph import that would collect no statistics is refused: the ledger's
+/// class union would publish as known while missing the graph's classes.
+#[tokio::test]
+async fn a_graph_import_without_statistics_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = twins(&dir.path().to_string_lossy()).await;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        src.path().join("paper.ttl"),
+        "@prefix ex: <http://example.org/> . ex:p1 a ex:Paper .\n",
+    )
+    .unwrap();
+    let before = root_of(&fluree, LEDGER).await;
+    let err = fluree
+        .import_into_graph(LEDGER, "http://example.org/papers")
+        .import(src.path())
+        .collect_id_stats(false)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("collect_id_stats"), "{err}");
+    let after = root_of(&fluree, LEDGER).await;
+    assert_eq!(after.class_store, before.class_store, "nothing published");
+}
