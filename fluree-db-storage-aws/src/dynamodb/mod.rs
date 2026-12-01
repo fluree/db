@@ -1326,7 +1326,7 @@ impl AdminPublisher for DynamoDbNameService {
             ledger_id,
             index_t,
             index_id,
-            "(#it < :t OR (#it = :t AND (attribute_not_exists(#ii) OR #ii <> :iid)))",
+            "#it < :t OR (#it = :t AND (attribute_not_exists(#ii) OR #ii <> :iid))",
             fence,
         )
         .await
