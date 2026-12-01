@@ -531,7 +531,7 @@ mod tests {
                 let config = dataset.named[name].resolved_config().unwrap();
                 matches!(
                     config.policy.as_ref().unwrap().override_control,
-                    OverrideControl::None
+                    Some(OverrideControl::None)
                 )
             };
             let spec = DatasetSpec::new()
