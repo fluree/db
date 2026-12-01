@@ -509,7 +509,7 @@ Enable background indexing and configure novelty backpressure thresholds:
 | --------------------- | -------------------------- | --------- | ----------------------------------------------- |
 | `--indexing-enabled`  | `FLUREE_INDEXING_ENABLED`  | `true`    | Enable background indexing (set `false` only when an external indexer process owns this storage) |
 | `--reindex-min-bytes` | `FLUREE_REINDEX_MIN_BYTES` | `100`     | Soft threshold (triggers background indexing; default ≈ reindex every commit) |
-| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up — nothing waits or queues; clients should retry |
+| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up, and clients should retry. On a [Raft cluster](raft-clusters.md#submission-flow-writes) a transaction, revert or merge waits in its branch's queue for the indexer instead (parked up to 10 minutes; `504` after 60 s through a follower). A transaction whose own novelty reaches the threshold is refused with 413 `err:db/NoveltyDeltaTooLarge` |
 
 Index garbage-collection retention (see [Index Retention](../indexing-and-search/background-indexing.md#index-retention)). The age guard (`--gc-min-time-mins`) decides, the ceiling (`--gc-hard-max-old-indexes`) backs it up for ledgers that publish fast, and the floor (`--gc-max-old-indexes`) is optional. These settings apply only on a server that runs the indexer; a peer, or a server with indexing disabled, collects nothing:
 
@@ -1239,6 +1239,10 @@ It is the `mimalloc` Cargo feature, on by default.
   R2RML/Iceberg graph-source scans, which materialize many RDF terms in
   parallel: TPC-H Q1 over a 6M-row Iceberg table took ~62s with the system
   allocator and ~31s with mimalloc.
+
+**Version:** mimalloc v2.2.4, pinned exactly in the workspace `Cargo.toml`.
+mimalloc v3 was measured in November 2026 and not adopted; see
+[mimalloc v3 evaluation](../design/mimalloc-v3-evaluation.md).
 
 **Building without it:** turn off default features and list the ones you
 want, for example

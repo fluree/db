@@ -3135,13 +3135,14 @@ impl crate::Fluree {
         let inline_unique_properties = txn.opts.unique_properties.clone();
         let ledger_id = ledger.snapshot.ledger_id.clone();
         let base_t = ledger.t();
+        let tracker = options.tracker;
+        let policy = options.policy_ctx;
         let mut resolve_ctx = match request {
             Some(request) => request.resolve_ctx(&ledger_id, self),
             None => crate::cross_ledger::ResolveCtx::new(&ledger_id, self)
                 .with_data_state(ledger.clone()),
-        };
-        let tracker = options.tracker;
-        let policy = options.policy_ctx;
+        }
+        .with_policy_heads(policy);
         #[cfg(feature = "shacl")]
         let shacl_request = ShaclRequest::take(&mut txn, policy);
 
@@ -4568,7 +4569,8 @@ impl crate::Fluree {
             Some(request) => request.resolve_ctx(&ledger_id_owned, self),
             None => crate::cross_ledger::ResolveCtx::new(&ledger_id_owned, self)
                 .with_data_state(view.base().clone()),
-        };
+        }
+        .with_policy_heads(policy);
         let checked = check_staged_write(
             &mut view,
             &mut ns_registry,

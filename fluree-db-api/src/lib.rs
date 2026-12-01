@@ -780,6 +780,16 @@ impl fluree_db_nameservice::NameServiceLookup for NameServiceMode {
     > {
         self.reader().heads(ledger_id).await
     }
+
+    async fn live_head(
+        &self,
+        ledger_id: &str,
+    ) -> std::result::Result<
+        Option<fluree_db_nameservice::LiveHead>,
+        fluree_db_nameservice::NameServiceError,
+    > {
+        self.reader().live_head(ledger_id).await
+    }
 }
 
 // No `BranchLifecycle` impl for `NameServiceMode`: read-only modes can't

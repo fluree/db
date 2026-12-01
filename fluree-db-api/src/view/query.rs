@@ -2013,7 +2013,7 @@ impl Fluree {
         // could disagree if M advances between awaits — that breaks
         // the resolver's per-request consistency contract.
         //
-        // Seeded from `db.cross_ledger_resolved_heads` so a preceding
+        // Seeded from `db.model_heads()` so a preceding
         // `wrap_policy` call's captures carry forward: policy and
         // reasoning/rules on the same M must agree on which
         // version of M they're enforcing, even though they enter
@@ -2021,7 +2021,7 @@ impl Fluree {
         let mut ctx = crate::cross_ledger::ResolveCtx::with_resolved_heads(
             &db.as_graph_db_ref().snapshot.ledger_id,
             self,
-            (**db.cross_ledger_resolved_heads()).clone(),
+            db.model_heads(),
         );
 
         // Cross-ledger `f:rulesSource`: when M is referenced via
@@ -2106,10 +2106,12 @@ impl Fluree {
     /// raised):
     /// - The view has no resolved config.
     /// - Reasoning defaults have no `f:schemaSource`.
-    /// - The effective query reasoning is **explicitly disabled**
-    ///   (`"reasoning": "none"`). Users who opt out of reasoning must not
-    ///   be exposed to errors from an otherwise-unrelated broken ontology
-    ///   import; the bundle is a reasoning-only concern.
+    /// - No reasoning mode is in effect, whether disabled
+    ///   (`"reasoning": "none"`) or never asked for. Execution reads the
+    ///   bundle only to reason, so a query that does not reason must not
+    ///   pay for it, nor be exposed to errors from an otherwise-unrelated
+    ///   broken ontology import. Inline `opts.ontology` axioms are still
+    ///   parsed, and refused if malformed, unless reasoning is disabled.
     ///
     /// Errors with [`ApiError::OntologyImport`] only when reasoning is
     /// actually engaged and an import can't be resolved locally, or when
@@ -2128,11 +2130,14 @@ impl Fluree {
         let db_ref = db.as_graph_db_ref();
 
         // 1. Resolve the configured `f:schemaSource` (if any) into a
-        //    bundle. Either branch — cross-ledger or local — may yield
+        //    bundle, if the query reasons. Either branch — cross-ledger or local — may yield
         //    None when the field isn't configured.
-        let configured_bundle = self
-            .resolve_configured_schema_bundle(db, &db_ref, ctx)
-            .await?;
+        let configured_bundle = if executable.reasoning.modes.has_any_enabled() {
+            self.resolve_configured_schema_bundle(db, &db_ref, ctx)
+                .await?
+        } else {
+            None
+        };
 
         // 2. Parse inline `opts.ontology` axioms (if any) into a
         //    bundle. Layered on top of `configured_bundle` so a

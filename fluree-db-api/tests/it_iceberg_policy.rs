@@ -19,6 +19,10 @@
 #[path = "support/fake_sql.rs"]
 mod fake_sql;
 
+#[path = "support/recording_ns.rs"]
+#[allow(dead_code)]
+mod recording_ns;
+
 #[path = "support/span_capture.rs"]
 mod span_capture;
 
@@ -84,12 +88,17 @@ fn table_location() -> String {
     )
 }
 
-async fn setup() -> fluree_db_api::Fluree {
+fn allow_local_table() -> String {
     let loc = table_location();
     std::env::set_var(
         "FLUREE_ICEBERG_LOCAL_ROOTS",
         loc.strip_prefix("file://").unwrap_or(&loc),
     );
+    loc
+}
+
+async fn setup() -> fluree_db_api::Fluree {
+    let loc = allow_local_table();
     let fluree = FlureeBuilder::memory().build_memory();
     for (name, mapping) in [("local-people", PEOPLE_R2RML), ("local-kinds", KINDS_R2RML)] {
         let cfg = R2rmlCreateConfig::new_direct(name, &loc, mapping)
@@ -2510,5 +2519,364 @@ async fn a_governed_source_and_its_native_twin_agree_under_override_control() {
         }
     }
     eprintln!("OVERRIDE-TWIN\n{}", table.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A governed source's view reads its model at one version: the policies a
+/// request applies to it, and the classes the model assigns its identity, come
+/// from the model version its override control was read at, though the model
+/// commits after the view is resolved. A view resolved after the commit reads
+/// the new version.
+///
+/// The commit withdraws the grant and gives `did:example:moved` the class it
+/// was granted to. That identity may read names at neither version, only under
+/// the old grant and the new class together.
+#[tokio::test]
+async fn a_governed_source_view_reads_its_model_at_one_version() {
+    use fluree_db_api::{GovernanceOptions, GraphSnapshotQueryBuilder};
+    let fluree = setup().await;
+    let model = "one-version-model:main";
+    override_model(&fluree, model, None).await;
+    let ledger = fluree.ledger(model).await.expect("model ledger");
+    fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@id": "did:example:moved",
+                "f:policyClass": { "@id": "ex:OtherPolicy" }
+            }),
+        )
+        .await
+        .expect("second identity");
+    let names = json!({
+        "@context": context(),
+        "select": ["?s", "?n"],
+        "where": { "@id": "?s", "ex:name": "?n" }
+    });
+    let rows = |view, identity: &str| {
+        let (fluree, names) = (&fluree, &names);
+        let opts = GovernanceOptions {
+            identity: Some(identity.to_string()),
+            ..Default::default()
+        };
+        async move {
+            let view = fluree.wrap_policy(view, &opts).await.expect("wrap policy");
+            GraphSnapshotQueryBuilder::new_from_parts(fluree, &view)
+                .jsonld(names)
+                .with_r2rml()
+                .execute()
+                .await
+                .expect("query")
+                .row_count()
+        }
+    };
+
+    let sources = sources_with_model(&fluree, "one-version-gs", model).await;
+    let mut before = Vec::new();
+    for source in &sources {
+        before.push(
+            fluree
+                .db_or_graph_source(source)
+                .await
+                .expect("source view"),
+        );
+    }
+
+    let ledger = fluree.ledger(model).await.expect("model ledger");
+    fluree
+        .update(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "where": { "@id": "ex:readNames", "?p": "?o" },
+                "delete": [
+                    { "@id": "ex:readNames", "?p": "?o" },
+                    { "@id": "did:example:moved", "f:policyClass": { "@id": "ex:OtherPolicy" } }
+                ],
+                "insert": {
+                    "@id": "did:example:moved", "f:policyClass": { "@id": "ex:ReaderPolicy" }
+                }
+            }),
+        )
+        .await
+        .expect("withdraw grant and move the identity");
+
+    for (source, view) in sources.iter().zip(before) {
+        let after = fluree
+            .db_or_graph_source(source)
+            .await
+            .expect("source view");
+        for (identity, want_before) in [("did:example:known", 5), ("did:example:moved", 0)] {
+            assert_eq!(
+                rows(view.clone(), identity).await,
+                want_before,
+                "{source}, {identity}: view resolved before the commit"
+            );
+            assert_eq!(
+                rows(after.clone(), identity).await,
+                0,
+                "{source}, {identity}: view resolved after the commit"
+            );
+        }
+    }
+}
+
+/// Two instances over one storage and nameservice, each with its own ledger
+/// cache: what one commits, the other's cached copy does not hold.
+fn instances_sharing_storage() -> (fluree_db_api::Fluree, fluree_db_api::Fluree) {
+    allow_local_table();
+    let storage = fluree_db_core::MemoryStorage::new();
+    let nameservice = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let instance = || {
+        FlureeBuilder::memory().build_with(
+            storage.clone(),
+            fluree_db_api::NameServiceMode::ReadWrite(nameservice.clone()),
+        )
+    };
+    (instance(), instance())
+}
+
+/// The `t` and head commit of `fluree`'s cached copy of `ledger`.
+async fn cached_head(
+    fluree: &fluree_db_api::Fluree,
+    ledger: &str,
+) -> (i64, Option<fluree_db_core::ContentId>) {
+    let head = fluree
+        .ledger_cached(ledger)
+        .await
+        .expect("cached ledger")
+        .snapshot()
+        .await;
+    (head.t, head.head_commit_id.clone())
+}
+
+/// A governed source applies its model's current policies on an instance whose
+/// cached copy of the model is behind another instance's commit to it, and the
+/// read brings that copy up to the commit.
+#[tokio::test]
+async fn a_governed_source_applies_a_grant_another_instance_withdrew() {
+    let (writer, reader) = instances_sharing_storage();
+    let model = "shared-model:main";
+    override_model(&writer, model, None).await;
+    let sources = sources_with_model(&writer, "shared-gs", model).await;
+    let known = Some(json!({ "identity": "did:example:known" }));
+    for source in &sources {
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+
+    for source in &sources {
+        let ledger = writer.ledger(model).await.expect("model ledger");
+        writer
+            .update(
+                ledger,
+                &json!({
+                    "@context": { "ex": "http://example.org/" },
+                    "where": { "@id": "ex:readNames", "?p": "?o" },
+                    "delete": { "@id": "ex:readNames", "?p": "?o" }
+                }),
+            )
+            .await
+            .expect("withdraw grant");
+        let written = cached_head(&writer, model).await;
+        assert!(
+            cached_head(&reader, model).await.0 < written.0,
+            "{source}: the reader's cached model is behind"
+        );
+
+        assert_eq!(direct_rows(&reader, source, &known).await, 0, "{source}");
+        assert_eq!(
+            cached_head(&reader, model).await,
+            written,
+            "{source}: the read brought the reader's cached model up to the commit"
+        );
+
+        // Grant it again, for the next source.
+        let ledger = writer.ledger(model).await.expect("model ledger");
+        writer
+            .insert(
+                ledger,
+                &json!({
+                    "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                    "@id": "ex:readNames", "@type": "ex:ReaderPolicy",
+                    "f:action": { "@id": "f:view" },
+                    "f:onClass": [{ "@id": "ex:Person" }],
+                    "f:onProperty": [{ "@id": "ex:name" }], "f:allow": true
+                }),
+            )
+            .await
+            .expect("grant again");
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+}
+
+/// A governed source whose model another instance dropped and created again
+/// is refused, on an instance still caching the dropped model, though the new
+/// model is at the dropped one's `t`: it is governed by the ledger it was
+/// registered with, which no longer exists.
+#[tokio::test]
+async fn a_governed_source_applies_a_model_another_instance_recreated() {
+    let (writer, reader) = instances_sharing_storage();
+    let model = "recreated-model:main";
+    override_model(&writer, model, None).await;
+    let sources = sources_with_model(&writer, "recreated-gs", model).await;
+    let known = Some(json!({ "identity": "did:example:known" }));
+    for source in &sources {
+        assert_eq!(direct_rows(&reader, source, &known).await, 5, "{source}");
+    }
+
+    writer
+        .drop_ledger("recreated-model", fluree_db_api::DropMode::Hard)
+        .await
+        .expect("drop the model");
+    let ledger = writer.create_ledger(model).await.expect("model ledger");
+    writer
+        .insert(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@id": "did:example:known", "f:policyClass": { "@id": "ex:ReaderPolicy" }
+            }),
+        )
+        .await
+        .expect("seed the new model, with no grant");
+    let (written_t, written_commit) = cached_head(&writer, model).await;
+    let (cached_t, cached_commit) = cached_head(&reader, model).await;
+    assert_eq!(cached_t, written_t, "both models are at one t");
+    assert_ne!(
+        cached_commit, written_commit,
+        "the reader caches the dropped model"
+    );
+
+    for source in &sources {
+        let query = json!({
+            "@context": context(),
+            "from": source,
+            "select": ["?s", "?n"],
+            "where": { "@id": "?s", "ex:name": "?n" },
+            "opts": known,
+        });
+        let refused = reader.query_from().jsonld(&query).execute_formatted().await;
+        let err = refused.expect_err("a source whose model was recreated is refused");
+        assert!(err.to_string().contains("was dropped"), "{source}: {err}");
+    }
+}
+
+/// What each way of querying a governed source asks the nameservice about its
+/// model, once the model is cached: the record that checks the source is
+/// still governed by the model it was registered with, which also pins the
+/// version, and the live head its policy is read at. Checking that a source
+/// exists and formatting a result ask nothing.
+#[tokio::test]
+async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() {
+    use recording_ns::{Asked, RecordingLookups};
+    allow_local_table();
+    let storage = fluree_db_core::MemoryStorage::new();
+    let nameservice = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let fluree = FlureeBuilder::memory().build_with(
+        storage.clone(),
+        fluree_db_api::NameServiceMode::ReadWrite(nameservice.clone()),
+    );
+    let model = "counted-model:main";
+    override_model(&fluree, model, None).await;
+    let sources = sources_with_model(&fluree, "counted-gs", model).await;
+    let source = sources[0].as_str();
+    let twin = sources_with_model(&fluree, "counted-twin", model).await;
+    let twin = twin[0].as_str();
+
+    // An instance with a ledger cache, as a server has.
+    let recording = std::sync::Arc::new(RecordingLookups::new(nameservice));
+    let observed = FlureeBuilder::memory().build_with(
+        storage,
+        fluree_db_api::NameServiceMode::ReadOnly(recording.clone()),
+    );
+    let known = Some(json!({ "identity": "did:example:known" }));
+    let known_opts = || fluree_db_api::GovernanceOptions {
+        identity: Some("did:example:known".to_string()),
+        ..Default::default()
+    };
+    let direct =
+        format!("SELECT ?s ?n FROM <{source}> WHERE {{ ?s <http://example.org/name> ?n }}");
+    let lazy = "SELECT ?s ?n WHERE { ?s <http://example.org/name> ?n }";
+    let two_sources = json!({
+        "@context": context(),
+        "from-named": [source, twin],
+        "select": ["?s", "?n"],
+        "where": [["graph", source, { "@id": "?s", "ex:name": "?n" }]],
+        "opts": { "identity": "did:example:known" }
+    });
+
+    // Load the model, so that only what each query asks is left to count.
+    assert_eq!(direct_rows(&observed, source, &known).await, 5);
+
+    let mut wrong = Vec::new();
+    let mut count = |route: &str, asked_before: usize, sources: usize| {
+        let want: Vec<Asked> = (0..sources)
+            .flat_map(|_| [Asked::Record, Asked::LiveHead])
+            .collect();
+        let asked: Vec<Asked> = recording.asked()[asked_before..]
+            .iter()
+            .filter(|(_, id)| id == model)
+            .map(|(kind, _)| *kind)
+            .collect();
+        if asked != want {
+            wrong.push(format!("{route}: want {want:?}, got {asked:?}"));
+        }
+    };
+
+    let before = recording.asked().len();
+    assert!(observed.is_graph_source(source).await.expect("exists"));
+    assert!(!observed.is_graph_source(model).await.expect("a ledger"));
+    let probed = recording.asked()[before..]
+        .iter()
+        .filter(|(kind, id)| id == model && *kind != Asked::GraphSource)
+        .count();
+    assert_eq!(probed, 0, "an existence check reads no model");
+
+    let before = recording.asked().len();
+    assert_eq!(direct_rows(&observed, source, &known).await, 5);
+    count("JSON-LD connection", before, 1);
+
+    let before = recording.asked().len();
+    let rows = observed
+        .query_from()
+        .sparql(&direct)
+        .connection_opts(known_opts())
+        .execute_formatted()
+        .await
+        .expect("SPARQL");
+    assert_eq!(result_len(&rows), 5);
+    count("SPARQL connection, formatted", before, 1);
+
+    let before = recording.asked().len();
+    observed
+        .query_from()
+        .sparql(&direct)
+        .connection_opts(known_opts())
+        .execute_formatted_string()
+        .await
+        .expect("SPARQL string");
+    count("SPARQL connection, formatted string", before, 1);
+
+    let before = recording.asked().len();
+    observed
+        .graph(source)
+        .query()
+        .sparql(lazy)
+        .execute_formatted()
+        .await
+        .expect("graph handle");
+    count("SPARQL graph handle", before, 1);
+
+    let before = recording.asked().len();
+    let rows = observed
+        .query_from()
+        .jsonld(&two_sources)
+        .execute_formatted()
+        .await
+        .expect("dataset");
+    assert_eq!(result_len(&rows), 5);
+    count("JSON-LD dataset of two sources", before, 2);
+
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

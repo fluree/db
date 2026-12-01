@@ -312,30 +312,42 @@ impl crate::Fluree {
     /// model's name is another ledger, and whoever created it chose its
     /// policies. Restoring the dropped ledger lifts the refusal. A model that
     /// is gone altogether fails the policy wrap that reads it.
+    ///
+    /// Returns the version of the model that governs the source now, the head
+    /// its nameservice record names, for the source's view to read the model
+    /// at. `None` when the source names no model, or the model is not a ledger.
     pub(crate) async fn check_source_model(
         &self,
         record: &fluree_db_nameservice::GraphSourceRecord,
-    ) -> Result<()> {
+    ) -> Result<Option<(fluree_db_core::LedgerId, crate::cross_ledger::ModelHead)>> {
         let policy = policy_config_of(record);
         let Some(model) = policy.model else {
-            return Ok(());
+            return Ok(None);
         };
         let current = self
             .nameservice()
             .lookup(&fluree_db_core::LedgerId::parse(&model)?)
             .await
             .map_err(|e| crate::ApiError::internal(e.to_string()))?
-            .filter(|r| !r.retracted)
-            .and_then(|r| r.instance());
-        match current {
-            Some(current) => super::source_instance::check_model_instance(
+            .filter(|r| !r.retracted);
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if let Some(instance) = current.instance() {
+            super::source_instance::check_model_instance(
                 record,
                 &model,
                 policy.model_instance.as_deref(),
-                &current,
-            ),
-            None => Ok(()),
+                &instance,
+            )?;
         }
+        Ok(Some((
+            current.ledger_id,
+            crate::cross_ledger::ModelHead {
+                t: current.commit_t,
+                commit_id: current.commit_head_id,
+            },
+        )))
     }
 }
 
