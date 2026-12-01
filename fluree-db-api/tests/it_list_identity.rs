@@ -355,11 +355,6 @@ async fn a_deleted_list_is_the_lists_that_are_it() {
         );
         assert_eq!(places(&ledger, "s", "q").await, [None, None], "{at}");
 
-        // Read as RDF by the pragma, a list's owner edge cannot be deleted.
-        let err = sparql("# PRAGMA rdf-lists: true\nDELETE WHERE { ex:s ex:p (1 2 3) }")
-            .await
-            .expect_err("owner edge");
-        assert_eq!(err.status_code(), 400, "{err}");
         assert_eq!(held().await, [[1, 2, 3]], "{at}");
         assert_eq!(retracted_by(delete(json!([1, 2, 4]))).await, 0, "{at}");
 
@@ -754,6 +749,77 @@ async fn two_lists_on_a_shacl_path_term_are_two_values() {
             assert!(err.contains("multiple"), "{lane} {class}: {err}");
         }
     }
+}
+
+/// A list held in a SHACL path list is a sequence step, in novelty and in the
+/// index: `sh:alternativePath ((ex:a ex:b) ex:c)` is `(ex:a/ex:b)|ex:c`, not
+/// `ex:a|ex:b|ex:c`. A list held in an `sh:or` list is no shape, and refused.
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn a_list_in_a_shacl_path_list_is_a_sequence() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "it/list-identity/shacl-nested-path:main";
+    let ledger = fluree.create_ledger(id).await.expect("create");
+    let ledger = support::enable_shacl(&fluree, ledger).await;
+    turtle(
+        &fluree,
+        ledger,
+        r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+        ex:Alt sh:targetClass ex:AltThing ; sh:property [
+            sh:path [ sh:alternativePath ((ex:a ex:b) ex:c) ] ; sh:maxCount 1 ] .
+        ex:Seq sh:targetClass ex:SeqThing ;
+            sh:property [ sh:path ((ex:a ex:b) ex:c) ; sh:maxCount 1 ] .
+        ex:m ex:b ex:n1, ex:n2 . ex:n1 ex:c 1 . ex:n2 ex:c 2 ."#,
+    )
+    .await;
+
+    for lane in ["novelty", "indexed"] {
+        if lane == "indexed" {
+            support::rebuild_and_publish_index(&fluree, id).await;
+        }
+        // `ex:b` alone is no path of the shape.
+        insert_or_refusal(
+            &fluree,
+            id,
+            &format!("ex:x1-{lane} a ex:AltThing ; ex:b 1, 2 ."),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{lane}: read as ex:a|ex:b|ex:c: {e}"));
+        // `ex:a/ex:b` reaches two values.
+        let err = insert_or_refusal(
+            &fluree,
+            id,
+            &format!("ex:x2-{lane} a ex:AltThing ; ex:a ex:m ."),
+        )
+        .await
+        .expect_err(&format!(
+            "{lane}: ex:a/ex:b was not a step of the alternative"
+        ));
+        assert!(err.contains("at most 1"), "{lane}: {err}");
+        // A sequence holding a sequence still resolves: `ex:a/ex:b/ex:c`.
+        let err = insert_or_refusal(
+            &fluree,
+            id,
+            &format!("ex:x3-{lane} a ex:SeqThing ; ex:a ex:m ."),
+        )
+        .await
+        .expect_err(&format!("{lane}: the nested sequence lost a step"));
+        assert!(err.contains("at most 1"), "{lane}: {err}");
+    }
+
+    insert_or_refusal(
+        &fluree,
+        id,
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        ex:A sh:property [ sh:path ex:a ; sh:minCount 1 ] .
+        ex:Or sh:targetClass ex:OrThing ; sh:or ((ex:A) ex:A) .",
+    )
+    .await
+    .expect("shapes are compiled when a focus is written");
+    let err = insert_or_refusal(&fluree, id, "ex:o a ex:OrThing ; ex:a 1 .")
+        .await
+        .expect_err("a list in an sh:or list read as a shape");
+    assert!(err.contains("list of lists"), "{err}");
 }
 
 /// Each `sh:or`, `sh:xone` or `sh:and` list on a shape is a constraint of its

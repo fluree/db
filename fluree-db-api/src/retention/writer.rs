@@ -216,6 +216,12 @@ impl Fluree {
         let reverse_graph: HashMap<Sid, fluree_db_core::GraphId> =
             state.snapshot.build_reverse_graph()?;
         let control_only = retractions.is_empty() && !control.is_empty();
+        // A nested list a removal takes values from keeps its other lists, as
+        // it does under a transaction's delete.
+        let mut retractions = retractions;
+        let repairs =
+            fluree_db_transact::lists::repair_trees(&state, &retractions, state.t() + 1).await?;
+        retractions.extend(repairs);
         let view = StagedLedger::new(state, retractions, &reverse_graph)?;
         let ns_registry = NamespaceRegistry::from_db(view.db());
         let mut txn_meta = vec![super::retention_control_marker()];

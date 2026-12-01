@@ -13,7 +13,7 @@ use fluree_db_binary_index::batched_lookup_predicate_refs;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_core::comparator::IndexType;
 use fluree_db_core::flake::Flake;
-use fluree_db_core::list_index::ListPlace;
+use fluree_db_core::list_index::{self, Item, Leaf, ListPlace};
 use fluree_db_core::o_type::OType;
 use fluree_db_core::query_bounds::{RangeMatch, RangeOptions, RangeTest};
 use fluree_db_core::range_provider::RangeQuery;
@@ -633,9 +633,7 @@ fn properties_binding(props: Vec<DataProperty>, ctx: &ExecutionContext<'_>) -> R
             let value = if vals.len() == 1 {
                 vals.pop().expect("len == 1").0
             } else {
-                // Order list elements by their stored place (stable for absent).
-                vals.sort_by_key(|(_, i)| i.unwrap_or((u32::MAX, i32::MAX)));
-                Binding::List(vals.into_iter().map(|(b, _)| b).collect())
+                list_binding(vals)
             };
             (Arc::from(name.as_str()), value)
         })
@@ -691,11 +689,38 @@ fn node_property_binding(props: Vec<DataProperty>, pred_sid: &Sid) -> Binding {
     match vals.len() {
         0 => Binding::Unbound,
         1 => vals.pop().expect("len == 1").0,
-        _ => {
-            vals.sort_by_key(|(_, i)| i.unwrap_or((u32::MAX, i32::MAX)));
-            Binding::List(vals.into_iter().map(|(b, _)| b).collect())
+        _ => list_binding(vals),
+    }
+}
+
+/// A property's values as one list, ordered by their stored place (stable
+/// for absent). A nested list's lists are lists of their own.
+fn list_binding(mut vals: Vec<(Binding, Option<ListPlace>)>) -> Binding {
+    fn bindings(items: Vec<Item<Binding>>) -> impl Iterator<Item = Binding> {
+        items.into_iter().map(|item| match item {
+            Item::Value(b) => b,
+            Item::List(inner) => Binding::List(bindings(inner).collect()),
+        })
+    }
+    vals.sort_by_key(|(_, i)| i.unwrap_or((u32::MAX, i32::MAX)));
+    let mut out = Vec::with_capacity(vals.len());
+    let mut tree: Vec<(Binding, Leaf)> = Vec::new();
+    let mut tree_list = None;
+    for (value, place) in vals {
+        if tree_list.is_some() && place.map(|(list, _)| list) != tree_list {
+            out.extend(bindings(list_index::items(std::mem::take(&mut tree))));
+            tree_list = None;
+        }
+        match place {
+            Some((list, i)) if list_index::is_nested(list) => {
+                tree_list = Some(list);
+                tree.push((value, Leaf::of(list, i)));
+            }
+            _ => out.push(value),
         }
     }
+    out.extend(bindings(list_index::items(tree)));
+    Binding::List(out)
 }
 
 /// A reifier's `rdf:reifies` link flakes, raw: the provider's PSOT range, or

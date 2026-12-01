@@ -3623,6 +3623,48 @@ async fn cypher_properties_and_keys() {
 }
 
 #[tokio::test]
+async fn cypher_property_values_keep_a_nested_list() {
+    // A list of lists is stored as one tree; a node's property reads it with
+    // its inner lists, through properties() and through member access.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = genesis_ledger(&fluree, "it/cypher-nested-list:main").await;
+    let txn = json!({
+        "@context": ctx(),
+        "@id": "alice",
+        "@type": "Person",
+        "name": "Alice",
+        "steps": {"@list": [{"@list": [1, 2]}, 3]},
+    });
+    let l = fluree.insert(l, &txn).await.expect("seed").ledger;
+    let db = graphdb_from_ledger(&l);
+    let run = |query: &'static str| {
+        let fluree = &fluree;
+        let db = &db;
+        async move {
+            fluree
+                .query_cypher(db, query)
+                .await
+                .expect(query)
+                .to_cypher_json_async(db.as_graph_db_ref())
+                .await
+                .expect("cypher json")
+        }
+    };
+    let props = run("MATCH (a:Person) RETURN properties(a) AS p").await;
+    assert_eq!(
+        props["results"][0]["data"][0]["row"][0]["steps"],
+        json!([[1, 2], 3]),
+        "{props}"
+    );
+    let steps = run("MATCH (a:Person) RETURN [x IN [a] | x.steps] AS s").await;
+    assert_eq!(
+        steps["results"][0]["data"][0]["row"][0],
+        json!([[[1, 2], 3]]),
+        "{steps}"
+    );
+}
+
+#[tokio::test]
 async fn cypher_map_value_reused_and_nested() {
     // A map-valued variable reused inside another value must survive the
     // round-trip (the `try_eval_to_binding` Map passthrough), and maps nest
