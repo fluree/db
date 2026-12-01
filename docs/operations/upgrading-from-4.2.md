@@ -146,8 +146,10 @@ them** ([details](../ledger-config/override-control.md#policy-fpolicydefaults)):
   the same 400.
 - **A `f:shaclDefaults` group with no `f:overrideControl`** no longer lets
   `opts.validationMode: "warn"` (or `# PRAGMA validation-mode: warn`) soften a
-  configured `reject`; the transaction is validated in `reject` mode. Inline
-  shapes are still accepted.
+  configured `reject`. Such a transaction is refused with a 400 naming
+  `validationMode`, where 4.2 applied it; under `f:OverrideNone`, or an
+  allow-list without the caller, 4.2 validated it in `reject` mode instead.
+  Inline shapes are still accepted.
 - Ledgers with no policy config, and reasoning, datalog, full-text and
   transact groups, are unchanged.
 

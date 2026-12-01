@@ -5659,6 +5659,7 @@ async fn merge_shacl_opts_unit_test() {
     let view = fluree.db(ledger_id).await.unwrap();
     let resolved = view.resolved_config().expect("resolved config");
     let shacl = config_resolver::merge_shacl_opts(resolved, None, None)
+        .expect("no mode was requested")
         .expect("shacl config should be present");
 
     assert!(shacl.enabled, "SHACL should be enabled");
@@ -7808,12 +7809,10 @@ async fn shacl_txn_validation_mode_cannot_soften_reject_with_no_control_named() 
         .execute()
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            fluree_db_api::ApiError::Transact(fluree_db_transact::TransactError::ShaclViolation(_))
-        ),
-        "with no control named, the configured reject posture must hold: {err:?}"
+    assert_softening_refused(
+        Err(err),
+        "not named",
+        "with no control named, the configured reject posture must hold",
     );
 }
 
@@ -7888,12 +7887,10 @@ async fn shacl_txn_validation_mode_denied_by_override_none() {
         .execute()
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            fluree_db_api::ApiError::Transact(fluree_db_transact::TransactError::ShaclViolation(_))
-        ),
-        "OverrideNone must pin the configured reject posture: {err:?}"
+    assert_softening_refused(
+        Err(err),
+        "f:OverrideNone",
+        "OverrideNone must pin the configured reject posture",
     );
 }
 
@@ -7933,21 +7930,21 @@ async fn warn_mode_insert_as(
         .map(|_| ())
 }
 
-/// The policy-wrapped staging path reports the violation as an HTTP-shaped
-/// error; the plain path keeps the transact variant. Both are the rejection.
+/// A requested warn the SHACL group's control refuses is refused with the
+/// 400 naming the setting and the control, not validated in `reject`.
 #[cfg(feature = "shacl")]
-fn assert_shacl_rejected(result: fluree_db_api::Result<()>, what: &str) {
+fn assert_softening_refused(result: fluree_db_api::Result<()>, control: &str, what: &str) {
     let err = result.expect_err(what);
-    let rejected = match &err {
-        fluree_db_api::ApiError::Transact(fluree_db_transact::TransactError::ShaclViolation(_)) => {
-            true
-        }
-        fluree_db_api::ApiError::Http { status, message } => {
-            *status == 400 && message.contains("SHACL validation failed")
-        }
-        _ => false,
-    };
-    assert!(rejected, "{what}: expected a SHACL rejection, got {err:?}");
+    assert!(
+        matches!(
+            &err,
+            fluree_db_api::ApiError::Transact(
+                fluree_db_transact::TransactError::RequestOverrideRefused { setting, control: c, .. }
+            ) if setting.starts_with("SHACL validation mode warn") && c == control
+        ),
+        "{what}: expected the softening refused under {control}, got {err:?}"
+    );
+    assert_eq!(err.status_code(), 400, "{what}");
 }
 
 /// An identity-restricted SHACL override is gated on the builder-supplied
@@ -7967,12 +7964,14 @@ async fn shacl_txn_validation_mode_identity_restricted_end_to_end() {
     warn_mode_insert_as(&fluree, ledger.clone(), Some("did:key:remediator"), None)
         .await
         .expect("the allow-listed verified identity may soften the posture");
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(&fluree, ledger.clone(), Some("did:key:other"), None).await,
+        "f:IdentityRestricted",
         "a verified identity outside the allow-list is denied",
     );
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(&fluree, ledger, None, None).await,
+        "f:IdentityRestricted",
         "an anonymous request is denied",
     );
 }
@@ -8014,7 +8013,7 @@ async fn shacl_txn_validation_mode_ignores_policy_identity() {
         .expect("identity is a policy input")
     };
 
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(
             &fluree,
             ledger.clone(),
@@ -8022,6 +8021,7 @@ async fn shacl_txn_validation_mode_ignores_policy_identity() {
             Some(remediator_policy().await),
         )
         .await,
+        "f:IdentityRestricted",
         "a policy context naming the allow-listed DID must not soften the posture",
     );
     // Control: the same policy context plus the verified identity is permitted,

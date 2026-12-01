@@ -187,18 +187,19 @@ Transactions can also request a validation mode for themselves via
 on a SPARQL UPDATE. Gating is **asymmetric**:
 strengthening (`warn` → `reject`) is always honored, while softening
 (`reject` → `warn`) is granted only when the SHACL group's
-`f:overrideControl` permits it for the request's verified identity. A denied
-softening request keeps the configured posture (with a server-side warning
-log); it does not fail the transaction. The request can never toggle
-`f:shaclEnabled`.
+`f:overrideControl` permits it for the request's verified identity. Where
+validation is enabled, a denied softening request is refused with a 400
+naming `validationMode` and the control, as a refused policy option is, so a
+caller that expected to commit with findings learns why it did not. The
+request can never toggle `f:shaclEnabled`.
 
 | Config mode | Override control | Request (identity) | Effective | Why |
 |-------------|------------------|--------------------|-----------|-----|
-| `reject` | (no control) | `warn` (any) | **reject** | Softening needs a named control |
+| `reject` | (no control) | `warn` (any) | **400** | Softening needs a named control |
 | `reject` | OverrideAll | `warn` (any) | **warn** | Softening allowed |
-| `reject` | OverrideNone | `warn` (any) | **reject** | Softening denied |
+| `reject` | OverrideNone | `warn` (any) | **400** | Softening denied |
 | `reject` | IdentityRestricted({remediator}) | `warn` (remediator) | **warn** | Identity authorized |
-| `reject` | IdentityRestricted({remediator}) | `warn` (other/none) | **reject** | Not authorized |
+| `reject` | IdentityRestricted({remediator}) | `warn` (other/none) | **400** | Not authorized |
 | `warn` | OverrideNone | `reject` (any) | **reject** | Strengthening is always free |
 
 The identity checked is the auth-layer-verified one (bearer / credential

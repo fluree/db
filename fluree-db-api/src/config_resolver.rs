@@ -727,6 +727,8 @@ pub(crate) async fn unenforced_shapes(
             )
             .any(|graph| {
                 merge_shacl_opts(&resolve_effective_config(c, graph), None, None)
+                    .ok()
+                    .flatten()
                     .is_some_and(|shacl| shacl.enabled)
             })
     });
@@ -1229,8 +1231,10 @@ pub struct EffectiveShaclConfig {
 ///   SHACL group names an `f:overrideControl` that permits it for
 ///   `server_identity` (`f:OverrideAll` permits everyone; `f:OverrideNone`
 ///   denies all; an identity-restricted list checks membership). A group that
-///   names none denies it. A denied request keeps the configured posture and
-///   logs a warning; it does not fail the transaction.
+///   names none denies it. A denied softening is refused
+///   ([`ShaclSofteningRefused`]), where validation is enabled: a write the
+///   caller expected to commit with findings is not answered with a
+///   violation it did not ask to see.
 ///
 /// The request can never toggle `enabled` — only the failure handling of
 /// validation that config already turned on.
@@ -1238,8 +1242,13 @@ pub fn merge_shacl_opts(
     resolved: &ResolvedConfig,
     requested_mode: Option<ValidationMode>,
     server_identity: Option<&VerifiedIdentity>,
-) -> Option<EffectiveShaclConfig> {
-    let shacl = resolved.shacl.as_ref()?;
+) -> std::result::Result<Option<EffectiveShaclConfig>, ShaclSofteningRefused> {
+    let Some(shacl) = resolved.shacl.as_ref() else {
+        return Ok(None);
+    };
+    // Default `false` per docs/ledger-config/setting-groups.md: opt-in is the
+    // safer posture.
+    let enabled = shacl.enabled.unwrap_or(false);
     let config_mode = shacl.validation_mode.unwrap_or(ValidationMode::Reject);
     let validation_mode = match requested_mode {
         None => config_mode,
@@ -1252,24 +1261,32 @@ pub fn merge_shacl_opts(
                 )
             {
                 ValidationMode::Warn
+            } else if enabled {
+                return Err(ShaclSofteningRefused {
+                    control: match &shacl.override_control {
+                        None => "not named",
+                        Some(OverrideControl::None) => "f:OverrideNone",
+                        Some(OverrideControl::IdentityRestricted { .. }) => "f:IdentityRestricted",
+                        Some(OverrideControl::AllowAll) => "f:OverrideAll",
+                    },
+                });
             } else {
-                tracing::warn!(
-                    server_identity = ?server_identity,
-                    "Transaction-requested SHACL warn mode denied by config override control \
-                     — keeping configured reject posture"
-                );
                 config_mode
             }
         }
     };
-    Some(EffectiveShaclConfig {
-        // Default `false` per docs/ledger-config/setting-groups.md — opt-in is
-        // the safer posture. Prior code defaulted to `true`, silently enabling
-        // SHACL for any config that declared an `f:shaclDefaults` section
-        // without setting `f:shaclEnabled`, diverging from documented behavior.
-        enabled: shacl.enabled.unwrap_or(false),
+    Ok(Some(EffectiveShaclConfig {
+        enabled,
         validation_mode,
-    })
+    }))
+}
+
+/// A request to soften a configured SHACL `reject` to `warn` that the SHACL
+/// group's `f:overrideControl` does not permit for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaclSofteningRefused {
+    /// The group's control, as the error names it.
+    pub control: &'static str,
 }
 
 /// Query-time datalog configuration from config graph.
@@ -3370,29 +3387,36 @@ mod tests {
             ..Default::default()
         };
 
-        // No control named: softening denied for anyone, identity or not.
+        let mode = |cfg: &ResolvedConfig, requested, identity| {
+            merge_shacl_opts(cfg, Some(requested), identity)
+                .map(|shacl| shacl.expect("the config has a SHACL group").validation_mode)
+        };
+        let refused = |control| Err(ShaclSofteningRefused { control });
+        let alice = VerifiedIdentity::new("did:key:alice");
+        let remediator = VerifiedIdentity::new("did:key:remediator");
+        let intruder = VerifiedIdentity::new("did:key:intruder");
+
+        // No control named: softening refused for anyone, identity or not.
         let cfg = resolved_with(None);
-        for identity in [None, Some(&VerifiedIdentity::new("did:key:alice"))] {
-            let shacl = merge_shacl_opts(&cfg, Some(ValidationMode::Warn), identity).unwrap();
-            assert_eq!(shacl.validation_mode, ValidationMode::Reject);
+        for identity in [None, Some(&alice)] {
+            assert_eq!(
+                mode(&cfg, ValidationMode::Warn, identity),
+                refused("not named")
+            );
         }
 
         // AllowAll: softening honored for anyone, identity or not.
         let cfg = resolved_with(Some(OverrideControl::AllowAll));
-        let shacl = merge_shacl_opts(&cfg, Some(ValidationMode::Warn), None).unwrap();
-        assert_eq!(shacl.validation_mode, ValidationMode::Warn);
+        assert_eq!(
+            mode(&cfg, ValidationMode::Warn, None),
+            Ok(ValidationMode::Warn)
+        );
 
-        // OverrideNone: softening denied, configured posture kept.
+        // OverrideNone: softening refused.
         let cfg = resolved_with(Some(OverrideControl::None));
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:alice"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Reject
+            mode(&cfg, ValidationMode::Warn, Some(&alice)),
+            refused("f:OverrideNone")
         );
         // ...but strengthening a Warn posture never needs permission.
         let warn_cfg = ResolvedConfig {
@@ -3406,10 +3430,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            merge_shacl_opts(&warn_cfg, Some(ValidationMode::Reject), None)
-                .unwrap()
-                .validation_mode,
-            ValidationMode::Reject
+            mode(&warn_cfg, ValidationMode::Reject, None),
+            Ok(ValidationMode::Reject)
         );
 
         // IdentityRestricted: only the listed verified identity may soften.
@@ -3417,30 +3439,22 @@ mod tests {
             allowed_identities: HashSet::from([std::sync::Arc::from("did:key:remediator")]),
         }));
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:remediator"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Warn
+            mode(&cfg, ValidationMode::Warn, Some(&remediator)),
+            Ok(ValidationMode::Warn)
         );
+        for identity in [Some(&intruder), None] {
+            assert_eq!(
+                mode(&cfg, ValidationMode::Warn, identity),
+                refused("f:IdentityRestricted")
+            );
+        }
+
+        // Validation off: a requested warn changes nothing, and is not refused.
+        let mut off = resolved_with(None);
+        off.shacl.as_mut().unwrap().enabled = Some(false);
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:intruder"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Reject
-        );
-        assert_eq!(
-            merge_shacl_opts(&cfg, Some(ValidationMode::Warn), None)
-                .unwrap()
-                .validation_mode,
-            ValidationMode::Reject
+            mode(&off, ValidationMode::Warn, None),
+            Ok(ValidationMode::Reject)
         );
     }
 

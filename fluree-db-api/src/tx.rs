@@ -849,11 +849,24 @@ fn stored_shacl_policy(
             Some(iri)
         };
         let resolved = config_resolver::resolve_effective_config(config, graph_iri);
-        if let Some(shacl) = config_resolver::merge_shacl_opts(
+        let merged = config_resolver::merge_shacl_opts(
             &resolved,
             ctx.requested_validation_mode,
             ctx.request_identity.as_ref(),
-        ) {
+        )
+        .map_err(
+            |refused| fluree_db_transact::TransactError::RequestOverrideRefused {
+                setting: "SHACL validation mode warn (opts.validationMode, \
+                          # PRAGMA validation-mode)"
+                    .to_string(),
+                graph: match graph_iri {
+                    None => "the default graph".to_string(),
+                    Some(iri) => format!("graph <{iri}>"),
+                },
+                control: refused.control.to_string(),
+            },
+        )?;
+        if let Some(shacl) = merged {
             if shacl.enabled {
                 map.insert(
                     g_id,

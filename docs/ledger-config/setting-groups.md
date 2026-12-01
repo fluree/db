@@ -122,7 +122,8 @@ A ledger that holds shapes with no graph enabling them reports `shapes present; 
 `f:validationMode` can additionally be overridden per **transaction** via
 `opts.validationMode` (`"warn"` / `"reject"`): strengthening is always
 honored, softening only when the group names an `f:overrideControl` that
-permits it for the request's verified identity. See
+permits it for the request's verified identity; otherwise the transaction is
+refused with a 400. See
 [Override control](override-control.md#shacl-fshacldefaults).
 
 Inline shapes sent with a transaction (`opts.shapes`) are a request setting governed by `f:overrideControl`, not by `f:shaclEnabled`; a group that names none admits them, since they only add constraints. See [Inline shapes](../guides/cookbook-shacl.md#inline-shapes-per-transaction).
