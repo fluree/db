@@ -439,9 +439,10 @@ fn types_per_subject_edge_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<RootTypesPerSubjectEdge>> {
+    // Weak: a cell lives as long as a view holding it, so live entries are
+    // bounded by live views and need no cap of their own.
     static CELLS: parking_lot::Mutex<Vec<(u128, std::sync::Weak<RootTypesPerSubjectEdge>)>> =
         parking_lot::Mutex::new(Vec::new());
-    const CAPACITY: usize = 16;
     let stats = snapshot.stats.as_ref()?;
     let root = snapshot.index_root_id()?;
     let mut key = Xxh3::new();
@@ -473,9 +474,6 @@ fn types_per_subject_edge_for_root(
         by_graph,
     });
     cells.retain(|(k, cell)| *k != key && cell.strong_count() > 0);
-    if cells.len() >= CAPACITY {
-        cells.remove(0);
-    }
     cells.push((key, Arc::downgrade(&cell)));
     Some(cell)
 }
