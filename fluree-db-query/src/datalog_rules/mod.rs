@@ -294,8 +294,13 @@ pub struct DatalogExecutionResult {
     pub body_rows: usize,
 }
 
-/// Human-readable IRI for a rule id, for diagnostics.
-pub(crate) fn rule_iri(snapshot: &fluree_db_core::LedgerSnapshot, id: &Sid) -> String {
+/// The IRI `id` names in `snapshot`'s ledger, or its `Sid` form when the
+/// ledger has no namespace for it. A stored rule is named by its subject's
+/// IRI, and one IRI names one rule ([`DatalogRuleSet::add_rule`]), so every
+/// reader of `f:rule` values names rules (and their datatypes, in errors)
+/// through this one function: the data ledger's extractor and the
+/// cross-ledger materializer alike.
+pub fn rule_iri(snapshot: &fluree_db_core::LedgerSnapshot, id: &Sid) -> String {
     snapshot.decode_sid(id).unwrap_or_else(|| id.to_string())
 }
 

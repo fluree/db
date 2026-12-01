@@ -12,13 +12,17 @@
 //! (`fluree_db_query::datalog_rules::extract_datalog_rules`) uses: an
 //! `@json` value is a JSON-LD rule, an `f:sparql`-typed string a SPARQL
 //! rule, and any other datatype fails the request naming the rule, as it
-//! fails a query over the ledger that stores it.
+//! fails a query over the ledger that stores it. Rules (and datatypes, in
+//! errors) are named by [`fluree_db_query::datalog_rules::rule_iri`], as
+//! that extractor names them, so one rule has one name in both readers.
 
 use super::types::{ModelHead, RulesArtifactWire, WireOrigin};
 use super::CrossLedgerError;
 use super::ResolveCtx;
 use fluree_db_core::{IndexType, RangeMatch, RangeOptions, RangeTest};
-use fluree_db_query::datalog_rules::{stored_rule_source, unsupported_rule_datatype, ImportedRule};
+use fluree_db_query::datalog_rules::{
+    rule_iri, stored_rule_source, unsupported_rule_datatype, ImportedRule,
+};
 use fluree_vocab::fluree::RULE;
 
 #[tracing::instrument(
@@ -90,15 +94,9 @@ pub(super) async fn materialize_rules(
 
     let mut rules: Vec<ImportedRule> = Vec::new();
     for f in flakes.into_iter().filter(|f| f.op) {
-        let id = m_db
-            .snapshot
-            .decode_sid(&f.s)
-            .unwrap_or_else(|| f.s.to_string());
+        let id = rule_iri(&m_db.snapshot, &f.s);
         let Some((language, source)) = stored_rule_source(&f.o, &f.dt) else {
-            let datatype = m_db
-                .snapshot
-                .decode_sid(&f.dt)
-                .unwrap_or_else(|| f.dt.to_string());
+            let datatype = rule_iri(&m_db.snapshot, &f.dt);
             return Err(CrossLedgerError::TranslationFailed {
                 ledger_id: canonical_model_ledger_id.to_string(),
                 graph_iri: graph_iri.to_string(),
