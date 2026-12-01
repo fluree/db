@@ -332,6 +332,60 @@ async fn rules_from_the_default_graph_names_it_in_the_tally() {
     }
 }
 
+/// One IRI names one rule. The rules `rulesFrom` names replace D's stored
+/// rules, which are not read, so a rule there on the IRI of one D stores
+/// (`ex:own`) is the only rule of that name and runs. A query-time rule run
+/// beside them under the same IRI is two rules of one name, and is refused.
+#[tokio::test]
+async fn a_rule_iri_rules_from_shares_with_the_data_ledger_does_not_collide() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/shared-iri-rules:main",
+        "test/rules-from/shared-iri-model:main",
+        "test/rules-from/shared-iri-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    store_rules(
+        &fluree,
+        rules_id,
+        RULES_GRAPH,
+        vec![account_rule("ex:own", "ex:NamedOwn")],
+        false,
+    )
+    .await;
+    let rules_from = format!("{rules_id}#{RULES_GRAPH}");
+
+    let (rows, tally) = classes(&fluree, data_id, json!({"rulesFrom": rules_from}))
+        .await
+        .expect("R's ex:own stands in for D's");
+    assert!(has(&rows, "ex:alice", "ex:NamedOwn"), "{rows:?}");
+    assert!(!has(&rows, "ex:alice", "ex:OwnDerived"), "{rows:?}");
+    assert_eq!(
+        rule_ids(&tally),
+        [format!("{EX}own"), format!("{EX}r1"), format!("{EX}r2")]
+    );
+
+    let err = classes(
+        &fluree,
+        data_id,
+        json!({"rulesFrom": rules_from, "rules": [{
+            "@id": format!("{EX}own"),
+            "@context": {"ex": EX},
+            "where": {"@id": "?a", "@type": "ex:Account"},
+            "insert": {"@id": "?a", "@type": "ex:QueryTimeOwn"}
+        }]}),
+    )
+    .await
+    .expect_err("a query-time rule under a rulesFrom rule's IRI");
+    assert_eq!(err.status, 400, "{}", err.error);
+    assert!(
+        err.error
+            .contains(&format!("query-time datalog rule <{EX}own>")),
+        "{}",
+        err.error
+    );
+}
+
 /// The same ledger queried with and without `rulesFrom`, back to back and
 /// again with the reasoning cache warm: each query gets its own rules' facts
 /// and rule set. A `rulesFrom` that left the configured rules in what the

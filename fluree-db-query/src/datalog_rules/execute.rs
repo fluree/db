@@ -94,8 +94,10 @@ pub async fn load_rule_set(
     if let Some(imported) = imported {
         imported.add_to(&mut rule_set, db.snapshot)?;
     }
+    let stored = rule_set.len();
     for (idx, rule_json) in query_time_rules.iter().enumerate() {
-        rule_set.add_rule(parse_query_time_rule(rule_json, db.snapshot, idx)?)?;
+        rule_set
+            .add_query_time_rule(parse_query_time_rule(rule_json, db.snapshot, idx)?, stored)?;
     }
     Ok(rule_set)
 }

@@ -52,7 +52,7 @@ Each rule is a JSON object with three parts:
 | `@context` | Yes | JSON-LD context for expanding compact IRIs |
 | `where` | Yes | The rule body — any query `where` clause (see [Body](#body-the-where-clause)) |
 | `insert` | Yes | Pattern(s) of new facts to derive when the body matches |
-| `@id` | No | Optional name/IRI for the rule (used in diagnostics) |
+| `@id` | No | Optional name/IRI for the rule (used in diagnostics and the tracked run record). One IRI names one rule: a query-time rule may not take a stored rule's IRI, and a rule the ledger stores may not share its IRI with one its cross-ledger `f:rulesSource` reads |
 
 ### Body: the `where` clause
 

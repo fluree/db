@@ -806,3 +806,46 @@ async fn cross_ledger_rules_are_checked_as_stored_rules() {
     assert!(rows.contains(&json!(["ex:alice", "ex:Kept"])), "{rows:?}");
     assert!(rows.contains(&json!(["ex:bob", "ex:Kept"])), "{rows:?}");
 }
+
+/// A rule IRI names one rule. D's own stored rules run beside the rules its
+/// configured `f:rulesSource` reads from M, so a rule D stores on an IRI M's
+/// rules graph also holds is two rules under one name: both used to run,
+/// `rules` listed the IRI twice and `rules_fired` summed them into one count.
+/// It is refused, as two `f:rule` values on one subject are, naming the rule
+/// and both ledgers, whether or not the two texts agree.
+#[tokio::test]
+async fn a_rule_iri_the_data_ledger_also_stores_is_refused() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-rules/shared-iri-model:main";
+    let data_id = "test/cross-ledger-rules/shared-iri-data:main";
+    scored_ledgers(&fluree, model_id, data_id).await;
+    // D stores its own ex:r1 in the graph the query reads.
+    let data = fluree.ledger(data_id).await.expect("load D");
+    fluree
+        .insert(
+            data,
+            &json!({
+                "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                "@id": "ex:r1",
+                "f:rule": {"@type": "@json", "@value": {
+                    "@context": {"ex": "http://example.org/"},
+                    "where": [{"@id": "?a", "ex:score": "?s"}, ["filter", "(> ?s 1)"]],
+                    "insert": {"@id": "?a", "@type": "ex:Candidate"}
+                }}
+            }),
+        )
+        .await
+        .expect("D stores a rule on the IRI M's rule has");
+
+    let err = typed_subjects(&fluree, data_id)
+        .await
+        .expect_err("two rules under one IRI are refused");
+    assert_eq!(err.status, 400, "{}", err.error);
+    for needle in [
+        "datalog rule <http://example.org/r1>".to_string(),
+        format!("from ledger '{model_id}'"),
+        format!("ledger '{data_id}' stores"),
+    ] {
+        assert!(err.error.contains(&needle), "{needle}: {}", err.error);
+    }
+}

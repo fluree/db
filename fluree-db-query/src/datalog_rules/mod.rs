@@ -120,7 +120,7 @@ impl DatalogRuleSet {
         Self::default()
     }
 
-    /// Add a rule, refusing a second rule with the same id.
+    /// Add a rule, refusing a second rule with the same name.
     ///
     /// This used to replace the earlier rule. A stored rule's id is its
     /// `f:rule` subject, and `f:rule` is multi-cardinality like any other
@@ -130,8 +130,16 @@ impl DatalogRuleSet {
     /// work is closing: a reasoning query answered over a rule set that
     /// quietly lost a rule is wrong, and being wrong is worse than failing
     /// with the subject's name in the message.
+    ///
+    /// The check is on the name (the rule's IRI, or a query-time rule's
+    /// `@id`), not the [`Sid`]: a run record names each rule by it
+    /// ([`Self::rule_digests`], `rules_fired`), so one name must be one rule
+    /// wherever the rules came from. The `Sid`s of one IRI differ by origin:
+    /// a stored rule's is encoded in this ledger's namespaces, while a rule
+    /// read from another ledger, or a query-time one, carries the IRI as
+    /// written ([`ImportedRules::add_to`], `parse_query_time_rule`).
     pub fn add_rule(&mut self, rule: DatalogRule) -> Result<()> {
-        if let Some(existing) = self.rules.iter().find(|r| r.id == rule.id) {
+        if let Some(existing) = self.named(&rule.name) {
             // No parenthetical naming "the two rules": they collide precisely
             // because they share a subject, and a rule's `name` is that
             // subject decoded, so both names are the same string. The earlier
@@ -146,6 +154,35 @@ impl DatalogRuleSet {
         }
         self.rules.push(rule);
         Ok(())
+    }
+
+    /// Add a query-time rule after the first `stored` rules, the stored ones
+    /// (this ledger's own, or read from another ledger), refusing one named
+    /// as a stored rule with a message that says so.
+    pub(crate) fn add_query_time_rule(&mut self, rule: DatalogRule, stored: usize) -> Result<()> {
+        if self.stored_named(stored, &rule.name).is_some() {
+            return Err(QueryError::InvalidQuery(format!(
+                "query-time datalog rule <{}> has the same IRI as a stored rule this query \
+                 runs (stored in the ledger, or read from another ledger); one IRI names \
+                 one rule. Give the query-time rule another @id",
+                rule.name
+            )));
+        }
+        self.add_rule(rule)
+    }
+
+    /// The rule named `name`, if the set holds one.
+    fn named(&self, name: &str) -> Option<&DatalogRule> {
+        self.rules.iter().find(|r| r.name == name)
+    }
+
+    /// The rule named `name` among the first `stored` rules, if any.
+    fn stored_named(&self, stored: usize, name: &str) -> Option<&DatalogRule> {
+        self.rules
+            .get(..stored)
+            .unwrap_or(&self.rules)
+            .iter()
+            .find(|r| r.name == name)
     }
 
     pub fn iter_in_order(&self) -> impl Iterator<Item = &DatalogRule> {
@@ -397,21 +434,41 @@ impl ImportedRules {
     }
 
     /// Parse each rule against `snapshot`, the ledger the rules run over, and
-    /// add it to `rule_set`. A rule that does not parse fails the query,
+    /// add it to `rule_set`, which holds that ledger's own stored rules when
+    /// these run beside them. A rule that does not parse fails the query,
     /// naming the rule and the ledger it came from.
+    ///
+    /// One IRI names one rule ([`DatalogRuleSet::add_rule`]): a rule whose
+    /// IRI one of the ledger's own stored rules has, or another rule here
+    /// has, fails the query, naming both places.
     pub(crate) fn add_to(
         &self,
         rule_set: &mut DatalogRuleSet,
         snapshot: &fluree_db_core::LedgerSnapshot,
     ) -> Result<()> {
+        let stored = rule_set.len();
         for rule in &self.rules {
             // Named by its IRI as written in the rules ledger, which this
-            // ledger's namespace table need not hold.
+            // ledger's namespace table need not hold. Its name is that IRI.
             let rule_id = Sid::new(0, rule.id.as_str());
             let label = format!(
                 "datalog rule <{}> from ledger '{}' (graph <{}> at t={})",
                 rule.id, self.ledger, self.graph, self.t
             );
+            if rule_set.stored_named(stored, &rule.id).is_some() {
+                return Err(QueryError::InvalidQuery(format!(
+                    "{label} has the same IRI as a rule ledger '{}' stores, which runs \
+                     beside it; one IRI names one rule. Remove one of the two, or store one \
+                     under another IRI",
+                    snapshot.ledger_id
+                )));
+            }
+            if rule_set.named(&rule.id).is_some() {
+                return Err(QueryError::InvalidQuery(format!(
+                    "{label} shares its IRI with another rule in that graph; one IRI names \
+                     one rule. Retract one of the `f:rule` values on that subject"
+                )));
+            }
             rule_set.add_rule(parse_stored_rule(
                 &rule_id,
                 &label,

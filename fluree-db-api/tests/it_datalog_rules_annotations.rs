@@ -1177,6 +1177,54 @@ async fn two_rules_on_one_subject_are_refused_rather_than_silently_dropped() {
 }
 
 #[tokio::test]
+async fn a_query_time_rule_named_as_a_stored_rule_is_refused() {
+    // A run record names each rule by its IRI (`rules`, `rules_fired`), so
+    // one IRI must name one rule. A query-time rule whose `@id` is a stored
+    // rule's IRI used to run beside it: the record listed the IRI twice and
+    // summed the two rules' firings under it.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = claims_ledger(&fluree, "rules/query-time-shares-stored-id").await;
+    let rule = |head: &str| {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "where": {"@id": "?a", "ex:knows": {"@id": "?b"}},
+            "insert": {"@id": "?a", head: {"@id": "?b"}}
+        })
+    };
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                "@id": "ex:storedRule",
+                "f:rule": {"@type": "@json", "@value": rule("ex:reaches")}
+            }),
+        )
+        .await
+        .expect("store a rule")
+        .ledger;
+
+    let mut query_time = rule("ex:contacts");
+    query_time["@id"] = json!("http://example.org/storedRule");
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?a", "?b"],
+        "where": {"@id": "?a", "ex:reaches": {"@id": "?b"}},
+        "reasoning": "datalog",
+        "rules": [query_time]
+    });
+    let msg = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect_err("a query-time rule may not take a stored rule's IRI")
+        .to_string();
+    assert!(
+        msg.contains("query-time datalog rule <http://example.org/storedRule>")
+            && msg.contains("stored rule"),
+        "the error must name the rule and say what it collides with: {msg}"
+    );
+}
+
+#[tokio::test]
 async fn a_stored_rule_naming_an_unseen_namespace_still_runs() {
     // Whether a namespace exists is ledger state, not something about a rule's
     // text. A stored rule is re-validated on every reasoning query, so a check
