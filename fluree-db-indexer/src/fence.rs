@@ -471,7 +471,9 @@ impl FenceArbiter {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ArbiterState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn enter_term(&self, state: &mut ArbiterState, term: u64, now: Instant) {
