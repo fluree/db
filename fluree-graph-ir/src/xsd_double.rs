@@ -204,6 +204,10 @@ pub fn float_as_stored_double(f: f32) -> f64 {
     if f.nonfinite_xsd().is_some() {
         return f64::from(f);
     }
+    // Keep the standard library's `{:e}` for the shortest digits. A faster
+    // shortest-digits formatter is not a drop-in: `ryu` breaks midpoint ties
+    // the other way (`7.0195312` where this gives `7.0195313`, about 1 float
+    // in 500), which would change the double a float is stored as.
     let mut sci = StackBuf::new();
     write!(sci, "{f:e}").expect("`{:e}` of a float fits in 32 bytes");
     let nearest: f64 = std::str::from_utf8(sci.as_bytes())
