@@ -134,6 +134,11 @@ them** ([details](../ledger-config/override-control.md#policy-fpolicydefaults)):
   server's default policy class and a credential's selected classes when they
   differ from the ledger's, and a governed Iceberg, SQL or Delta source whose
   model ledger has policy defaults without a control.
+- **A graph source registered with `--default-allow` and no model ledger**
+  holds its registration the same way: a request policy option other than a
+  matching `default-allow`, or `default-allow: false`, is refused with a 400,
+  where 4.2 applied it. Register the source without `--default-allow` to let
+  requests choose, or with a model whose policy defaults name a control.
 - **A `f:policyDefaults` group with `f:OverrideNone`, or an
   `f:IdentityRestricted` list that does not name the caller's verified
   identity,** already held in 4.2, but by dropping the request's options and

@@ -1387,8 +1387,10 @@ anonymous request carrying `default-allow` applies the baseline
 `f:AccessPolicy` rules. A request with no policy inputs at all is governed by
 the model's own rules, as a native ledger's configured `f:policyDefaults`
 govern a bare read of it; a source registered without `--default-allow` is
-fail-closed, so such a request sees nothing. Inline `opts.policy` works with
-or without a model.
+fail-closed, so such a request sees nothing. Inline `opts.policy` is a
+request policy option like the others: it applies on a source with no model
+and no `--default-allow`, and on a governed source whose override control lets
+the request replace its policy defaults (below).
 
 A governed source takes its override control from the model ledger's config:
 the `f:overrideControl` on the model's `f:policyDefaults` (see [Override
@@ -1431,8 +1433,13 @@ a policy input, so a source with **no** model and no matching policy resolves
 to nothing: `default-allow` is fail-closed when unset. To keep such a source
 readable without attaching a model, register it with `--default-allow true`
 (`default_allow` in the HTTP body and stored config). It plays the same role as
-a native ledger's `f:defaultAllow` config: it fills a request that left
-`default-allow` unset, and an explicit request value still wins.
+a native ledger's `f:defaultAllow` config with no override control named: it
+holds against requests. A request may send a `default-allow` that matches it,
+or `default-allow: false`. Any other request policy option (`policy-class`,
+inline `policy`, `policy-values`, or `default-allow: true` on a source
+registered `false`) is refused with a 400. To let requests choose, register the
+source without `--default-allow`, so each request sends its own, or with a
+model whose policy defaults name an override control.
 
 ### Seeing what policy did
 
