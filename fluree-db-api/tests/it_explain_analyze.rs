@@ -377,3 +377,42 @@ async fn both_explain_modes_report_the_planners_step_estimates() {
         assert!(n["actual"]["rows"].as_u64().is_some(), "{n}");
     }
 }
+
+/// Two correlated EXISTS in one filter build two inner trees per row; each is
+/// its own node, though their roots are the same operator, and a clause
+/// rebuilt per row stays one node.
+#[tokio::test(flavor = "current_thread")]
+async fn two_exists_clauses_in_one_filter_are_two_nodes() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let (fluree, db) = indexed(dir.path()).await;
+    let sparql = format!(
+        "{PREFIX}SELECT ?s WHERE {{ ?s ex:country ?c \
+         FILTER(EXISTS {{ ?s ex:size 2 }} || EXISTS {{ ?s ex:size 3 }}) }}"
+    );
+    let plain = fluree.query(&db, sparql.as_str()).await.expect("query");
+    let report = fluree
+        .explain_analyze(&db, sparql.as_str(), QueryExecutionOptions::default())
+        .await
+        .expect("analyze");
+    assert_eq!(report["analyze"]["rows"], json!(plain.row_count()));
+    let runtime_children = |n: &Value| -> Vec<Value> {
+        n["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["edge"] == json!("runtime"))
+            .cloned()
+            .collect()
+    };
+    let parent = nodes(&report)
+        .into_iter()
+        .find(|n| !runtime_children(n).is_empty())
+        .unwrap_or_else(|| panic!("no inner trees measured: {report}"));
+    let clauses = runtime_children(parent);
+    assert_eq!(clauses.len(), 2, "{parent}");
+    assert_ne!(clauses[0]["details"], clauses[1]["details"], "{parent}");
+    for clause in &clauses {
+        // One per row of the filter's input: 60 subjects with a country.
+        assert_eq!(clause["instances"], json!(60), "{clause}");
+    }
+}

@@ -221,8 +221,7 @@ impl QueuedTransactor {
                 // a majority before this node's local raft loop crashed.
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
                     envelope.turned_away();
-                    return Err(SubmissionError::Execution {
-                        status: 503,
+                    return Err(SubmissionError::LeaderChanged {
                         message: "raft node is not the leader; retry against the current leader"
                             .into(),
                     });
@@ -1108,16 +1107,23 @@ fn failure_from_poison(record: &PoisonRecord) -> SubmissionError {
     // poison reason (e.g. `BodyMalformed`, `StagingFailed`); clients
     // that need richer typing can use the body via the commit log;
     // the status route only promises pass/fail + identity.
-    SubmissionError::Execution {
-        status: poison_status(&record.reason),
-        message: format!("submission poisoned: {:?}", record.reason),
-    }
+    poison_error(record.reason.clone())
 }
 
-fn poison_status(reason: &PoisonReason) -> u16 {
+/// The error a poisoned submission answers with. A delta too large for
+/// novelty answers as it does outside a cluster: 413 and its own code.
+fn poison_error(reason: PoisonReason) -> SubmissionError {
     match reason {
-        PoisonReason::PolicyViolation { .. } => 403,
-        _ => 422,
+        PoisonReason::NoveltyDeltaTooLarge { error } => {
+            SubmissionError::NoveltyDeltaTooLarge { message: error }
+        }
+        reason => SubmissionError::Execution {
+            status: match reason {
+                PoisonReason::PolicyViolation { .. } => 403,
+                _ => 422,
+            },
+            message: format!("submission poisoned: {reason:?}"),
+        },
     }
 }
 
@@ -1403,16 +1409,12 @@ fn submission_error_from_abort(reason: AbortReason) -> SubmissionError {
             status: 410,
             message: "branch retracted while submission was queued".into(),
         },
-        AbortReason::SnapshotInstalled => SubmissionError::Execution {
-            status: 503,
+        AbortReason::SnapshotInstalled => SubmissionError::LeaderChanged {
             message: "leader transitioned and the local state was rebuilt from a snapshot; \
                       the submission's outcome is unknown, retry"
                 .into(),
         },
-        AbortReason::Poisoned(reason) => SubmissionError::Execution {
-            status: poison_status(&reason),
-            message: format!("submission poisoned: {reason:?}"),
-        },
+        AbortReason::Poisoned(reason) => poison_error(reason),
     }
 }
 
@@ -1579,15 +1581,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_installed_maps_to_503_with_retry_hint() {
+    fn snapshot_installed_is_a_leader_change_with_retry_hint() {
         let err = submission_error_from_abort(AbortReason::SnapshotInstalled);
-        assert_eq!(status(&err), 503);
+        assert!(!err.is_settled(), "the submission may still commit");
         match err {
-            SubmissionError::Execution { message, .. } => {
+            SubmissionError::LeaderChanged { message } => {
                 assert!(message.contains("snapshot"), "got: {message}");
                 assert!(message.contains("retry"), "got: {message}");
             }
-            _ => unreachable!(),
+            other => panic!("expected LeaderChanged, got {other:?}"),
         }
     }
 

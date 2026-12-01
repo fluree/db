@@ -24,7 +24,7 @@ use crate::WriteBasis;
 use crate::{
     AdminPublisher, BranchLifecycle, CasResult, CommitPublisher, ConfigCasResult, ConfigLookup,
     ConfigPublisher, ConfigValue, GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord,
-    GraphSourceType, IndexPublisher, LedgerHeads, NameServiceError, NameServiceLookup,
+    GraphSourceType, IndexPublisher, LedgerHeads, LiveHead, NameServiceError, NameServiceLookup,
     NameServicePublisher, NsLookupResult, NsRecord, NsRecordSnapshot, RefKind, RefLookup,
     RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
 };
@@ -73,14 +73,19 @@ impl RemoteMount {
     /// Rewrite a remote record so all identity fields carry the local
     /// (prefixed) alias. Branch names are unprefixed and stay as-is.
     fn localize_record(&self, mut record: NsRecord) -> Result<NsRecord> {
-        record.name = format!("{}/{}", self.prefix, record.ledger_id.name());
-        record.ledger_id = LedgerId::from_parts(&record.name, record.ledger_id.branch())?;
+        record.ledger_id = self.localize_id(&record.ledger_id)?;
+        record.name = record.ledger_id.name().to_string();
         // Addresses route to the mount by prefix, so an instance root moves
         // under it too. A name root follows the localized name already.
         if let Some(root) = record.storage_root.take() {
             record.storage_root = Some(StorageRoot::parse(&format!("{}/{root}", self.prefix))?);
         }
         Ok(record)
+    }
+
+    fn localize_id(&self, remote: &LedgerId) -> Result<LedgerId> {
+        let name = format!("{}/{}", self.prefix, remote.name());
+        Ok(LedgerId::from_parts(&name, remote.branch())?)
     }
 
     /// Rewrite a remote graph-source record onto the local alias namespace.
@@ -203,6 +208,19 @@ impl NameServiceLookup for CompositeNameService {
         match self.mount_for(ledger_id) {
             Some((mount, remote)) => mount.lookup.heads(remote).await,
             None => self.local.heads(ledger_id).await,
+        }
+    }
+
+    /// A mounted ledger's instance follows from its localized storage root,
+    /// so its full record is read and localized, as [`Self::lookup`] does.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        match self.mount_for(ledger_id) {
+            Some(_) => Ok(self
+                .lookup(ledger_id)
+                .await?
+                .filter(|record| !record.retracted)
+                .map(LiveHead::from)),
+            None => self.local.live_head(ledger_id).await,
         }
     }
 }

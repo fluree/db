@@ -523,6 +523,16 @@ impl<'a> FlakeGenerator<'a> {
                     }
                 }
             }
+            // A number an expression computed (a cast, arithmetic) is stored
+            // as its value, as a written one is: no trailing zeros, and
+            // `-0.0` as `0.0`.
+            if let TemplateTerm::Var(_) = &template.object {
+                o = match o {
+                    FlakeValue::Decimal(d) => FlakeValue::decimal(*d),
+                    FlakeValue::Double(d) => FlakeValue::double(d),
+                    other => other,
+                };
+            }
         }
 
         // Late hard guard for storage invariants: catches (FlakeValue, dt)
@@ -543,7 +553,13 @@ impl<'a> FlakeGenerator<'a> {
 
         // Create metadata if language tag or list_index is present
         let meta_lang = template_lang.or(bound_lang);
-        let meta = FlakeMeta::from_parts(meta_lang.as_deref(), template.list_index);
+        let list = if template.list_nested {
+            fluree_db_core::list_index::NESTED
+        } else {
+            0
+        };
+        let place = template.list_index.map(|i| (list, i));
+        let meta = FlakeMeta::from_place(meta_lang.as_deref(), place);
 
         let flake = match graph {
             Some(g_sid) => Flake::new_in_graph(g_sid, s, p, o, dt, self.t, op, meta),

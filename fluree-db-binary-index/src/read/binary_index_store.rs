@@ -20,6 +20,7 @@ use fluree_db_core::ns_encoding::{
 };
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::o_type_registry::OTypeRegistry;
+use fluree_db_core::stats_view::ValueCountsByPredicate;
 use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::{
     ContentBytes, ContentId, ContentStore, FlakeMeta, FlakeValue, PrefixTrie, RuntimeSmallDicts,
@@ -510,14 +511,20 @@ pub struct BinaryIndexStore {
     /// The root's statistics store summaries, once a reader loads them for
     /// the per-graph stats; the next root's load reuses its segments.
     stats_view: std::sync::OnceLock<Arc<super::stats_store_view::StatsStoreView>>,
+    /// The root's value tables decoded to values, with the root they were
+    /// decoded for. See [`Self::decoded_value_counts`].
+    value_counts: std::sync::OnceLock<(ContentId, Option<Arc<ValueCountsByPredicate>>)>,
 }
 
-/// One predicate's compactly stored lists in a graph's index: the subjects
-/// holding members under it (one list each) and the members.
+/// One predicate's compactly stored lists in a graph's index: the lists,
+/// the members, and the lists the nested ones hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ListCensus {
     pub lists: u64,
     pub members: u64,
+    /// Inner lists: each begins at one leaf, which counts it in its
+    /// `opens` ([`fluree_db_core::list_index::Leaf`]).
+    pub inner: u64,
 }
 
 /// Lowercase the root's language tags, preserving position.
@@ -598,6 +605,7 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
@@ -891,7 +899,27 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            value_counts: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The value tables of `root`, decoded by `decode` once for this store:
+    /// a store is one root, so each root decodes once however many ledgers
+    /// the process serves. A store asked for another root decodes without
+    /// keeping the result.
+    pub fn decoded_value_counts(
+        &self,
+        root: &ContentId,
+        decode: impl FnOnce() -> Option<Arc<ValueCountsByPredicate>>,
+    ) -> Option<Arc<ValueCountsByPredicate>> {
+        let mut decode = Some(decode);
+        let (cached_root, counts) = self
+            .value_counts
+            .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()));
+        if cached_root == root {
+            return counts.clone();
+        }
+        decode.and_then(|decode| decode())
     }
 
     // ── Public accessors ───────────────────────────────────────────
@@ -1068,6 +1096,8 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: self.stats_view.clone(),
+            // Decoded from the snapshot's stats, which a drop changes.
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
@@ -1622,7 +1652,20 @@ impl BinaryIndexStore {
         }
 
         let touch_count = self.note_remote_leaf_open(leaf_cid);
-        let known_dir = self.remote_leaf_metadata.read().get(leaf_cid).cloned();
+        // A directory-only open (`open_leaf_dir`) caches the directory in the
+        // leaflet cache, keyed by the leaf's content id: it is the directory a
+        // second fetch would return.
+        let known_dir = self
+            .remote_leaf_metadata
+            .read()
+            .get(leaf_cid)
+            .cloned()
+            .or_else(|| {
+                self.leaflet_cache
+                    .as_ref()
+                    .and_then(|cache| cache.get_leaf_dir(leaf_id))
+                    .map(|dir| (*dir).clone())
+            });
 
         // A leaf opened again is fetched whole rather than range-read again.
         if known_dir.is_some() && touch_count >= HOT_REMOTE_LEAF_PROMOTION_TOUCHES {
@@ -3379,6 +3422,9 @@ impl BinaryIndexStore {
             for &p_id in self.list_predicate_ids()?.iter() {
                 let mut found = ListCensus::default();
                 let mut last_owner = None;
+                // The lists of the subject at hand: its rows are adjacent,
+                // in object order, so its lists come in any order.
+                let mut owner_lists: Vec<u32> = Vec::new();
                 let leaves = branch
                     .leaves
                     .iter()
@@ -3407,8 +3453,19 @@ impl BinaryIndexStore {
                             found.members += 1;
                             let owner = batch.s_id.get(row);
                             if last_owner != Some(owner) {
-                                found.lists += 1;
+                                owner_lists.clear();
                                 last_owner = Some(owner);
+                            }
+                            let place = batch.o_i.get_or(row, LIST_INDEX_NONE);
+                            let (list, position) = ((place >> 32) as u32, place as u32 as i32);
+                            if !owner_lists.contains(&list) {
+                                owner_lists.push(list);
+                                found.lists += 1;
+                            }
+                            if fluree_db_core::list_index::is_nested(list) {
+                                found.inner += u64::from(
+                                    fluree_db_core::list_index::Leaf::of(list, position).opens,
+                                );
                             }
                         }
                     }
@@ -5668,6 +5725,28 @@ impl super::leaf_access::RangeReadFetcher for LocalSourceFetcher {
 pub(crate) mod tests {
     use super::*;
 
+    /// A store decodes its root's value tables once, and another root's
+    /// each time without keeping them.
+    #[test]
+    fn value_tables_decode_once_for_the_stores_root() {
+        use fluree_db_core::ContentKind;
+        let store = BinaryIndexStore::empty();
+        let root = ContentId::new(ContentKind::IndexRoot, b"root-a");
+        let other = ContentId::new(ContentKind::IndexRoot, b"root-b");
+        let decodes = std::sync::atomic::AtomicUsize::new(0);
+        let decode = || {
+            decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Arc::new(ValueCountsByPredicate::new()))
+        };
+        let first = store.decoded_value_counts(&root, decode).unwrap();
+        let again = store.decoded_value_counts(&root, decode).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        store.decoded_value_counts(&other, decode).unwrap();
+        store.decoded_value_counts(&other, decode).unwrap();
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
     /// A lazy arena of `shards`, each a shard of capacity `capacity`, over
     /// files in `dir`.
     fn vector_arena_of(
@@ -7649,6 +7728,40 @@ pub(crate) mod tests {
             .expect("full open");
         assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().entries[0].row_count, dir.entries[0].row_count);
+        assert_eq!(handle.dir().payload_base, dir.payload_base);
+    }
+
+    /// A ranged open of a remote leaf whose directory a directory-only open
+    /// already fetched reuses it: opening the leaf fetches nothing more.
+    #[test]
+    fn ranged_open_reuses_a_directory_the_dir_open_fetched() {
+        let store = CountingContentStore::new();
+        let leaf_bytes = build_test_leaf_bytes();
+        let leaf_cid = run_sync_on_runtime({
+            let store = store.clone();
+            async move {
+                store
+                    .put(ContentKind::IndexLeaf, &leaf_bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        })
+        .expect("store leaf bytes");
+        let mut binary_store = empty_store(Arc::new(store.clone()));
+        binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
+
+        let dir = binary_store.open_leaf_dir(&leaf_cid).expect("dir open");
+        let after_dir = store.range_calls();
+        let handle = binary_store
+            .open_leaf_handle_ranged(&leaf_cid)
+            .expect("ranged open");
+        assert_eq!(
+            store.range_calls(),
+            after_dir,
+            "the directory is not fetched again"
+        );
+        assert_eq!(store.get_calls(), 0);
+        assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().payload_base, dir.payload_base);
     }
 

@@ -1,4 +1,6 @@
 use crate::context::ParsedContext;
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -14,12 +16,95 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 pub struct ContextCompactor {
     /// Full IRI → the term defined for exactly that IRI.
-    exact: HashMap<String, String>,
+    exact: ExactTerms,
     /// Namespaces for a property or type, sorted longest-first for greedy
     /// matching.
     prefixes_vocab: Vec<(String, Namespace)>,
     /// The same without `@vocab`, for an `@id`.
     prefixes_id: Vec<(String, Namespace)>,
+}
+
+/// The terms defined for exactly one IRI, keyed by that IRI. Most are
+/// namespace IRIs, so a node IRI almost never matches one; `lengths` lets a
+/// lookup skip the hash when no key has the IRI's length.
+#[derive(Debug, Clone, Default)]
+struct ExactTerms {
+    /// Hashed with Fx rather than SipHash: the keys are the caller's own
+    /// context terms.
+    terms: FxHashMap<String, String>,
+    /// Bit `min(len, 63)` is set for the length of each key.
+    lengths: u64,
+}
+
+impl ExactTerms {
+    fn length_bit(len: usize) -> u64 {
+        1 << len.min(63)
+    }
+
+    fn get(&self, iri: &str) -> Option<&str> {
+        if self.lengths & Self::length_bit(iri.len()) == 0 {
+            return None;
+        }
+        self.terms.get(iri).map(String::as_str)
+    }
+}
+
+impl FromIterator<(String, String)> for ExactTerms {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(entries: I) -> Self {
+        let terms: FxHashMap<String, String> = entries.into_iter().collect();
+        let lengths = terms
+            .keys()
+            .fold(0, |bits, iri| bits | Self::length_bit(iri.len()));
+        Self { terms, lengths }
+    }
+}
+
+/// An IRI as a context compacts it, borrowed from the context (`'c`) and the
+/// IRI (`'a`), so a writer can stream it without building the string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactIri<'c, 'a> {
+    /// Nothing shortens the IRI: the IRI itself.
+    Unchanged(&'a str),
+    /// The term defined for exactly this IRI.
+    Term(&'c str),
+    /// `term:suffix`.
+    Prefixed(&'c str, &'a str),
+    /// The suffix alone: a term under `@vocab`, or a reference under an
+    /// `@base` ending in `/`.
+    Suffix(&'a str),
+    /// `#suffix`: a reference under an `@base` ending in `#`.
+    Fragment(&'a str),
+}
+
+impl<'a> CompactIri<'_, 'a> {
+    /// The compacted form in order, as up to three pieces; write them one
+    /// after another (escaping each) to write the whole.
+    pub fn pieces(&self) -> [&str; 3] {
+        match *self {
+            Self::Unchanged(iri) => [iri, "", ""],
+            Self::Term(term) => [term, "", ""],
+            Self::Prefixed(term, suffix) => [term, ":", suffix],
+            Self::Suffix(suffix) => [suffix, "", ""],
+            Self::Fragment(suffix) => ["#", suffix, ""],
+        }
+    }
+
+    /// The compacted form, borrowed only when nothing shortened the IRI.
+    pub fn into_cow(self) -> Cow<'a, str> {
+        match self {
+            Self::Unchanged(iri) => Cow::Borrowed(iri),
+            Self::Term(term) => Cow::Owned(term.to_string()),
+            Self::Prefixed(term, suffix) => {
+                let mut compacted = String::with_capacity(term.len() + 1 + suffix.len());
+                compacted.push_str(term);
+                compacted.push(':');
+                compacted.push_str(suffix);
+                Cow::Owned(compacted)
+            }
+            Self::Suffix(suffix) => Cow::Owned(suffix.to_string()),
+            Self::Fragment(suffix) => Cow::Owned(format!("#{suffix}")),
+        }
+    }
 }
 
 /// What shortens IRIs that start with a namespace.
@@ -59,6 +144,8 @@ impl ContextCompactor {
     /// both participate as implicit prefixes.
     pub fn compact_vocab(&self, iri: &str) -> String {
         compact_with(&self.exact, &self.prefixes_vocab, iri, None)
+            .into_cow()
+            .into_owned()
     }
 
     /// Compact an IRI for an `@id` position.
@@ -66,6 +153,18 @@ impl ContextCompactor {
     /// Per JSON-LD rules, `@vocab` must NOT shorten node identifiers.
     /// Only explicit prefix terms and `@base` may be used.
     pub fn compact_id(&self, iri: &str) -> String {
+        self.compact_id_cow(iri).into_owned()
+    }
+
+    /// [`compact_id`](Self::compact_id), borrowing `iri` when nothing
+    /// shortens it.
+    pub fn compact_id_cow<'a>(&self, iri: &'a str) -> Cow<'a, str> {
+        self.compact_id_parts(iri).into_cow()
+    }
+
+    /// [`compact_id`](Self::compact_id) as borrowed pieces, for a writer
+    /// that streams the result rather than keeping it.
+    pub fn compact_id_parts<'c, 'a>(&'c self, iri: &'a str) -> CompactIri<'c, 'a> {
         compact_with(&self.exact, &self.prefixes_id, iri, None)
     }
 
@@ -78,18 +177,22 @@ impl ContextCompactor {
         &self,
         used: Option<Arc<Mutex<HashMap<String, String>>>>,
     ) -> impl Fn(&str) -> String + '_ {
-        move |iri: &str| compact_with(&self.exact, &self.prefixes_vocab, iri, used.as_ref())
+        move |iri: &str| {
+            compact_with(&self.exact, &self.prefixes_vocab, iri, used.as_ref())
+                .into_cow()
+                .into_owned()
+        }
     }
 }
 
-/// Core compaction: exact match → longest prefix → return as-is, recording
-/// in `used` the context entry that shortened the IRI.
-fn compact_with(
-    exact: &HashMap<String, String>,
-    prefixes: &[(String, Namespace)],
-    iri: &str,
+/// Core compaction: exact match → longest prefix → `iri` itself, borrowed,
+/// recording in `used` the context entry that shortened the IRI.
+fn compact_with<'c, 'a>(
+    exact: &'c ExactTerms,
+    prefixes: &'c [(String, Namespace)],
+    iri: &'a str,
     used: Option<&Arc<Mutex<HashMap<String, String>>>>,
-) -> String {
+) -> CompactIri<'c, 'a> {
     let note = |key: &str, value: &str| {
         if let Some(mut guard) = used.and_then(|used| used.lock().ok()) {
             guard.insert(key.to_string(), value.to_string());
@@ -98,7 +201,7 @@ fn compact_with(
 
     if let Some(term) = exact.get(iri) {
         note(term, iri);
-        return term.clone();
+        return CompactIri::Term(term);
     }
 
     for (namespace, shortens) in prefixes {
@@ -106,7 +209,7 @@ fn compact_with(
             continue;
         };
         let (compacted, key) = match shortens {
-            Namespace::Term(term) => (Some(format!("{term}:{suffix}")), term.as_str()),
+            Namespace::Term(term) => (Some(CompactIri::Prefixed(term, suffix)), term.as_str()),
             Namespace::Vocab => (vocab_term(suffix), "@vocab"),
             Namespace::Base => (base_reference(namespace, suffix), "@base"),
         };
@@ -116,7 +219,7 @@ fn compact_with(
         }
     }
 
-    iri.to_string()
+    CompactIri::Unchanged(iri)
 }
 
 /// The reference that resolves against `base` (RFC 3986) back to `base`
@@ -124,23 +227,23 @@ fn compact_with(
 /// itself under one ending in `/`, and `None` for a suffix resolution would
 /// read differently (a leading `/`, a scheme-like first segment, a dot
 /// segment).
-fn base_reference(base: &str, suffix: &str) -> Option<String> {
+fn base_reference<'a>(base: &str, suffix: &'a str) -> Option<CompactIri<'static, 'a>> {
     if base.ends_with('#') {
-        return Some(format!("#{suffix}"));
+        return Some(CompactIri::Fragment(suffix));
     }
     let path = suffix.split(['?', '#']).next().unwrap_or("");
     let first_segment = path.split('/').next().unwrap_or("");
     let reads_back = !path.starts_with('/')
         && !first_segment.contains(':')
         && !path.split('/').any(|s| s == "." || s == "..");
-    reads_back.then(|| suffix.to_string())
+    reads_back.then_some(CompactIri::Suffix(suffix))
 }
 
 /// The term that expands against the vocabulary back to the vocabulary
 /// followed by `suffix`, and `None` for a suffix that is empty or holds a
 /// `:`, which reads as a compact or absolute IRI.
-fn vocab_term(suffix: &str) -> Option<String> {
-    (!suffix.is_empty() && !suffix.contains(':')).then(|| suffix.to_string())
+fn vocab_term(suffix: &str) -> Option<CompactIri<'static, '_>> {
+    (!suffix.is_empty() && !suffix.contains(':')).then_some(CompactIri::Suffix(suffix))
 }
 
 /// The namespaces a context shortens IRIs by, longest first. A prefix term
@@ -187,6 +290,8 @@ pub fn compact_fn(
             iri,
             used.as_ref(),
         )
+        .into_cow()
+        .into_owned()
     }
 }
 
@@ -239,6 +344,27 @@ mod tests {
         .unwrap();
 
         assert_eq!(compact("http://schema.org/xyz", &ctx), "schema:xyz");
+    }
+
+    /// An `@id` compaction borrows the IRI when no term or prefix shortens it.
+    #[test]
+    fn an_unshortened_id_is_borrowed() {
+        let ctx = ParsedContext::parse(
+            None,
+            &json!({"schema": "http://schema.org/", "me": "http://example.org/me"}),
+        )
+        .unwrap();
+        let compactor = ContextCompactor::new(&ctx);
+        let unmatched = "http://elsewhere.example/y";
+        assert!(matches!(compactor.compact_id_cow(unmatched), Cow::Borrowed(i) if i == unmatched));
+        assert!(matches!(
+            compactor.compact_id_cow("http://schema.org/x"),
+            Cow::Owned(c) if c == "schema:x"
+        ));
+        assert!(matches!(
+            compactor.compact_id_cow("http://example.org/me"),
+            Cow::Owned(c) if c == "me"
+        ));
     }
 
     #[test]
@@ -400,5 +526,51 @@ mod tests {
             assert_eq!(compact_id(iri, &ctx), compacted, "{iri} under {base}");
             assert_eq!(crate::expand::iri(compacted, &ctx, false), iri);
         }
+    }
+
+    #[test]
+    fn compact_id_parts_borrow_each_form_and_join_as_compact_id() {
+        let long = format!("http://example.org/{}", "x".repeat(80));
+        let ctx = ParsedContext::parse(
+            None,
+            &json!({
+                "ex": "http://example.org/ns/",
+                "home": "http://example.org/ns/home",
+                "longTerm": long,
+                "@base": "http://example.org/doc#"
+            }),
+        )
+        .unwrap();
+        let compactor = ContextCompactor::new(&ctx);
+        let long_miss = format!("http://example.org/{}", "y".repeat(80));
+        let cases = [
+            ("http://example.org/ns/home", CompactIri::Term("home")),
+            (
+                "http://example.org/ns/alice",
+                CompactIri::Prefixed("ex", "alice"),
+            ),
+            ("http://example.org/doc#frag", CompactIri::Fragment("frag")),
+            ("urn:other", CompactIri::Unchanged("urn:other")),
+            // Past 63 bytes every length shares one bit, so the hash decides.
+            (long.as_str(), CompactIri::Term("longTerm")),
+            (
+                long_miss.as_str(),
+                CompactIri::Unchanged(long_miss.as_str()),
+            ),
+        ];
+        for (iri, expected) in cases {
+            let parts = compactor.compact_id_parts(iri);
+            assert_eq!(parts, expected, "{iri}");
+            assert_eq!(parts.pieces().concat(), compactor.compact_id(iri), "{iri}");
+        }
+    }
+
+    #[test]
+    fn compact_id_parts_under_a_slash_base_is_the_suffix() {
+        let ctx = ParsedContext::parse(None, &json!({"@base": "http://example.org/"})).unwrap();
+        let compactor = ContextCompactor::new(&ctx);
+        let parts = compactor.compact_id_parts("http://example.org/alice");
+        assert_eq!(parts, CompactIri::Suffix("alice"));
+        assert_eq!(parts.pieces().concat(), "alice");
     }
 }

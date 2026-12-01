@@ -243,8 +243,46 @@ async fn explain_reports_the_start_execution_plans_for_q1() {
                 physical.contains("country") && physical.contains("GB"),
                 "the physical plan starts at {physical}, expected the reviewers' country GB"
             );
+            // EXPLAIN's flat order starts where the run did: at the
+            // reviewers in GB, and, with a FILTER beside the triples (which
+            // keeps the look-ahead off in execution), at the greedy start.
+            let filtered = sparql.replace(
+                "?reviewer ex:country ex:GB . }",
+                "?reviewer ex:country ex:GB . FILTER(?reviewer != ex:nobody) }",
+            );
+            for (q, start) in [(sparql.to_string(), "GB"), (filtered, "ProductType")] {
+                let plan = fluree.explain_sparql(&db, &q).await.expect("explain_sparql");
+                let analyzed = fluree
+                    .explain_analyze(&db, q.as_str(), fluree_db_api::QueryExecutionOptions::default())
+                    .await
+                    .expect("explain_analyze");
+                let ran = analyzed_start(&analyzed).expect("an analyzed start");
+                let flat = &plan["plan"]["optimized"][0]["pattern"]["object"];
+                assert!(ran.ends_with(&format!(":{start}>")), "ran from {ran}, expected {start}");
+                assert_eq!(flat, &json!(format!("ex:{start}")), "EXPLAIN's flat start, the run's {ran}");
+            }
         })
         .await;
+}
+
+/// The first join step of the tree EXPLAIN ANALYZE measured: where the
+/// query started.
+fn analyzed_start(report: &serde_json::Value) -> Option<String> {
+    fn first(node: &serde_json::Value) -> Option<String> {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(step) = first(child) {
+                return Some(step);
+            }
+        }
+        let details = &node["details"];
+        ["right", "probe", "pattern"]
+            .iter()
+            .find_map(|k| details[*k].as_str().map(str::to_string))
+    }
+    report["analyze"]["roots"]
+        .as_array()?
+        .iter()
+        .find_map(first)
 }
 
 /// A planner view caches beside the index's leaflets and points at its root's

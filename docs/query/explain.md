@@ -84,6 +84,21 @@ patterns, only the expression's input variables must be bound — the target
 variable is an output that feeds back into `bound_vars`, potentially enabling
 further deferred patterns to be placed immediately (cascading placement).
 
+### Starting a Short Chain
+
+For a short chain the cheapest first pattern is not always the cheapest
+plan: a small class whose members fan out can cost more than a larger but
+selective start. When a group is 3 to 8 connected triples and nothing else
+(no FILTER, BIND, VALUES, OPTIONAL or subquery beside them), nothing is bound
+on entry, and every predicate has statistics, the planner also completes the
+order from each of a few other starting triples anchored by a constant
+subject or object, and estimates the rows every step produces. It takes
+another start when that start is estimated to produce at most half of the
+rows of the greedy one, and keeps the greedy start otherwise. A query with a
+small `LIMIT` (up to 1,024 rows with its `OFFSET`) keeps the greedy start,
+since only its first rows matter. So the first pattern in an EXPLAIN is not
+always the one with the smallest estimate.
+
 ### Compound Pattern Nesting
 
 When a deferred pattern (FILTER or BIND) becomes ready and the last placed
@@ -421,9 +436,13 @@ the tool for a slow query whose plan looks reasonable: it shows where the
 planner's row estimates first part from the real rows, and how much time each
 part of the tree took.
 
-The query runs in full, so analyze takes as long as the query does; its
-results are counted and discarded. Request it with `analyze=true` on the
-ledger-scoped explain endpoint, for a SPARQL query without `FROM` clauses:
+The query runs in full; its results are counted and discarded. Measuring adds
+a cost for each operator tree built while the query runs, so a query whose
+operators rebuild an inner tree per row (a correlated `EXISTS` or `OPTIONAL`)
+takes longer analyzed than plain, and the times inside that tree include the
+cost. Compare times within one report rather than with an unanalyzed run.
+Request it with `analyze=true` on the ledger-scoped explain endpoint, for a
+SPARQL query without `FROM` clauses:
 
 ```bash
 curl -X POST 'http://localhost:8090/v1/fluree/explain/mydb?analyze=true' \
@@ -453,7 +472,7 @@ Each node has:
   the physical plan; `runtime` is a tree the parent built while it ran, such
   as a subquery's body or a correlated branch.
 - `instances`: how many times that tree was built. A tree rebuilt per input
-  row or batch accumulates into one node.
+  row or batch accumulates into one node, described by its first build.
 - `executed`: whether the node was opened. An unexecuted `fallback` is a fast
   path that answered.
 - `actual`: `rows`, `batches`, `opens`, `next-calls`, the count drains it
@@ -462,8 +481,8 @@ Each node has:
   and every instance; `rows-per-open` divides them for a node opened more than
   once. Times are **inclusive**: a parent's time includes the time it waits on
   its children, so node times do not add up.
-- `runtime-details`: what the operator reported once it opened, when that
-  differs from its planned `details`.
+- `runtime-details`: what the operator reported once it first opened, when
+  that differs from its planned `details`.
 - `fast-paths`: the fast-path decisions (`site`, `outcome`, `count`) made by
   this node's calls.
 
@@ -524,11 +543,19 @@ comparing each step's `details.estimate.output-rows` with its `actual.rows`:
 its `rows` add up over every open, so compare the estimate with the rows per
 open instead.
 
-Analyze is not available under a policy, since the measured rows would reveal
-what the policy hides from estimates. The other explain lanes (JSON-LD and
-Cypher over HTTP, `FROM` clauses, the connection-scoped endpoint) return `400`
-for `analyze=true`. Work a search or vector operator builds while it runs is
+Analyze runs as `/query` would run the request: under the caller's verified
+identity, the server's query timeout, and the tighter of the
+`fluree-max-fuel` header and a `# PRAGMA max-fuel` in the query.
+
+Analyze is not available under a policy, a ledger's configured default policy
+included, since the measured rows would reveal what the policy hides from
+estimates. The other explain lanes (JSON-LD and Cypher over HTTP, `FROM`
+clauses, the connection-scoped endpoint) return `400` for `analyze=true`, as do
+the query endpoints. Work a search or vector operator builds while it runs is
 measured as part of that operator.
+
+The report is diagnostic output: its fields and their shape can change between
+releases.
 
 A query that is not analyzed runs its own operators: the instrumentation is
 chosen once, when the query is prepared.

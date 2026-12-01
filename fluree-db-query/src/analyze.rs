@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -201,13 +201,20 @@ impl QueryProfile {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn node(&self, parent: Option<NodeId>, slot: u32, edge: Edge, op: &dyn Operator) -> NodeId {
+    /// The node `op` measures into, and whether `op` is its first instance.
+    fn node(
+        &self,
+        parent: Option<NodeId>,
+        slot: u32,
+        edge: Edge,
+        op: &dyn Operator,
+    ) -> (NodeId, bool) {
         let name = op.op_name();
         let mut reg = self.lock();
         let key = (parent, slot, edge, name);
         if let Some(&id) = reg.index.get(&key) {
             reg.nodes[id.0 as usize].instances += 1;
-            return id;
+            return (id, false);
         }
         let id = NodeId(reg.nodes.len() as u32);
         reg.nodes.push(NodeRecord {
@@ -222,7 +229,7 @@ impl QueryProfile {
             fast_paths: BTreeMap::new(),
         });
         reg.index.insert(key, id);
-        id
+        (id, true)
     }
 
     fn merge(&self, id: NodeId, stats: &NodeStats, runtime_details: Option<Map<String, Value>>) {
@@ -374,11 +381,29 @@ fn instrument(
     if op.is_profiled() {
         return op;
     }
-    let id = profile.node(parent, slot, edge, op.as_ref());
-    let rels: Vec<PlanEdgeRel> = op.plan_children().iter().map(|c| c.rel).collect();
-    let planned = op.plan_details();
+    let (id, first) = profile.node(parent, slot, edge, op.as_ref());
+    // Each child's edge is the one `plan_children` gives that same object,
+    // matched by address rather than by position, so the two lists cannot
+    // drift apart unnoticed.
+    let rels: Vec<(*const (), PlanEdgeRel)> = op
+        .plan_children()
+        .iter()
+        .map(|c| (operator_addr(c.op), c.rel))
+        .collect();
+    // A repeat instance measures into the node its first one described.
+    let planned = first.then(|| op.plan_details());
+    #[cfg(debug_assertions)]
+    let op_name = op.op_name();
     for (i, child) in op.children_mut().into_iter().enumerate() {
-        let edge = Edge::Planned(rels.get(i).copied().unwrap_or(PlanEdgeRel::Child));
+        let addr = operator_addr(child.as_ref());
+        let rel = rels.iter().find(|(a, _)| *a == addr).map(|(_, rel)| *rel);
+        // An operator that describes itself without `plan_children` lists
+        // none; one that lists some must list every child it hands out.
+        debug_assert!(
+            rel.is_some() || rels.is_empty(),
+            "{op_name}: child {i} of children_mut is not in plan_children"
+        );
+        let edge = Edge::Planned(rel.unwrap_or(PlanEdgeRel::Child));
         let taken = std::mem::replace(child, Box::new(crate::seed::EmptyOperator::new()));
         *child = instrument(taken, profile, Some(id), i as u32, edge);
     }
@@ -390,6 +415,48 @@ fn instrument(
         runtime_details: None,
         stats: NodeStats::default(),
     })
+}
+
+/// The address of the operator object, for matching one operator reached
+/// through two lists.
+fn operator_addr(op: &dyn Operator) -> *const () {
+    op as *const dyn Operator as *const ()
+}
+
+/// Slots for the subquery clauses (`EXISTS`, pattern comprehensions) of one
+/// expression, numbered in the order a walk of it reaches them: the inner
+/// trees two clauses build stay two nodes even when their roots are the same
+/// operator, and one clause rebuilt per row stays one node. The top bits keep
+/// them apart from the small fixed slots (a branch index, 0) and from each
+/// other's kind.
+pub(crate) struct ClauseSlots {
+    next: AtomicU32,
+    tag: u32,
+}
+
+impl ClauseSlots {
+    const TAGS: u32 = 0b11 << 30;
+
+    /// For the clauses an expression resolves once per row.
+    pub(crate) fn per_row() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            tag: 0b10 << 30,
+        }
+    }
+
+    /// For the clauses an expression resolves once per batch.
+    pub(crate) fn per_batch() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            tag: Self::TAGS,
+        }
+    }
+
+    /// The next clause's slot.
+    pub(crate) fn next(&self) -> u32 {
+        self.tag | (self.next.fetch_add(1, Ordering::Relaxed) & !Self::TAGS)
+    }
 }
 
 /// Prepare's hook: when a profile is armed, record how long a top-level
@@ -449,7 +516,9 @@ struct ProfiledOperator {
     inner: BoxedOperator,
     id: NodeId,
     profile: Arc<QueryProfile>,
-    planned: Map<String, Value>,
+    /// What the operator planned, kept by its node's first instance only:
+    /// a repeat instance reports into the node that one described.
+    planned: Option<Map<String, Value>>,
     runtime_details: Option<Map<String, Value>>,
     stats: NodeStats,
 }
@@ -465,8 +534,11 @@ impl ProfiledOperator {
     /// What the operator reports once it has decided at `open()`, when that
     /// differs from what it planned.
     fn capture_runtime_details(&mut self) {
+        let Some(planned) = self.planned.take() else {
+            return;
+        };
         let now = self.inner.plan_details();
-        if now != self.planned {
+        if now != planned {
             self.runtime_details = Some(now);
         }
     }
@@ -479,6 +551,10 @@ impl Drop for ProfiledOperator {
     }
 }
 
+// A method left to its default here would differ from the wrapped operator's
+// only when a profile is armed, so every one is forwarded, and a new one is a
+// lint error until it is.
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl Operator for ProfiledOperator {
     fn schema(&self) -> &[VarId] {

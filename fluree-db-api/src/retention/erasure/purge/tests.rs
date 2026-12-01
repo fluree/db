@@ -770,6 +770,162 @@ async fn erasing_leaf_by_leaf_reads_as_a_rebuild() {
     assert_eq!(leafwise, rebuilt);
 }
 
+/// What the statistics store of `id`'s index says about `ex:age`'s value
+/// 977: whether a table holds it, and whether an integer sum includes it
+/// over `live_sum`, the sum without it.
+async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (bool, bool) {
+    use fluree_db_binary_index::format::stats_store::StoreObject;
+    use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
+    use fluree_db_core::value_counts::ValueState;
+    use fluree_db_core::ContentStore as _;
+
+    let state = fluree.ledger(id).await.unwrap();
+    let index = state
+        .binary_store
+        .as_ref()
+        .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>())
+        .expect("a binary index");
+    let age = state.snapshot.encode_iri("http://example.org/age").unwrap();
+    let p_id = index.sid_to_p_id(&age).expect("ex:age indexed");
+    let integer = fluree_db_core::Sid::new(
+        fluree_vocab::namespaces::XSD,
+        fluree_vocab::xsd_names::INTEGER,
+    );
+    let (o_type, o_key) = fluree_db_query::binary_scan::encode_stored_object(
+        &FlakeValue::Long(977),
+        &integer,
+        None,
+        index,
+        Some((0, p_id)),
+    )
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let Some(refs) = root.stats_store else {
+        return (false, false);
+    };
+    let (mut tabled, mut summed) = (false, false);
+    for cid in refs.hot.iter().chain(refs.segments.iter().map(|s| &s.cid)) {
+        let object = StoreObject::decode(&content.get(cid).await.unwrap()).unwrap();
+        for entry in object.entries.iter().filter(|e| e.summary.key.p_id == p_id) {
+            if let ValueState::Exact(table) = &entry.summary.values {
+                tabled |= table.count_of(o_type.as_u16(), o_key) > 0;
+            }
+            summed |= entry
+                .summary
+                .integers
+                .as_ref()
+                .is_some_and(|i| i.sum == live_sum + 977);
+        }
+    }
+    (tabled, summed)
+}
+
+/// A base segment of the statistics store keeps an entry's earlier copy,
+/// shadowed by the hot object, with the erased value in its table and its
+/// integer sum, after an incremental build has counted the value out of the
+/// hot copy. The purge leaves no store object counting the value.
+#[tokio::test]
+async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-segment").await.unwrap();
+    let id = "t/stats-segment:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages (enough rows for an exact table and summary), 61 distinct,
+    // 977 alice's alone.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60, ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977}));
+    // More entries than the hot threshold below, so a full build writes
+    // segments, while an incremental build touches fewer and compacts none.
+    let mut filler = serde_json::Map::new();
+    filler.insert("@id".into(), json!(ex("filler")));
+    for k in 0..30 {
+        filler.insert(ex(&format!("f{k}")), json!(k));
+    }
+    people.push(JsonValue::Object(filler));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    let live_sum: i128 = (0..1200).map(|i| 20 + i128::from(i % 60)).sum();
+    let config = fluree_db_indexer::IndexerConfig::default().with_stats_compaction(
+        fluree_db_indexer::StatsCompactionPolicy {
+            hot_threshold_entries: 20,
+            hot_ceiling_entries: 40,
+            normal_steps: 1,
+            segment_target_entries: 4,
+        },
+    );
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(config.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (true, true),
+        "the indexed store counts 977"
+    );
+
+    // Erased, then an incremental build counts it out of the hot copy.
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: ex("age"),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let built = fluree_db_indexer::build_index_for_ledger(
+        fluree.branched_content_store(id).await.unwrap(),
+        fluree.nameservice(),
+        id,
+        config,
+    )
+    .await
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    fluree
+        .publisher()
+        .unwrap()
+        .publish_index_allow_equal_fenced(id, record.write_basis(), built.index_t, &built.root_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (true, true),
+        "a base segment's shadowed copy still counts 977"
+    );
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    purge(&fluree, id).await;
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (false, false),
+        "no store object counts the erased value"
+    );
+}
+
 /// Erasing leaf by leaf holds the branch against indexing, as a reindex
 /// does, so no build begun from the root being erased publishes over it:
 /// with the branch held by another maintenance operation, it refuses.

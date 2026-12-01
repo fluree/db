@@ -2,14 +2,14 @@
 
 The pipeline is the same everywhere: parse, chunk, embed, write, index. What a tier changes is where the models come from and how much of the work runs on your machine.
 
-What each tier reads, on the [public benchmark](../README.md#how-well-does-it-read) the parsing engine is scored on (200 PDFs, 2026-10-07):
+The October 2026 [benchmark](../README.md#how-well-does-it-read) measured an earlier parser revision on 200 PDFs.
 
 | Reading | Overall | Typical cost per document |
 |---|---|---|
 | Deterministic only — the local tier | 0.895 (third of seventeen engines) | ~8 ms, CPU |
 | With a vision model reading the pages and regions the deterministic pass could not | not measured as `fluree doc` runs it | 113 of 200 documents never call the model |
 
-The engine's best score, 0.934 and first of seventeen, is its full cascade: a layout detector arbitrating headings and table regions (0.903 on its own), then Gemini reading what was escalated. `fluree doc` runs no layout detector and reads with whichever vision model is configured, so that score is not a measurement of either model tier here.
+The engine's best score in that run, 0.934 and first of seventeen, came from its full cascade: a layout detector arbitrating headings and table regions (0.903 on its own), then Gemini reading what was escalated. `fluree doc` runs no layout detector and reads with whichever vision model is configured, so that score is not a measurement of either model tier here.
 
 ## Local only
 
