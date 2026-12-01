@@ -598,7 +598,7 @@ Data already stored is not rewritten; see [Data written by an earlier release th
 
 An `xsd:decimal` in a ledger is read as its value wherever it is written or queried. So `"1.50"^^xsd:decimal` reads back as `1.5`, and `"100.00"^^xsd:decimal` as `100`. A double or float `-0.0` reads back as `0.0`. The index has always stored them this way, but a value written since the last index build was held as written. A query printed `1.50` until the ledger was indexed and `1.5` after, with no write in between.
 
-Every write lane now reads these values the way the index does, as do a commit read back from storage and a query constant (`VALUES`, `BIND`, a pattern's object, a cast). So a value prints the same before and after indexing. Matching is unchanged: `1.50` and `1.5` were already one value for `=`, a pattern's object, `DISTINCT` and `GROUP BY`. Commits written by an earlier release keep their text, and are read as values.
+Every write lane now reads these values the way the index does, as do a commit read back from storage and a query constant (`VALUES`, `BIND`, a pattern's object). A number an update computes, with a cast or arithmetic, is stored as its value too. So a value prints the same before and after indexing. In a query's results a computed number keeps the scale it was computed with: `xsd:decimal("1.50")` prints `1.50`, as `1.50 + 1.50` prints `3.0`. Matching is unchanged: `1.50` and `1.5` were already one value for `=`, a pattern's object, `DISTINCT` and `GROUP BY`. Commits written by an earlier release keep their text, and are read as values.
 
 To show a decimal at a fixed scale, such as a price as `1.50`, format it when displaying it. See [A number is its value](#rdf-11).
 

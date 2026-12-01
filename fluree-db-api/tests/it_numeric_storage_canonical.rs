@@ -394,6 +394,91 @@ async fn an_update_storing_a_bound_constant_stores_its_value() {
     assert_eq!((written, indexed), (expected.clone(), expected));
 }
 
+/// A number an update computes (a cast, arithmetic) is stored as its value,
+/// as a written one is, so it renders the same before and after indexing.
+#[tokio::test]
+async fn an_update_storing_a_computed_number_stores_its_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(path.clone()).build().expect("build");
+    fluree.create_ledger(LEDGER).await.expect("create");
+    let graph = fluree.graph(LEDGER);
+    for (p, expr) in [
+        ("castDec", "xsd:decimal(\"1.50\")"),
+        ("mulDec", "1.5 * 2"),
+        ("sumDec", "1.25 + 1.25"),
+        ("negZero", "0.0e0 * -1"),
+        ("castDbl", "xsd:double(\"-0.0\")"),
+    ] {
+        let update = format!("{PFX}INSERT {{ ex:c ex:{p} ?v }} WHERE {{ BIND({expr} AS ?v) }}");
+        graph
+            .transact()
+            .sparql_update(&update)
+            .commit()
+            .await
+            .unwrap_or_else(|e| panic!("{update}: {e}"));
+    }
+    let jsonld = json!({
+        "@context": ctx(),
+        "where": [["bind", "?z", "(* -1 0.0e0)"]],
+        "insert": {"@id": "ex:c", "ex:jsonldNegZero": "?z"}
+    });
+    graph
+        .transact()
+        .update(&jsonld)
+        .commit()
+        .await
+        .expect("jsonld update");
+
+    let read = |fluree: fluree_db_api::Fluree| async move {
+        let q = format!("{PFX}SELECT ?p (STR(?o) AS ?lex) WHERE {{ ex:c ?p ?o }} ORDER BY ?p");
+        let db = fluree.db(LEDGER).await.expect("db");
+        let json = fluree
+            .query(&db, &q)
+            .await
+            .expect("select")
+            .to_sparql_json(&db.snapshot)
+            .expect("json");
+        json["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .map(|r| {
+                (
+                    r["p"]["value"]
+                        .as_str()
+                        .expect("p")
+                        .trim_start_matches("http://example.org/ns/")
+                        .to_string(),
+                    r["lex"]["value"].as_str().expect("lex").to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let written = read(fluree.clone()).await;
+    support::rebuild_and_publish_index(&fluree, LEDGER).await;
+    drop(fluree);
+    let indexed = read(
+        FlureeBuilder::file(path)
+            .without_storage_lock()
+            .build()
+            .expect("reload"),
+    )
+    .await;
+    let expected: Vec<(String, String)> = [
+        ("castDbl", "0.0E0"),
+        ("castDec", "1.5"),
+        ("jsonldNegZero", "0.0E0"),
+        ("mulDec", "3"),
+        ("negZero", "0.0E0"),
+        ("sumDec", "2.5"),
+    ]
+    .iter()
+    .map(|(p, l)| (p.to_string(), l.to_string()))
+    .collect();
+    assert_eq!((written, indexed), (expected.clone(), expected));
+}
+
 /// A query constant is read as its value too: `VALUES` and `BIND` render a
 /// decimal without its trailing zeros, `-0.0` as `0.0` and a float at single
 /// precision, in SPARQL and in JSON-LD.
