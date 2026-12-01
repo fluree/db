@@ -764,12 +764,18 @@ impl Default for UnresolvedOptions {
 pub struct UnresolvedConstructTemplate {
     /// Template patterns (only Triple patterns are valid in templates)
     pub patterns: Vec<UnresolvedPattern>,
+    /// Variables naming the template's nodes without an `@id`: no WHERE
+    /// pattern binds them, so each is a fresh blank node per solution.
+    pub blank_nodes: Vec<Arc<str>>,
 }
 
 impl UnresolvedConstructTemplate {
     /// Create a new construct template from patterns
     pub fn new(patterns: Vec<UnresolvedPattern>) -> Self {
-        Self { patterns }
+        Self {
+            patterns,
+            blank_nodes: Vec::new(),
+        }
     }
 }
 
