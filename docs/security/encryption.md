@@ -88,6 +88,12 @@ export FLUREE_ENCRYPTION_KEY=$(openssl rand -base64 32)
 fluree server run --connection-config config.jsonld
 ```
 
+Encryption covers the storage only. Some data stays on local disk in
+plaintext: index build and import scratch (`--index-staging-dir`,
+`FLUREE_IMPORT_DIR`), uploaded import files (`--import-staging-dir`), and a
+Raft cluster's log (`--raft-storage-path`). See
+[What Stays Plaintext](#what-stays-plaintext) before going to production.
+
 ## Configuration
 
 ### JSON-LD Configuration
@@ -557,6 +563,12 @@ it to a directory on an encrypted volume:
   same.
 
 A build logs a warning when storage is encrypted and no directory is set.
+
+Make the directory readable only by the server's user, and give each instance
+a directory of its own, not one shared by containers or hosts on one volume.
+Crash cleanup tells a live session from a dead one by its process id, which
+only means something on one host, so on a shared directory it can keep
+another instance's crash residue or remove another host's live session.
 
 A bulk import stages the same kind of plaintext, under
 `{data_dir}/{ledger}/import/{session}` when the instance has a staging
