@@ -479,6 +479,10 @@ impl Drop for ProfiledOperator {
     }
 }
 
+// A method left to its default here would differ from the wrapped operator's
+// only when a profile is armed, so every one is forwarded, and a new one is a
+// lint error until it is.
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl Operator for ProfiledOperator {
     fn schema(&self) -> &[VarId] {
