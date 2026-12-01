@@ -241,7 +241,6 @@ fn is_vector_type(type_val: Option<&TypeValue>) -> bool {
     )
 }
 
-/// Check if map is a @list container
 /// Whether `entry`'s container is a list.
 fn has_list_container(entry: Option<&ContextEntry>) -> bool {
     entry
@@ -249,6 +248,7 @@ fn has_list_container(entry: Option<&ContextEntry>) -> bool {
         .is_some_and(|containers| containers.contains(&Container::List))
 }
 
+/// Check if map is a @list container
 fn is_list_item(map: &Map<String, JsonValue>) -> bool {
     (map.contains_key("@list") || map.contains_key("list"))
         && (map.len() == 1

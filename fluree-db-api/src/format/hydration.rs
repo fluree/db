@@ -251,15 +251,6 @@ fn reencode_level_for_view(
     }
 }
 
-/// Order then page a property's materialized values.
-///
-/// Ordering first is what makes paging meaningful: `offset`/`limit` over an
-/// unordered set would cut an arbitrary window.
-///
-/// A sort key reads from each value: `predicate: None` compares the values
-/// themselves, and a predicate compares the named entry of each expanded object.
-/// Values missing the key sort last in ascending order, so the ones that *have*
-/// it are the ones a `limit` keeps.
 /// The formatted leaves `values`, at positions `shown` of nested list
 /// `list`, as the items of its top-level list: each list it holds a
 /// `{"@list": [...]}` of its own. The leaves at `hidden` read as deleted.
@@ -306,6 +297,15 @@ fn apply_inner_list_modifiers(
     Ok(())
 }
 
+/// Order then page a property's materialized values.
+///
+/// Ordering first is what makes paging meaningful: `offset`/`limit` over an
+/// unordered set would cut an arbitrary window.
+///
+/// A sort key reads from each value: `predicate: None` compares the values
+/// themselves, and a predicate compares the named entry of each expanded object.
+/// Values missing the key sort last in ascending order, so the ones that *have*
+/// it are the ones a `limit` keeps.
 fn apply_nested_modifiers(
     values: &mut Vec<JsonValue>,
     modifiers: &NestedModifiers,
