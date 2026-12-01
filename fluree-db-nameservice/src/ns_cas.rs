@@ -142,6 +142,7 @@ fn empty_index_file(fence: Option<Fence>, frozen: bool) -> NsIndexFileV2 {
     NsIndexFileV2 {
         context: ns_context(),
         index: IndexRef { cid: None, t: 0 },
+        index_seq: 0,
         fence,
         frozen,
         extra: Default::default(),
@@ -324,10 +325,14 @@ where
                     actual: Some(current),
                 })));
             }
-            file.index = IndexRef {
+            let index = IndexRef {
                 cid: new.id.as_ref().map(ToString::to_string),
                 t: new.t,
             };
+            if !crate::ns_format::same_index(Some(&file.index), Some(&index)) {
+                file.index_seq += 1;
+            }
+            file.index = index;
             Ok(CasAction::Write(serialize_json(&file)?))
         })
         .await?;

@@ -571,6 +571,9 @@ pub struct NameServiceState {
     /// every field above, so a snapshot taken before them still decodes
     /// through [`NameServiceStateV3`].
     pub reasoning_indexes: HashMap<String, StoredReasoningIndexes>,
+    /// How many times each branch's index head has changed: the record's
+    /// `index_seq`. Counted as commands apply, so every member agrees.
+    pub index_seqs: HashMap<RefKey, u64>,
 }
 
 /// A branch's reasoning-indexes document: its compare-and-swap version and the
@@ -729,6 +732,7 @@ impl From<NameServiceStateV3> for NameServiceState {
             erasure_cleanup: v3.erasure_cleanup,
             membership_index: v3.membership_index,
             reasoning_indexes: HashMap::new(),
+            index_seqs: HashMap::new(),
         }
     }
 }
@@ -1853,14 +1857,14 @@ impl NameServiceState {
         .expect("a state encodes")
     }
 
-    /// `snapshot`, of a state with no reasoning indexes, cut short within
-    /// its erasure state: without the empty reasoning-indexes map appended
-    /// after it (one byte), and one byte more. Cut after the erasure state
-    /// exactly, it would be a whole snapshot of the layout before, and
-    /// restore the same state.
+    /// `snapshot`, of a state with no reasoning indexes or index counts, cut
+    /// short within its erasure state: without the empty reasoning-indexes
+    /// and index-count maps appended after it (one byte each), and one byte
+    /// more. Cut after the erasure state exactly, it would be a whole
+    /// snapshot of the layout before, and restore the same state.
     #[cfg(test)]
     pub(crate) fn cut_within_erasure_state(snapshot: &[u8]) -> &[u8] {
-        &snapshot[..snapshot.len() - 2]
+        &snapshot[..snapshot.len() - 3]
     }
 
     /// Restore state machine state from snapshot bytes produced by
@@ -1920,7 +1924,14 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
     let adds_holders = erasure::adds_holders(&command);
     let importing = erasure::importing(state, &command);
     let refs = state.refs.len();
+    let index_key = index_branch(&command);
+    let index_before = index_key
+        .as_ref()
+        .map(|key| state.refs.get(key).and_then(|r| r.index.clone()));
     let response = apply_fenced(state, command, log_index);
+    if let (Some(key), Some(before)) = (index_key, index_before) {
+        count_index_change(state, key, before);
+    }
     let imported = importing
         .is_some_and(|(key, before)| state.refs.get(&key).map(|r| &r.head) != before.as_ref());
     if state.erasure.tracking && (adds_holders || imported || state.refs.len() > refs) {
@@ -1944,6 +1955,44 @@ fn apply_fenced(state: &mut NameServiceState, command: Command, log_index: u64) 
         None => {}
     }
     apply_admitted(state, command, log_index)
+}
+
+/// The branch whose index head `command` may change.
+fn index_branch(command: &Command) -> Option<RefKey> {
+    match command {
+        Command::Fenced { command, .. } => index_branch(command),
+        Command::AdvanceIndexHead(args) | Command::RewriteIndexHead(args) => {
+            Some(RefKey::new(&args.ledger_id, &args.branch))
+        }
+        Command::ResetHead {
+            ledger_id, branch, ..
+        }
+        | Command::DropBranch {
+            ledger_id, branch, ..
+        }
+        | Command::PurgeBranch {
+            ledger_id, branch, ..
+        } => Some(RefKey::new(ledger_id, branch)),
+        Command::CompareAndSetRef(args) => Some(RefKey::new(&args.ledger_id, &args.branch)),
+        Command::ClearFrozenIndex { key } => Some(key.clone()),
+        Command::InsertBranchRecord(record) => Some(record.key.clone()),
+        _ => None,
+    }
+}
+
+/// Count a change of `key`'s index head from `before` in its
+/// [`NameServiceState::index_seqs`], and forget the count of a branch whose
+/// ref is gone.
+fn count_index_change(state: &mut NameServiceState, key: RefKey, before: Option<IndexState>) {
+    match state.refs.get(&key) {
+        None => {
+            state.index_seqs.remove(&key);
+        }
+        Some(entry) if entry.index != before => {
+            *state.index_seqs.entry(key).or_insert(0) += 1;
+        }
+        Some(_) => {}
+    }
 }
 
 /// The branch a write covered by the fence changes. The commit worker's

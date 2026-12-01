@@ -86,6 +86,9 @@ struct LedgerSseRecord {
     #[serde(default)]
     index_head_id: Option<String>,
     index_t: i64,
+    /// `0` from a server that does not count index head changes.
+    #[serde(default)]
+    index_seq: u64,
     retracted: bool,
     #[serde(default)]
     source_branch: Option<String>,
@@ -197,6 +200,7 @@ fn ledger_sse_to_ns_record(ledger_id: LedgerId, record: LedgerSseRecord) -> NsRe
             .index_head_id
             .and_then(|s| s.parse::<ContentId>().ok()),
         index_t: record.index_t,
+        index_seq: record.index_seq,
         default_context: None,
         retracted: record.retracted,
         source_branch: record.source_branch,

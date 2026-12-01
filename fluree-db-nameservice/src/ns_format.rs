@@ -65,6 +65,15 @@ pub(crate) struct NsFileV2 {
     #[serde(rename = "f:ledgerIndex", skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexRef>,
 
+    /// How many times a reset has changed `index`. The record's
+    /// [`crate::NsRecord::index_seq`] adds the index file's count.
+    #[serde(
+        rename = "f:indexSeq",
+        default,
+        skip_serializing_if = "crate::is_zero_u64"
+    )]
+    pub index_seq: u64,
+
     #[serde(rename = "f:status")]
     pub status: String,
 
@@ -158,6 +167,7 @@ impl NsFileV2 {
                 cid: Some(id.to_string()),
                 t: record.index_t,
             }),
+            index_seq: record.index_seq,
             status: if record.frozen {
                 STATUS_FROZEN.to_string()
             } else if record.retracted {
@@ -212,6 +222,7 @@ impl NsFileV2 {
             commit_t: self.t,
             index_head_id: parse(self.index.as_ref().and_then(|i| i.cid.as_deref())),
             index_t: self.index.as_ref().map(|i| i.t).unwrap_or(0),
+            index_seq: self.index_seq,
             default_context: self
                 .default_context_cid
                 .as_deref()
@@ -228,7 +239,10 @@ impl NsFileV2 {
             config_version: self.config_v,
         };
         // READ-TIME merge rule: the index file wins at equal or higher t.
+        // Each file counts its own head changes, so their sum rises with
+        // every change of the merged head.
         if let Some(index_data) = index_file.filter(|f| f.fence == record.fence) {
+            record.index_seq += index_data.index_seq;
             if index_data.index.t >= record.index_t {
                 record.index_head_id = parse(index_data.index.cid.as_deref());
                 record.index_t = index_data.index.t;
@@ -292,10 +306,33 @@ impl NsFileV2 {
             .as_ref()
             .map(std::string::ToString::to_string);
         self.t = snapshot.commit_t;
-        self.index = snapshot.index_head_id.as_ref().map(|id| IndexRef {
+        let index = snapshot.index_head_id.as_ref().map(|id| IndexRef {
             cid: Some(id.to_string()),
             t: snapshot.index_t,
         });
+        if !same_index(self.index.as_ref(), index.as_ref()) {
+            self.index_seq += 1;
+        }
+        self.index = index;
+    }
+}
+
+/// The count an index file written under `fence` over `existing` carries:
+/// one more than the file it replaces, when that file is the same
+/// incarnation's.
+pub(crate) fn next_index_seq(existing: Option<&NsIndexFileV2>, fence: Option<crate::Fence>) -> u64 {
+    existing
+        .filter(|e| e.fence == fence)
+        .map_or(0, |e| e.index_seq)
+        + 1
+}
+
+/// Whether two index heads name the same root at the same `t`.
+pub(crate) fn same_index(a: Option<&IndexRef>, b: Option<&IndexRef>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.t == b.t && a.cid == b.cid,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -342,6 +379,15 @@ pub(crate) struct NsIndexFileV2 {
 
     #[serde(rename = "f:ledgerIndex")]
     pub index: IndexRef,
+
+    /// How many times `index` has changed in this file. The record's
+    /// [`crate::NsRecord::index_seq`] adds the main file's count.
+    #[serde(
+        rename = "f:indexSeq",
+        default,
+        skip_serializing_if = "crate::is_zero_u64"
+    )]
+    pub index_seq: u64,
 
     /// The fence of the record this index file belongs to. A file whose fence
     /// differs from its record's was left by an earlier incarnation.
@@ -470,6 +516,7 @@ mod tests {
             commit_cid: Some(ContentId::new(ContentKind::Commit, b"c").to_string()),
             t: 9,
             index: inline_index,
+            index_seq: 0,
             status: "ready".to_string(),
             default_context_cid: None,
             status_v: None,
@@ -493,6 +540,7 @@ mod tests {
                 cid: Some(c.to_string()),
                 t,
             },
+            index_seq: 0,
             fence: None,
             frozen: false,
             extra: Default::default(),

@@ -375,6 +375,7 @@ fn record_from_state(
             record.index_head_id = Some(index.head.clone());
             record.index_t = index.t;
         }
+        record.index_seq = state.index_seqs.get(&ref_key).copied().unwrap_or(0);
         record.source_branch = entry.source_branch.clone();
         record.branches = entry.branches;
     }

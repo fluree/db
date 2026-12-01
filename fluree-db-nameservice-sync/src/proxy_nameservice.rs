@@ -55,6 +55,9 @@ struct NsRecordResponse {
     commit_t: i64,
     index_head_id: Option<String>,
     index_t: i64,
+    /// `0` from a server that does not count index head changes.
+    #[serde(default)]
+    index_seq: u64,
     #[serde(default)]
     default_context: Option<String>,
     retracted: bool,
@@ -103,6 +106,7 @@ impl NsRecordResponse {
             commit_t: self.commit_t,
             index_head_id: self.index_head_id.and_then(|s| s.parse::<ContentId>().ok()),
             index_t: self.index_t,
+            index_seq: self.index_seq,
             default_context: self
                 .default_context
                 .and_then(|s| s.parse::<ContentId>().ok()),
@@ -542,6 +546,7 @@ mod tests {
             commit_t: 42,
             index_head_id: None,
             index_t: 40,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -571,6 +576,7 @@ mod tests {
             commit_t: 42,
             index_head_id: Some(ContentId::new(ContentKind::IndexRoot, b"i").to_string()),
             index_t: 40,
+            index_seq: 0,
             default_context: None,
             retracted,
             config_id: None,
@@ -626,6 +632,7 @@ mod tests {
             commit_t: 0,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -654,6 +661,7 @@ mod tests {
             commit_t: 7,
             index_head_id: None,
             index_t: 5,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -697,6 +705,7 @@ mod tests {
             commit_t: 10,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,
@@ -721,6 +730,7 @@ mod tests {
             commit_t: 10,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             config_id: None,

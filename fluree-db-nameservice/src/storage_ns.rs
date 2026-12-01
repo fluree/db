@@ -23,7 +23,8 @@ use crate::binding::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, ns_context, parse_record, IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, IndexRef, NsFileV2, NsIndexFileV2,
+    NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -1049,6 +1050,9 @@ where
         // reset too, or the index could not move back.
         self.cas_update::<NsIndexFileV2, _>(&index_key, move |existing| {
             existing.map(|mut file| {
+                if file.index.t != index.t || file.index.cid != index.cid {
+                    file.index_seq += 1;
+                }
                 file.index = index.clone();
                 file
             })
@@ -1167,6 +1171,7 @@ where
                             cid: Some(cid_str.clone()),
                             t: index_t,
                         },
+                        index_seq: next_index_seq(existing.as_ref(), fence),
                         fence,
                         frozen: false,
                         extra: Default::default(),
@@ -1202,8 +1207,13 @@ where
                 &index_key,
                 move |current| index_admits(current, fence),
                 move |existing| {
+                    // Allow equal; the same root again changes nothing.
                     let should_update = match &existing {
-                        Some(file) => index_t >= file.index.t, // Allow equal
+                        Some(file) => {
+                            index_t > file.index.t
+                                || (index_t == file.index.t
+                                    && file.index.cid.as_deref() != Some(cid_str.as_str()))
+                        }
                         None => true,
                     };
 
@@ -1214,6 +1224,7 @@ where
                                 cid: Some(cid_str.clone()),
                                 t: index_t,
                             },
+                            index_seq: next_index_seq(existing.as_ref(), fence),
                             fence,
                             frozen: false,
                             extra: Default::default(),
@@ -2670,6 +2681,7 @@ mod tests {
         let stale = NsIndexFileV2 {
             context: ns_context(),
             index: IndexRef { cid: None, t: 0 },
+            index_seq: 0,
             fence: Some(Fence::generate()),
             frozen: false,
             extra: Default::default(),

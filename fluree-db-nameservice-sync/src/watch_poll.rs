@@ -213,6 +213,7 @@ mod tests {
             commit_t,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             retracted: false,
             default_context: None,
             source_branch: None,

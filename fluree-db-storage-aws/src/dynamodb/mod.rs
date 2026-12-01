@@ -320,6 +320,11 @@ impl DynamoDbNameService {
             .and_then(|v| v.as_n().ok())
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        let index_seq: u64 = index
+            .and_then(|i| i.get(ATTR_INDEX_SEQ))
+            .and_then(|v| v.as_n().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
 
         let config = Self::find_item_by_sk(items, SK_CONFIG);
         let default_context = config
@@ -363,6 +368,7 @@ impl DynamoDbNameService {
             commit_t,
             index_head_id,
             index_t,
+            index_seq,
             default_context,
             retracted,
             source_branch,
@@ -503,6 +509,27 @@ impl DynamoDbNameService {
             .and_then(|item| item.get(ATTR_KIND))
             .and_then(|v| v.as_s().ok())
             .cloned())
+    }
+
+    /// `request` setting a head by `update_expr`, also counting the change in
+    /// [`ATTR_INDEX_SEQ`] when the head is the index head.
+    fn counting_index_change(
+        request: aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+        kind: RefKind,
+        update_expr: &str,
+    ) -> (
+        aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+        String,
+    ) {
+        match kind {
+            RefKind::IndexHead => (
+                request
+                    .expression_attribute_names("#iseq", ATTR_INDEX_SEQ)
+                    .expression_attribute_values(":one", AttributeValue::N("1".to_string())),
+                format!("{update_expr} ADD #iseq :one"),
+            ),
+            RefKind::CommitHead => (request, update_expr.to_string()),
+        }
     }
 
     /// Map RefKind → sort key value.
@@ -871,13 +898,15 @@ impl BranchLifecycle for DynamoDbNameService {
             .expression_attribute_values(":now", AttributeValue::N(now.clone()))
             .expression_attribute_names("#it", ATTR_INDEX_T)
             .expression_attribute_names("#ii", ATTR_INDEX_ID)
+            .expression_attribute_names("#iseq", ATTR_INDEX_SEQ)
+            .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
             .expression_attribute_values(":it", AttributeValue::N(snapshot.index_t.to_string()));
         if let Some(ref id) = snapshot.index_head_id {
             idx = idx
-                .update_expression("SET #ii = :iid, #it = :it, #ua = :now")
+                .update_expression("SET #ii = :iid, #it = :it, #ua = :now ADD #iseq :one")
                 .expression_attribute_values(":iid", AttributeValue::S(id.to_string()));
         } else {
-            idx = idx.update_expression("SET #it = :it, #ua = :now REMOVE #ii");
+            idx = idx.update_expression("SET #it = :it, #ua = :now REMOVE #ii ADD #iseq :one");
         }
 
         let head = lifecycle::fenced_update(head, None, fence);
@@ -1265,10 +1294,12 @@ impl DynamoDbNameService {
             .table_name(&self.table_name)
             .key(ATTR_PK, AttributeValue::S(pk.to_string()))
             .key(ATTR_SK, AttributeValue::S(SK_INDEX.to_string()))
-            .update_expression("SET #ii = :iid, #it = :t, #ua = :now");
+            .update_expression("SET #ii = :iid, #it = :t, #ua = :now ADD #iseq :one");
         lifecycle::fenced_update_item(request, Some(condition_expression), fence)
             .expression_attribute_names("#ii", ATTR_INDEX_ID)
             .expression_attribute_names("#it", ATTR_INDEX_T)
+            .expression_attribute_names("#iseq", ATTR_INDEX_SEQ)
+            .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
             .expression_attribute_names("#ua", ATTR_UPDATED_AT_MS)
             .expression_attribute_values(":iid", AttributeValue::S(index_id.to_string()))
             .expression_attribute_values(":t", AttributeValue::N(index_t.to_string()))
@@ -1290,8 +1321,15 @@ impl AdminPublisher for DynamoDbNameService {
         index_id: &ContentId,
     ) -> std::result::Result<(), NameServiceError> {
         let fence = basis.fence;
-        self.update_index_item(ledger_id, index_t, index_id, "#it <= :t", fence)
-            .await
+        // The same root again changes nothing, so it does not count.
+        self.update_index_item(
+            ledger_id,
+            index_t,
+            index_id,
+            "(#it < :t OR (#it = :t AND (attribute_not_exists(#ii) OR #ii <> :iid)))",
+            fence,
+        )
+        .await
     }
 }
 
@@ -1427,6 +1465,7 @@ impl RefPublisher for DynamoDbNameService {
             } else {
                 "SET #t = :new_t, #ua = :now"
             };
+            let (request, update_expr) = Self::counting_index_change(request, kind, update_expr);
 
             let result = request.update_expression(update_expr).send().await;
 
@@ -1479,6 +1518,7 @@ impl RefPublisher for DynamoDbNameService {
         } else {
             "SET #t = :new_t, #ua = :now"
         };
+        let (request, update_expr) = Self::counting_index_change(request, kind, update_expr);
 
         let result = request.update_expression(update_expr).send().await;
 

@@ -34,8 +34,8 @@ use crate::migration::{
 };
 use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
 use crate::ns_format::{
-    merge_heads, ns_context, parse_record, snapshot_index, IndexRef, NsFileV2, NsIndexFileV2,
-    NS_VERSION,
+    merge_heads, next_index_seq, ns_context, parse_record, snapshot_index, IndexRef, NsFileV2,
+    NsIndexFileV2, NS_VERSION,
 };
 use crate::WriteBasis;
 use crate::{
@@ -1066,6 +1066,9 @@ impl crate::BranchLifecycle for FileNameService {
                     return Ok(CasAction::Abort(()));
                 };
                 let mut file: NsIndexFileV2 = deserialize_json(data)?;
+                if file.index.t != index.t || file.index.cid != index.cid {
+                    file.index_seq += 1;
+                }
                 file.index = index.clone();
                 Ok(CasAction::Write(serialize_json(&file)?))
             })
@@ -1297,6 +1300,7 @@ impl IndexPublisher for FileNameService {
                             cid: Some(cid_str.clone()),
                             t: index_t,
                         },
+                        index_seq: next_index_seq(existing.as_ref(), fence),
                         fence,
                         frozen: false,
                         extra: Default::default(),
@@ -1338,8 +1342,12 @@ impl AdminPublisher for FileNameService {
                     if !index_admits(existing.as_ref(), fence) {
                         return Ok(CasAction::Abort(Err(FenceRefused)));
                     }
-                    // Allow equal
-                    let should_update = existing.as_ref().is_none_or(|e| index_t >= e.index.t);
+                    // Allow equal; the same root again changes nothing.
+                    let should_update = existing.as_ref().is_none_or(|e| {
+                        index_t > e.index.t
+                            || (index_t == e.index.t
+                                && e.index.cid.as_deref() != Some(cid_str.as_str()))
+                    });
 
                     if should_update {
                         let file = NsIndexFileV2 {
@@ -1348,6 +1356,7 @@ impl AdminPublisher for FileNameService {
                                 cid: Some(cid_str.clone()),
                                 t: index_t,
                             },
+                            index_seq: next_index_seq(existing.as_ref(), fence),
                             fence,
                             frozen: false,
                             extra: Default::default(),
@@ -1380,6 +1389,9 @@ impl AdminPublisher for FileNameService {
                 let mut file: NsIndexFileV2 = deserialize_json(data)?;
                 if !file.frozen {
                     return Ok(CasAction::Abort(false));
+                }
+                if file.index.cid.is_some() || file.index.t != 0 {
+                    file.index_seq += 1;
                 }
                 file.index = IndexRef { cid: None, t: 0 };
                 Ok(CasAction::Write(serialize_json(&file)?))
@@ -2072,6 +2084,7 @@ mod tests {
                     cid: Some(index.to_string()),
                     t: record.index_t,
                 },
+                index_seq: 0,
                 fence: None,
                 frozen: false,
                 extra: Default::default(),
@@ -2526,6 +2539,7 @@ mod tests {
         let stale = NsIndexFileV2 {
             context: ns_context(),
             index: IndexRef { cid: None, t: 0 },
+            index_seq: 0,
             fence: Some(Fence::generate()),
             frozen: false,
             extra: Default::default(),
