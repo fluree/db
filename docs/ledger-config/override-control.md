@@ -153,7 +153,7 @@ The usual choices:
 | Deployment | Who selects policy | Policy override control |
 |------------|--------------------|-------------------------|
 | Private application backend or embedded Fluree | The application, per request | None needed with no policy config. A ledger whose policy config is a fallback the application may replace names `f:OverrideAll`. |
-| Public-facing server | Verified identity, server config, or a fixed signed selection | None named: configured restrictions hold. |
+| Public-facing server | Verified identity, server config, or a fixed signed selection | None named: configured restrictions hold. A server's default policy class, or a credential's fixed selection, applies only where it matches the ledger's config; otherwise the request is refused with a 400. A server that requires authentication and lets each credential select names `f:OverrideAll`: a credential still bounds what its holder may select. |
 | Mixed: ordinary clients and a trusted application | The application for its requests; config for the rest | `f:IdentityRestricted` listing the application's verified identity. |
 
 A governed graph source (an Iceberg, SQL or Delta source registered with a
