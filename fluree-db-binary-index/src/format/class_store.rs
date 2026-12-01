@@ -196,11 +196,23 @@ impl ClassObject {
 }
 
 /// Encode an object from records in key order, compressing at
-/// `zstd_level`.
+/// `zstd_level`. Records whose body passes the section ceiling a reader
+/// accepts are refused with [`std::io::ErrorKind::FileTooLarge`], which a
+/// writer answers by splitting them.
 pub fn encode_records(
     kind: StoreObjectKind,
     records: &[ClassRecord],
     zstd_level: i32,
+) -> std::io::Result<Vec<u8>> {
+    encode_records_within(kind, records, zstd_level, MAX_SECTION_BYTES)
+}
+
+/// [`encode_records`] under a body ceiling of `max_body` bytes.
+pub fn encode_records_within(
+    kind: StoreObjectKind,
+    records: &[ClassRecord],
+    zstd_level: i32,
+    max_body: usize,
 ) -> std::io::Result<Vec<u8>> {
     let invalid = |msg: String| {
         std::io::Error::new(
@@ -222,12 +234,15 @@ pub fn encode_records(
     fluree_db_core::stats_wire::encode_class_tail_refs(&mut body, &graphs);
     // What the reader will decompress: a larger body would be written and
     // then refused.
-    if body.len() > MAX_SECTION_BYTES {
-        return Err(invalid(format!(
-            "{} records encode to {} bytes, past the {MAX_SECTION_BYTES}-byte section ceiling",
-            records.len(),
-            body.len()
-        )));
+    if body.len() > max_body {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!(
+                "class store: {} records encode to {} bytes, past the {max_body}-byte section ceiling",
+                records.len(),
+                body.len()
+            ),
+        ));
     }
     let frame = zstd::bulk::compress(&body, zstd_level)?;
     let len = |n: usize, what: &str| {

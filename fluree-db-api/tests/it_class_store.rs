@@ -285,3 +285,72 @@ async fn class_tables_in_the_store_serve_queries_ledger_info_and_installs() {
     assert_eq!(count_titles(&cold).await, (count, true));
     assert_eq!(default_graph_classes(&cold).await, indexed);
 }
+
+/// A bulk import past both budgets publishes its class tables in the store,
+/// exactly as an import within them keeps them inline.
+#[tokio::test]
+async fn a_bulk_import_past_its_budgets_publishes_class_tables_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("docs.trig"), trig()).unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    fluree
+        .create(INLINE)
+        .import(src.path())
+        .execute()
+        .await
+        .unwrap();
+    fluree
+        .create(LEDGER)
+        .import(src.path())
+        .stats_compaction(StatsCompactionPolicy {
+            class_detail_inline_bytes: 1,
+            class_union_inline_bytes: 1,
+            ..StatsCompactionPolicy::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+
+    let inline = root_of(&fluree, INLINE).await;
+    let inline_stats = inline.stats.clone().unwrap();
+    assert_eq!(inline_stats.class_placement, ClassPlacement::Inline);
+    let mut expected: Vec<ClassRecord> = inline_stats
+        .per_graph_classes()
+        .flat_map(|(g_id, classes)| {
+            classes.iter().map(move |entry| ClassRecord {
+                g_id,
+                entry: entry.clone(),
+            })
+        })
+        .collect();
+    expected.extend(
+        inline_stats
+            .classes
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|entry| ClassRecord {
+                g_id: UNION_GRAPH,
+                entry,
+            }),
+    );
+    expected.sort_by_key(ClassRecord::key);
+
+    let spilled = root_of(&fluree, LEDGER).await;
+    let stats = spilled.stats.clone().unwrap();
+    assert_eq!(stats.class_placement, ClassPlacement::AllInStore);
+    assert!(stats.classes.is_none());
+    assert_eq!(stats.per_graph_classes().count(), 0);
+    assert_eq!(stored_records(&fluree, &spilled).await, expected);
+
+    // And it serves as the inline one does.
+    assert!(count_titles(&fluree).await.1);
+    assert_eq!(
+        default_graph_classes(&fluree).await,
+        default_graph_classes_of(&fluree, INLINE).await
+    );
+}

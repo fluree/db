@@ -9,9 +9,9 @@
 //! again.
 
 use fluree_db_binary_index::format::class_store::{
-    encode_records, ClassKey, ClassRecord, UNION_GRAPH,
+    encode_records_within, ClassKey, ClassRecord, UNION_GRAPH,
 };
-use fluree_db_binary_index::format::stats_store::StoreObjectKind;
+use fluree_db_binary_index::format::stats_store::{StoreObjectKind, MAX_SECTION_BYTES};
 use fluree_db_binary_index::{ClassSegmentRef, ClassStoreRefs};
 use fluree_db_core::index_stats::{ClassPlacement, ClassStatEntry, IndexStats};
 use fluree_db_core::{ContentKind, ContentStore, GraphId};
@@ -37,44 +37,58 @@ pub(crate) fn inline_bytes(tables: &[(GraphId, &[ClassStatEntry])]) -> usize {
     buf.len()
 }
 
-/// Every per-graph class table in `stats` as class records, in key order.
-fn detail_records(stats: &IndexStats) -> Vec<ClassRecord> {
-    let mut records: Vec<ClassRecord> = stats
-        .per_graph_classes()
+/// Take every per-graph class table out of `stats` as class records, in key
+/// order, keeping whether its per-graph property stats are held apart (see
+/// `IndexStats::graphs_unfilled`). Tables only this build holds move.
+fn take_detail_records(stats: &mut IndexStats) -> Vec<ClassRecord> {
+    let mut tables: Vec<(GraphId, Vec<ClassStatEntry>)> = Vec::new();
+    for graph in stats.graphs.iter_mut().flatten() {
+        if let Some(classes) = graph.classes.take() {
+            tables.push((graph.g_id, classes.into_vec()));
+        }
+    }
+    if let Some(held) = stats.graph_classes.as_mut() {
+        tables.extend(held.drain(..).map(|(g_id, c)| (g_id, c.into_vec())));
+    }
+    let mut records: Vec<ClassRecord> = tables
+        .into_iter()
         .flat_map(|(g_id, classes)| {
-            classes.iter().map(move |entry| ClassRecord {
-                g_id,
-                entry: entry.clone(),
-            })
+            classes
+                .into_iter()
+                .map(move |entry| ClassRecord { g_id, entry })
         })
         .collect();
-    records.sort_by_key(ClassRecord::key);
+    sort_records(&mut records);
     records
 }
 
-/// The ledger-wide union in `stats` as class records under [`UNION_GRAPH`].
-fn union_records(stats: &IndexStats) -> Vec<ClassRecord> {
+/// Take the ledger-wide union out of `stats` as class records under
+/// [`UNION_GRAPH`].
+fn take_union_records(stats: &mut IndexStats) -> Vec<ClassRecord> {
     let mut records: Vec<ClassRecord> = stats
         .classes
-        .iter()
+        .take()
+        .into_iter()
         .flatten()
         .map(|entry| ClassRecord {
             g_id: UNION_GRAPH,
-            entry: entry.clone(),
+            entry,
         })
         .collect();
-    records.sort_by_key(ClassRecord::key);
+    sort_records(&mut records);
     records
 }
 
-/// Remove every per-graph class table from `stats`, keeping whether its
-/// per-graph property stats are held apart (see `IndexStats::graphs_unfilled`).
-fn strip_detail(stats: &mut IndexStats) {
-    for graph in stats.graphs.iter_mut().flatten() {
-        graph.classes = None;
-    }
-    if let Some(held) = stats.graph_classes.as_mut() {
-        held.clear();
+/// Key order, without cloning a key per comparison; tables built canonical
+/// are already in it.
+fn sort_records(records: &mut [ClassRecord]) {
+    let order = |a: &ClassRecord, b: &ClassRecord| {
+        a.g_id
+            .cmp(&b.g_id)
+            .then_with(|| a.entry.class_sid.cmp(&b.entry.class_sid))
+    };
+    if !records.is_sorted_by(|a, b| order(a, b).is_le()) {
+        records.sort_by(order);
     }
 }
 
@@ -99,9 +113,13 @@ pub async fn place_class_tables(
         .as_deref()
         .map_or(0, |union| inline_bytes(&[(UNION_GRAPH, union)]));
     let union_in_store = union_bytes > policy.class_union_inline_bytes;
-    let mut records = detail_records(stats);
+    let mut records = take_detail_records(stats);
     if union_in_store {
-        records.extend(union_records(stats));
+        // As decoding the root gives it: read from the store on attach.
+        records.extend(take_union_records(stats));
+        stats.class_placement = ClassPlacement::AllInStore;
+    } else {
+        stats.class_placement = ClassPlacement::DetailInStore;
     }
     tracing::debug!(
         detail_bytes,
@@ -110,14 +128,6 @@ pub async fn place_class_tables(
         records = records.len(),
         "class tables move to the statistics store"
     );
-    strip_detail(stats);
-    if union_in_store {
-        // As decoding the root gives it: read from the store on attach.
-        stats.classes = None;
-        stats.class_placement = ClassPlacement::AllInStore;
-    } else {
-        stats.class_placement = ClassPlacement::DetailInStore;
-    }
     put_class_records(cs, &records, policy).await.map(Some)
 }
 
@@ -132,14 +142,28 @@ pub(crate) async fn put_class_records(
     records: &[ClassRecord],
     policy: &StatsCompactionPolicy,
 ) -> Result<(ClassStoreRefs, usize)> {
-    put_class_records_capped(cs, records, policy, SEGMENT_MAX_BYTES).await
+    let caps = Caps {
+        object: SEGMENT_MAX_BYTES,
+        body: MAX_SECTION_BYTES,
+    };
+    put_class_records_capped(cs, records, policy, caps).await
+}
+
+/// Size bounds on class objects.
+#[derive(Clone, Copy)]
+struct Caps {
+    /// Compressed bytes past which a segment of several records splits.
+    object: usize,
+    /// Uncompressed body bytes a reader accepts: records past it split,
+    /// and a single record past it fails the write.
+    body: usize,
 }
 
 async fn put_class_records_capped(
     cs: &dyn ContentStore,
     records: &[ClassRecord],
     policy: &StatsCompactionPolicy,
-    max_bytes: usize,
+    caps: Caps,
 ) -> Result<(ClassStoreRefs, usize)> {
     let mut refs = ClassStoreRefs::default();
     if records.is_empty() {
@@ -147,17 +171,19 @@ async fn put_class_records_capped(
     }
     let (detail, union) = records.split_at(records.partition_point(|r| r.g_id != UNION_GRAPH));
     if union.is_empty() && detail.len() <= policy.hot_threshold_entries {
-        let bytes = encode(StoreObjectKind::Hot, detail)?;
-        if bytes.len() <= max_bytes {
-            let cid = put(cs, &bytes).await?;
-            refs.hot = Some(cid);
-            return Ok((refs, bytes.len()));
+        // Too large for one object: segments split it.
+        if let Some(bytes) = encode(StoreObjectKind::Hot, detail, caps.body)? {
+            if bytes.len() <= caps.object {
+                let cid = put(cs, &bytes).await?;
+                refs.hot = Some(cid);
+                return Ok((refs, bytes.len()));
+            }
         }
     }
     let mut written = 0;
     let target = policy.segment_target_entries.max(1);
     for chunk in detail.chunks(target).chain(union.chunks(target)) {
-        for (bytes, first, last, n) in encode_segments(chunk, max_bytes)? {
+        for (bytes, first, last, n) in encode_segments(chunk, caps)? {
             written += bytes.len();
             let cid = put(cs, &bytes).await?;
             refs.segments.push(ClassSegmentRef {
@@ -174,32 +200,51 @@ async fn put_class_records_capped(
 /// An encoded segment: its bytes, first and last keys, and record count.
 type EncodedClassSegment = (Vec<u8>, ClassKey, ClassKey, u32);
 
-/// `records` as one segment, or as pieces under `max_bytes` each (a single
-/// record past it stays one segment).
-fn encode_segments(records: &[ClassRecord], max_bytes: usize) -> Result<Vec<EncodedClassSegment>> {
-    let bytes = encode(StoreObjectKind::Segment, records)?;
-    if bytes.len() > max_bytes && records.len() > 1 {
-        let pieces = (bytes.len() * 4)
-            .div_ceil(max_bytes * 3)
-            .clamp(2, records.len());
-        let mut out = Vec::new();
-        for piece in records.chunks(records.len().div_ceil(pieces)) {
-            out.extend(encode_segments(piece, max_bytes)?);
+/// `records` as one segment, or as pieces under the caps each. A single
+/// record past the object cap stays one segment; one past the body ceiling
+/// fails, since no reader could take it.
+fn encode_segments(records: &[ClassRecord], caps: Caps) -> Result<Vec<EncodedClassSegment>> {
+    let pieces = match encode(StoreObjectKind::Segment, records, caps.body)? {
+        Some(bytes) if bytes.len() <= caps.object || records.len() == 1 => {
+            let first = records[0].key();
+            let last = records[records.len() - 1].key();
+            return Ok(vec![(bytes, first, last, records.len() as u32)]);
         }
-        return Ok(out);
+        Some(bytes) => (bytes.len() * 4).div_ceil(caps.object * 3),
+        None if records.len() == 1 => {
+            return Err(IndexerError::StorageWrite(format!(
+                "class store object: {:?} alone encodes past the {}-byte section ceiling",
+                records[0].key(),
+                caps.body
+            )));
+        }
+        None => 2,
+    };
+    let pieces = pieces.clamp(2, records.len());
+    let mut out = Vec::new();
+    for piece in records.chunks(records.len().div_ceil(pieces)) {
+        out.extend(encode_segments(piece, caps)?);
     }
-    let first = records[0].key();
-    let last = records[records.len() - 1].key();
-    Ok(vec![(bytes, first, last, records.len() as u32)])
+    Ok(out)
 }
 
-fn encode(kind: StoreObjectKind, records: &[ClassRecord]) -> Result<Vec<u8>> {
+/// `records` encoded, or `None` when their body passes `max_body`.
+fn encode(
+    kind: StoreObjectKind,
+    records: &[ClassRecord],
+    max_body: usize,
+) -> Result<Option<Vec<u8>>> {
     let level = match kind {
         StoreObjectKind::Hot => HOT_ZSTD_LEVEL,
         StoreObjectKind::Segment => SEGMENT_ZSTD_LEVEL,
     };
-    encode_records(kind, records, level)
-        .map_err(|e| IndexerError::StorageWrite(format!("class store object: {e}")))
+    match encode_records_within(kind, records, level, max_body) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => Ok(None),
+        Err(e) => Err(IndexerError::StorageWrite(format!(
+            "class store object: {e}"
+        ))),
+    }
 }
 
 async fn put(cs: &dyn ContentStore, bytes: &[u8]) -> Result<fluree_db_core::ContentId> {
@@ -349,11 +394,47 @@ mod tests {
             }
         };
         let records = vec![wide(1, "A"), wide(1, "B"), wide(2, "C")];
-        let (refs, _) = put_class_records_capped(&cs, &records, &policy(0, 0, 5_000), 2_000)
+        let caps = Caps {
+            object: 2_000,
+            body: MAX_SECTION_BYTES,
+        };
+        let (refs, _) = put_class_records_capped(&cs, &records, &policy(0, 0, 5_000), caps)
             .await
             .unwrap();
         assert!(refs.hot.is_none());
         assert_eq!(refs.segments.len(), 3, "one per wide class");
         assert_eq!(stored(&cs, &refs).await, records);
+
+        // Past the body ceiling together but not alone: they split rather
+        // than fail the build, as a hot object and as segments.
+        let one_body = {
+            let mut buf = Vec::new();
+            fluree_db_core::stats_wire::encode_class_tail_refs(
+                &mut buf,
+                &[(1, vec![&records[0].entry])],
+            );
+            buf.len()
+        };
+        let caps = Caps {
+            object: usize::MAX,
+            body: one_body + one_body / 2,
+        };
+        let cs = MemoryContentStore::new();
+        let (refs, _) = put_class_records_capped(&cs, &records, &policy(0, 0, 5_000), caps)
+            .await
+            .unwrap();
+        assert!(refs.hot.is_none());
+        assert_eq!(refs.segments.len(), 3);
+        assert_eq!(stored(&cs, &refs).await, records);
+
+        // One record past it alone fails.
+        let caps = Caps {
+            object: usize::MAX,
+            body: one_body / 2,
+        };
+        let err = put_class_records_capped(&cs, &records, &policy(0, 0, 5_000), caps)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("alone"), "{err}");
     }
 }

@@ -250,6 +250,10 @@ pub struct ImportConfig {
     /// Target rows per leaf. Default:
     /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
     pub leaf_rows: usize,
+    /// Where the statistics store puts what the import collects, and when
+    /// class tables leave the index root, as a build's
+    /// `IndexerConfig::stats_compaction` decides for it.
+    pub stats_compaction: fluree_db_indexer::StatsCompactionPolicy,
     /// Optional progress callback invoked at key pipeline milestones.
     pub progress: Option<ProgressFn>,
     /// Optional execution tracker. When enabled, fuel is charged per chunk
@@ -326,6 +330,7 @@ impl Default for ImportConfig {
             coalesce_small_files_threshold: 64,
             leaflet_rows: fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS,
             leaf_rows: fluree_db_indexer::config::DEFAULT_LEAF_ROWS,
+            stats_compaction: Default::default(),
             progress: None,
             tracker: Tracker::disabled(),
             ndjson_first_line_context: FirstLineContextPolicy::Auto,
@@ -3312,6 +3317,14 @@ impl<'a> ImportBuilder<'a> {
     /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
     pub fn leaf_rows(mut self, n: usize) -> Self {
         self.config.leaf_rows = n;
+        self
+    }
+
+    /// Set the statistics store's compaction policy, which also holds the
+    /// class tables' inline budgets. Default:
+    /// [`fluree_db_indexer::StatsCompactionPolicy::default`].
+    pub fn stats_compaction(mut self, policy: fluree_db_indexer::StatsCompactionPolicy) -> Self {
+        self.config.stats_compaction = policy;
         self
     }
 
@@ -6866,6 +6879,7 @@ where
             Vec<fluree_db_indexer::stats::EncodedSegment>,
         );
 
+        let segment_target_entries = config.stats_compaction.segment_target_entries;
         let mut v3_handle = tokio::task::spawn_blocking(
             move || -> std::result::Result<
                 (
@@ -7078,8 +7092,7 @@ where
                         let segments = fluree_db_indexer::stats::encode_stats_segments(
                             &output.0.graphs,
                             &registers,
-                            fluree_db_indexer::StatsCompactionPolicy::default()
-                                .segment_target_entries,
+                            segment_target_entries,
                         )
                         .map_err(|e| ImportError::IndexBuild(e.to_string()))?;
                         drop(registers);
@@ -7333,7 +7346,7 @@ where
                 fluree_db_indexer::stats::put_build_store(
                     content_store.as_ref(),
                     stats_segments,
-                    &fluree_db_indexer::StatsCompactionPolicy::default(),
+                    &config.stats_compaction,
                 )
                 .await
                 .map(|(refs, _)| refs)
@@ -7572,7 +7585,7 @@ where
             Some(stats) => fluree_db_indexer::stats::place_class_tables(
                 content_store.as_ref(),
                 stats,
-                &fluree_db_indexer::StatsCompactionPolicy::default(),
+                &config.stats_compaction,
             )
             .await
             .map_err(|e| ImportError::Upload(e.to_string()))?

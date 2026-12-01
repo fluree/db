@@ -53,6 +53,14 @@ pub fn sort_classes(classes: &mut [ClassStatEntry]) {
 }
 
 impl<T> SharedList<T> {
+    /// The table itself, copied only if another snapshot holds it.
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        Arc::unwrap_or_clone(self.0)
+    }
+
     /// The table to change, copied first if another snapshot holds it.
     pub fn make_mut(&mut self) -> &mut Vec<T>
     where
