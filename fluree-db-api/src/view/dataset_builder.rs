@@ -101,7 +101,8 @@ macro_rules! build_dataset_view_from_spec {
             // that member, not enumerated: `GRAPH <L:main@t:2>` and
             // `GRAPH <urn:fluree:L:main@t:2>` read `FROM NAMED <L@t:2>`. A
             // pinned member also answers to its address with no time (`L`,
-            // `L:main`), when it alone claims it and no member is named it.
+            // `L:main`), when no member is named it. An address several
+            // members claim reaches none, and `GRAPH` naming it is refused.
             // A graph source in the default graph is named by its id.
             let named_by_address =
                 named_by_address

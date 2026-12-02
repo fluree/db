@@ -3899,7 +3899,8 @@ async fn connection_graph_names(fluree: &MemoryFluree, sparql: &str) -> Vec<(Str
 /// A pinned `FROM NAMED` member is named as written, pin included, so
 /// `GRAPH <L@t:1>` matches it and two pins of one ledger are two members
 /// with two `?g` bindings. Its old, time-stripped name still answers
-/// `GRAPH <L>` while exactly one member claims it.
+/// `GRAPH <L>` while exactly one member claims it, and is refused once two
+/// do (it used to read nothing).
 #[tokio::test]
 async fn pinned_from_named_members_are_named_as_written() {
     assert_index_defaults();
@@ -3940,12 +3941,42 @@ async fn pinned_from_named_members_are_named_as_written() {
         vec![pair("nm:main", "Alice")]
     );
 
-    // ...and names nothing once two do.
+    // ...and is refused once two do: it could mean either.
     let sparql = q(
         "FROM NAMED <nm:main@t:1> FROM NAMED <nm:main@t:2>",
         "<nm:main>",
     );
-    assert!(connection_graph_names(&fluree, &sparql).await.is_empty());
+    let err = connection_query_error(&fluree, &sparql).await;
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(
+        err.to_string()
+            .contains("GRAPH <nm:main> could mean <nm:main@t:1> or <nm:main@t:2>"),
+        "{err}"
+    );
+}
+
+/// The error a connection SPARQL query is refused with.
+async fn connection_query_error(fluree: &MemoryFluree, sparql: &str) -> fluree_db_api::ApiError {
+    fluree
+        .query_from()
+        .sparql(sparql)
+        .format(fluree_db_api::FormatterConfig::sparql_json())
+        .execute_formatted()
+        .await
+        .expect_err(sparql)
+}
+
+/// The error a connection JSON-LD query is refused with.
+async fn connection_jsonld_error(
+    fluree: &MemoryFluree,
+    query: &JsonValue,
+) -> fluree_db_api::ApiError {
+    fluree
+        .query_from()
+        .jsonld(query)
+        .execute_formatted()
+        .await
+        .expect_err(&query.to_string())
 }
 
 /// `(g, name)` pairs of a connection JSON-LD query selecting `?g` and
@@ -4225,19 +4256,6 @@ async fn a_members_own_address_outranks_a_pins_claim() {
             "{both} GRAPH <{graph}>"
         );
     }
-
-    // Two pins claim the address with no time, whichever way each spells it,
-    // so no spelling of it answers. (Before, `sp` and `sp:main` were two texts
-    // and read one pin each.)
-    let two_pins = "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:2>";
-    for graph in ["sp", "sp:main"] {
-        assert!(
-            connection_graph_names(&fluree, &names(two_pins, graph))
-                .await
-                .is_empty(),
-            "{two_pins} GRAPH <{graph}>"
-        );
-    }
 }
 
 /// Members that read one address at one time under one per-source policy are
@@ -4344,6 +4362,152 @@ async fn two_spellings_of_one_member_are_one_member() {
             expected,
             "{query}"
         );
+    }
+}
+
+/// A `GRAPH` name the dataset's naming rules give to two or more members is
+/// refused with a 400 naming them, rather than read as an empty graph: two
+/// pins claim one address with no time, however each spells it, or two members
+/// spell one address with different per-source options. The name is checked
+/// when the query is planned, so a block that would never run is refused too.
+/// Each member's own name, and any other spelling of it, still reads it; a name
+/// that reaches no member still reads an empty graph (SPARQL 1.1 §18.6); and a
+/// `?g` a row binds to the contested name reads nothing.
+#[tokio::test]
+async fn a_graph_name_two_members_claim_is_refused() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let commit = seed_spelled_ledger(&fluree).await;
+    let c = &commit[..12];
+    let q = |dataset: &str, graph: &str| {
+        format!(
+            "PREFIX schema: <http://schema.org/> SELECT ?g ?name {dataset} \
+             WHERE {{ BIND(<{graph}> AS ?g) GRAPH <{graph}> {{ ?s schema:name ?name }} }}"
+        )
+    };
+    let pair = |g: &str, n: &str| (g.to_string(), n.to_string());
+    let three = format!(
+        "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:2> FROM NAMED <urn:fluree:sp@commit:{c}>"
+    );
+    let three_members = format!("<sp@t:1>, <sp:main@t:2> or <urn:fluree:sp@commit:{c}>");
+
+    for (dataset, claimants) in [
+        (
+            "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:2>",
+            "<sp@t:1> or <sp:main@t:2>",
+        ),
+        (
+            "FROM NAMED <sp@t:1> FROM NAMED <sp@t:2>",
+            "<sp@t:1> or <sp@t:2>",
+        ),
+        (three.as_str(), three_members.as_str()),
+    ] {
+        for graph in ["sp", "sp:main", "urn:fluree:sp:main"] {
+            let err = connection_query_error(&fluree, &q(dataset, graph)).await;
+            assert_eq!(err.status_code(), 400, "{dataset} GRAPH <{graph}>: {err}");
+            let expected = format!(
+                "GRAPH <{graph}> could mean {claimants}; name one as the dataset clause wrote it"
+            );
+            assert!(
+                err.to_string().contains(&expected),
+                "{dataset} GRAPH <{graph}>: {err}"
+            );
+        }
+    }
+
+    let two_pins = "FROM NAMED <sp@t:1> FROM NAMED <sp:main@t:2>";
+    // Refused at plan time: inside an OPTIONAL that might never run, too.
+    let err = connection_query_error(
+        &fluree,
+        &format!(
+            "PREFIX schema: <http://schema.org/> SELECT ?name {two_pins} \
+             WHERE {{ OPTIONAL {{ GRAPH <sp> {{ ?s schema:name ?name }} }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(err.status_code(), 400, "{err}");
+
+    // A member's own name, or another spelling of it, reads that member.
+    for (graph, expected) in [
+        ("sp@t:1", vec![pair("sp@t:1", "Alice")]),
+        (
+            "urn:fluree:sp:main@t:1",
+            vec![pair("urn:fluree:sp:main@t:1", "Alice")],
+        ),
+        (
+            "sp:main@t:2",
+            vec![pair("sp:main@t:2", "Alice"), pair("sp:main@t:2", "Dave")],
+        ),
+        // A name no member answers to reads an empty graph.
+        ("sp:dev", vec![]),
+    ] {
+        assert_eq!(
+            connection_graph_names(&fluree, &q(two_pins, graph)).await,
+            expected,
+            "{two_pins} GRAPH <{graph}>"
+        );
+    }
+
+    // A `?g` bound at run time can't be refused before the query runs: it
+    // reads nothing.
+    let sparql = format!(
+        "PREFIX schema: <http://schema.org/> SELECT ?g ?name {two_pins} \
+         WHERE {{ VALUES ?g {{ <sp> }} GRAPH ?g {{ ?s schema:name ?name }} }}"
+    );
+    assert!(connection_graph_names(&fluree, &sparql).await.is_empty());
+
+    // JSON-LD: the same two pins, and two members whose `@id`s spell one
+    // address with different times (`t` keys) or policies.
+    for (from_named, graph, claimants) in [
+        (
+            json!(["sp@t:1", "sp:main@t:2"]),
+            "sp:main",
+            "<sp@t:1> or <sp:main@t:2>",
+        ),
+        (
+            json!([{"@id": "sp", "t": 1}, {"@id": "sp:main", "t": 2}]),
+            "urn:fluree:sp:main",
+            "<sp> or <sp:main>",
+        ),
+        (
+            json!(["sp@t:1", {"@id": "sp:main@t:1", "policy": {"default-allow": true}}]),
+            "urn:fluree:sp@t:1",
+            "<sp@t:1> or <sp:main@t:1>",
+        ),
+    ] {
+        let query = json!({
+            "@context": {"schema": "http://schema.org/"},
+            "fromNamed": from_named,
+            "select": ["?name"],
+            "where": [["graph", graph, {"@id": "?s", "schema:name": "?name"}]]
+        });
+        let err = connection_jsonld_error(&fluree, &query).await;
+        assert_eq!(err.status_code(), 400, "{query}: {err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("GRAPH <{graph}> could mean {claimants}")),
+            "{query}: {err}"
+        );
+    }
+    // Each member's own name still reads it.
+    for (graph, expected) in [
+        ("sp", json!([["Alice"]])),
+        ("sp:main", json!([["Alice"], ["Dave"]])),
+    ] {
+        let query = json!({
+            "@context": {"schema": "http://schema.org/"},
+            "fromNamed": [{"@id": "sp", "t": 1}, {"@id": "sp:main", "t": 2}],
+            "select": ["?name"],
+            "where": [["graph", graph, {"@id": "?s", "schema:name": "?name"}]],
+            "orderBy": ["?name"]
+        });
+        let rows = fluree
+            .query_from()
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(rows, expected, "{query}");
     }
 }
 

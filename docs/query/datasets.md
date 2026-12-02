@@ -590,6 +590,7 @@ Query multiple ledgers at the same point in time:
 |-------|-------|------------|
 | Duplicate alias | Same `alias` used twice in dataset spec | Use unique aliases for each source |
 | Alias collision | `alias` matches an existing `@id` | Choose a different alias name |
+| Ambiguous graph name | A `GRAPH` name could mean two or more named members: two pins of one ledger claim it without a time (`GRAPH <mydb>` over `mydb@t:5` and `mydb@t:7`), or two members spell one address with different times or policies | Name one member as the dataset clause wrote it (`GRAPH <mydb@t:5>`), or give the members aliases |
 | Ambiguous graph selector | Both `#txn-meta` fragment AND `graph` field specified | Use only one method |
 | Unknown ledger | Ledger reference not found | Verify ledger exists and is accessible |
 | Unknown graph IRI | Graph IRI not found in ledger | Verify graph was ingested and indexed |
@@ -610,6 +611,15 @@ Query multiple ledgers at the same point in time:
   "error": "Ambiguous graph selector: cannot specify both #txn-meta fragment and graph field"
 }
 ```
+
+**Ambiguous graph name** (`FROM NAMED <mydb@t:5> FROM NAMED <mydb:main@t:7>` with `GRAPH <mydb>`):
+```json
+{
+  "error": "GRAPH <mydb> could mean <mydb@t:5> or <mydb:main@t:7>; name one as the dataset clause wrote it"
+}
+```
+
+A `GRAPH` name that reaches no member is not an error: it reads an empty graph (SPARQL 1.1 §18.6).
 
 ## SPARQL Execution Modes
 

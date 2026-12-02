@@ -116,8 +116,8 @@ impl GraphReads {
 /// A dataset query calls this once, before planning, with the member each
 /// spelling of a member's name reaches, so every reader of the plan sees that
 /// member's own name.
-pub fn rename_graphs(query: &mut Query, rename: &dyn Fn(&str) -> Option<Arc<str>>) {
-    let renamer = GraphRenamer(rename);
+pub fn rename_graphs(query: &mut Query, rename: &mut dyn FnMut(&str) -> Option<Arc<str>>) {
+    let mut renamer = GraphRenamer(rename);
     renamer.patterns(&mut query.patterns);
     renamer.solution_modifiers(query.grouping.as_mut(), &mut query.order_binds);
     if let Some(post_values) = &mut query.post_values {
@@ -128,15 +128,18 @@ pub fn rename_graphs(query: &mut Query, rename: &dyn Fn(&str) -> Option<Arc<str>
 }
 
 /// [`rename_graphs`] for a WHERE with no solution modifiers (an update's).
-pub fn rename_pattern_graphs(patterns: &mut [Pattern], rename: &dyn Fn(&str) -> Option<Arc<str>>) {
+pub fn rename_pattern_graphs(
+    patterns: &mut [Pattern],
+    rename: &mut dyn FnMut(&str) -> Option<Arc<str>>,
+) {
     GraphRenamer(rename).patterns(patterns);
 }
 
 /// The walk of [`rename_graphs`], over the patterns [`GraphReads`] reads.
-struct GraphRenamer<'r>(&'r dyn Fn(&str) -> Option<Arc<str>>);
+struct GraphRenamer<'r>(&'r mut dyn FnMut(&str) -> Option<Arc<str>>);
 
 impl GraphRenamer<'_> {
-    fn patterns(&self, patterns: &mut [Pattern]) {
+    fn patterns(&mut self, patterns: &mut [Pattern]) {
         for pattern in patterns {
             match pattern {
                 Pattern::Graph { name, patterns } => {
@@ -182,7 +185,7 @@ impl GraphRenamer<'_> {
     }
 
     fn solution_modifiers(
-        &self,
+        &mut self,
         grouping: Option<&mut Grouping>,
         order_binds: &mut [(VarId, Expression)],
     ) {
@@ -194,7 +197,7 @@ impl GraphRenamer<'_> {
         }
     }
 
-    fn expression(&self, expr: &mut Expression) {
+    fn expression(&mut self, expr: &mut Expression) {
         expr.for_each_embedded_patterns_mut(&mut |patterns| self.patterns(patterns));
     }
 }
@@ -329,7 +332,9 @@ mod tests {
                 "where": [{"@id": "?x", "ex:title": "?t"}, pattern]
             });
             let mut parsed = parse_query(&query, &snapshot, &mut vars, None).expect("parses");
-            rename_graphs(&mut parsed, &|name| (name == G).then(|| Arc::from(RENAMED)));
+            rename_graphs(&mut parsed, &mut |name| {
+                (name == G).then(|| Arc::from(RENAMED))
+            });
             let mut expected = GraphReads::of(&parsed).named;
             expected.remove("http://example.org/outer");
             assert_eq!(expected, named(&[RENAMED]).named, "{pattern}");

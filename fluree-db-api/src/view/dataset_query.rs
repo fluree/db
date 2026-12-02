@@ -618,8 +618,9 @@ impl Fluree {
     ) -> Result<ExecutableQuery> {
         let mut executable = prepare_for_execution(parsed);
         // Each `GRAPH <name>` that spells a member's name another way reads
-        // that member by its own name from here on.
-        dataset.rename_graphs(&mut executable.query);
+        // that member by its own name from here on; one that could mean
+        // several members is refused here, before anything runs.
+        dataset.rename_graphs(&mut executable.query)?;
 
         // A history/changes dataset takes no config reasoning defaults: a
         // from–to range has no single state to derive entailments against,

@@ -3573,7 +3573,7 @@ async fn stream_where_into_accumulator(
     }
     // Each `GRAPH <name>` the WHERE spells reads its graph by the key the
     // dataset holds it under, resolved here once rather than at every lookup.
-    fluree_db_query::ir::rename_pattern_graphs(&mut query_patterns, &|name| {
+    fluree_db_query::ir::rename_pattern_graphs(&mut query_patterns, &mut |name| {
         runtime_dataset
             .member_name(name)
             .filter(|member| member.as_ref() != name)

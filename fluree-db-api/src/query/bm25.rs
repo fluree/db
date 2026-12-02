@@ -41,7 +41,7 @@ impl Fluree {
 
         // Build executable query
         let mut executable = ExecutableQuery::simple(parsed.clone());
-        dataset.rename_graphs(&mut executable.query);
+        dataset.rename_graphs(&mut executable.query)?;
 
         // Create index provider for graph source support (implements both BM25 and Vector)
         let provider = FlureeIndexProvider::new(self);
