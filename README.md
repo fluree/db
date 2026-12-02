@@ -215,7 +215,7 @@ Set up Fluree DB in this project.
    then show me one SPARQL query and the same query with `--at 1` to demonstrate time travel.
 ```
 
-**MCP server.** `fluree mcp serve` exposes ranked search over the version-pinned docs and persistent project memory over stdio. `fluree mcp init --ide claude-code` registers it for you. See [MCP server](docs/ai/mcp-server.md) and [Claude Code and the Fluree CLI](docs/ai/claude-code.md).
+**MCP server.** `fluree mcp serve --toolsets all` exposes ranked search over the version-pinned docs and persistent project memory over stdio (bare `fluree mcp serve` serves memory only). `fluree mcp init --ide claude-code` registers both for you. See [MCP server](docs/ai/mcp-server.md) and [Claude Code and the Fluree CLI](docs/ai/claude-code.md).
 
 **Docs for agents.** The published docs follow the [`llms.txt`](https://llmstxt.org) convention: a [curated index](https://fluree.github.io/db/llms.txt) and the [full corpus](https://fluree.github.io/db/llms-full.txt). The same docs ship inside the binary (`fluree docs`), so they always match the version you run.
 
@@ -333,7 +333,7 @@ let result = fluree.graph("mydb:main")
 
 **MCP server.** Expose Fluree to AI assistants over the Model Context Protocol. See [For AI agents](#for-ai-agents).
 ```bash
-fluree mcp serve            # stdio transport for Claude Desktop, Cursor, etc.
+fluree mcp serve --toolsets all   # stdio: docs search + memory, for Claude Desktop, Cursor, etc.
 ```
 
 ## Capabilities
