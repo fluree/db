@@ -629,7 +629,7 @@ async fn a_count_under_rdfs_without_owl2rl_is_refused() {
         .expect_err("a count under a query rewrite");
     let message = err.to_string();
     assert!(
-        message.contains("ex:headcountRule")
+        message.contains("http://example.org/headcountRule")
             && message.contains("an aggregate")
             && message.contains("rdfs reasoning is on without owl2rl"),
         "{message}"

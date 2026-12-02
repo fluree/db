@@ -537,8 +537,11 @@ async fn a_tracked_query_reports_which_rules_did_not_finish() {
         .expect("execute_tracked");
     let reasoning = resp.reasoning.expect("a reasoning block");
     assert_eq!(reasoning.capped_reason.as_deref(), Some("facts"));
-    assert_eq!(reasoning.capped_rules, vec!["ex:base"]);
-    assert_eq!(reasoning.pending_rules, vec!["ex:downstream"]);
+    assert_eq!(reasoning.capped_rules, vec!["http://example.org/base"]);
+    assert_eq!(
+        reasoning.pending_rules,
+        vec!["http://example.org/downstream"]
+    );
 }
 
 /// A query of an earlier snapshot evaluates at that snapshot's commit time,

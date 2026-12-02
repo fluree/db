@@ -416,6 +416,106 @@ async fn a_rule_iri_rules_from_shares_with_the_data_ledger_does_not_collide() {
     );
 }
 
+/// A query-time rule's `@id` names it by the IRI its context expands it to,
+/// as a stored rule is named by its subject's: a compact `@id` for a stored
+/// rule's IRI is refused as the full one is, whether the rule is a body, a
+/// stored-rule document (with a context of its own, or only its rule value's)
+/// or a SPARQL rule, and whether the stored rule is D's own or read from
+/// another ledger. One no stored rule has runs, and the tally names it by its
+/// IRI.
+#[tokio::test]
+async fn a_compact_query_time_rule_id_names_the_iri_it_expands_to() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/compact-id-rules:main",
+        "test/rules-from/compact-id-model:main",
+        "test/rules-from/compact-id-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    let body = || {
+        json!({
+            "where": {"@id": "?a", "@type": "ex:Account"},
+            "insert": {"@id": "?a", "@type": "ex:QueryTimeOwn"}
+        })
+    };
+    let with = |mut value: Value, extra: Value| {
+        for (key, v) in extra.as_object().expect("an object") {
+            value[key] = v.clone();
+        }
+        value
+    };
+    let context = json!({"@context": {"ex": EX}});
+    let sparql = json!({"@type": "f:sparql", "@value": format!(
+        "PREFIX ex: <{EX}> CONSTRUCT {{ ?a a ex:QueryTimeOwn }} WHERE {{ ?a a ex:Account }}"
+    )});
+    let shapes = |id: &str| {
+        let id = json!({ "@id": id });
+        [
+            (
+                "a rule body",
+                with(with(body(), context.clone()), id.clone()),
+            ),
+            (
+                "a stored-rule document",
+                with(
+                    json!({"f:rule": {"@type": "@json", "@value": with(body(), context.clone())}}),
+                    with(context.clone(), id.clone()),
+                ),
+            ),
+            (
+                "a stored-rule document, its rule value's context",
+                with(
+                    json!({"f:rule": {"@type": "@json", "@value": with(body(), context.clone())}}),
+                    id.clone(),
+                ),
+            ),
+            (
+                "a SPARQL rule",
+                with(sparql.clone(), with(context.clone(), id)),
+            ),
+        ]
+    };
+
+    // D stores ex:own; ex:configured is read from M.
+    for (stored, what) in [("own", "D's own"), ("configured", "another ledger's")] {
+        for (shape, rule) in shapes(&format!("ex:{stored}")) {
+            let err = classes(
+                &fluree,
+                data_id,
+                json!({"reasoning": "datalog", "rules": [rule]}),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{shape} ran beside {what} rule of its IRI"));
+            assert_eq!(err.status, 400, "{shape}, {what}: {}", err.error);
+            assert!(
+                err.error
+                    .contains(&format!("query-time datalog rule <{EX}{stored}>")),
+                "{shape}, {what}: {}",
+                err.error
+            );
+        }
+    }
+    for (shape, rule) in shapes("ex:mine") {
+        let (rows, tally) = classes(
+            &fluree,
+            data_id,
+            json!({"reasoning": "datalog", "rules": [rule]}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{shape}: {} {}", e.status, e.error));
+        assert!(
+            has(&rows, "ex:alice", "ex:QueryTimeOwn"),
+            "{shape}: {rows:?}"
+        );
+        assert!(
+            rule_ids(&tally).contains(&format!("{EX}mine").as_str()),
+            "{shape}: {:?}",
+            rule_ids(&tally)
+        );
+    }
+}
+
 /// The same ledger queried with and without `rulesFrom`, back to back and
 /// again with the reasoning cache warm: each query gets its own rules' facts
 /// and rule set. A `rulesFrom` that left the configured rules in what the
