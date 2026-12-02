@@ -304,6 +304,12 @@ pub struct BinaryScanOperator {
     /// seek keys only narrow the leaflets read, so rows are checked against
     /// it in encoded form, without a decode.
     term_o_key_range: Option<(u64, u64)>,
+    /// Set at open when a value bound became the POST seek range: the
+    /// `o_type` it was encoded for and the inclusive `o_key` interval a row
+    /// of that type must fall in. The seek keys only narrow the leaflets
+    /// read, so the rows of a boundary leaflet are checked against it before
+    /// any is decoded.
+    value_o_key_range: Option<(u16, u64, u64)>,
     /// Set at open when the bounds constrain a term's inner subject or
     /// object and the store encodes them: every emitted term handle's
     /// dictionary key must match, checked without decoding the term.
@@ -935,6 +941,7 @@ impl BinaryScanOperator {
             index_hint,
             object_bounds,
             term_o_key_range: None,
+            value_o_key_range: None,
             term_key_filter: None,
             term_only: false,
             bound_o: None,
@@ -1779,6 +1786,11 @@ impl BinaryScanOperator {
                     continue;
                 }
             }
+            if let Some((ot, lo, hi)) = self.value_o_key_range {
+                if o_type == ot && (o_key < lo || o_key > hi) {
+                    continue;
+                }
+            }
             if let Some(f) = self.term_key_filter {
                 // Only a term can satisfy a term-component bound.
                 if o_type != OType::TRIPLE_TERM.as_u16() {
@@ -2586,6 +2598,7 @@ impl Operator for BinaryScanOperator {
             Self::extract_bound_terms_snapshot(ctx.active_snapshot, &self.pattern);
         self.bound_o = o_val;
         self.bound_o_encoded = None;
+        self.value_o_key_range = None;
         self.term_only =
             self.bound_o.is_none() && p_sid.as_ref().is_some_and(fluree_db_core::is_rdf_reifies);
         let resolved = self.resolved_in(store_ref);
@@ -3275,6 +3288,16 @@ impl Operator for BinaryScanOperator {
         // temporal object-key range (POST + bounds), construct a narrow min/max key range
         // so we can seek into the branch manifest rather than scanning all leaves.
         self.term_o_key_range = term_o_key_range;
+        self.value_o_key_range = range_o_type
+            .filter(|_| term_o_key_range.is_none())
+            .filter(|_| range_min_okey.is_some() || range_max_okey.is_some())
+            .map(|ot| {
+                (
+                    ot,
+                    range_min_okey.unwrap_or(0),
+                    range_max_okey.unwrap_or(u64::MAX),
+                )
+            });
 
         // Inner-subject / inner-object bounds on a term variable: encode
         // them once here and compare each handle's dictionary key in the
@@ -4007,6 +4030,37 @@ impl TranslationCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .put(key, value);
     }
+
+    fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn held_for(&self, ledger_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
+            .count()
+    }
+}
+
+/// Drop every overlay translation this process keeps across executions.
+/// Each is novelty's flakes in index form, values included: when stored
+/// history is erased or replaced in place, none may outlive it here.
+pub fn clear_translated_overlay_ops() {
+    global_translation_cache().clear();
+    crate::fast_path_common::shared_ops_clear();
+}
+
+/// Overlay translations kept across executions for `ledger_id`.
+#[doc(hidden)]
+pub fn translated_overlay_ops_held(ledger_id: &str) -> usize {
+    global_translation_cache().held_for(ledger_id)
+        + crate::fast_path_common::shared_ops_held_for(ledger_id)
 }
 
 /// Overlay translation product memoized per query execution (see

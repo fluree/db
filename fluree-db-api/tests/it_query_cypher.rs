@@ -12009,3 +12009,117 @@ async fn issue1857_keyword_reached_through_a_context_alias_is_rejected() {
         "must name both the spelling and what it resolved to: {msg}"
     );
 }
+
+/// `nodes` indexed `Person` nodes, each with an `nid`, knowing six others and
+/// liking six more.
+async fn seed_indexed_people(fluree: &fluree_db_api::Fluree, ledger_id: &str, nodes: usize) {
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
+    let graph: Vec<JsonValue> = (0..nodes)
+        .map(|i| {
+            let to = |k: usize| json!({"@id": format!("n{}", (i * 7 + k * 131 + 1) % nodes)});
+            json!({
+                "@id": format!("n{i}"),
+                "@type": "Person",
+                "nid": i,
+                "knows": (0..6).map(to).collect::<Vec<_>>(),
+                "likes": (6..12).map(to).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger0, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed");
+    rebuild_and_publish_index(fluree, ledger_id).await;
+}
+
+/// `SKIP`/`LIMIT` pages of an untyped hop are separate queries with separate
+/// row budgets. The hop's probe emits each window of nodes in key order, so
+/// the pages line up only when every budget takes the same windows.
+#[tokio::test]
+async fn cypher_skip_limit_pages_over_an_untyped_hop_tile_the_answer() {
+    const PAGE: usize = 100;
+    const PAGES: usize = 10;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/cypher-untyped-hop-pages:main";
+    seed_indexed_people(&fluree, ledger_id, 3000).await;
+    let db = fluree.db(ledger_id).await.expect("view");
+
+    let page = |modifiers: String| {
+        let (fluree, db) = (&fluree, &db);
+        async move {
+            let text = format!(
+                "MATCH (a:Person)-[:knows]->(b)-[r]->(c) \
+                 RETURN a.nid, b.nid, type(r), c.nid {modifiers}"
+            );
+            let result = fluree.query_cypher(db, &text).await.expect("cypher");
+            let json = result
+                .to_cypher_json_async(db.as_graph_db_ref())
+                .await
+                .expect("format");
+            json["results"][0]["data"]
+                .as_array()
+                .expect("data")
+                .iter()
+                .map(|entry| entry["row"].to_string())
+                .collect::<Vec<String>>()
+        }
+    };
+    let whole = page(format!("LIMIT {}", PAGE * PAGES)).await;
+    assert_eq!(whole.len(), PAGE * PAGES);
+    let mut paged = Vec::new();
+    for i in 0..PAGES {
+        paged.extend(page(format!("SKIP {} LIMIT {PAGE}", i * PAGE)).await);
+    }
+    let distinct: std::collections::HashSet<&String> = paged.iter().collect();
+    let missing = whole.iter().filter(|row| !distinct.contains(row)).count();
+    assert_eq!(
+        (paged.len() - distinct.len(), missing),
+        (0, 0),
+        "rows repeated across pages, rows of the answer on no page"
+    );
+    assert_eq!(paged, whole);
+}
+
+/// Every Cypher property return is an OPTIONAL. Under `RETURN DISTINCT` the
+/// `LIMIT` budget never reaches it, so it gathers the whole match before any
+/// row comes out, and the match keeps the plan the unlimited query takes.
+#[tokio::test]
+async fn cypher_distinct_property_limit_keeps_the_full_drain_plan() {
+    fn joins(node: &JsonValue, out: &mut Vec<String>) {
+        match node {
+            JsonValue::String(name) if name.ends_with("JoinOperator") => out.push(name.clone()),
+            JsonValue::Object(map) => map.values().for_each(|v| joins(v, out)),
+            JsonValue::Array(items) => items.iter().for_each(|v| joins(v, out)),
+            _ => {}
+        }
+    }
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/cypher-distinct-property-goal:main";
+    // Enough people that a small row goal turns down the hash join's build.
+    seed_indexed_people(&fluree, ledger_id, 9000).await;
+    let db = fluree.db(ledger_id).await.expect("view");
+    let explain = |returns: &'static str| {
+        let (fluree, db) = (&fluree, &db);
+        async move {
+            let text = format!("MATCH (a:Person)-[:knows]->(b:Person) RETURN {returns}");
+            let plan = fluree
+                .explain_cypher(db, &text, None)
+                .await
+                .expect("explain");
+            let mut out = Vec::new();
+            joins(&plan["plan"]["physical"], &mut out);
+            out
+        }
+    };
+    let drain = explain("DISTINCT b.nid").await;
+    assert!(!drain.is_empty(), "expected joins in the plan");
+    assert_eq!(explain("DISTINCT b.nid LIMIT 10").await, drain);
+    // Without DISTINCT the budget reaches the OPTIONAL, and the match is
+    // planned for its first rows.
+    assert_ne!(
+        explain("b.nid LIMIT 10").await,
+        drain,
+        "the row goal no longer changes this plan"
+    );
+}

@@ -2264,7 +2264,9 @@ pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> 
     // A small, unordered prefix benefits from streaming joins even when
     // DISTINCT or FILTER prevents forwarding a source row budget. Restrict
     // this startup hint to a simple join block; aggregates, sorting and
-    // compound patterns keep their existing throughput-oriented plans.
+    // compound patterns keep their existing throughput-oriented plans. An
+    // OPTIONAL keeps every row of the block it extends, so the block's first
+    // rows are still the answer's; its own inner plan is not given the goal.
     // Recompute at every query root so a subquery cannot inherit the hint.
     let row_goal = if query.grouping.is_none()
         && query.ordering.is_empty()
@@ -2277,6 +2279,7 @@ pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> 
                     | Pattern::Filter(_)
                     | Pattern::Bind { .. }
                     | Pattern::Values { .. }
+                    | Pattern::Optional(_)
             )
         }) {
         query
@@ -2292,6 +2295,17 @@ pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> 
     row_goal.filter(|&goal| {
         if !query.output.is_distinct() {
             return true;
+        }
+        // An OPTIONAL gathers its required rows up to its seed cap before the
+        // first probe unless a `LIMIT` budget reaches it, and DISTINCT absorbs
+        // that budget: the block's first rows cannot come out early, so it
+        // keeps the plan that drains it fastest.
+        if query
+            .patterns
+            .iter()
+            .any(|p| matches!(p, Pattern::Optional(_)))
+        {
+            return false;
         }
         let (Some(stats), Some(vars)) = (stats, query.output.projected_vars()) else {
             return true;
