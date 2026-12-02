@@ -1273,7 +1273,6 @@ pub async fn query_ledger(
             }
         }
 
-        let identity = headers.identity.clone();
         // The path ledger's wait, before the dataset is resolved against its
         // graph registry (`execute_sparql_ledger`).
         let min_t_requirements = path_ledger_min_t(
@@ -1287,7 +1286,6 @@ pub async fn query_ledger(
             &path,
             &sparql,
             parsed,
-            identity.as_deref(),
             delimited,
             &headers,
             &params,
@@ -3654,7 +3652,6 @@ async fn execute_sparql_ledger(
     path: &PathLedger,
     sparql: &str,
     parsed: Arc<fluree_db_api::SparqlParse>,
-    identity: Option<&str>,
     delimited: Option<DelimitedFormat>,
     headers: &FlureeHeaders,
     params: &SparqlParams,
@@ -3705,7 +3702,7 @@ async fn execute_sparql_ledger(
         // Build GovernanceOptions from the resolved identity plus header-supplied
         // policy fields. SPARQL has no body `opts` block, so headers are the only
         // transport for `policy-class`, `policy`, `policy-values`, and `default-allow`.
-        let qc_opts = crate::routes::policy_auth::bound_governance(identity, headers).inspect_err(|e| {
+        let qc_opts = crate::routes::policy_auth::bound_governance(headers.identity.as_deref(), headers).inspect_err(|e| {
             set_span_error_code(&span, "error:BadRequest");
             tracing::warn!(error = %e, "invalid fluree-policy-values header");
         })?;
