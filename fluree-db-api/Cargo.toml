@@ -284,6 +284,13 @@ name = "it_r2rml_class_policy"
 path = "tests/it_r2rml_class_policy.rs"
 required-features = ["iceberg", "native"]
 
+# An IRI constant on a templated object answers as the plan that pushes nothing
+# does. Own binary: it sets FLUREE_ICEBERG_LOCAL_ROOTS and reads scan spans.
+[[test]]
+name = "it_r2rml_iri_constant"
+path = "tests/it_r2rml_iri_constant.rs"
+required-features = ["iceberg", "native"]
+
 # Patterns over tables whose rows mint the same triple more than once answer
 # over the set of triples, checked against a native ledger holding them. Own
 # binary: it flips the process-wide fast-path switch, sets
