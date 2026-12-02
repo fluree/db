@@ -322,6 +322,15 @@ SELECT ?a FROM <data:main@commit:bafy…> WHERE { ?a a ex:Candidate }
   refuses every reasoning key (a write evaluates no reasoning): `rulesFrom`
   at the top level of an update or in a write's `opts`, and the pragma on
   a SPARQL update.
+- **The caller has to be able to read the rules ledger, unrestricted.** A
+  server authorizes the ledger `rulesFrom` names as it authorizes a ledger
+  in the query's `from`: a token whose read scope leaves it out gets the
+  same 404. The request's policy applies to the rules ledger as it applies
+  to the queried one (that ledger's `f:policyDefaults`, or what the
+  request's identity or policy selects there, at the `t` the rules are read
+  at), and where it does not give the caller an unrestricted view, the
+  query is refused (400) as it is under a view policy on the queried
+  ledger.
 - **The rules are stored rules** of the ledger they are read from: each is
   named by the IRI of its subject, parsed as a stored rule, and one that does
   not parse fails the query naming it and that ledger (400). An `f:rule` value

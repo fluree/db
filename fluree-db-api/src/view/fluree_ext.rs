@@ -1227,13 +1227,29 @@ impl Fluree {
             return Ok(view);
         }
         let view = self.resolve_and_attach_config(view).await?;
-        if view
+        let mut view = if view
             .resolved_config()
             .is_some_and(|config| config.policy.is_some())
         {
-            self.wrap_policy(view, &GovernanceOptions::default()).await
+            self.wrap_policy(view, &GovernanceOptions::default())
+                .await?
         } else {
-            Ok(view)
+            view
+        };
+        view.governance = Some(crate::view::ViewGovernance::Defaults);
+        Ok(view)
+    }
+
+    /// Apply the request's policy to `view`, another ledger's, as
+    /// `governance` says it was applied to the ledger the request queries.
+    pub(crate) async fn wrap_policy_as(
+        &self,
+        view: GraphDb,
+        governance: &crate::view::ViewGovernance,
+    ) -> Result<GraphDb> {
+        match governance {
+            crate::view::ViewGovernance::Defaults => self.wrap_policy_defaults(view).await,
+            crate::view::ViewGovernance::Request(opts) => self.wrap_policy(view, opts).await,
         }
     }
 
@@ -1260,6 +1276,18 @@ impl Fluree {
     /// let view = fluree.wrap_policy(view, &opts).await?;
     /// ```
     pub async fn wrap_policy(&self, view: GraphDb, opts: &GovernanceOptions) -> Result<GraphDb> {
+        let mut view = self.build_policy_wrapper(view, opts).await?;
+        // A ledger the request reads on the caller's behalf (a `rulesFrom`)
+        // is governed by the same inputs.
+        view.governance = Some(crate::view::ViewGovernance::Request(Arc::new(opts.clone())));
+        Ok(view)
+    }
+
+    async fn build_policy_wrapper(
+        &self,
+        view: GraphDb,
+        opts: &GovernanceOptions,
+    ) -> Result<GraphDb> {
         // Callers may construct a view directly from staged/loaded ledger state.
         // Such a view must not bypass ledger override controls just because
         // config has not been attached yet (for example GraphQL read-back).

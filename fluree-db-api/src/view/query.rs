@@ -1960,7 +1960,8 @@ impl Fluree {
         // cross-ledger source is not read.
         match rules_from {
             Some(rules_from) => {
-                Self::attach_rules_from(&rules_from, executable, &mut ctx).await?;
+                self.attach_rules_from(db, &rules_from, executable, &mut ctx)
+                    .await?;
             }
             None => {
                 self.attach_cross_ledger_rules(db, executable, &mut ctx)
@@ -1989,7 +1990,14 @@ impl Fluree {
     /// `GraphNotFound`), and a pin raises the time-travel errors a query's
     /// own pin does. A rule value of another datatype stays a cross-ledger
     /// failure (`ApiError::CrossLedger`, 502), as for a configured source.
+    ///
+    /// The rules are read on the caller's behalf, so the caller's view
+    /// policy on the rules ledger applies as it does on the queried one: a
+    /// caller restricted there may not read its rules this way either
+    /// ([`Self::require_unrestricted_rules_ledger`]).
     async fn attach_rules_from(
+        &self,
+        db: &GraphDb,
         rules_from: &fluree_db_query::ir::RulesFrom,
         executable: &mut ExecutableQuery,
         ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
@@ -1997,7 +2005,9 @@ impl Fluree {
         if !executable.reasoning.modes.datalog {
             return Ok(());
         }
-        let resolved = crate::cross_ledger::resolve_rules_from(rules_from, ctx).await?;
+        let at = crate::cross_ledger::rules_from_head(rules_from, ctx).await?;
+        self.require_unrestricted_rules_ledger(db, &at).await?;
+        let resolved = crate::cross_ledger::read_rules_from(rules_from, at, ctx).await?;
         let crate::cross_ledger::GovernanceArtifact::Rules(wire) = &resolved.artifact else {
             return Err(crate::error::ApiError::CrossLedger(
                 crate::cross_ledger::CrossLedgerError::TranslationFailed {
@@ -2013,6 +2023,42 @@ impl Fluree {
         imported.origin = crate::cross_ledger::ImportOrigin::RulesFrom;
         executable.reasoning.imported_rules = Some(std::sync::Arc::new(imported));
         Ok(())
+    }
+
+    /// Refuse a `rulesFrom` whose rules ledger the caller does not see
+    /// unrestricted. A `rulesFrom` is refused under a view policy on the
+    /// queried ledger; the rules ledger's own policy (its `f:policyDefaults`,
+    /// or what the request's identity or policy selects there) governs the
+    /// caller's reads of it too, and the rules would otherwise run, and show
+    /// their names in the tally, for a caller who could not read them. The
+    /// request's policy is applied to the rules ledger, at the head the rules
+    /// are read at, as it was applied to the queried ledger (`db`'s
+    /// governance), and anything short of an unrestricted view is refused,
+    /// as a view policy on the queried ledger is. Before the rules are read,
+    /// so a refusal says nothing about the graph the query names.
+    ///
+    /// A view no policy was applied to (an embedder querying a plain view)
+    /// runs unrestricted everywhere, so no ledger is checked for it.
+    async fn require_unrestricted_rules_ledger(
+        &self,
+        db: &GraphDb,
+        at: &crate::cross_ledger::RulesFromHead,
+    ) -> Result<()> {
+        let Some(governance) = db.governance() else {
+            return Ok(());
+        };
+        let rules_ledger = self
+            .load_graph_db_at_commit(at.ledger_id.as_str(), at.head.t, at.head.commit_id.as_ref())
+            .await?;
+        if self
+            .wrap_policy_as(rules_ledger, governance)
+            .await?
+            .is_root()
+        {
+            Ok(())
+        } else {
+            Err(query_time_rules_under_policy(CallerRules::RulesFrom))
+        }
     }
 
     /// If the resolved datalog config carries a cross-ledger

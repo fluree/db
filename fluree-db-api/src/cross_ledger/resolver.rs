@@ -144,13 +144,35 @@ pub async fn resolve_graph_ref(
 /// What it names is the request's, not the config's, so a ledger or graph
 /// that is not there is reported as the same mistake in a query's own `from`
 /// is ([`rules_from_error`]), not as a missing upstream.
+#[cfg(test)]
 pub(crate) async fn resolve_rules_from(
     rules_from: &fluree_db_query::ir::RulesFrom,
     ctx: &mut ResolveCtx<'_>,
 ) -> crate::error::Result<Arc<ResolvedGraph>> {
+    let at = rules_from_head(rules_from, ctx).await?;
+    read_rules_from(rules_from, at, ctx).await
+}
+
+/// Where a `rulesFrom` reads its rules, settled before they are read: the
+/// rules ledger's canonical id and the head the pin (or the request)
+/// resolves to. [`read_rules_from`] reads them there; between the two, the
+/// caller decides whether this request may read that ledger at all.
+pub(crate) struct RulesFromHead {
+    pub(crate) ledger_id: LedgerId,
+    pub(crate) head: ModelHead,
+    cacheable: bool,
+}
+
+/// The first half of [`resolve_rules_from`]: canonicalize the ledger a
+/// `rulesFrom` names, refuse a system graph, and resolve its pin (or take
+/// the request's head of it), reading none of its graphs.
+pub(crate) async fn rules_from_head(
+    rules_from: &fluree_db_query::ir::RulesFrom,
+    ctx: &mut ResolveCtx<'_>,
+) -> crate::error::Result<RulesFromHead> {
     let model = rules_from.ledger().as_str();
     let graph_iri = rules_from.graph_iri();
-    let (canonical_ledger_id, head, cacheable) = match rules_from.at() {
+    let (ledger_id, head, cacheable) = match rules_from.at() {
         None | Some(TimeSpec::Latest) => {
             let (id, head) = capture_model_head(model, graph_iri, ctx)
                 .await
@@ -172,12 +194,26 @@ pub(crate) async fn resolve_rules_from(
             (published.ledger_id, head, cacheable)
         }
     };
-    resolve_at(
-        ArtifactKind::Rules,
-        canonical_ledger_id.as_str(),
-        graph_iri,
+    Ok(RulesFromHead {
+        ledger_id,
         head,
         cacheable,
+    })
+}
+
+/// The second half of [`resolve_rules_from`]: read the rules of the graph a
+/// `rulesFrom` names at the head [`rules_from_head`] settled.
+pub(crate) async fn read_rules_from(
+    rules_from: &fluree_db_query::ir::RulesFrom,
+    at: RulesFromHead,
+    ctx: &mut ResolveCtx<'_>,
+) -> crate::error::Result<Arc<ResolvedGraph>> {
+    resolve_at(
+        ArtifactKind::Rules,
+        at.ledger_id.as_str(),
+        rules_from.graph_iri(),
+        at.head,
+        at.cacheable,
         ctx,
     )
     .await

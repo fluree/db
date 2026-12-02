@@ -1005,6 +1005,97 @@ async fn rules_from_is_refused_where_query_time_rules_are() {
     }
 }
 
+/// The rules ledger's own view policy governs a `rulesFrom` read of it: a
+/// caller its `f:policyDefaults` restrict may not run its rules through
+/// another ledger, on either surface, and is refused as a caller restricted
+/// on the queried ledger is. The same caller runs the rules of a rules
+/// ledger with no policy, and an embedder's plain view (no policy applied
+/// to the request) is not checked.
+#[tokio::test]
+async fn rules_from_is_refused_where_the_rules_ledger_restricts_the_caller() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (open_id, closed_id, data_id) = (
+        "test/rules-from/open-rules:main",
+        "test/rules-from/closed-rules:main",
+        "test/rules-from/policy-gate-data:main",
+    );
+    for rules_id in [open_id, closed_id] {
+        store_rules(&fluree, rules_id, RULES_GRAPH, vec![rule_r1()], true).await;
+    }
+    let cfg = config_iri(closed_id);
+    fluree
+        .stage_owned(fluree.ledger(closed_id).await.expect("load closed"))
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <{cfg}> {{
+                <urn:cfg:main>   rdf:type         f:LedgerConfig ;
+                                 f:policyDefaults <urn:cfg:policy> .
+                <urn:cfg:policy> f:defaultAllow   false .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("closed's policy defaults");
+    data_ledger(&fluree, data_id, "").await;
+
+    let jsonld = |rules_id: &str| {
+        json!({
+            "@context": {"ex": EX},
+            "from": data_id,
+            "select": "?a",
+            "where": {"@id": "?a", "@type": "ex:Candidate"},
+            "rulesFrom": format!("{rules_id}#{RULES_GRAPH}")
+        })
+    };
+    let sparql = |rules_id: &str| {
+        format!(
+            "# PRAGMA rules-from: {rules_id}#{RULES_GRAPH}\n\
+             PREFIX ex: <http://example.org/>\n\
+             SELECT ?a FROM <{data_id}> WHERE {{ ?a a ex:Candidate }}"
+        )
+    };
+
+    // Control: a rules ledger with no policy.
+    let rows = fluree
+        .query_connection(&jsonld(open_id))
+        .await
+        .expect("an unrestricted rules ledger");
+    assert_eq!(rows.row_count(), 1, "ex:bob is a candidate");
+    fluree
+        .query_connection_sparql(&sparql(open_id))
+        .await
+        .expect("an unrestricted rules ledger, SPARQL");
+
+    let refusals = [
+        fluree.query_connection(&jsonld(closed_id)).await.err(),
+        fluree
+            .query_connection_sparql(&sparql(closed_id))
+            .await
+            .err(),
+    ];
+    for (err, surface) in refusals.into_iter().zip(["JSON-LD", "SPARQL"]) {
+        let err = err.unwrap_or_else(|| panic!("{surface}: the closed ledger's rules ran"));
+        assert_eq!(err.status_code(), 400, "{surface}: {err}");
+        assert!(
+            err.to_string()
+                .contains("rules named with rulesFrom need an unrestricted view"),
+            "{surface}: {err}"
+        );
+    }
+
+    // An embedder's plain view applies no policy to the request.
+    let (rows, _) = classes(
+        &fluree,
+        data_id,
+        json!({"rulesFrom": format!("{closed_id}#{RULES_GRAPH}")}),
+    )
+    .await
+    .expect("a plain view");
+    assert!(has(&rows, "ex:bob", "ex:Candidate"), "{rows:?}");
+}
+
 /// Where the config sets the request's reasoning, naming other rules is
 /// changing it, so `rulesFrom` is refused as query-time `rules` are; where
 /// it turns datalog off, `rulesFrom` (which turns datalog on) is refused

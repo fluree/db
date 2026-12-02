@@ -50,6 +50,19 @@ impl ConfigReasoningBudget {
     }
 }
 
+/// How a request's policy was applied to a view ([`GraphDb`]'s
+/// `governance`), so it can be applied alike to another ledger the request
+/// reads on the caller's behalf.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewGovernance {
+    /// The ledger's configured policy defaults, the request selecting no
+    /// policy of its own (`Fluree::wrap_policy_defaults`).
+    Defaults,
+    /// The request's governance inputs (`Fluree::wrap_policy`), as given:
+    /// each ledger merges them with its own config.
+    Request(Arc<crate::GovernanceOptions>),
+}
+
 /// How wrapper-provided reasoning interacts with query-specified reasoning.
 ///
 /// Controls the precedence when both the view wrapper and the query itself
@@ -274,6 +287,13 @@ pub struct GraphDb {
     /// [`Self::hash_for_result_cache`]. `None` for every other view.
     pub(crate) policy_schema_heads: Option<Arc<crate::cross_ledger::ModelHeads>>,
 
+    /// How the request's policy was applied to this view, when it was: the
+    /// ledger's configured defaults (`Fluree::wrap_policy_defaults`) or the
+    /// request's governance inputs (`Fluree::wrap_policy`). A query that
+    /// reads another ledger on the caller's behalf (a `rulesFrom`) applies
+    /// the same to that ledger. `None` for a view no policy was applied to.
+    pub(crate) governance: Option<ViewGovernance>,
+
     // ========================================================================
     // Graph source context (optional — set when view is created from a graph source)
     // ========================================================================
@@ -360,6 +380,7 @@ impl GraphDb {
             head_commit: None,
             cross_ledger_resolved_heads: Arc::new(std::collections::HashMap::new()),
             policy_schema_heads: None,
+            governance: None,
             graph_source_id: None,
             graph_source_time: None,
             over_graph_source: false,
@@ -900,6 +921,11 @@ impl GraphDb {
         self.policy.is_some()
     }
 
+    /// How the request's policy was applied to this view, if it was.
+    pub(crate) fn governance(&self) -> Option<&ViewGovernance> {
+        self.governance.as_ref()
+    }
+
     /// Get the policy context (if any).
     pub fn policy(&self) -> Option<&PolicyContext> {
         self.policy.as_deref()
@@ -1214,6 +1240,8 @@ impl GraphDb {
             policy_schema_heads: _,
             // Serves `f:query` restrictions, which the policy hash refuses.
             policy_enforcer: _,
+            // Read only when a `rulesFrom` runs, which reasons.
+            governance: _,
         } = self;
         if graph_source_id.is_some() || graph_source_time.is_some() || *over_graph_source {
             return Err("graph source");
