@@ -1746,10 +1746,14 @@ impl Operator for NestedLoopJoinOperator {
     /// stop the left scan once the top-level `LIMIT` is satisfied.
     fn set_row_budget(&mut self, budget: usize) {
         // The bound-object and wildcard probes read only the leaflets holding
-        // their keys, so their first window can open at the budget itself. A
-        // chain of joins each holding back a whole `MIN_FLUSH` window drains
-        // far more of the driving scan than a small `LIMIT` needs.
-        self.flush_schedule = if self.batched_object_eligible || self.wildcard_direction.is_some() {
+        // their keys, so their first window is taken in steps. A chain of
+        // joins each holding back a whole `MIN_FLUSH` window drains far more
+        // of the driving scan than a small `LIMIT` needs. The wildcard probe
+        // emits a window in key order, so its steps must not move with the
+        // budget: `OFFSET` pages of one answer would each see another order.
+        self.flush_schedule = if self.wildcard_direction.is_some() {
+            FlushSchedule::budgeted_in_fixed_steps(budget, BATCHED_JOIN_SIZE)
+        } else if self.batched_object_eligible {
             FlushSchedule::budgeted_in_steps(budget, BATCHED_JOIN_SIZE)
         } else {
             FlushSchedule::budgeted(budget, BATCHED_JOIN_SIZE)

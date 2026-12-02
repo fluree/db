@@ -12009,3 +12009,69 @@ async fn issue1857_keyword_reached_through_a_context_alias_is_rejected() {
         "must name both the spelling and what it resolved to: {msg}"
     );
 }
+
+/// `SKIP`/`LIMIT` pages of an untyped hop are separate queries with separate
+/// row budgets. The hop's probe emits each window of nodes in key order, so
+/// the pages line up only when every budget takes the same windows.
+#[tokio::test]
+async fn cypher_skip_limit_pages_over_an_untyped_hop_tile_the_answer() {
+    const NODES: usize = 3000;
+    const PAGE: usize = 100;
+    const PAGES: usize = 10;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/cypher-untyped-hop-pages:main";
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
+    let graph: Vec<JsonValue> = (0..NODES)
+        .map(|i| {
+            let to = |k: usize| json!({"@id": format!("n{}", (i * 7 + k * 131 + 1) % NODES)});
+            json!({
+                "@id": format!("n{i}"),
+                "@type": "Person",
+                "nid": i,
+                "knows": (0..6).map(to).collect::<Vec<_>>(),
+                "likes": (6..12).map(to).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger0, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed");
+    rebuild_and_publish_index(&fluree, ledger_id).await;
+    let db = fluree.db(ledger_id).await.expect("view");
+
+    let page = |modifiers: String| {
+        let (fluree, db) = (&fluree, &db);
+        async move {
+            let text = format!(
+                "MATCH (a:Person)-[:knows]->(b)-[r]->(c) \
+                 RETURN a.nid, b.nid, type(r), c.nid {modifiers}"
+            );
+            let result = fluree.query_cypher(db, &text).await.expect("cypher");
+            let json = result
+                .to_cypher_json_async(db.as_graph_db_ref())
+                .await
+                .expect("format");
+            json["results"][0]["data"]
+                .as_array()
+                .expect("data")
+                .iter()
+                .map(|entry| entry["row"].to_string())
+                .collect::<Vec<String>>()
+        }
+    };
+    let whole = page(format!("LIMIT {}", PAGE * PAGES)).await;
+    assert_eq!(whole.len(), PAGE * PAGES);
+    let mut paged = Vec::new();
+    for i in 0..PAGES {
+        paged.extend(page(format!("SKIP {} LIMIT {PAGE}", i * PAGE)).await);
+    }
+    let distinct: std::collections::HashSet<&String> = paged.iter().collect();
+    let missing = whole.iter().filter(|row| !distinct.contains(row)).count();
+    assert_eq!(
+        (paged.len() - distinct.len(), missing),
+        (0, 0),
+        "rows repeated across pages, rows of the answer on no page"
+    );
+    assert_eq!(paged, whole);
+}

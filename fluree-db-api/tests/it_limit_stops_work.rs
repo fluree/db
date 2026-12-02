@@ -700,17 +700,11 @@ fn wildcard_probe_windows(spans: &span_capture::SpanStore) -> Vec<(String, usize
         .collect()
 }
 
-/// A wildcard probe reads only the leaflets holding its keys, in either
-/// direction, so a `LIMIT` sizes its first window directly. Each hop of a
-/// chain holding back a 1,024-row window instead reads every edge of the hop
-/// before it: the whole neighbourhood two hops out, for one row.
-#[tokio::test]
-async fn limit_sizes_the_wildcard_lanes_first_window() {
+/// 3,000 nodes, each knowing six others and liking six more.
+async fn seed_fan_out(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
     const NODES: usize = 3000;
     const FAN_OUT: usize = 12;
-    let fluree = FlureeBuilder::memory().build_memory();
-    let ledger_id = "it/wildcard-lane-limit:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let ledger = genesis_ledger_for_fluree(fluree, ledger_id).await;
     let graph: Vec<JsonValue> = (0..NODES)
         .map(|i| {
             let to = |k: usize| json!({"@id": format!("ex:n{}", (i * 7 + k * 131 + 1) % NODES)});
@@ -729,6 +723,19 @@ async fn limit_sizes_the_wildcard_lanes_first_window() {
         .reindex(ledger_id, ReindexOptions::default())
         .await
         .expect("reindex");
+}
+
+/// A wildcard probe reads only the leaflets holding its keys, in either
+/// direction, so under a `LIMIT` its first window is taken in steps from one
+/// key. Each hop of a chain holding back a 1,024-row window instead reads
+/// every edge of the hop before it: the whole neighbourhood two hops out, for
+/// one row. The steps are the same for every budget
+/// ([`pages_over_a_wildcard_hop_tile_the_answer`]).
+#[tokio::test]
+async fn limit_steps_through_the_wildcard_lanes_first_window() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/wildcard-lane-limit:main";
+    seed_fan_out(&fluree, ledger_id).await;
     let view = fluree.db(ledger_id).await.expect("view");
 
     let chain = "ex:n0 ?p1 ?b . ?b ?p2 ?c . ?c ?p3 ?d . ?e ?p4 ?d";
@@ -803,14 +810,108 @@ async fn limit_sizes_the_wildcard_lanes_first_window() {
     let got = rows(&fluree, &view, &select(&sparse, "LIMIT 2")).await;
     drop(guard);
     let windows = wildcard_probe_windows(&spans);
-    assert_eq!(windows[0], ("Outgoing".to_string(), 2), "{windows:?}");
+    assert_eq!(windows[0], ("Outgoing".to_string(), 1), "{windows:?}");
     assert!(
-        windows.iter().any(|(_, keys)| *keys > 2),
+        windows.iter().any(|(_, keys)| *keys > 1),
         "expected a widened window: {windows:?}"
     );
     let all = rows(&fluree, &view, &select(&sparse, "")).await;
     assert_eq!(got.len(), 2);
     assert!(got.iter().all(|row| all.contains(row)), "{got:?}");
+}
+
+/// A wildcard probe emits each window in key order, so its windows decide the
+/// order of an unordered answer. Pages of one answer are separate queries with
+/// separate budgets: their windows have to be the same ones, or a page repeats
+/// rows another returned and skips rows none did.
+#[tokio::test]
+async fn pages_over_a_wildcard_hop_tile_the_answer() {
+    const PAGE: usize = 100;
+    const PAGES: usize = 10;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/wildcard-lane-pages:main";
+    seed_fan_out(&fluree, ledger_id).await;
+    let view = fluree.db(ledger_id).await.expect("view");
+
+    let select = |where_: &str, modifiers: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT ?a ?b ?p ?o WHERE {{ {where_} }} {modifiers}"
+        )
+    };
+    let hop = "?a ex:knows ?b . ?b ?p ?o";
+    let filtered = "?a ex:knows ?b . ?b ?p ?o FILTER(?p = ex:likes)";
+    let incoming = "?a ex:knows ?b . ?o ?p ?b";
+    for where_ in [hop, filtered, incoming] {
+        let (spans, guard) = span_capture::init_test_tracing();
+        let whole = rows(
+            &fluree,
+            &view,
+            &select(where_, &format!("LIMIT {}", PAGE * PAGES)),
+        )
+        .await;
+        drop(guard);
+        assert!(
+            !wildcard_probe_windows(&spans).is_empty(),
+            "{where_}: expected the wildcard lane"
+        );
+        assert_eq!(whole.len(), PAGE * PAGES, "{where_}");
+        let mut paged = Vec::new();
+        for page in 0..PAGES {
+            let modifiers = format!("LIMIT {PAGE} OFFSET {}", page * PAGE);
+            paged.extend(rows(&fluree, &view, &select(where_, &modifiers)).await);
+        }
+        assert_pages_tile(&paged, &whole, where_);
+    }
+
+    // The same pages through JSON-LD.
+    let jsonld = |limit: usize, offset: usize| {
+        json!({
+            "@context": ctx(),
+            "select": ["?a", "?b", "?p", "?o"],
+            "where": [
+                {"@id": "?a", "ex:knows": {"@id": "?b"}},
+                {"@id": "?b", "?p": "?o"},
+            ],
+            "limit": limit,
+            "offset": offset,
+        })
+    };
+    let whole = jsonld_rows(&fluree, &view, &jsonld(PAGE * PAGES, 0)).await;
+    assert_eq!(whole.len(), PAGE * PAGES);
+    let mut paged = Vec::new();
+    for page in 0..PAGES {
+        paged.extend(jsonld_rows(&fluree, &view, &jsonld(PAGE, page * PAGE)).await);
+    }
+    assert_pages_tile(&paged, &whole, "json-ld");
+}
+
+async fn jsonld_rows(
+    fluree: &fluree_db_api::Fluree,
+    view: &fluree_db_api::GraphDb,
+    query: &JsonValue,
+) -> Vec<JsonValue> {
+    let result = fluree
+        .query(view, QueryInput::JsonLd(query))
+        .await
+        .expect("query");
+    let jsonld = result.to_jsonld(&view.snapshot).expect("to_jsonld");
+    jsonld.as_array().expect("rows").clone()
+}
+
+/// `paged` is `whole` row for row, so no row is repeated or skipped.
+fn assert_pages_tile(paged: &[JsonValue], whole: &[JsonValue], shape: &str) {
+    let distinct: std::collections::HashSet<String> =
+        paged.iter().map(ToString::to_string).collect();
+    let missing = whole
+        .iter()
+        .filter(|row| !distinct.contains(&row.to_string()))
+        .count();
+    assert_eq!(
+        (paged.len() - distinct.len(), missing),
+        (0, 0),
+        "{shape}: rows repeated across pages, rows of the answer on no page"
+    );
+    assert_eq!(paged, whole, "{shape}");
 }
 
 /// Members of each of the two hubs in [`seed_hubs`].
