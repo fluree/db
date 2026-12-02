@@ -1543,6 +1543,126 @@ async fn batched_subject_join_loads_only_leaflets_holding_probed_subjects() {
     assert_eq!(vals(&rows), [115, 600, 1150], "reindexed: {rows:?}");
 }
 
+/// A label check over a hub's neighbours decodes each class once, where it
+/// decoded the class of every probed row. The classes are named as Cypher
+/// names a label, without a namespace, so each decode is a search of the
+/// subject dictionary. Nodes with two types, a type changed in novelty and a
+/// class that exists only in novelty keep the answer a reindexed ledger gives.
+#[tokio::test]
+async fn label_check_decodes_each_class_once() {
+    const PROBE: &str = "batched subject probe complete";
+    const NODES: usize = 300;
+    // Fewer neighbours than the class has members, so the join starts at the hub.
+    const KNOWN: usize = 120;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-label-check:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+
+    let mut graph: Vec<serde_json::Value> = (0..NODES)
+        .map(|i| {
+            let mut types = vec![if i % 2 == 0 { "Person" } else { "Robot" }];
+            if i % 3 == 0 {
+                types.push("Agent");
+            }
+            json!({"@id": format!("ex:n{i:03}"), "@type": types})
+        })
+        .collect();
+    let neighbours: Vec<serde_json::Value> = (0..KNOWN)
+        .map(|i| json!({"@id": format!("ex:n{i:03}")}))
+        .collect();
+    graph.push(json!({"@id": "ex:hub", "ex:knows": neighbours}));
+    let receipt = fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let label_check = |class: &str| {
+        json!({
+            "@context": ctx(),
+            "select": ["?x"],
+            "where": [{"@id": "ex:hub", "ex:knows": "?x"}, {"@id": "?x", "@type": class}]
+        })
+    };
+    let people = label_check("Person");
+    let query = QueryInput::JsonLd(&people);
+    let ids = |keep: &dyn Fn(usize) -> bool| -> Vec<serde_json::Value> {
+        normalize_rows(&json!((0..KNOWN)
+            .filter(|&i| keep(i))
+            .map(|i| vec![format!("ex:n{i:03}")])
+            .collect::<Vec<_>>()))
+    };
+
+    let (spans, guard) = span_capture::init_test_tracing();
+    let view = fluree.db(ledger_id).await.expect("indexed view");
+    // Sibling tests can pin the lane's callsite to "never" while the
+    // subscriber installs: run once, then recompute.
+    run_input(&fluree, &view, &query).await;
+    tracing::callsite::rebuild_interest_cache();
+
+    let store = view.binary_store().expect("indexed store").clone();
+    let probes_before = spans.find_events(PROBE).len();
+    let lookups_before = store.subject_reverse_leaf_lookups();
+    let result = fluree.query(&view, query).await.expect("query");
+    let lookups = store.subject_reverse_leaf_lookups() - lookups_before;
+    let probed: Vec<usize> = spans.find_events(PROBE)[probes_before..]
+        .iter()
+        .map(|e| e.fields["subjects"].parse().expect("count"))
+        .collect();
+    assert_eq!(
+        probed,
+        [KNOWN],
+        "the label check probes the hub's neighbours"
+    );
+    assert!(
+        lookups < 16,
+        "{lookups} subject dictionary lookups for three classes over {KNOWN} neighbours"
+    );
+    let rows = normalize_rows(&result.to_jsonld(&view.snapshot).expect("to_jsonld"));
+    assert_eq!(rows, ids(&|i| i % 2 == 0), "indexed");
+    drop(guard);
+
+    // n000 stops being a Person, n001 becomes one, and n003 takes a class no
+    // index has seen.
+    fluree
+        .update(
+            receipt.ledger,
+            &json!({
+                "@context": ctx(),
+                "delete": {"@id": "ex:n000", "@type": "Person"},
+                "insert": [
+                    {"@id": "ex:n001", "@type": "Person"},
+                    {"@id": "ex:n003", "@type": "Cyborg"}
+                ]
+            }),
+        )
+        .await
+        .expect("retype");
+    let expected = ids(&|i| i == 1 || (i % 2 == 0 && i != 0));
+    let view = fluree.db(ledger_id).await.expect("novelty view");
+    assert_eq!(run_input(&fluree, &view, &query).await, expected, "novelty");
+    let cyborgs = label_check("Cyborg");
+    assert_eq!(
+        run_input(&fluree, &view, &QueryInput::JsonLd(&cyborgs)).await,
+        ids(&|i| i == 3),
+        "novelty-only class"
+    );
+
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex ground truth");
+    let view = fluree.db(ledger_id).await.expect("reindexed view");
+    assert_eq!(
+        run_input(&fluree, &view, &query).await,
+        expected,
+        "reindexed"
+    );
+}
+
 /// Four subjects probed over leaves of two small leaflets: the nested-loop
 /// join, the OPTIONAL probe and the property join's SPOT walk each open only
 /// the leaves that can hold a probed subject, where they opened every leaf

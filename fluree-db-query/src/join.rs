@@ -5146,9 +5146,49 @@ pub(crate) fn for_each_object_probe_match(
     Ok(leaflets_read)
 }
 
+/// A probe's object filter verdicts by stored object, for the objects whose
+/// decode reads a dictionary or an arena. A label check over thousands of
+/// subjects meets one class thousands of times and decodes it once.
+#[derive(Default)]
+struct ObjectVerdicts {
+    seen: FxHashMap<(u16, u64), bool>,
+    hits: usize,
+    distinct_objects: bool,
+}
+
+impl ObjectVerdicts {
+    /// Past this many objects the probe stops remembering new ones.
+    const MAX: usize = 1024;
+
+    fn verdict(
+        &mut self,
+        o_type: u16,
+        o_key: u64,
+        decide: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        if self.distinct_objects || !OType::from_u16(o_type).is_dict_backed() {
+            return decide();
+        }
+        if let Some(&passes) = self.seen.get(&(o_type, o_key)) {
+            self.hits += 1;
+            return Ok(passes);
+        }
+        let passes = decide()?;
+        if self.seen.len() < Self::MAX {
+            self.seen.insert((o_type, o_key), passes);
+        } else if self.hits < Self::MAX {
+            // Nearly every row brought a new object: the lookups buy nothing.
+            self.distinct_objects = true;
+            self.seen = FxHashMap::default();
+        }
+        Ok(passes)
+    }
+}
+
 /// One probed row's emitted object: `None` when the row fails the probe's
 /// object bound or bound term, `Some(None)` when it matches but the object is
 /// not emitted.
+#[allow(clippy::too_many_arguments)]
 fn subject_probe_row_object(
     ctx: &ExecutionContext<'_>,
     store: &BinaryIndexStore,
@@ -5157,25 +5197,27 @@ fn subject_probe_row_object(
     batch: &fluree_db_binary_index::ColumnBatch,
     row: usize,
     o_type: u16,
+    verdicts: &mut ObjectVerdicts,
 ) -> Result<Option<Option<Binding>>> {
     let o_key = batch.o_key.get(row);
     if params.object_bounds.is_some() || params.bound_object.is_some() {
-        let decoded = store
-            .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)
-            .map_err(|e| {
-                QueryError::Internal(format!(
-                    "decode_value_v3 (batched subject probe filter): {e}"
-                ))
-            })?;
-        if let Some(bounds) = params.object_bounds {
-            if !bounds.matches_encoded(&decoded, OType::from_u16(o_type)) {
-                return Ok(None);
-            }
-        }
-        if let Some(term) = params.bound_object {
-            if !term_matches_probe_value(store, term, &decoded) {
-                return Ok(None);
-            }
+        let passes = verdicts.verdict(o_type, o_key, || {
+            let decoded = store
+                .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)
+                .map_err(|e| {
+                    QueryError::Internal(format!(
+                        "decode_value_v3 (batched subject probe filter): {e}"
+                    ))
+                })?;
+            Ok(params
+                .object_bounds
+                .is_none_or(|bounds| bounds.matches_encoded(&decoded, OType::from_u16(o_type)))
+                && params
+                    .bound_object
+                    .is_none_or(|term| term_matches_probe_value(store, term, &decoded)))
+        })?;
+        if !passes {
+            return Ok(None);
         }
     }
     if !params.emit_object {
@@ -5233,6 +5275,7 @@ fn pooled_subject_probe(
         branch.find_leaves_in_range(&key(s_min, true), &key(s_max, false), cmp_v2_g_spot);
     let proj = ColumnProjection::all();
     let mut out = Vec::new();
+    let mut verdicts = ObjectVerdicts::default();
     for leaf_idx in leaf_range {
         ctx.check_cancelled()?;
         let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], false)?;
@@ -5264,9 +5307,16 @@ fn pooled_subject_probe(
                     let o_type = entry
                         .o_type_const
                         .unwrap_or_else(|| batch.o_type.get_or(row, 0));
-                    if let Some(object) =
-                        subject_probe_row_object(ctx, store, params, p_id, &batch, row, o_type)?
-                    {
+                    if let Some(object) = subject_probe_row_object(
+                        ctx,
+                        store,
+                        params,
+                        p_id,
+                        &batch,
+                        row,
+                        o_type,
+                        &mut verdicts,
+                    )? {
                         out.push(BatchedSubjectProbeMatch {
                             subject_id: s_id,
                             object,
@@ -5691,6 +5741,7 @@ fn batched_subject_probe_binary_uncharged(
     let proj = ColumnProjection::all();
     let mut out = Vec::new();
     let mut leaves_opened = 0u64;
+    let mut verdicts = ObjectVerdicts::default();
 
     for leaf_idx in leaf_range {
         ctx.check_cancelled()?;
@@ -5757,9 +5808,16 @@ fn batched_subject_probe_binary_uncharged(
                         }
                     }
 
-                    if let Some(object) =
-                        subject_probe_row_object(ctx, store, params, p_id, &batch, row, o_type_val)?
-                    {
+                    if let Some(object) = subject_probe_row_object(
+                        ctx,
+                        store,
+                        params,
+                        p_id,
+                        &batch,
+                        row,
+                        o_type_val,
+                        &mut verdicts,
+                    )? {
                         out.push(BatchedSubjectProbeMatch {
                             subject_id: s_id,
                             object,
