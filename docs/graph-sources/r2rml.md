@@ -183,7 +183,9 @@ table: a list of the columns no two rows agree on.
   Repeat `f:key` for each alternative key: `f:key ( "customer_id" ), ( "email" )`.
 - It means: no two rows with no NULL in the key columns agree on all of them.
   Fluree trusts it and does not check the data. A key the data breaks makes
-  queries return the repeated solutions it promised were not there.
+  queries answer wrongly, and can make a view policy show rows it denies: see
+  [What a false key does](#what-a-false-key-does), and
+  [verify the key](#verifying-a-key-before-declaring-it) before declaring it.
 - It describes the logical table's rows, so it applies to every triples map
   that reads the same `rr:tableName`. On an `rr:sqlQuery` it describes the
   query's rows only, so a key that holds only for the rows a filter keeps
@@ -244,11 +246,8 @@ or a declaration.
 data, whichever way it was learned: an `f:key`, an Iceberg table's
 identifier fields, or a SQL source's registration probe. Iceberg does not
 enforce identifier fields either; an append can write a row that repeats
-one. Over a table that breaks its key, queries return the repeated
-solutions the key ruled out, as bag answers, and a count read from table
-metadata (a fused `COUNT`, `/info`'s per-class counts) is presented as exact
-when it is not. A check of each Iceberg snapshot's keys against its data is
-planned; until then, declare a key only where the table's writer keeps it.
+one. A check of each Iceberg snapshot's keys against its data is planned;
+until then, declare a key only where the table's writer keeps it.
 
 `f:key` is checked when the mapping loads. Refused with
 `Failed to compile R2RML mapping: …`: an `f:key` that is not a list, an empty
@@ -263,6 +262,68 @@ unique can hold two NaNs that mint one subject), nested, or of a type values
 are not read from. `POST /iceberg/r2rml/validate` reports the same columns
 before you save the mapping (see
 [Iceberg → Schema Mismatch](iceberg.md#schema-mismatch)).
+
+#### Verifying a key before declaring it
+
+Ask the engine that writes the table whether any key value repeats. No row
+back means the key holds for the snapshot the query read:
+
+```sql
+SELECT customer_id
+FROM sales.customers_current
+WHERE customer_id IS NOT NULL
+GROUP BY customer_id
+HAVING COUNT(*) > 1
+LIMIT 1
+```
+
+For a composite key, group by every column and require each to be non-null.
+For a key on an `rr:sqlQuery`, add the query's `WHERE` condition.
+
+Fluree can answer the same question while the map has no key, because it then
+counts subjects, not rows. Compare
+
+```sparql
+SELECT (COUNT(DISTINCT ?c) AS ?subjects) FROM <source:main> WHERE { ?c a ex:Customer }
+```
+
+with the table's row count (less the rows with a NULL in a key column). Equal
+numbers mean no two rows mint one subject (when no other map gives the class).
+Ask before the key is declared: with it, the count is read on the assumption
+that it holds.
+
+Either check describes one snapshot. The declaration is a promise about every
+later one, so make it only where the writer keeps it (a merge on the key, a
+uniqueness check in the pipeline), and check again after a backfill or a change
+to the job that writes the table.
+
+#### What a false key does
+
+Where two rows agree on a declared key, queries over the map answer without an
+error, and wrongly:
+
+- **Counts and other aggregates** count rows, not triples: a `COUNT` is too
+  high, a `SUM` adds a repeated value again. A count read from table metadata
+  (a fused `COUNT`, `/info`'s per-class counts) is presented as exact when it
+  is not.
+- **Repeated solutions** are returned, where the graph holds one triple.
+- **Joins on the subject lose solutions.** A pattern that asks for several
+  properties of one subject (`?c ex:name ?n ; ex:city ?t`) is read from one
+  row at a time. The graph pairs every name of the subject with every city of
+  it; the query finds only the pairs one row holds. A constant (`?c ex:city
+  "Austin" ; ex:name ?n`) matches only names in a row that holds it. So the
+  answer can be too small as well as too large.
+- **A class-targeted view policy can show what it denies.** Under a key, a row
+  is decided on its own classes. Where the key is false and the map derives
+  `rdf:type` from a column, another row of the same subject can give it a class
+  the policy denies, and this row is shown without considering it. See
+  [Iceberg → Class policies over subjects several rows mint](iceberg.md#class-policies-over-subjects-several-rows-mint).
+  On a source governed by such a policy, a false key is a disclosure, not only
+  a wrong number.
+
+A key that is missing has none of these effects: the map answers exactly, and
+costs what removing repeated solutions costs
+([Slow queries](#slow-queries)).
 
 ### Complex Queries
 
@@ -453,6 +514,16 @@ If a query IRI is encoded differently, it simply matches no generated subject �
 
 - **Template shape:** a single trailing placeholder (`.../{key}`) always qualifies; multi-placeholder templates (`.../{a}/{b}`) qualify only when the separators between placeholders are characters that are always percent-encoded (like `/`). Ambiguous shapes such as `.../{a};{b}` (`;` is left literal) are skipped and fall back to a full scan.
 - **Key column type:** `string` keys, and integer-valued keys on `int`, `long`, or `decimal` columns. A `decimal` column of *any* scale qualifies — the recovered key is pushed as an integer literal (the Arrow reader casts it to the column's decimal type), and a key that is not integer-valued fails the parse and falls back to a full scan. Other physical types (dates, floats) are not pushed yet. The pushdown never affects correctness regardless: the operator always re-enforces the subject equality.
+
+### Constant-object key pushdown
+
+A query that names a specific object IRI is narrowed the same way when the object map mints it from a template. Over `rr:objectMap [ rr:template "http://example.org/account/{acct_id}" ]`, the pattern `?t ex:account <http://example.org/account/4242>` reads only the rows whose `acct_id` is `4242`, alone or beside the subject's other properties (`?t ex:account <...> ; ex:amount ?a`).
+
+The template shapes, key column types, percent-encoding contract and kill-switch are those of the bound-subject pushdown above, and the operator compares the minted IRI on every row it reads, so the answer is the same with pushdown off. Nothing is pushed for a predicate with two or more object maps (a row could match through either), for `rdf:type`, or for an `rr:parentTriplesMap` reference.
+
+### Queries over a map with no key
+
+Where no key proves a map's subjects unique, a pattern asking for several properties of one subject is answered by one scan per property, joined on the subject. The scan holding a constant (an object, or a bound subject) runs first, and the others are narrowed to the subjects it found: by the template's key columns in the scan itself when they are at most 1,024, and row by row as the table is read beyond that. Each scan after the first reads its table once per 524,288 rows of input (`FLUREE_R2RML_MATERIALIZE_WINDOW_ROWS`), so a star with no selective member over a large table still reads it several times. `FLUREE_R2RML_KEY_PUSHDOWN=0` turns the narrowing off.
 
 ## Use Cases
 
