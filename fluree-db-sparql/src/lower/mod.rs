@@ -559,9 +559,7 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
         }
 
         // Like JSON-LD `rulesFrom`, a rules source turns datalog on.
-        if let Some(raw) = self.ast.pragmas.rules_from.as_deref() {
-            let rules_from = fluree_db_query::ir::RulesFrom::parse(raw.trim())
-                .map_err(|e| LowerError::invalid_pragma("rules-from", e, self.ast.span))?;
+        if let Some(rules_from) = pragma_rules_from(self.ast)? {
             modes.rules_from = Some(rules_from);
             modes.datalog = true;
         }
@@ -774,6 +772,23 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
 
         JsonValue::Object(obj)
     }
+}
+
+/// The rules source a query's `# PRAGMA rules-from:` names (JSON-LD
+/// `rulesFrom`), parsed as lowering parses it; `None` without the pragma.
+///
+/// Lowering reads it from here, and so does a host that authorizes the
+/// ledgers a request reads before running it: the ledger named here is read
+/// besides the query's dataset.
+pub fn pragma_rules_from(ast: &SparqlAst) -> Result<Option<fluree_db_query::ir::RulesFrom>> {
+    ast.pragmas
+        .rules_from
+        .as_deref()
+        .map(|raw| {
+            fluree_db_query::ir::RulesFrom::parse(raw.trim())
+                .map_err(|e| LowerError::invalid_pragma("rules-from", e, ast.span))
+        })
+        .transpose()
 }
 
 #[cfg(test)]

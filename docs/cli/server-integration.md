@@ -464,7 +464,8 @@ declares its own `from`, so there is no ledger-scoped variant.
 **Authentication** uses the same `MaybeCredential` + `MaybeDataBearer`
 extractor stack as `/query` — Bearer tokens (JWT/JWS) and signed
 requests (JWS/VC) both work. **Bearer ledger-scope is enforced on
-every distinct ledger referenced in the envelope**: any out-of-scope
+every distinct ledger referenced in the envelope**, a sub-query's `rulesFrom`
+ledger included: any out-of-scope
 ledger triggers a 404 on the whole envelope (existence-leak avoidance
 matching `/query`'s behavior), *not* a per-alias error.
 

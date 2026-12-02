@@ -520,15 +520,19 @@ fn collect_ledger_identifiers(value: &JsonValue, out: &mut Vec<String>) {
     }
 }
 
-/// Enforce bearer ledger-scope over **all** ledgers a query's `from` /
-/// `fromNamed` references, not just the representative one.
+/// Enforce bearer ledger-scope over **every** ledger a JSON-LD query reads,
+/// not just the representative one: each ledger its `from` / `fromNamed`
+/// references, and the ledger whose stored rules its `rulesFrom` names
+/// ([`fluree_db_api::jsonld_read_ledgers`], which any further key that reads
+/// another ledger joins).
 ///
 /// Unsigned bearer tokens may be scoped to a subset of ledgers. A
 /// multi-default-graph (`from: ["a","b"]`) or named-graph (`fromNamed`) query
 /// must be rejected if it touches any ledger outside that scope — otherwise a
 /// token scoped to `a` could read `b` by piggy-backing it onto the dataset.
 /// Rejected with 404 (not 403) to avoid leaking ledger existence, matching the
-/// single-query and multi-query-envelope responses.
+/// single-query and multi-query-envelope responses; a ledger read beyond the
+/// dataset gets the same answer as one in it.
 ///
 /// No-op for signed requests and unauthenticated (no-bearer) requests; those
 /// are handled by the surrounding data-auth gate and per-ledger policy.
@@ -545,16 +549,28 @@ pub(crate) fn enforce_bearer_dataset_scope(
         return Ok(());
     }
 
-    // Use the engine's dataset parser: opts.from / opts.ledger / opts.fromNamed
-    // take precedence over the corresponding top-level fields.
-    let (spec, _) = DatasetSpec::from_query_json(query_json)
-        .map_err(|e| ServerError::bad_request(e.to_string()))?;
-    // Every ledger the dataset names by address. A bare graph IRI or graph
+    // The engine's own parsers: opts.from / opts.ledger / opts.fromNamed
+    // take precedence over the corresponding top-level fields, and a
+    // top-level `rulesFrom` over `opts.rulesFrom`. A bare graph IRI or graph
     // keyword names no ledger, and no surface loads one for it: a connection
     // query refuses it, and a ledger-scoped one reads it from the path's
     // ledger, which the caller authorized separately.
-    for ledger in spec.ledgers() {
-        if !principal.can_read(&ledger) {
+    let ledgers = fluree_db_api::jsonld_read_ledgers(query_json)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    authorize_read_ledgers(principal, ledgers.iter(), span)
+}
+
+/// The scope check every read surface ends in: each ledger readable by the
+/// token, or the request is refused as one naming a ledger that does not
+/// exist (404, the same answer whatever named the ledger, so the refusal
+/// says nothing about whether it exists).
+pub(crate) fn authorize_read_ledgers<'a>(
+    principal: &crate::extract::DataPrincipal,
+    ledgers: impl IntoIterator<Item = &'a fluree_db_api::LedgerId>,
+    span: &tracing::Span,
+) -> Result<()> {
+    for ledger in ledgers {
+        if !principal.can_read(ledger) {
             set_span_error_code(span, "error:Forbidden");
             return Err(ServerError::not_found("Ledger not found"));
         }
@@ -681,36 +697,49 @@ pub(crate) fn parsed_sparql_dataset_ledger_strings(
         .map(|ids| ids.into_iter().map(|id| id.to_string()).collect())
 }
 
-/// Authorize every ledger a SPARQL dataset (FROM / FROM NAMED) names.
+/// Authorize every ledger a SPARQL query reads: each its dataset (FROM / FROM
+/// NAMED) names, and the ledger whose stored rules its `# PRAGMA rules-from:`
+/// names ([`fluree_db_api::sparql_read_ledgers`]).
 ///
-/// A dataset that does not parse is refused rather than skipped: the scope
+/// A query that does not parse is refused rather than skipped: the scope
 /// check must not accept less than the engine will go on to execute.
-pub(crate) fn authorize_sparql_dataset(
+pub(crate) fn authorize_sparql_reads(
     p: &crate::extract::DataPrincipal,
     sparql: &str,
+    span: &tracing::Span,
 ) -> Result<()> {
-    authorize_dataset_ledgers(p, sparql_dataset_ledger_strings(sparql))
+    let ledgers = fluree_db_api::sparql_read_ledgers(sparql)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    authorize_read_ledgers(p, ledgers.iter(), span)
 }
 
-/// [`authorize_sparql_dataset`], reading the request's own parse of its text.
-pub(crate) fn authorize_parsed_sparql_dataset(
+/// [`authorize_sparql_reads`], reading the request's own parse of its text.
+pub(crate) fn authorize_parsed_sparql_reads(
     p: &crate::extract::DataPrincipal,
     parsed: &fluree_db_api::SparqlParse,
+    span: &tracing::Span,
 ) -> Result<()> {
-    authorize_dataset_ledgers(p, parsed_sparql_dataset_ledger_strings(parsed))
+    let ledgers = fluree_db_api::parsed_sparql_read_ledgers(parsed)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    authorize_read_ledgers(p, ledgers.iter(), span)
 }
 
-fn authorize_dataset_ledgers(
+/// On a ledger-scoped route, whose dataset resolves inside the path's
+/// ledger (authorized on its own): authorize every ledger the SPARQL query
+/// reads beyond its dataset ([`fluree_db_api::parsed_sparql_ledgers_beyond_dataset`],
+/// the ledger a `# PRAGMA rules-from:` names). A query that does not parse
+/// reads nothing beyond its dataset, and fails where it runs.
+pub(crate) fn authorize_sparql_reads_beyond_dataset(
     p: &crate::extract::DataPrincipal,
-    ledger_ids: std::result::Result<Vec<String>, fluree_db_api::DatasetParseError>,
+    parsed: &fluree_db_api::SparqlParse,
+    span: &tracing::Span,
 ) -> Result<()> {
-    let ledger_ids = ledger_ids.map_err(|e| ServerError::bad_request(e.to_string()))?;
-    for ledger_id in &ledger_ids {
-        if !p.can_read(&crate::error::scope_id(ledger_id)?) {
-            return Err(ServerError::not_found("Ledger not found"));
-        }
+    if parsed.ast().is_none() {
+        return Ok(());
     }
-    Ok(())
+    let ledgers = fluree_db_api::parsed_sparql_ledgers_beyond_dataset(parsed)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    authorize_read_ledgers(p, ledgers.iter(), span)
 }
 
 /// Execute a query
@@ -851,7 +880,7 @@ pub async fn query(
         // Enforce bearer ledger scope for unsigned SPARQL requests
         if let Some(p) = bearer.0.as_ref() {
             if !credential.is_signed() {
-                authorize_parsed_sparql_dataset(p, &parsed)?;
+                authorize_parsed_sparql_reads(p, &parsed, &span)?;
             }
         }
 
@@ -1228,11 +1257,19 @@ pub async fn query_ledger(
         // Merge the `# PRAGMA` options into the headers (see `with_sparql_pragmas`).
         let headers = headers.clone().with_sparql_request_pragmas(&sparql)?;
 
-        // Enforce bearer ledger scope for unsigned requests
+        // One parse for the scope check below and for execution.
+        let parsed = Arc::new(fluree_db_api::SparqlParse::new(&sparql));
+
+        // Enforce bearer ledger scope for unsigned requests: the path's
+        // ledger, and every ledger the query reads beyond its dataset (which
+        // resolves inside the path's ledger).
         if let Some(p) = bearer.0.as_ref() {
-            if !credential.is_signed() && !p.can_read(&crate::error::scope_id(&ledger)?) {
-                set_span_error_code(&span, "error:Forbidden");
-                return Err(ServerError::not_found("Ledger not found"));
+            if !credential.is_signed() {
+                if !p.can_read(&crate::error::scope_id(&ledger)?) {
+                    set_span_error_code(&span, "error:Forbidden");
+                    return Err(ServerError::not_found("Ledger not found"));
+                }
+                authorize_sparql_reads_beyond_dataset(p, &parsed, &span)?;
             }
         }
 
@@ -1249,6 +1286,7 @@ pub async fn query_ledger(
             &state,
             &path,
             &sparql,
+            parsed,
             identity.as_deref(),
             delimited,
             &headers,
@@ -1599,11 +1637,19 @@ pub async fn explain_ledger(
             // Merge the `# PRAGMA` options into the headers (see `with_sparql_pragmas`).
             let headers = headers.clone().with_sparql_request_pragmas(&sparql)?;
 
-            // Enforce bearer ledger scope for unsigned requests
+            // Enforce bearer ledger scope for unsigned requests: the path's
+            // ledger, and every ledger the query reads beyond its dataset.
             if let Some(p) = bearer.0.as_ref() {
-                if !credential.is_signed() && !p.can_read(&crate::error::scope_id(&ledger)?) {
-                    set_span_error_code(&span, "error:Forbidden");
-                    return Err(ServerError::not_found("Ledger not found"));
+                if !credential.is_signed() {
+                    if !p.can_read(&crate::error::scope_id(&ledger)?) {
+                        set_span_error_code(&span, "error:Forbidden");
+                        return Err(ServerError::not_found("Ledger not found"));
+                    }
+                    authorize_sparql_reads_beyond_dataset(
+                        p,
+                        &fluree_db_api::SparqlParse::new(&sparql),
+                        &span,
+                    )?;
                 }
             }
 
@@ -3607,6 +3653,7 @@ async fn execute_sparql_ledger(
     state: &AppState,
     path: &PathLedger,
     sparql: &str,
+    parsed: Arc<fluree_db_api::SparqlParse>,
     identity: Option<&str>,
     delimited: Option<DelimitedFormat>,
     headers: &FlureeHeaders,
@@ -3623,9 +3670,8 @@ async fn execute_sparql_ledger(
     );
     async move {
         let span = tracing::Span::current();
-        // One parse for routing below and for execution: each execution
-        // option set hands it to the run.
-        let parsed = Arc::new(fluree_db_api::SparqlParse::new(sparql));
+        // The request's one parse, for routing below and for execution: each
+        // execution option set hands it to the run.
         let execution = || {
             params
                 .bind(query_execution_options(state).with_rdf_list_view(headers.rdf_list_view))
@@ -4380,9 +4426,7 @@ pub async fn explain(
                         // Avoid existence leak
                         return Err(ServerError::not_found("Ledger not found"));
                     }
-                    authorize_sparql_dataset(p, &sparql).inspect_err(|_| {
-                        set_span_error_code(&span, "error:Forbidden");
-                    })?;
+                    authorize_sparql_reads(p, &sparql, &span)?;
                 }
             }
 
@@ -5025,11 +5069,12 @@ pub async fn multi_query(
             // Bearer ledger-scope enforcement — parity with single-query
             // /query and /query/:ledger. Unsigned bearer tokens may carry a
             // scope that limits which ledgers they can read; any envelope
-            // referencing a ledger outside that scope is rejected with 404
+            // reading a ledger outside that scope (in a sub-query's dataset,
+            // or beyond it, as a `rulesFrom` does) is rejected with 404
             // (avoiding existence leak), matching the single-query response.
             if let Some(principal) = bearer.0.as_ref() {
                 if !credential.is_signed() {
-                    for ledger_id in distinct_ledgers {
+                    for ledger_id in envelope_ledgers.read() {
                         if !principal.can_read(&crate::error::scope_id(ledger_id)?) {
                             set_span_error_code(&span, "error:Forbidden");
                             return Err(ServerError::not_found("Ledger not found"));

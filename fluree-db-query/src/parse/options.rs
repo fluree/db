@@ -500,11 +500,10 @@ pub fn parse_reasoning(
     // deliberately open bag, and the server injects into it (`identity`,
     // `policy-values`, `policyClass`), so a whitelist would break forward
     // compatibility with its own writers.
-    let opts = obj.get("opts").and_then(JsonValue::as_object);
     let from_opts: Vec<(&str, &JsonValue)> = REASONING_KEYS
         .iter()
         .filter(|key| !obj.contains_key(**key))
-        .filter_map(|&key| Some((key, opts?.get(key)?)))
+        .filter_map(|&key| Some((key, reasoning_key(obj, key)?)))
         .collect();
     if from_opts.is_empty() {
         if REASONING_KEYS.iter().any(|key| obj.contains_key(*key)) {
@@ -517,6 +516,34 @@ pub fn parse_reasoning(
         merged.insert(key.to_string(), value.clone());
     }
     reasoning_from(&merged)
+}
+
+/// The value a request gives the reasoning key `key`: the top level's when
+/// it carries the key, else `opts`'s. [`parse_reasoning`] reads every key
+/// this way, and so does anything that reads one key of a request on its
+/// own ([`parse_rules_from`]), so the two cannot disagree on which value a
+/// request carries.
+pub fn reasoning_key<'a>(
+    obj: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    obj.get(key).or_else(|| {
+        obj.get("opts")
+            .and_then(JsonValue::as_object)
+            .and_then(|opts| opts.get(key))
+    })
+}
+
+/// A request's `rulesFrom`, read as [`parse_reasoning`] reads it (the top
+/// level, else `opts`) and parsed by the same code. For a host that
+/// authorizes the ledgers a request reads before running it: the ledger
+/// named here is read besides the request's dataset.
+pub fn parse_rules_from(
+    obj: &serde_json::Map<String, JsonValue>,
+) -> Result<Option<crate::ir::RulesFrom>> {
+    reasoning_key(obj, "rulesFrom")
+        .map_or(Ok(None), crate::ir::RulesFrom::from_json)
+        .map_err(|e| ParseError::InvalidOption(format!("reasoning: {e}")))
 }
 
 /// Keys [`crate::ir::ReasoningModes::from_query_json`] consumes. Canonical at
@@ -680,6 +707,47 @@ mod tests {
                 Some("rules:main#http://example.org/rules"),
                 "{query}"
             );
+        }
+    }
+
+    /// `parse_rules_from` reads the `rulesFrom` the query runs with: the
+    /// top level's over `opts`'s, `opts`'s alone, none, or a refusal for a
+    /// malformed one, exactly as `parse_reasoning` does.
+    #[test]
+    fn parse_rules_from_reads_what_parse_reasoning_reads() {
+        for query in [
+            json!({"rulesFrom": "top:main", "opts": {"rulesFrom": "inner:main"}}),
+            json!({"opts": {"rulesFrom": "inner:main"}}),
+            json!({"rulesFrom": null, "opts": {"rulesFrom": "inner:main"}}),
+            json!({"reasoning": "datalog", "opts": {"rulesFrom": "inner:main"}}),
+            json!({"opts": "not an object"}),
+            json!({}),
+        ] {
+            let obj = query.as_object().unwrap();
+            let read = parse_rules_from(obj).unwrap();
+            let ran = parse_reasoning(obj)
+                .unwrap()
+                .and_then(|modes| modes.rules_from);
+            assert_eq!(read, ran, "{query}");
+        }
+        assert_eq!(
+            parse_rules_from(
+                json!({"opts": {"rulesFrom": "inner:main"}})
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap()
+            .map(|r| r.ledger().to_string()),
+            Some("inner:main".to_string())
+        );
+        for bad in [
+            json!({"rulesFrom": 5}),
+            json!({"opts": {"rulesFrom": ["a:main"]}}),
+            json!({"rulesFrom": "a:main#txn-meta"}),
+        ] {
+            let obj = bad.as_object().unwrap();
+            assert!(parse_rules_from(obj).is_err(), "{bad}");
+            assert!(parse_reasoning(obj).is_err(), "{bad}");
         }
     }
 

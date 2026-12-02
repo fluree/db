@@ -155,6 +155,18 @@ impl RulesFrom {
         })
     }
 
+    /// Read a `"rulesFrom"` JSON value: a ledger address string, or `null`
+    /// for none.
+    pub fn from_json(value: &serde_json::Value) -> Result<Option<Self>, String> {
+        match value {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(address) => Self::parse(address).map(Some),
+            _ => Err("rulesFrom must be a ledger address string, e.g. \
+                 \"rules:main@commit:<id>#<graph IRI>\""
+                .to_string()),
+        }
+    }
+
     /// The rules ledger, as named (any spelling of its id).
     pub fn ledger(&self) -> &fluree_db_core::LedgerId {
         self.address.id()
@@ -395,17 +407,12 @@ impl ReasoningModes {
 
         // A rules source turns datalog on, as query-time rules do: naming
         // the rules to reason with is asking for the reasoning.
-        match query.get("rulesFrom") {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::String(address)) => {
-                modes.rules_from = Some(RulesFrom::parse(address)?);
-                modes.datalog = true;
-            }
-            Some(_) => {
-                return Err("rulesFrom must be a ledger address string, e.g. \
-                     \"rules:main@commit:<id>#<graph IRI>\""
-                    .to_string())
-            }
+        if let Some(rules_from) = query
+            .get("rulesFrom")
+            .map_or(Ok(None), RulesFrom::from_json)?
+        {
+            modes.rules_from = Some(rules_from);
+            modes.datalog = true;
         }
 
         Ok(modes)

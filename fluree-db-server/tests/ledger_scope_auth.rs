@@ -647,6 +647,58 @@ async fn mcp_tools_authorize_the_requested_ledger() {
     }
 }
 
+/// A query's `# PRAGMA rules-from:` reads another ledger's stored rules, so
+/// the tool checks that ledger as it checks `ledger`: a token scoped to
+/// `open` gets "Ledger not found" for rules in `closed`, and for a ledger
+/// that does not exist, while a token scoped to both runs them.
+#[tokio::test]
+async fn mcp_sparql_query_authorizes_its_rules_from_ledger() {
+    let signing_key = SigningKey::from_bytes(&[92; 32]);
+    let issuer = fluree_db_credential::did_from_pubkey(&signing_key.verifying_key().to_bytes());
+    let (_tmp, state) = mcp_state(Some(&issuer)).await;
+    let app = build_router(state);
+    create_ledger(&app, "open").await;
+    create_ledger(&app, "closed").await;
+    insert_one(&app, "open", "ex:p", "P", "").await;
+    let rule = json!({
+        "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+        "insert": { "@id": "ex:named", "f:rule": { "@type": "@json", "@value": {
+            "@context": { "ex": "http://example.org/" },
+            "where": { "@id": "?s", "ex:name": "?n" },
+            "insert": { "@id": "?s", "@type": "ex:Named" }
+        }}}
+    });
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/fluree/insert/closed",
+        "",
+        &[],
+        "application/json",
+        rule.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "store the rule: {body}");
+
+    let query = |rules: &str| {
+        json!({"ledger": "open", "query": format!(
+            "# PRAGMA rules-from: {rules}\n\
+             SELECT ?s WHERE {{ ?s a <http://example.org/Named> }}"
+        )})
+    };
+    let both = read_scoped_token(&["open", "closed"], 92);
+    let ran = mcp_tool(&app, &both, "sparql_query", query("closed")).await;
+    assert_ne!(ran["isError"], json!(true), "control: {ran}");
+    assert!(tool_text(&ran).contains("\"rowCount\":1"), "{ran}");
+
+    let open_only = read_scoped_token(&["open"], 92);
+    for rules in ["closed", "nope"] {
+        let denied = mcp_tool(&app, &open_only, "sparql_query", query(rules)).await;
+        assert_eq!(denied["isError"], json!(true), "{rules}: {denied}");
+        assert_eq!(tool_text(&denied), "Ledger not found", "{rules}");
+    }
+}
+
 /// `/mcp` on a server without data auth is as open as `/query`: no token
 /// needed, every ledger reachable, and a presented token is ignored.
 #[tokio::test]

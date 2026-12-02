@@ -285,7 +285,7 @@ Bearer tokens carry permission scopes that control access:
 
 #### Connection-Scoped SPARQL
 
-When a bearer token is present for connection-scoped SPARQL queries (`/v1/fluree/query` with `Content-Type: application/sparql-query`), FROM/FROM NAMED clauses are checked against the token's read scope (`fluree.ledger.read.all` or `fluree.ledger.read.ledgers`). Out-of-scope ledgers return 404 (no existence leak).
+When a bearer token is present for connection-scoped SPARQL queries (`/v1/fluree/query` with `Content-Type: application/sparql-query`), FROM/FROM NAMED clauses, and the ledger a `# PRAGMA rules-from:` names, are checked against the token's read scope (`fluree.ledger.read.all` or `fluree.ledger.read.ledgers`). Out-of-scope ledgers return 404 (no existence leak). A JSON-LD query's `from` / `fromNamed` and `rulesFrom` ledgers are checked the same way.
 
 ### Signed Requests (JWS/VC)
 
