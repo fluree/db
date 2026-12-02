@@ -301,6 +301,86 @@ async fn overlay_translation_is_reused_until_the_next_commit() {
     assert_eq!(run_query(&fluree, &view, query).await, expected);
 }
 
+/// Two open transactions that each staged one statement on the same head
+/// are overlays at the same `t` over the same index, with different flakes.
+/// Only the overlay's content version tells their translations apart: each
+/// transaction has to read what it staged, not what the other did.
+#[tokio::test]
+async fn open_transactions_at_one_t_read_their_own_staged_values() {
+    use fluree_db_api::{GovernanceOptions, TrackingOptions};
+    const PEOPLE: usize = 300;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-overlay-txns:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let people: Vec<serde_json::Value> = (0..PEOPLE)
+        .map(|i| {
+            json!({
+                "@id": format!("p{i}"),
+                "@type": "Person",
+                "age": i,
+                "knows": {"@id": format!("p{}", (i + 1) % PEOPLE)},
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger, &json!({"@graph": people}))
+        .await
+        .expect("base insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex base");
+
+    let mut staged = Vec::new();
+    for age in [1000, 2000] {
+        let mut txn = fluree
+            .begin_cypher_transaction(
+                ledger_id,
+                GovernanceOptions::default(),
+                TrackingOptions::default(),
+            )
+            .await
+            .expect("begin");
+        fluree
+            .cypher_transaction_write(
+                &mut txn,
+                &format!("MATCH (p:Person) SET p.age = {age}"),
+                None,
+            )
+            .await
+            .expect("stage");
+        staged.push((age, txn));
+    }
+
+    // Each transaction twice: the second read of one reuses its own
+    // translation, and never the other's.
+    for (round, (age, txn)) in staged.iter().chain(&staged).enumerate() {
+        let view = fluree.cypher_transaction_view(txn).await.expect("view");
+        let (spans, guard) = span_capture::init_test_tracing();
+        let result = fluree
+            .query_cypher(&view, "MATCH (a:Person)-[:knows]->(b) RETURN b.age")
+            .await
+            .expect("cypher");
+        let json = result
+            .to_cypher_json_async(view.as_graph_db_ref())
+            .await
+            .expect("format");
+        drop(guard);
+        let rows = json["results"][0]["data"].as_array().expect("data");
+        assert_eq!(rows.len(), PEOPLE);
+        assert!(
+            rows.iter().all(|entry| entry["row"][0] == json!(*age)),
+            "the transaction that staged {age} read {:?}",
+            rows.iter().find(|entry| entry["row"][0] != json!(*age))
+        );
+        assert_eq!(
+            spans.has_event("overlay ops: translation reused"),
+            round >= staged.len(),
+            "round {round}"
+        );
+    }
+}
+
 async fn run_query(
     fluree: &fluree_db_api::Fluree,
     view: &fluree_db_api::GraphDb,
