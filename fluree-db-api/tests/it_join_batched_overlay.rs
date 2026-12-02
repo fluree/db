@@ -203,6 +203,104 @@ async fn batched_subject_join_merges_novelty() {
     }
 }
 
+/// Between two commits every query reads the same novelty, so a lane's
+/// translation of its predicate's overlay flakes is made once and reused by
+/// the queries that follow. The next commit is a different overlay: its
+/// queries translate again and see what it wrote.
+#[tokio::test]
+async fn overlay_translation_is_reused_until_the_next_commit() {
+    const PEOPLE: usize = 300;
+    const REUSED: &str = "overlay ops: translation reused";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-overlay-shared:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let people = |ages: std::ops::Range<usize>| -> Vec<serde_json::Value> {
+        ages.map(|i| {
+            json!({
+                "@id": format!("ex:p{i}"),
+                "ex:age": i,
+                "ex:knows": {"@id": format!("ex:p{}", (i + 1) % PEOPLE)},
+            })
+        })
+        .collect()
+    };
+    let receipt = fluree
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@graph": people(0..PEOPLE / 2)}),
+        )
+        .await
+        .expect("base insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex base");
+    let receipt = fluree
+        .insert(
+            receipt.ledger,
+            &json!({"@context": ctx(), "@graph": people(PEOPLE / 2..PEOPLE)}),
+        )
+        .await
+        .expect("novelty insert");
+
+    let query = "PREFIX ex: <http://example.org/ns/>
+        SELECT ?a ?age WHERE { ?a ex:knows ?b . ?b ex:age ?age }";
+    let read = |view: fluree_db_api::GraphDb| {
+        let fluree = &fluree;
+        async move {
+            let (spans, guard) = span_capture::init_test_tracing();
+            let rows = run_query(fluree, &view, query).await;
+            drop(guard);
+            (rows, spans.has_event(REUSED))
+        }
+    };
+
+    let view = fluree.db(ledger_id).await.expect("view");
+    let (first, reused) = read(view.clone()).await;
+    assert_eq!(first.len(), PEOPLE);
+    assert!(!reused, "nothing is translated before the first read");
+    let (second, reused) = read(view).await;
+    assert!(reused, "the second read of one overlay translates nothing");
+    assert_eq!(second, first);
+
+    // p7 is indexed: its age changes in novelty. p200 is in novelty already.
+    let receipt = fluree
+        .update(
+            receipt.ledger,
+            &json!({
+                "@context": ctx(),
+                "where":  [{"@id": "ex:p7", "ex:age": "?a"}, {"@id": "ex:p200", "ex:age": "?b"}],
+                "delete": [{"@id": "ex:p7", "ex:age": "?a"}, {"@id": "ex:p200", "ex:age": "?b"}],
+                "insert": [{"@id": "ex:p7", "ex:age": 7000}, {"@id": "ex:p200", "ex:age": 2000}]
+            }),
+        )
+        .await
+        .expect("change two ages");
+    drop(receipt);
+    let view = fluree.db(ledger_id).await.expect("view after the commit");
+    let (third, reused) = read(view).await;
+    assert!(!reused, "another commit is another overlay");
+    let expected: Vec<serde_json::Value> = normalize_rows(&json!((0..PEOPLE)
+        .map(|i| {
+            let known = (i + 1) % PEOPLE;
+            let age = match known {
+                7 => 7000,
+                200 => 2000,
+                other => other,
+            };
+            json!([format!("ex:p{i}"), age])
+        })
+        .collect::<Vec<_>>()));
+    assert_eq!(third, expected);
+
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex all");
+    let view = fluree.db(ledger_id).await.expect("indexed view");
+    assert_eq!(run_query(&fluree, &view, query).await, expected);
+}
+
 async fn run_query(
     fluree: &fluree_db_api::Fluree,
     view: &fluree_db_api::GraphDb,

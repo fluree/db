@@ -2693,21 +2693,136 @@ fn cached_ops_entry(
     // A concurrent miss on the same key duplicates the walk (acceptable —
     // last write wins with an identical value) but never holds the lock
     // across the walk.
-    let computed = crate::reasoning_ops::get_or_translate(
-        ctx,
-        store,
-        g_id,
-        order,
-        pred_sid,
-        || predicate_overlay_extent_in(ctx, g_id, order, pred_sid),
-        compute,
-    )?;
+    let shared_key = SharedOpsKey::of(ctx, store, g_id, order, pred_sid);
+    let computed = match shared_key.as_ref().and_then(shared_ops_get) {
+        Some(shared) => {
+            tracing::debug!(
+                ?order,
+                ops = shared.len(),
+                "overlay ops: translation reused"
+            );
+            Some(shared)
+        }
+        None => {
+            let computed = crate::reasoning_ops::get_or_translate(
+                ctx,
+                store,
+                g_id,
+                order,
+                pred_sid,
+                || predicate_overlay_extent_in(ctx, g_id, order, pred_sid),
+                compute,
+            )?;
+            if let (Some(shared_key), Some(ops)) = (shared_key, &computed) {
+                shared_ops_put(shared_key, ops);
+            }
+            computed
+        }
+    };
     bound
         .map
         .lock()
         .expect("overlay ops cache poisoned")
         .insert(key, computed.clone());
     Ok(computed)
+}
+
+/// A translation of fewer ops than this is made again by each execution:
+/// walking a few flakes costs less than keeping them.
+const SHARED_OPS_MIN: usize = 64;
+/// Estimated bytes the translations kept across executions may hold; past
+/// it the least recently read are dropped.
+const SHARED_OPS_MAX_BYTES: usize = 32 << 20;
+
+/// Identity of one predicate's translated ops across executions: every input
+/// [`crate::binary_scan::GlobalTranslationKey`] names for a graph's, and the
+/// predicate. The overlay's content version stands for its flakes and for the
+/// dictionaries novelty brings with them, so an overlay that reports none
+/// shares nothing. A reasoning materialization keeps its own
+/// ([`crate::reasoning_ops`]), within its memory budget.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SharedOpsKey {
+    ledger_id: Arc<str>,
+    snapshot_t: i64,
+    content_version: u64,
+    store_id: u64,
+    to_t: i64,
+    g_id: GraphId,
+    order: RunSortOrder,
+    decimal_encoding: fluree_db_core::DecimalEncoding,
+    num_big_typing: fluree_db_core::NumBigTyping,
+    pred: Sid,
+}
+
+impl SharedOpsKey {
+    fn of(
+        ctx: &ExecutionContext<'_>,
+        store: &Arc<BinaryIndexStore>,
+        g_id: GraphId,
+        order: RunSortOrder,
+        pred_sid: &Sid,
+    ) -> Option<Self> {
+        if ctx.reasoning_ops.is_some() {
+            return None;
+        }
+        Some(Self {
+            ledger_id: ctx.active_snapshot.ledger_id.as_str().into(),
+            snapshot_t: ctx.active_snapshot.t,
+            content_version: ctx.overlay().content_version()?,
+            store_id: store.store_id(),
+            to_t: ctx.to_t,
+            g_id,
+            order,
+            decimal_encoding: store.decimal_encoding(),
+            num_big_typing: store.num_big_typing(),
+            pred: pred_sid.clone(),
+        })
+    }
+}
+
+/// Translated ops of the overlay states read most recently, by predicate.
+/// Between two commits every query reads the same novelty, and each lane
+/// would otherwise translate its predicate's whole extent again: a dictionary
+/// lookup per flake, per query.
+struct SharedOps {
+    entries: lru::LruCache<SharedOpsKey, SharedOverlayOps>,
+    bytes: usize,
+}
+
+fn shared_ops() -> &'static parking_lot::Mutex<SharedOps> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<SharedOps>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        parking_lot::Mutex::new(SharedOps {
+            entries: lru::LruCache::unbounded(),
+            bytes: 0,
+        })
+    })
+}
+
+fn shared_ops_bytes(ops: &SharedOverlayOps) -> usize {
+    std::mem::size_of_val::<[fluree_db_binary_index::read::types::OverlayOp]>(ops)
+}
+
+fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
+    shared_ops().lock().entries.get(key).cloned()
+}
+
+fn shared_ops_put(key: SharedOpsKey, ops: &SharedOverlayOps) {
+    let bytes = shared_ops_bytes(ops);
+    if ops.len() < SHARED_OPS_MIN || bytes > SHARED_OPS_MAX_BYTES / 4 {
+        return;
+    }
+    let mut shared = shared_ops().lock();
+    if let Some(replaced) = shared.entries.put(key, Arc::clone(ops)) {
+        shared.bytes -= shared_ops_bytes(&replaced);
+    }
+    shared.bytes += bytes;
+    while shared.bytes > SHARED_OPS_MAX_BYTES {
+        let Some((_, dropped)) = shared.entries.pop_lru() else {
+            break;
+        };
+        shared.bytes -= shared_ops_bytes(&dropped);
+    }
 }
 
 /// Fate of a base row checked against a predicate's overlay ops.
