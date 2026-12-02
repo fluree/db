@@ -1160,13 +1160,22 @@ async fn datalog_query_time_rules_refused_under_non_root_policy() {
         .await
         .expect_err("query-time rules under a non-root view policy are refused");
     assert_eq!(err.status_code(), 400, "{err}");
+    let msg = err.to_string();
     assert!(
-        err.to_string()
-            .contains("query-time datalog rules need an unrestricted view"),
-        "{err}"
+        msg.contains("query-time datalog rules need an unrestricted view"),
+        "{msg}"
+    );
+    // Stored rules are not offered as a policy-safe path: their bodies read
+    // all of the ledger's data, whatever the caller's policy hides, so only
+    // an administrator should add them.
+    assert!(
+        msg.contains("ask an administrator to store them in the ledger (f:rule)")
+            && !msg.contains("run under policy"),
+        "{msg}"
     );
 
-    // The same rule stored in the ledger runs under the same policy.
+    // An administrator storing the same rule makes it the ledger's own: its
+    // head is then filtered by the caller's policy like any other fact.
     let ledger = fluree.ledger(ledger_id).await.unwrap();
     fluree
         .insert(

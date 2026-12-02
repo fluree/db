@@ -2529,6 +2529,19 @@ impl CallerRules {
         }
     }
 
+    /// What an administrator can do instead, as a refusal says it: make
+    /// the rules the ledger's own, which only an administrator may.
+    fn administrator_path(self) -> &'static str {
+        match self {
+            Self::QueryTime => "store them in the ledger (f:rule)",
+            Self::RulesFrom => "make them the ledger's configured rules (f:rulesSource)",
+            Self::Both => {
+                "store them in the ledger (f:rule) or make them its configured \
+                 rules (f:rulesSource)"
+            }
+        }
+    }
+
     /// Why datalog runs, as a refusal says it.
     fn turn_on_datalog(self) -> &'static str {
         match self {
@@ -2542,12 +2555,18 @@ impl CallerRules {
 /// The refusal for query-time `rules`, or a `rulesFrom`, under a view policy.
 /// Query-time rules were dropped without a word, and a query reading a
 /// derived predicate came back empty.
+///
+/// It does not send the caller to store the rules instead: stored rules
+/// are administrator-controlled and their bodies read all of the ledger's
+/// data, whatever a caller's policy hides, so they are no policy-safe path
+/// for a restricted caller, only one an administrator may choose.
 pub(crate) fn query_time_rules_under_policy(rules: CallerRules) -> ApiError {
     ApiError::invalid_query(format!(
         "{} need an unrestricted view: under a view policy, a caller-supplied rule could \
-         derive a visible fact from data the policy hides. Store the rules in the ledger as \
-         f:rule values, which run under policy, or query without a policy",
-        rules.named()
+         derive a visible fact from data the policy hides. Query without a policy, or ask \
+         an administrator to {}",
+        rules.named(),
+        rules.administrator_path()
     ))
 }
 
@@ -2568,9 +2587,10 @@ pub(crate) fn reasoning_input_under_policy(setting: &str, why: &str) -> ApiError
 pub(crate) fn query_time_rules_not_allowed(rules: CallerRules) -> ApiError {
     ApiError::invalid_query(format!(
         "this ledger's config does not allow {} for this request \
-         (f:allowQueryTimeRules false). Store the rules in the ledger as f:rule values, or \
-         ask with an identity its override control allows",
-        rules.named()
+         (f:allowQueryTimeRules false). Ask with an identity its override control allows, \
+         or ask an administrator to {}",
+        rules.named(),
+        rules.administrator_path()
     ))
 }
 
