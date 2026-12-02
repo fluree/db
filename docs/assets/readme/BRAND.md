@@ -9,12 +9,12 @@ tokens and `public/fluree-logo.svg`). Don't add colors that aren't on that list.
 | Token | Hex | Used for |
 |---|---|---|
 | Deep | `#091133` | Badge label background, light-mode wordmark, GIF background, social preview background |
-| Vibrant | `#13C6FF` | Status badges (release, Docker pulls, CI), GIF prompt and cursor, Fluree's bar in the benchmark chart |
-| Purple | `#4B57A5` | Link badges (license, docs) |
+| Vibrant | `#13C6FF` | Release badge, GIF prompt and cursor, Fluree's bar in the benchmark chart |
+| Purple | `#4B57A5` | Docs badge |
 | Twilight | `#202152` | Social preview gradient |
 | Snowflake | `#FDFDFD` | GIF foreground text |
 
-Badges are [shields.io](https://shields.io) `flat-square` with `labelColor=091133`.
+The README has two badges, release and docs: [shields.io](https://shields.io) `flat-square` with `labelColor=091133`. The release badge reads the highest published release (`sort=semver`), so it needs no edit when a version ships.
 
 ## Files
 

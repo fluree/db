@@ -1,6 +1,6 @@
 <!--
   README brand tokens (full list and sources: docs/assets/readme/BRAND.md)
-  Deep #091133 (badge labels, light wordmark) · Vibrant #13C6FF (status badges) · Purple #4B57A5 (link badges)
+  Deep #091133 (badge labels, light wordmark) · Vibrant #13C6FF (release badge) · Purple #4B57A5 (docs badge)
   The benchmark block between BENCH markers is generated: python3 scripts/readme/sync-bench.py --bench-repo ../benchmark-db
 -->
 
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fluree/db/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fluree/db?style=flat-square&label=release&labelColor=091133&color=13C6FF"></a> <a href="https://hub.docker.com/r/fluree/server"><img alt="Docker pulls for fluree/server" src="https://img.shields.io/docker/pulls/fluree/server?style=flat-square&label=docker%20pulls&labelColor=091133&color=13C6FF"></a> <a href="https://github.com/fluree/db/actions/workflows/ci.yml"><img alt="CI status on main" src="https://img.shields.io/github/actions/workflow/status/fluree/db/ci.yml?branch=main&style=flat-square&label=CI&labelColor=091133&color=13C6FF"></a> <a href="#license"><img alt="License: BSL 1.1, converting to Apache 2.0" src="https://img.shields.io/badge/license-BSL%201.1%20%E2%86%92%20Apache%202.0-4B57A5?style=flat-square&labelColor=091133"></a> <a href="https://labs.flur.ee/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-labs.flur.ee-4B57A5?style=flat-square&labelColor=091133"></a> <!-- TODO(Kevin): add a community badge here once there is a public Discord or Slack. -->
+  <a href="https://github.com/fluree/db/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fluree/db?sort=semver&style=flat-square&label=release&labelColor=091133&color=13C6FF"></a> <a href="https://labs.flur.ee/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-labs.flur.ee-4B57A5?style=flat-square&labelColor=091133"></a> <!-- TODO(Kevin): add a community badge here once there is a public Discord or Slack. -->
 </p>
 
 <p align="center">
