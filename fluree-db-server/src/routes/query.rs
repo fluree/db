@@ -1082,16 +1082,16 @@ pub async fn query(
                     .execution_options(&state)
                     .with_sparql_parse(std::sync::Arc::clone(&parsed)),
             )
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
         {
-            Ok(result) => {
+            Ok(body) => {
                 tracing::info!(
                     status = "success",
                     query_kind = "sparql",
-                    result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
+                    response_bytes = body.len()
                 );
-                Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], Json(result)).into_response())
+                Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response())
             }
             Err(e) => {
                 let server_error = ServerError::Api(e);
@@ -3204,20 +3204,16 @@ async fn execute_query(
     }
 
     // Execute query via builder - formatted JSON-LD output
-    let result = match graph
+    let body = match graph
         .query(fluree.as_ref())
         .jsonld(query_json)
         .execution_options(query_execution_options(state))
-        .execute_formatted()
+        .execute_formatted_json_bytes()
         .await
     {
-        Ok(result) => {
-            tracing::info!(
-                status = "success",
-                tracked = false,
-                result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
-            );
-            result
+        Ok(body) => {
+            tracing::info!(status = "success", tracked = false, response_bytes = body.len());
+            body
         }
         Err(e) => {
             let server_error = ServerError::Api(e);
@@ -3226,7 +3222,7 @@ async fn execute_query(
             return Err(server_error);
         }
     };
-    Ok((HeaderMap::new(), Json(result)).into_response())
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
     }
     .instrument(span)
     .await
@@ -3774,20 +3770,16 @@ async fn execute_sparql_ledger(
                 )
                     .into_response());
             }
-            let result = view.query(state.fluree.as_ref())
+            let body = view.query(state.fluree.as_ref())
                 .sparql(sparql)
                 .format(json_fmt_config.clone())
                 .execution_options(execution())
-                .execute_formatted()
+                .execute_formatted_json_bytes()
                 .await
                 .inspect_err(|_| {
                     set_span_error_code(&span, "error:QueryFailed");
                 })?;
-            return Ok((
-                [(axum::http::header::CONTENT_TYPE, json_content_type)],
-                Json(result),
-            )
-                .into_response());
+            return Ok(([(axum::http::header::CONTENT_TYPE, json_content_type)], body).into_response());
         }
 
         // Ledger-scoped SPARQL with dataset clauses (FROM/FROM NAMED) or a pinned
@@ -3989,19 +3981,19 @@ async fn execute_sparql_ledger(
 
             let dataset =
                 ledger_dataset_view(state, &spec, &qc_opts, default_context_ledger).await?;
-            let result = dataset
+            let body = dataset
                 .query(state.fluree.as_ref())
                 .sparql(sparql)
                 .format(json_fmt_config.clone())
                 .execution_options(execution())
-                .execute_formatted()
+                .execute_formatted_json_bytes()
                 .await
                 .map_err(ServerError::Api)?;
 
             return Ok((
                 warn_headers,
                 [(axum::http::header::CONTENT_TYPE, json_content_type)],
-                Json(result),
+                body,
             )
                 .into_response());
         }
@@ -4303,21 +4295,17 @@ async fn execute_sparql_ledger(
         }
 
         // Execute SPARQL query via builder - formatted JSON output
-        let result = graph
+        let body = graph
             .query(fluree.as_ref())
             .sparql(sparql)
             .format(json_fmt_config)
             .execution_options(execution())
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
             .inspect_err(|_| {
                 set_span_error_code(&span, "error:QueryFailed");
             })?;
-        Ok((
-            [(axum::http::header::CONTENT_TYPE, json_content_type)],
-            Json(result),
-        )
-            .into_response())
+        Ok(([(axum::http::header::CONTENT_TYPE, json_content_type)], body).into_response())
     }
     .instrument(span)
     .await
@@ -4790,16 +4778,20 @@ async fn execute_history_query(
             .query_from()
             .jsonld(&query)
             .execution_options(query_execution_options(state))
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
         {
-            Ok(result) => {
+            Ok(body) => {
                 tracing::info!(
                     status = "success",
                     query_kind = "history",
-                    result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
+                    response_bytes = body.len()
                 );
-                Ok((HeaderMap::new(), Json(result)).into_response())
+                Ok((
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response())
             }
             Err(e) => {
                 let server_error = ServerError::Api(e);

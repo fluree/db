@@ -932,6 +932,77 @@ pub async fn format_results_string_async_dataset(
     }
 }
 
+/// The text [`stream_json`] writes for `result`, when it is the text
+/// `serde_json` writes for [`format_results_async`]'s value: a stream-eligible
+/// result, rendered from the state that path renders from (the result's read
+/// view, when it carries one) through the compactor it builds. `None` for
+/// every other result, and on a residency-backed target, where only the tree
+/// path retries a formatting miss.
+fn stream_json_as_dom_text(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+) -> Option<Result<String>> {
+    if !json_stream_eligible(result, config) {
+        return None;
+    }
+    let db = result
+        .read_view
+        .as_ref()
+        .map_or(db, crate::view::ReadView::as_graph_db_ref);
+    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+    if crate::residency::content_store(db.snapshot).is_some() {
+        return None;
+    }
+    let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context)
+        .with_absolute_iris(config.absolute_iris);
+    Some(stream_json(result, &compactor, config))
+}
+
+/// [`format_results_async`]'s value as the compact text `serde_json` writes
+/// for it, whatever `config.pretty` says.
+///
+/// A result the string formatter writes byte-identically (a non-pretty SELECT
+/// in a JSON format; see [`json_stream_eligible`]) is written without building
+/// the value, so an answer is never held as a `serde_json::Value` tree beside
+/// its text. Every other result builds the tree and serializes it.
+pub async fn format_results_json_async(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+    policy: Option<&fluree_db_policy::PolicyContext>,
+) -> Result<String> {
+    if let Some(text) = stream_json_as_dom_text(result, context, db, config) {
+        return text;
+    }
+    let value = format_results_async(result, context, db, config, policy, None).await?;
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// [`format_results_async_dataset`]'s value as the compact text `serde_json`
+/// writes for it; see [`format_results_json_async`].
+pub async fn format_results_json_async_dataset(
+    result: &QueryResult,
+    context: &ParsedContext,
+    dataset: &crate::view::DataSetDb,
+    config: &FormatterConfig,
+    tracker: Option<&Tracker>,
+) -> Result<String> {
+    // A stream-eligible result has no hydration, so the tree path formats it
+    // against the primary view.
+    if let Some(primary) = dataset.primary() {
+        if let Some(text) =
+            stream_json_as_dom_text(result, context, primary.as_graph_db_ref(), config)
+        {
+            return text;
+        }
+    }
+    let value = format_results_async_dataset(result, context, dataset, config, tracker).await?;
+    Ok(serde_json::to_string(&value)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

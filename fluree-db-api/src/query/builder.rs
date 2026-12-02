@@ -447,7 +447,9 @@ impl<'a> ViewQueryBuilder<'a> {
     }
 
     /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
-    /// for its value.
+    /// for its value, written without building the value where the string
+    /// formatter writes the same bytes (see
+    /// [`crate::format::format_results_json_async`]).
     pub async fn execute_formatted_json_bytes(mut self) -> Result<Vec<u8>> {
         let errs = self.core.validate();
         if !errs.is_empty() {
@@ -460,10 +462,15 @@ impl<'a> ViewQueryBuilder<'a> {
                 Ok(bytes.to_vec())
             }
             ViewAnswer::Fresh { result, insert } => {
-                let value = result
-                    .format_async_for_view(self.view, &format_config)
-                    .await?;
-                let bytes = serde_json::to_vec(&value)?;
+                let bytes = crate::format::format_results_json_async(
+                    &result,
+                    &result.context,
+                    self.view.as_graph_db_ref(),
+                    &format_config,
+                    self.view.policy(),
+                )
+                .await?
+                .into_bytes();
                 finish_cache_run(self.fluree, run, insert, &bytes);
                 Ok(bytes)
             }
@@ -712,10 +719,9 @@ impl<'a> DatasetQueryBuilder<'a> {
         }
     }
 
-    /// Execute and return formatted JSON output.
-    ///
-    /// Uses `.format()` config if set, otherwise defaults based on input type.
-    pub async fn execute_formatted(mut self) -> Result<JsonValue> {
+    /// Run the query for a formatted terminal: the format to write it in, and
+    /// the result.
+    async fn formatted_result(&mut self) -> Result<(FormatterConfig, QueryResult)> {
         let errs = self.core.validate();
         if !errs.is_empty() {
             return Err(ApiError::Builder(BuilderErrors(errs)));
@@ -747,15 +753,43 @@ impl<'a> DatasetQueryBuilder<'a> {
                     .await?
             }
         };
+        Ok((format_config, result))
+    }
 
-        // Use primary view's db for formatting
-        if let Some(primary) = self.dataset.primary() {
-            Ok(result
-                .format_async_for_view(primary, &format_config)
-                .await?)
-        } else {
-            Err(ApiError::query("No primary view in dataset for formatting"))
-        }
+    /// The dataset's primary view, which a result is formatted against.
+    fn primary_view(&self) -> Result<&'a GraphDb> {
+        self.dataset
+            .primary()
+            .ok_or_else(|| ApiError::query("No primary view in dataset for formatting"))
+    }
+
+    /// Execute and return formatted JSON output.
+    ///
+    /// Uses `.format()` config if set, otherwise defaults based on input type.
+    pub async fn execute_formatted(mut self) -> Result<JsonValue> {
+        let (format_config, result) = self.formatted_result().await?;
+        let primary = self.primary_view()?;
+        Ok(result
+            .format_async_for_view(primary, &format_config)
+            .await?)
+    }
+
+    /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
+    /// for its value, written without building the value where the string
+    /// formatter writes the same bytes (see
+    /// [`crate::format::format_results_json_async`]).
+    pub async fn execute_formatted_json_bytes(mut self) -> Result<Vec<u8>> {
+        let (format_config, result) = self.formatted_result().await?;
+        let primary = self.primary_view()?;
+        Ok(crate::format::format_results_json_async(
+            &result,
+            &result.context,
+            primary.as_graph_db_ref(),
+            &format_config,
+            primary.policy(),
+        )
+        .await?
+        .into_bytes())
     }
 
     /// Execute and return formatted string output.
@@ -764,51 +798,17 @@ impl<'a> DatasetQueryBuilder<'a> {
     /// For JSON formats: produces serialized JSON string via async formatting
     /// (supports expansion-aware policies-aware queries).
     pub async fn execute_formatted_string(mut self) -> Result<String> {
-        let errs = self.core.validate();
-        if !errs.is_empty() {
-            return Err(ApiError::Builder(BuilderErrors(errs)));
-        }
-
-        let r2rml = self.core.r2rml.take();
-        let execution = self.core.execution();
-        let format_config = self
-            .core
-            .format
-            .take()
-            .unwrap_or_else(|| self.core.default_format());
-        let input = self.core.input.take().unwrap();
-        let result = match r2rml.as_ref() {
-            Some((provider, table_provider)) => {
-                self.fluree
-                    .query_dataset_with_r2rml_options(
-                        self.dataset,
-                        input,
-                        provider.as_ref(),
-                        table_provider.as_ref(),
-                        execution,
-                    )
-                    .await?
-            }
-            None => {
-                self.fluree
-                    .query_dataset_with_options(self.dataset, input, execution)
-                    .await?
-            }
-        };
-
-        if let Some(primary) = self.dataset.primary() {
-            crate::format::format_results_string_async(
-                &result,
-                &result.context,
-                primary.as_graph_db_ref(),
-                &format_config,
-                primary.policy(),
-            )
-            .await
-            .map_err(ApiError::from)
-        } else {
-            Err(ApiError::query("No primary view in dataset for formatting"))
-        }
+        let (format_config, result) = self.formatted_result().await?;
+        let primary = self.primary_view()?;
+        crate::format::format_results_string_async(
+            &result,
+            &result.context,
+            primary.as_graph_db_ref(),
+            &format_config,
+            primary.policy(),
+        )
+        .await
+        .map_err(ApiError::from)
     }
 
     /// Execute with tracking (fuel, time, policy stats).
@@ -902,6 +902,104 @@ fn providers<'s>(
         provider: provider.as_ref(),
         table_provider: table_provider.as_ref(),
     })
+}
+
+/// What a formatted terminal writes.
+#[derive(Clone, Copy)]
+enum Render {
+    /// The JSON value (`execute_formatted`).
+    Tree,
+    /// The value's compact `serde_json` text, written without the value where
+    /// the string formatter writes the same text (`execute_formatted_json_bytes`).
+    Json,
+    /// The string formatter's text (`execute_formatted_string`).
+    Text,
+}
+
+/// A result as a [`Render`] wrote it.
+enum Rendered {
+    Tree(JsonValue),
+    Text(String),
+}
+
+impl Rendered {
+    fn into_tree(self) -> JsonValue {
+        match self {
+            Self::Tree(value) => value,
+            Self::Text(_) => unreachable!("a tree terminal renders a tree"),
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::Tree(_) => unreachable!("a text terminal renders text"),
+        }
+    }
+}
+
+impl Render {
+    /// A value produced before formatting (an expanded crawl).
+    #[cfg(feature = "iceberg")]
+    fn tree(self, value: JsonValue) -> Result<Rendered> {
+        Ok(match self {
+            Self::Tree => Rendered::Tree(value),
+            Self::Json | Self::Text => Rendered::Text(serde_json::to_string(&value)?),
+        })
+    }
+
+    /// `result` formatted against one view.
+    async fn single(
+        self,
+        result: &QueryResult,
+        db: fluree_db_core::GraphDbRef<'_>,
+        config: &FormatterConfig,
+        policy: Option<&PolicyContext>,
+    ) -> Result<Rendered> {
+        let context = &result.context;
+        Ok(match self {
+            Self::Tree => Rendered::Tree(
+                crate::format::format_results_async(result, context, db, config, policy, None)
+                    .await?,
+            ),
+            Self::Json => Rendered::Text(
+                crate::format::format_results_json_async(result, context, db, config, policy)
+                    .await?,
+            ),
+            Self::Text => Rendered::Text(
+                crate::format::format_results_string_async(result, context, db, config, policy)
+                    .await?,
+            ),
+        })
+    }
+
+    /// `result` formatted against a multi-ledger dataset.
+    async fn dataset(
+        self,
+        result: &QueryResult,
+        dataset: &DataSetDb,
+        config: &FormatterConfig,
+    ) -> Result<Rendered> {
+        let context = &result.context;
+        Ok(match self {
+            Self::Tree => Rendered::Tree(
+                crate::format::format_results_async_dataset(result, context, dataset, config, None)
+                    .await?,
+            ),
+            Self::Json => Rendered::Text(
+                crate::format::format_results_json_async_dataset(
+                    result, context, dataset, config, None,
+                )
+                .await?,
+            ),
+            Self::Text => Rendered::Text(
+                crate::format::format_results_string_async_dataset(
+                    result, context, dataset, config, None,
+                )
+                .await?,
+            ),
+        })
+    }
 }
 
 impl<'a> FromQueryBuilder<'a> {
@@ -1272,8 +1370,36 @@ impl<'a> FromQueryBuilder<'a> {
     /// [`Self::execute_formatted`], with the query's advisories
     /// ([`crate::QueryAdvisory`]) alongside the formatted result.
     pub async fn execute_formatted_with_advisories(
-        mut self,
+        self,
     ) -> Result<(JsonValue, Vec<crate::QueryAdvisory>)> {
+        let (rendered, advisories) = self.execute_rendered(Render::Tree).await?;
+        Ok((rendered.into_tree(), advisories))
+    }
+
+    /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
+    /// for its value, written without building the value where the string
+    /// formatter writes the same bytes (see
+    /// [`crate::format::format_results_json_async`]).
+    pub async fn execute_formatted_json_bytes(self) -> Result<Vec<u8>> {
+        let (rendered, _) = self.execute_rendered(Render::Json).await?;
+        Ok(rendered.into_text().into_bytes())
+    }
+
+    /// Execute and return formatted string output.
+    ///
+    /// For TSV format: produces TSV directly (fast path, no JSON intermediate).
+    /// For JSON formats: produces serialized JSON string via async formatting
+    /// (supports hydration queries).
+    pub async fn execute_formatted_string(self) -> Result<String> {
+        let (rendered, _) = self.execute_rendered(Render::Text).await?;
+        Ok(rendered.into_text())
+    }
+
+    /// Run the query and write its result as `render` asks.
+    async fn execute_rendered(
+        mut self,
+        render: Render,
+    ) -> Result<(Rendered, Vec<crate::QueryAdvisory>)> {
         let errs = self.core.validate();
         if !errs.is_empty() {
             return Err(ApiError::Builder(BuilderErrors(errs)));
@@ -1303,7 +1429,7 @@ impl<'a> FromQueryBuilder<'a> {
                 .try_expand_crawl(json, r2rml_pair, None, &execution, &format_config)
                 .await?
             {
-                return Ok((expanded, Vec::new()));
+                return Ok((render.tree(expanded)?, Vec::new()));
             }
         }
         // SPARQL policy via connection opts (multi-query aliases) — see
@@ -1327,12 +1453,10 @@ impl<'a> FromQueryBuilder<'a> {
                 .or_else(|| spec.named_graphs.first())
             {
                 let view = self.fluree.formatting_view(alias).await?;
-                Ok((
-                    result
-                        .format_async(view.as_graph_db_ref(), &format_config)
-                        .await?,
-                    result.advisories.clone(),
-                ))
+                let rendered = render
+                    .single(&result, view.as_graph_db_ref(), &format_config, None)
+                    .await?;
+                Ok((rendered, result.advisories.clone()))
             } else {
                 Err(ApiError::query("No graph specified for formatting"))
             };
@@ -1350,208 +1474,26 @@ impl<'a> FromQueryBuilder<'a> {
                         execution.clone(),
                     )
                     .await?;
-                match target {
+                let rendered = match target {
                     // Multi-ledger: format hydration per home-ledger view so
                     // cross-graph IRIs/properties decode correctly (issue #1259).
-                    FormatTarget::Dataset(dataset) => Ok((
-                        crate::format::format_results_async_dataset(
-                            &result,
-                            &result.context,
-                            &dataset,
-                            &format_config,
-                            None,
-                        )
-                        .await?,
-                        result.advisories.clone(),
-                    )),
-                    // Single-ledger: the view the query ran on, so hydration is
-                    // filtered by the policy that filtered the rows.
-                    FormatTarget::Single(view) => Ok((
-                        crate::format::format_results_async(
-                            &result,
-                            &result.context,
-                            view.as_graph_db_ref(),
-                            &format_config,
-                            view.policy(),
-                            None,
-                        )
-                        .await?,
-                        result.advisories.clone(),
-                    )),
-                }
-            }
-            QueryInput::Sparql(sparql) => {
-                let result = match &self.policy {
-                    Some(policy) => match r2rml.as_ref() {
-                        Some((provider, table_provider)) => {
-                            self.fluree
-                                .query_connection_sparql_with_policy_and_r2rml_options(
-                                    sparql,
-                                    policy,
-                                    provider.as_ref(),
-                                    table_provider.as_ref(),
-                                    execution.clone(),
-                                )
-                                .await?
-                        }
-                        None => {
-                            self.fluree
-                                .query_connection_sparql_with_policy_options(
-                                    sparql,
-                                    policy,
-                                    execution.clone(),
-                                )
-                                .await?
-                        }
-                    },
-                    None => match r2rml.as_ref() {
-                        Some((provider, table_provider)) => {
-                            self.fluree
-                                .query_connection_sparql_with_r2rml_options(
-                                    sparql,
-                                    provider.as_ref(),
-                                    table_provider.as_ref(),
-                                    execution.clone(),
-                                )
-                                .await?
-                        }
-                        None => {
-                            self.fluree
-                                .query_connection_sparql_with_options(sparql, execution.clone())
-                                .await?
-                        }
-                    },
-                };
-                let ast = execution.parse_sparql(sparql, None)?;
-                let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
-                if let Some(alias) = spec
-                    .default_graphs
-                    .first()
-                    .or_else(|| spec.named_graphs.first())
-                {
-                    let view = self.fluree.formatting_view(alias).await?;
-                    Ok((
-                        result
-                            .format_async(view.as_graph_db_ref(), &format_config)
-                            .await?,
-                        result.advisories.clone(),
-                    ))
-                } else {
-                    Err(ApiError::query("No graph specified for formatting"))
-                }
-            }
-        }
-    }
-
-    /// Execute and return formatted string output.
-    ///
-    /// For TSV format: produces TSV directly (fast path, no JSON intermediate).
-    /// For JSON formats: produces serialized JSON string via async formatting
-    /// (supports hydration queries).
-    pub async fn execute_formatted_string(mut self) -> Result<String> {
-        let errs = self.core.validate();
-        if !errs.is_empty() {
-            return Err(ApiError::Builder(BuilderErrors(errs)));
-        }
-
-        let authorized_json = self.prepare_authorization()?;
-        let r2rml = self.core.r2rml.take();
-        let execution = self.core.execution();
-        let format_config = self
-            .core
-            .format
-            .take()
-            .unwrap_or_else(|| self.core.default_format());
-        let input = self.core.input.take().unwrap();
-        let input = authorized_json
-            .as_ref()
-            .map(QueryInput::JsonLd)
-            .unwrap_or(input);
-        // Top-intercept a virtual-dataset subgraph crawl (JSON-LD only) BEFORE
-        // the main query runs; serialize the expanded documents to a string to
-        // match this terminal's return type.
-        #[cfg(feature = "iceberg")]
-        if let Some(json) = input.as_jsonld() {
-            let r2rml_pair = r2rml.as_ref().map(|(p, t)| (p.as_ref(), t.as_ref()));
-            if let Some(expanded) = self
-                .try_expand_crawl(json, r2rml_pair, None, &execution, &format_config)
-                .await?
-            {
-                return serde_json::to_string(&expanded).map_err(ApiError::from);
-            }
-        }
-        // SPARQL policy via connection opts (multi-query aliases) — see
-        // `connection_opts`. Resolves & applies policy from the merged opts.
-        if let (Some(qc_opts), QueryInput::Sparql(sparql)) = (self.connection_opts.as_ref(), input)
-        {
-            let result = self
-                .fluree
-                .query_connection_sparql_with_opts_options(
-                    sparql,
-                    qc_opts,
-                    providers(r2rml.as_ref()),
-                    execution.clone(),
-                )
-                .await?;
-            let ast = execution.parse_sparql(sparql, None)?;
-            let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
-            return if let Some(alias) = spec
-                .default_graphs
-                .first()
-                .or_else(|| spec.named_graphs.first())
-            {
-                let view = self.fluree.formatting_view(alias).await?;
-                crate::format::format_results_string_async(
-                    &result,
-                    &result.context,
-                    view.as_graph_db_ref(),
-                    &format_config,
-                    None,
-                )
-                .await
-                .map_err(ApiError::from)
-            } else {
-                Err(ApiError::query("No graph specified for formatting"))
-            };
-        }
-        match input {
-            QueryInput::JsonLd(json) => {
-                let policy = self.policy.as_deref();
-                let r2rml_pair = r2rml.as_ref().map(|(p, t)| (p.as_ref(), t.as_ref()));
-                let (result, target) = self
-                    .fluree
-                    .query_connection_jsonld_returning_target_with_options(
-                        json,
-                        policy,
-                        r2rml_pair,
-                        execution.clone(),
-                    )
-                    .await?;
-                match target {
-                    // Multi-ledger: dataset-aware string formatting (issue #1259).
                     FormatTarget::Dataset(dataset) => {
-                        crate::format::format_results_string_async_dataset(
-                            &result,
-                            &result.context,
-                            &dataset,
-                            &format_config,
-                            None,
-                        )
-                        .await
-                        .map_err(ApiError::from)
+                        render.dataset(&result, &dataset, &format_config).await?
                     }
                     // Single-ledger: the view the query ran on, so hydration is
                     // filtered by the policy that filtered the rows.
-                    FormatTarget::Single(view) => crate::format::format_results_string_async(
-                        &result,
-                        &result.context,
-                        view.as_graph_db_ref(),
-                        &format_config,
-                        view.policy(),
-                    )
-                    .await
-                    .map_err(ApiError::from),
-                }
+                    FormatTarget::Single(view) => {
+                        render
+                            .single(
+                                &result,
+                                view.as_graph_db_ref(),
+                                &format_config,
+                                view.policy(),
+                            )
+                            .await?
+                    }
+                };
+                Ok((rendered, result.advisories.clone()))
             }
             QueryInput::Sparql(sparql) => {
                 let result = match &self.policy {
@@ -1603,15 +1545,10 @@ impl<'a> FromQueryBuilder<'a> {
                     .or_else(|| spec.named_graphs.first())
                 {
                     let view = self.fluree.formatting_view(alias).await?;
-                    crate::format::format_results_string_async(
-                        &result,
-                        &result.context,
-                        view.as_graph_db_ref(),
-                        &format_config,
-                        None,
-                    )
-                    .await
-                    .map_err(ApiError::from)
+                    let rendered = render
+                        .single(&result, view.as_graph_db_ref(), &format_config, None)
+                        .await?;
+                    Ok((rendered, result.advisories.clone()))
                 } else {
                     Err(ApiError::query("No graph specified for formatting"))
                 }
