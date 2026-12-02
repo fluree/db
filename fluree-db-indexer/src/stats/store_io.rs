@@ -935,6 +935,7 @@ mod tests {
             hot_ceiling_entries: ceiling,
             normal_steps: 1,
             segment_target_entries: target,
+            ..StatsCompactionPolicy::default()
         }
     }
 

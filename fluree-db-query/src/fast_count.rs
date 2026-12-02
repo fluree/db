@@ -135,6 +135,7 @@ pub fn class_property_count_operator(
     out_var: VarId,
     fallback: Option<BoxedOperator>,
 ) -> FastPathOperator {
+    let gate_type_pred = type_pred.clone();
     FastPathOperator::new(
         out_var,
         move |ctx| {
@@ -149,16 +150,8 @@ pub fn class_property_count_operator(
             let class_sid = normalize_pred_sid(store, &class_obj)?;
             let property_sid = normalize_pred_sid(store, &property)?;
 
-            let Some(stats) = ctx.active_snapshot.stats.as_ref() else {
-                return Ok(None);
-            };
-            let Some(graphs) = stats.graphs.as_ref() else {
-                return Ok(None);
-            };
-            let Some(graph) = graphs.iter().find(|g| g.g_id == ctx.binary_g_id) else {
-                return Ok(None);
-            };
-            let Some(classes) = graph.classes.as_ref() else {
+            let Some(classes) = crate::fast_path_common::graph_class_table(ctx, ctx.binary_g_id)
+            else {
                 return Ok(None);
             };
             let total: u64 = classes
@@ -179,6 +172,12 @@ pub fn class_property_count_operator(
         fallback,
         "COUNT class-property",
     )
+    .reading_class_table_when(move |ctx| {
+        fast_path_store(ctx).is_some_and(|store| {
+            normalize_pred_sid(store, &gate_type_pred)
+                .is_ok_and(|sid| fluree_db_core::is_rdf_type(&sid))
+        })
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2802,6 +2801,7 @@ mod tests {
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -2900,6 +2900,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         assert_eq!(count_literal_rows_from_stats(&no_graphs, 0), None);
     }

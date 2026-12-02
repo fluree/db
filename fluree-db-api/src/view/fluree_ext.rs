@@ -542,6 +542,15 @@ impl Fluree {
                         .augment_namespace_codes(view.snapshot.namespaces())
                         .map_err(|e| ApiError::internal(format!("augment namespace codes: {e}")))?;
                     store.set_ns_split_mode(view.snapshot.ns_split_mode());
+                    // The class stats the root keeps in its statistics store,
+                    // as the head's loader attaches them.
+                    let index_t = store.max_t();
+                    crate::ledger_manager::attach_store_class_stats(
+                        &mut view.snapshot,
+                        &store,
+                        index_t,
+                    )
+                    .await;
                     // What the root still holds of a graph dropped after it.
                     let store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
                         store,

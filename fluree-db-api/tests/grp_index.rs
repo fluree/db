@@ -1,6 +1,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "it_class_store.rs"]
+mod it_class_store;
 #[path = "it_client_installs_indexes.rs"]
 mod it_client_installs_indexes;
 #[path = "it_custom_datatype_limit.rs"]

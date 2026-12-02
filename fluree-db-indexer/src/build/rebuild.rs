@@ -1253,7 +1253,7 @@ where
                 ledger_split_mode,
             );
             let graph_count;
-            let db_stats = {
+            let mut db_stats = {
                 use fluree_db_core::index_stats as is;
 
                 let properties = crate::stats::aggregate_property_entries_from_graphs(
@@ -1328,6 +1328,7 @@ where
                     // ledger has ever had.
                     historical_since_t: Some(0),
                     links: Some(links),
+                    class_placement: Default::default(),
                 };
                 if crate::stats::inline_graph_stats(&stats_store.segments) {
                     stats.fill_graphs(crate::stats::finalized_graph_stats(&id_stats_result.graphs));
@@ -1341,6 +1342,14 @@ where
                 graph_count,
                 "Phase D-V3 stats: collected"
             );
+            // Class tables past the root's budget go to the statistics store.
+            let class_store = crate::stats::place_class_tables(
+                &content_store,
+                &mut db_stats,
+                &config.stats_compaction,
+            )
+            .await?
+            .map(|(refs, _)| refs);
 
             // Phase E-V3: Upload V3 artifacts to CAS.
             let v3_uploaded =
@@ -1510,6 +1519,7 @@ where
                 db_stats: Some(db_stats),
                 db_schema,
                 stats_store: Some(stats_store),
+                class_store,
                 // Same source as the resolver above: the root version must match
                 // how decimals were just encoded.
                 decimal_encoding: shared.decimal_encoding,

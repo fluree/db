@@ -52,7 +52,10 @@ pub(crate) fn log_root_stats_share(root: &mut IndexRoot, root_bytes: usize) {
     let Some(mut stats) = root.stats.take() else {
         return;
     };
+    // The class family's references go with the stats that place them.
+    let class_store = root.class_store.take();
     let without_stats = root.encode().len();
+    root.class_store = class_store;
 
     // Graphs carrying classes leave the ledger-wide table unwritten, so both
     // go for the class share.
@@ -249,6 +252,9 @@ pub(crate) struct Fir6Inputs {
     pub db_schema: Option<fluree_db_core::IndexSchema>,
     /// The statistics store's base segments.
     pub stats_store: Option<fluree_db_binary_index::StatsStoreRefs>,
+    /// The statistics store's class objects, when the class tables are there
+    /// (`IndexStats::class_placement`).
+    pub class_store: Option<fluree_db_binary_index::ClassStoreRefs>,
     /// Decimal-encoding policy for this build. Must equal the resolver's policy
     /// for this run (same source) so the written root version matches how the
     /// resolver encoded decimals — a mismatch would split decimal identity
@@ -367,6 +373,7 @@ pub(crate) async fn encode_and_write_root_v6(
         has_list_meta: Some(inputs.saw_list_meta),
         pool,
         graph_drops: inputs.graph_drops,
+        class_store: inputs.class_store,
     };
 
     // `IndexStats.size` is defined as total commit data size (bytes) for the ledger.
@@ -520,6 +527,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 

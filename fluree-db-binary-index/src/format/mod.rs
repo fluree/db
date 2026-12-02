@@ -2,6 +2,7 @@
 //! leaflet column encoding, run record layout, and stats/schema encoding.
 
 pub mod branch;
+pub mod class_store;
 pub mod column_block;
 pub mod expanded_cas;
 pub mod history_sidecar;

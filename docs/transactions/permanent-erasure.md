@@ -202,7 +202,10 @@ publishing an erasure wait for it, so the ledgers a pass purges stay those it fo
    terms, which may spell it too. It is rebuilt too when an erased number, date, time or boolean
    belongs to a property whose statistics a base segment of the index's statistics store keeps: a
    segment keeps an entry's earlier copy, with its value counts and integer sum, until a compaction
-   rewrites it. Full-text (BM25) and vector indexes over a holding branch that read
+   rewrites it. On a ledger whose index keeps its class tables in the statistics store (past their
+   size budget), every erased type assertion (`rdf:type`) rebuilds the branch, even when the class
+   keeps other instances: those objects name the class, and a segment keeps an earlier copy of its
+   record. Full-text (BM25) and vector indexes over a holding branch that read
    an erased property (each request records the properties it erases when it is accepted) are rebuilt
    from scratch; one that reads none of them never held the value and keeps its index. A
    [reasoning index](../query/materialized-reasoning.md#erasure-and-removal) of a holding branch
@@ -323,7 +326,8 @@ branch read as the erasure does:
 - they leave its index without a rebuild: leaf by leaf when they are only history there, and a value
   still current there as a retraction would remove it, its row and the index's statistics included,
   with no history left of it. A value outside the leaves (a big number, vector, geometry, full-text
-  value or triple term) is rebuilt from the replacements instead;
+  value or triple term) is rebuilt from the replacements instead, and so is any erased type assertion
+  in an index that keeps its class tables in the statistics store;
 - its full-text and vector indexes that read an erased property are rebuilt;
 - nothing is committed to it: a retraction would hold the value, and only a prover could erase it.
 

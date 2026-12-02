@@ -649,7 +649,8 @@ impl Fluree {
             // the dropped graphs it writes again: what follows checks its
             // flakes against the state they land on.
             if pushes_drops {
-                validate_after_graph_lifecycle(&mut base_state, &mut evolving_novelty, &c.commit);
+                validate_after_graph_lifecycle(&mut base_state, &mut evolving_novelty, &c.commit)
+                    .await;
             }
 
             // 4.0.4 Datatype limit, ahead of the costlier validation below. A
@@ -921,6 +922,7 @@ impl Fluree {
             &stored_commits,
             &txn_meta_g,
         )
+        .await
         .map_err(PushError::into_api_error)?;
         self.refresh_index(&mut new_state).await?;
 
@@ -1843,7 +1845,7 @@ async fn write_commit_blobs<S: Storage + ContentAddressedWrite + Clone + Send + 
     Ok(stored)
 }
 
-fn apply_pushed_commits_to_state(
+async fn apply_pushed_commits_to_state(
     mut base: LedgerState,
     accepted_all_flakes: &[(i64, Vec<Flake>)],
     decoded: &[PushCommitDecoded],
@@ -1923,7 +1925,7 @@ fn apply_pushed_commits_to_state(
             PushError::Internal(format!("populate_dict_novelty_safe failed at t={t}: {e}"))
         })?;
         Arc::make_mut(&mut runtime_small_dicts).populate_from_flakes(flakes);
-        base.apply_commit_graph_lifecycle(&c.commit);
+        base.apply_commit_graph_lifecycle(&c.commit).await;
         let links = Arc::make_mut(&mut base.novelty)
             .apply_commit(flakes.clone(), *t, &reverse_graph)
             .map_err(|e| {
@@ -1969,13 +1971,13 @@ fn apply_pushed_commits_to_state(
 /// `base` for the registry, statistics and index, and `evolving`, the novelty
 /// the push's earlier commits leave. `base` keeps its own novelty, which the
 /// accepted commits apply to afterward, through the same lifecycle again.
-fn validate_after_graph_lifecycle(
+async fn validate_after_graph_lifecycle(
     base: &mut LedgerState,
     evolving: &mut Novelty,
     commit: &fluree_db_core::Commit,
 ) {
     let pre_push = std::mem::replace(&mut base.novelty, Arc::new(std::mem::take(evolving)));
-    base.apply_commit_graph_lifecycle(commit);
+    base.apply_commit_graph_lifecycle(commit).await;
     *evolving = Arc::unwrap_or_clone(std::mem::replace(&mut base.novelty, pre_push));
     if !commit.graph_drops.is_empty() {
         fluree_db_transact::hide_dropped_graphs(base);
@@ -3304,6 +3306,7 @@ impl Fluree {
             &stored_commits,
             &txn_meta_g,
         )
+        .await
         .map_err(PushError::into_api_error)?;
 
         // 8) CAS update CommitHead.

@@ -511,6 +511,9 @@ pub struct BinaryIndexStore {
     /// The root's statistics store summaries, once a reader loads them for
     /// the per-graph stats; the next root's load reuses its segments.
     stats_view: std::sync::OnceLock<Arc<super::stats_store_view::StatsStoreView>>,
+    /// The root's per-graph class tables, when its statistics store keeps
+    /// them. See [`Self::class_table`].
+    class_tables: super::class_tables::ClassTables,
     /// The root's value tables decoded to values, with the root they were
     /// decoded for. See [`Self::decoded_value_counts`].
     value_counts: std::sync::OnceLock<(ContentId, Option<Arc<ValueCountsByPredicate>>)>,
@@ -605,6 +608,7 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            class_tables: Default::default(),
             value_counts: std::sync::OnceLock::new(),
         }
     }
@@ -899,6 +903,10 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: std::sync::OnceLock::new(),
+            class_tables: super::class_tables::ClassTables::reusing(
+                root.class_store.clone(),
+                prev.map(|p| &p.class_tables),
+            ),
             value_counts: std::sync::OnceLock::new(),
         })
     }
@@ -974,6 +982,75 @@ impl BinaryIndexStore {
         );
         let _ = self.stats_view.set(Arc::new(view));
         Ok(graphs)
+    }
+
+    /// Graph `g_id`'s class table when this store's root keeps the
+    /// per-graph tables in its statistics store and the table has been read
+    /// under the predicate keys `keys` ([`Self::load_class_tables`]); `None`
+    /// when it is unknown here.
+    pub fn class_table(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<fluree_db_core::Sid, fluree_db_core::Sid>,
+    ) -> Option<fluree_db_core::index_stats::SharedList<fluree_db_core::index_stats::ClassStatEntry>>
+    {
+        self.class_tables.cached(g_id, keys)
+    }
+
+    /// Where a snapshot of this store's root finds the class tables read
+    /// from its statistics store (`LedgerSnapshot::set_class_table_source`):
+    /// this store's, sharing what it reads. `None` when the root keeps them
+    /// inline.
+    pub fn class_table_source(
+        &self,
+    ) -> Option<Arc<dyn fluree_db_core::index_stats::ClassTableSource>> {
+        let cs = self.cas.as_ref().filter(|_| self.class_tables.in_store())?;
+        Some(Arc::new(super::class_tables::StoredClassTables::new(
+            self.class_tables.clone(),
+            Arc::clone(cs),
+        )))
+    }
+
+    /// This store's class tables: what it has read of its root's class
+    /// family.
+    pub fn class_tables(&self) -> &super::class_tables::ClassTables {
+        &self.class_tables
+    }
+
+    /// Whether this store's root keeps its per-graph class tables in its
+    /// statistics store.
+    pub fn class_tables_in_store(&self) -> bool {
+        self.class_tables.in_store()
+    }
+
+    /// Read the class tables of `g_ids` from the statistics store, unless
+    /// already read, keying each predicate `keys` names by the Sid it maps
+    /// to (the snapshot's `stats_predicate_keys`).
+    pub async fn load_class_tables(
+        &self,
+        g_ids: &[GraphId],
+        keys: &HashMap<fluree_db_core::Sid, fluree_db_core::Sid>,
+        written: Option<&WrittenObjects>,
+    ) -> io::Result<()> {
+        if !self.class_tables.in_store() {
+            return Ok(());
+        }
+        let cs = self
+            .cas
+            .as_deref()
+            .ok_or_else(|| io::Error::other("class table read needs a content store"))?;
+        let started = Instant::now();
+        let load = self.class_tables.load(cs, written, g_ids, keys).await?;
+        if load.objects_read > 0 {
+            tracing::debug!(
+                objects_read = load.objects_read,
+                bytes_read = load.bytes_read,
+                graphs = load.graphs,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "class tables read from the statistics store"
+            );
+        }
+        Ok(())
     }
 
     pub fn max_t(&self) -> i64 {
@@ -1096,6 +1173,7 @@ impl BinaryIndexStore {
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
             stats_view: self.stats_view.clone(),
+            class_tables: self.class_tables.without(g_ids),
             // Decoded from the snapshot's stats, which a drop changes.
             value_counts: std::sync::OnceLock::new(),
         }

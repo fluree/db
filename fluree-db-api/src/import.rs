@@ -198,16 +198,6 @@ pub struct ImportConfig {
     pub cleanup_local_files: bool,
     /// Whether to zstd-compress commit blobs. Default: true.
     pub compress_commits: bool,
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    ///
-    /// When enabled, the import resolver performs per-op stats collection (HLL NDV,
-    /// datatype counts, and optional class/property attribution) while resolving commit
-    /// blobs to run records. This can be CPU-intensive and may reduce peak import
-    /// throughput, but produces richer `stats.json` for the query planner.
-    ///
-    /// When disabled, `stats.json` falls back to cheaper summaries derived from the
-    /// SPOT index build results (flake counts only).
-    pub collect_id_stats: bool,
     /// Publish nameservice head every N chunks during import. Default: 50.
     /// 0 disables periodic checkpoints.
     pub publish_every: usize,
@@ -250,6 +240,10 @@ pub struct ImportConfig {
     /// Target rows per leaf. Default:
     /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
     pub leaf_rows: usize,
+    /// Where the statistics store puts what the import collects, and when
+    /// class tables leave the index root, as a build's
+    /// `IndexerConfig::stats_compaction` decides for it.
+    pub stats_compaction: fluree_db_indexer::StatsCompactionPolicy,
     /// Optional progress callback invoked at key pipeline milestones.
     pub progress: Option<ProgressFn>,
     /// Optional execution tracker. When enabled, fuel is charged per chunk
@@ -317,7 +311,6 @@ impl Default for ImportConfig {
             publish: true,
             cleanup_local_files: true,
             compress_commits: true,
-            collect_id_stats: true,
             publish_every: 50,
             memory_budget_mb: 0,
             chunk_size_mb: 0,
@@ -326,6 +319,7 @@ impl Default for ImportConfig {
             coalesce_small_files_threshold: 64,
             leaflet_rows: fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS,
             leaf_rows: fluree_db_indexer::config::DEFAULT_LEAF_ROWS,
+            stats_compaction: Default::default(),
             progress: None,
             tracker: Tracker::disabled(),
             ndjson_first_line_context: FirstLineContextPolicy::Auto,
@@ -3268,12 +3262,6 @@ impl<'a> ImportBuilder<'a> {
         self
     }
 
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    pub fn collect_id_stats(mut self, v: bool) -> Self {
-        self.config.collect_id_stats = v;
-        self
-    }
-
     /// First-line interpretation for ndjson/jsonl sources: whether line 1 is a
     /// shared `@context` map or the first node. No effect on other formats.
     /// Default: [`FirstLineContextPolicy::Auto`].
@@ -3312,6 +3300,14 @@ impl<'a> ImportBuilder<'a> {
     /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
     pub fn leaf_rows(mut self, n: usize) -> Self {
         self.config.leaf_rows = n;
+        self
+    }
+
+    /// Set the statistics store's compaction policy, which also holds the
+    /// class tables' inline budgets. Default:
+    /// [`fluree_db_indexer::StatsCompactionPolicy::default`].
+    pub fn stats_compaction(mut self, policy: fluree_db_indexer::StatsCompactionPolicy) -> Self {
+        self.config.stats_compaction = policy;
         self
     }
 
@@ -4031,8 +4027,6 @@ struct IndexBuildInput<'a> {
     dt_width: u8,
     /// Predicate ID for rdf:type (for inline class stats during index build).
     rdf_type_p_id: u32,
-    /// Whether to collect ID-based stats during import index build.
-    collect_id_stats: bool,
     /// Turtle @prefix IRI → short prefix name, for IRI compaction in display.
     prefix_map: &'a HashMap<String, String>,
     /// User-defined named graph g_ids (>= 2) to build index segments for.
@@ -4112,7 +4106,6 @@ where
             p_width: import_result.p_width,
             dt_width: import_result.dt_width,
             rdf_type_p_id: import_result.rdf_type_p_id,
-            collect_id_stats: config.collect_id_stats,
             prefix_map: &import_result.prefix_map,
             named_g_ids: import_result.named_g_ids,
             ns_split_mode: import_result.ns_split_mode,
@@ -6830,16 +6823,13 @@ where
             stage: "Generating per-order runs",
         });
 
-        // Stats collection (optional): collect ID-based property stats while generating runs.
-        let disable_import_id_stats = env_flag("FLUREE_IMPORT_DISABLE_ID_STATS");
+        // ID-based property and class stats, collected while generating runs.
+        // Always: a ledger published without them would have no class union,
+        // and a class-scoped view policy would cover only `@id` and `rdf:type`.
         let disable_import_ref_target_stats = env_flag("FLUREE_IMPORT_DISABLE_REF_TARGET_STATS");
-        let v3_collect_id_stats = input.collect_id_stats && !disable_import_id_stats;
         let v3_rdf_type_p_id = input.rdf_type_p_id;
 
-        if input.collect_id_stats && disable_import_id_stats {
-            tracing::warn!("ID stats disabled for import via FLUREE_IMPORT_DISABLE_ID_STATS");
-        }
-        if input.collect_id_stats && disable_import_ref_target_stats {
+        if disable_import_ref_target_stats {
             tracing::warn!(
             "ref-target class stats disabled for import via FLUREE_IMPORT_DISABLE_REF_TARGET_STATS"
         );
@@ -6866,6 +6856,7 @@ where
             Vec<fluree_db_indexer::stats::EncodedSegment>,
         );
 
+        let segment_target_entries = config.stats_compaction.segment_target_entries;
         let mut v3_handle = tokio::task::spawn_blocking(
             move || -> std::result::Result<
                 (
@@ -6875,7 +6866,7 @@ where
                 ),
                 ImportError,
             > {
-                let mut stats_hook = v3_collect_id_stats.then(|| {
+                let mut stats_hook = Some({
                     let mut hook = fluree_db_indexer::stats::IdStatsHook::new();
                     hook.set_rdf_type_p_id(v3_rdf_type_p_id);
                     if disable_import_ref_target_stats {
@@ -7078,8 +7069,7 @@ where
                         let segments = fluree_db_indexer::stats::encode_stats_segments(
                             &output.0.graphs,
                             &registers,
-                            fluree_db_indexer::StatsCompactionPolicy::default()
-                                .segment_target_entries,
+                            segment_target_entries,
                         )
                         .map_err(|e| ImportError::IndexBuild(e.to_string()))?;
                         drop(registers);
@@ -7276,6 +7266,7 @@ where
                     total_commit_size,
                     total_asserts,
                     saw_list_meta: input.saw_list_meta,
+                    stats_compaction: config.stats_compaction,
                 },
             )
             .await?;
@@ -7333,7 +7324,7 @@ where
                 fluree_db_indexer::stats::put_build_store(
                     content_store.as_ref(),
                     stats_segments,
-                    &fluree_db_indexer::StatsCompactionPolicy::default(),
+                    &config.stats_compaction,
                 )
                 .await
                 .map(|(refs, _)| refs)
@@ -7552,6 +7543,7 @@ where
                 // genesis.
                 historical_since_t: Some(0),
                 links: Some(links),
+                class_placement: Default::default(),
             };
             if fluree_db_indexer::stats::inline_graph_stats(&stats_store.segments) {
                 stats.fill_graphs(fluree_db_indexer::stats::finalized_graph_stats(
@@ -7565,6 +7557,19 @@ where
             stats.distribute_total_size_by_flakes(total_commit_size);
             stats
         });
+        // Class tables past the root's budget go to the statistics store.
+        let mut stats_v6 = stats_v6;
+        let class_store = match stats_v6.as_mut() {
+            Some(stats) => fluree_db_indexer::stats::place_class_tables(
+                content_store.as_ref(),
+                stats,
+                &config.stats_compaction,
+            )
+            .await
+            .map_err(|e| ImportError::Upload(e.to_string()))?
+            .map(|(refs, _)| refs),
+            None => None,
+        };
 
         // Build CLI import summary before IndexRoot consumes predicate_sids_v6.
         let summary = if summary_agg_props.is_empty() && summary_class_counts.is_empty() {
@@ -7661,6 +7666,7 @@ where
             decimal_encoding: IMPORT_DECIMAL_ENCODING,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool,
+            class_store,
         };
 
         // Encode and upload FIR6 root.
