@@ -20,6 +20,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
       - name: Install RISC Zero's toolchain (risc0-build reads its version, even in the container)
+        env:
+          # rzup asks the GitHub API for the toolchain release; unauthenticated,
+          # that shares the runner IP's rate limit and fails releases.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           curl -sSL https://risczero.com/install | bash
           "$HOME/.risc0/bin/rzup" install rust
