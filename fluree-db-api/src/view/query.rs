@@ -1722,20 +1722,21 @@ impl Fluree {
     /// this request is refused with a 400 rather than replaced: a mode the
     /// config's forced `f:reasoningModes` leave out, `"none"` where they turn
     /// reasoning on, query-time rules, an inline ontology or a
-    /// `reasoningTime` under them, and
-    /// datalog where `f:datalogEnabled false` applies. A mode the config's
-    /// own defaults supply is not the query's doing and is not refused.
+    /// `reasoningTime` under them, and datalog where `f:datalogEnabled
+    /// false` applies. A mode the config's own defaults supply is not the
+    /// query's doing and is not refused.
     /// Under the caller's own `Force` wrapper the query's modes are overridden
     /// without a word, but its rules, `rulesFrom`, ontology and
     /// `reasoningTime` are refused as under the config's.
     ///
     /// `under_view_policy` is true when a non-root view policy applies —
     /// `!db.is_root()` for a single view, `dataset.any_non_root_policy()`
-    /// for a dataset. A query that supplies rules there, or names a
-    /// `rulesFrom`, is refused; config-sourced rules attach afterwards
-    /// because they're admin-controlled, and so do rules a reasoning wrapper
-    /// carries. The gates judge the rules the query itself brought, read
-    /// before a wrapper replaces its modes.
+    /// for a dataset. A query that brings rules there, a `rulesFrom`, an
+    /// inline ontology, a `reasoningTime` or a budget is refused;
+    /// config-sourced rules attach afterwards because they're
+    /// admin-controlled, and so do rules a reasoning wrapper carries. The
+    /// gates judge what the query itself brought, read before a wrapper
+    /// replaces its modes.
     ///
     /// Which stored rules run is settled here, into the executable's
     /// `ReasoningConfig` and nowhere else: the ledger's own (its query
@@ -1842,12 +1843,11 @@ impl Fluree {
                 // without a `"reasoning"` key runs the default's modes, over
                 // its axioms. They replace an embedder's wrapper's own
                 // ontology, which holds when the query brings none. Under
-                // `Force` it was
-                // refused above, and so was an evaluation time: only a
-                // default the query may override takes either. Query-time
-                // `rules` and `rulesFrom` turn datalog on, so under a
-                // default the query's own modes run and they never reach
-                // this replacement.
+                // `Force` it was refused above, and so was an evaluation
+                // time: only a default the query may override takes either.
+                // Query-time `rules` and `rulesFrom` turn datalog on, so
+                // under a default the query's own modes run and they never
+                // reach this replacement.
                 let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology) = (
                     executable.reasoning.modes.max_facts,
                     executable.reasoning.modes.max_seconds,
