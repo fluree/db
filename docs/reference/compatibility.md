@@ -503,6 +503,8 @@ A JSON number of 16 or more significant digits can also read differently; see [A
 
 An insert or query can now use the context's aliases for `@value`, `@language` and `@direction` inside a value object. Earlier versions could interpret the object as a nested node or lose its language. A property declared with `"@type": "@none"` now accepts an ordinary string, number or boolean. To correct older data that used one of these forms, compare the stored facts with the original document before replacing them.
 
+A JSON-LD update's `values` cell written as a value object binds the term it names: its language tag, joined with its `@direction`, or its datatype, through an alias too. Earlier releases bound the bare value, so `{"@value": "x", "@language": "ar"}` matched the plain string `"x"` and not `"x"@ar`, and `{"@value": "abc", "@type": "ex:dt"}` matched the plain string `"abc"`. An update that relied on that matches what its row names now.
+
 #### A context's `@language` and `@direction` narrow a JSON-LD `where` string (breaking)
 
 A bare string as a constant object in a JSON-LD `where` matches the term a write under the same context stores. With no language in scope it still matches the text under any string datatype or language tag. With a language in scope, from the context's `@language` or the property's term, it matches only that tag, joined with the `@direction` in scope. Earlier releases matched every tag:

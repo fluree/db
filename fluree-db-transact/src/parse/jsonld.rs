@@ -16,7 +16,7 @@ use super::txn_meta::extract_txn_meta;
 use crate::error::{Result, TransactError};
 use crate::ir::{
     AddressName, GraphName, GraphScope, GraphSel, InlineValues, TemplateGraph, TemplateTerm,
-    TemplateTripleTerm, TripleTemplate, Txn, TxnOpts, TxnType, WriteGraphs,
+    TemplateTripleTerm, TripleTemplate, Txn, TxnOpts, TxnType, ValuesCell, WriteGraphs,
 };
 use crate::namespace::NamespaceRegistry;
 use fluree_db_core::dataset_ref::GraphIri;
@@ -1849,7 +1849,7 @@ fn parse_inline_values(
         .ok_or_else(|| TransactError::Parse("values rows must be an array".to_string()))?;
     let var_count = var_ids.len();
 
-    let mut rows: Vec<Vec<TemplateTerm>> = Vec::with_capacity(rows_val.len());
+    let mut rows: Vec<Vec<ValuesCell>> = Vec::with_capacity(rows_val.len());
     for row_val in rows_val {
         let cells: Vec<&Value> = match row_val {
             Value::Array(cells) => cells.iter().collect(),
@@ -1891,6 +1891,22 @@ fn parse_values_cell(
     ns_registry: &mut NamespaceRegistry,
     strict: bool,
     blanks: &mut BlankIssuer,
+) -> Result<ValuesCell> {
+    match cell {
+        Value::Object(map) if !map.contains_key("@id") => {
+            parse_values_literal(map, context, ns_registry, strict)
+        }
+        _ => parse_values_term(cell, context, ns_registry, strict, blanks).map(ValuesCell::from),
+    }
+}
+
+/// A VALUES cell that is a bare value or names a node.
+fn parse_values_term(
+    cell: &Value,
+    context: &ParsedContext,
+    ns_registry: &mut NamespaceRegistry,
+    strict: bool,
+    blanks: &mut BlankIssuer,
 ) -> Result<TemplateTerm> {
     match cell {
         Value::Null => Err(TransactError::Parse(
@@ -1924,55 +1940,94 @@ fn parse_values_cell(
                 }
                 return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
             }
-
-            let canonical = context.canonical_literal_aliases(map)?;
-            let map = canonical.as_ref().unwrap_or(map);
-            let value_val = map.get("@value").ok_or_else(|| {
-                TransactError::Parse("values object must contain @id or @value".to_string())
-            })?;
-
-            let datatype = if context.reject_unmapped_terms {
-                fluree_graph_json_ld::expand::literal_members(value_val, map, context)?.0
-            } else {
-                map.get("@type").and_then(Value::as_str)
-            };
-            if let Some(type_val) = datatype {
-                if type_val == "@id" {
-                    let id_str = value_val.as_str().ok_or_else(|| {
-                        TransactError::Parse(
-                            "@value must be a string when @type is @id".to_string(),
-                        )
-                    })?;
-                    let expanded = concrete_id(id_str, context, strict)?;
-                    return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
-                }
-
-                let expanded_type = expand_datatype_iri(type_val, context, strict)?;
-                let parsed = coerce_value_with_datatype(value_val, &expanded_type, ns_registry)?;
-                return Ok(parsed.term);
-            }
-
-            match value_val {
-                Value::String(s) => Ok(TemplateTerm::Value(FlakeValue::String(s.clone()))),
-                Value::Number(n) => {
-                    if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
-                        Ok(TemplateTerm::Value(value))
-                    } else {
-                        Err(TransactError::Parse(format!(
-                            "Unsupported number type in values: {n}"
-                        )))
-                    }
-                }
-                Value::Bool(b) => Ok(TemplateTerm::Value(FlakeValue::Boolean(*b))),
-                _ => Err(TransactError::Parse(format!(
-                    "Unsupported @value type in values: {value_val:?}"
-                ))),
-            }
+            Err(TransactError::Parse(
+                "values object must contain @id or @value".to_string(),
+            ))
         }
         _ => Err(TransactError::Parse(format!(
             "Unsupported values cell: {cell:?}"
         ))),
     }
+}
+
+/// A VALUES cell written as a value object, with the datatype or language
+/// tag it names: read as node expansion reads one, aliases and `@direction`
+/// included.
+fn parse_values_literal(
+    map: &serde_json::Map<String, Value>,
+    context: &ParsedContext,
+    ns_registry: &mut NamespaceRegistry,
+    strict: bool,
+) -> Result<ValuesCell> {
+    let canonical = context.canonical_literal_aliases(map)?;
+    let map = canonical.as_ref().unwrap_or(map);
+    let value_val = map.get("@value").ok_or_else(|| {
+        TransactError::Parse("values object must contain @id or @value".to_string())
+    })?;
+    let (datatype, language) =
+        fluree_graph_json_ld::expand::literal_members(value_val, map, context)?;
+    let direction = map
+        .get("@direction")
+        .map(fluree_graph_json_ld::context::Direction::parse)
+        .transpose()?;
+    if datatype.is_some()
+        && direction.is_some_and(|d| d != fluree_graph_json_ld::context::Direction::Clear)
+    {
+        return Err(TransactError::Parse(
+            "a value object with @type cannot have a base direction".to_string(),
+        ));
+    }
+
+    if let Some(type_val) = datatype {
+        if type_val == "@id" {
+            let id_str = value_val.as_str().ok_or_else(|| {
+                TransactError::Parse("@value must be a string when @type is @id".to_string())
+            })?;
+            let expanded = concrete_id(id_str, context, strict)?;
+            return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)).into());
+        }
+        let expanded_type = expand_datatype_iri(type_val, context, strict)?;
+        let parsed = coerce_value_with_datatype(value_val, &expanded_type, ns_registry)?;
+        return Ok(ValuesCell {
+            term: parsed.term,
+            dtc: parsed.dtc,
+        });
+    }
+
+    if let Some(lang) = language {
+        let Value::String(s) = value_val else {
+            return Err(TransactError::Parse(
+                "a language-tagged @value in values must be a string".to_string(),
+            ));
+        };
+        if !context.reject_unmapped_terms {
+            check_lang_tag(lang)?;
+        }
+        let tag = fluree_graph_json_ld::context::Direction::language_tag(lang, direction);
+        return Ok(ValuesCell {
+            term: TemplateTerm::Value(FlakeValue::String(s.clone())),
+            dtc: Some(DatatypeConstraint::LangTag(Arc::from(tag.as_ref()))),
+        });
+    }
+
+    let term = match value_val {
+        Value::String(s) => TemplateTerm::Value(FlakeValue::String(s.clone())),
+        Value::Number(n) => match fluree_db_core::coerce::json_number_value(n) {
+            Some(value) => TemplateTerm::Value(value),
+            None => {
+                return Err(TransactError::Parse(format!(
+                    "Unsupported number type in values: {n}"
+                )))
+            }
+        },
+        Value::Bool(b) => TemplateTerm::Value(FlakeValue::Boolean(*b)),
+        _ => {
+            return Err(TransactError::Parse(format!(
+                "Unsupported @value type in values: {value_val:?}"
+            )))
+        }
+    };
+    Ok(term.into())
 }
 
 /// Parse expanded JSON-LD (one node object or an array of them) in `scope`.
@@ -3217,7 +3272,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(term, TemplateTerm::Value(FlakeValue::Long(5))),
+            matches!(term.term, TemplateTerm::Value(FlakeValue::Long(5))),
             "{term:?}"
         );
     }

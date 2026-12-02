@@ -83,7 +83,7 @@ pub use generate::FlakeGenerator;
 pub use ir::{
     AddressName, GraphMgmtOp, GraphName, GraphScope, GraphSel, GraphTarget, InlineValues,
     RelationshipDelete, TemplateGraph, TemplateTerm, TemplateTripleTerm, TripleTemplate, Txn,
-    TxnOpts, TxnType, WriteGraphs,
+    TxnOpts, TxnType, ValuesCell, WriteGraphs,
 };
 pub use lower_sparql_update::{
     lower_sparql_update, lower_sparql_update_ast, lower_sparql_update_request, LowerError,

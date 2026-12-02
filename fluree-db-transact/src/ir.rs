@@ -879,13 +879,27 @@ pub struct InlineValues {
     pub vars: Vec<VarId>,
 
     /// Rows of values (each row has same length as vars)
-    pub rows: Vec<Vec<TemplateTerm>>,
+    pub rows: Vec<Vec<ValuesCell>>,
 }
 
 impl InlineValues {
     /// Create new inline values
-    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<TemplateTerm>>) -> Self {
+    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<ValuesCell>>) -> Self {
         Self { vars, rows }
+    }
+}
+
+/// A VALUES cell: its term, and the datatype or language tag its value
+/// object names, which the term's value alone cannot carry.
+#[derive(Debug, Clone)]
+pub struct ValuesCell {
+    pub term: TemplateTerm,
+    pub dtc: Option<DatatypeConstraint>,
+}
+
+impl From<TemplateTerm> for ValuesCell {
+    fn from(term: TemplateTerm) -> Self {
+        Self { term, dtc: None }
     }
 }
 
