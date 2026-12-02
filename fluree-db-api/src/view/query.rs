@@ -2091,6 +2091,10 @@ impl Fluree {
     /// as a view policy on the queried ledger is. Before the rules are read,
     /// so a refusal says nothing about the graph the query names.
     ///
+    /// The answer at a commit never changes, so it is kept: a pin before the
+    /// rules ledger's head opens the ledger there (index and commits) once,
+    /// not on every request.
+    ///
     /// A view no policy was applied to (an embedder querying a plain view)
     /// runs unrestricted everywhere, so no ledger is checked for it.
     async fn require_unrestricted_rules_ledger(
@@ -2101,14 +2105,28 @@ impl Fluree {
         let Some(governance) = db.governance() else {
             return Ok(());
         };
-        let rules_ledger = self
-            .load_graph_db_at_commit(at.ledger_id.as_str(), at.head.t, at.head.commit_id.as_ref())
-            .await?;
-        if self
-            .wrap_policy_as(rules_ledger, governance)
-            .await?
-            .is_root()
-        {
+        let commit = at.head.commit_id.as_ref();
+        let key = commit.map(|c| (at.ledger_id.clone(), c.clone(), governance.digest()));
+        let known = key
+            .as_ref()
+            .and_then(|key| self.governance_cache().unrestricted_view(key));
+        let unrestricted = match known {
+            Some(unrestricted) => unrestricted,
+            None => {
+                let rules_ledger = self
+                    .load_graph_db_at_commit(at.ledger_id.as_str(), at.head.t, commit)
+                    .await?;
+                let unrestricted = self
+                    .wrap_policy_as(rules_ledger, governance)
+                    .await?
+                    .is_root();
+                if let Some(key) = key {
+                    self.governance_cache().record_view(key, unrestricted);
+                }
+                unrestricted
+            }
+        };
+        if unrestricted {
             Ok(())
         } else {
             Err(query_time_rules_under_policy(CallerRules::RulesFrom))

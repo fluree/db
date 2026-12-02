@@ -63,6 +63,40 @@ pub(crate) enum ViewGovernance {
     Request(Arc<crate::GovernanceOptions>),
 }
 
+impl ViewGovernance {
+    /// These inputs by content (SHA-256, over every field): two with one
+    /// digest select the same policy on the same state of a ledger. The key
+    /// of a decision about access, so no request may collide with another.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let inputs = match self {
+            Self::Defaults => serde_json::Value::Null,
+            Self::Request(opts) => {
+                let crate::GovernanceOptions {
+                    identity,
+                    policy_class,
+                    policy,
+                    policy_values,
+                    server_identity,
+                    default_allow,
+                } = &**opts;
+                let policy_values = policy_values
+                    .as_ref()
+                    .map(|values| values.iter().collect::<std::collections::BTreeMap<_, _>>());
+                serde_json::json!([
+                    identity,
+                    policy_class,
+                    policy,
+                    policy_values,
+                    server_identity,
+                    default_allow
+                ])
+            }
+        };
+        Sha256::digest(inputs.to_string().as_bytes()).into()
+    }
+}
+
 /// How wrapper-provided reasoning interacts with query-specified reasoning.
 ///
 /// Controls the precedence when both the view wrapper and the query itself

@@ -260,11 +260,19 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
 /// answers for good (a `t` it holds, a commit it holds, a time before its
 /// last commit) is answered from it. One later commits can change (a `t`
 /// past its head, a commit it does not hold, a time at or after its last
-/// commit) is resolved against the ledger as published, loaded from
-/// storage, when that is past the copy: such a pin is refused only when the
-/// published ledger does not hold it either. `published` is the head the
-/// caller read to find the ledger, so this reads no more of the nameservice
-/// to decide, and nothing at all for a pin the copy answers.
+/// commit) is resolved against the ledger as published when that is past the
+/// copy: such a pin is refused only when the published ledger does not hold
+/// it either. `published` is the head the caller read to find the ledger, so
+/// this reads no more of the nameservice to decide, and nothing at all for a
+/// pin the copy answers.
+///
+/// To read it as published, the copy is brought up to the published record
+/// ([`LedgerManager::catch_up`](crate::ledger_manager::LedgerManager::catch_up):
+/// one request per ledger at a time, the rest wait for it), so the next pin
+/// reads the copy, and so does the materializer this one goes on to. Where
+/// that cannot be done (no ledger cache, a catch-up that failed, a copy on a
+/// history the published head is not in), the published ledger is loaded for
+/// this request.
 async fn pinned_head(
     ctx: &ResolveCtx<'_>,
     published: &fluree_db_nameservice::LiveHead,
@@ -283,11 +291,39 @@ async fn pinned_head(
             published_t = published.commit.t,
             "rulesFrom pin past the cached copy; resolving it against the published ledger"
         );
-        let state = ctx.fluree.load_ledger_uncached(id.as_str()).await?;
+        let state = match caught_up(ctx, published).await? {
+            Some(state) => state,
+            None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
+        };
         let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
         return head_at(&state, id, t).await;
     }
     head_at(&cached, id, t?).await
+}
+
+/// The cached copy of the ledger `published` is the head of, brought up to
+/// its nameservice record; `None` where the copy does not reach it.
+async fn caught_up(
+    ctx: &ResolveCtx<'_>,
+    published: &fluree_db_nameservice::LiveHead,
+) -> crate::error::Result<Option<crate::LedgerState>> {
+    let id = &published.ledger_id;
+    let Some(manager) = ctx.fluree.ledger_manager() else {
+        return Ok(None);
+    };
+    if let Err(error) = Box::pin(manager.catch_up(id, published.commit.t)).await {
+        tracing::warn!(
+            ledger = %id,
+            %error,
+            "could not bring the cached rules ledger up to its nameservice record"
+        );
+        return Ok(None);
+    }
+    let handle = ctx.fluree.ledger_handle(id).await?;
+    let state = handle.snapshot().await.to_ledger_state();
+    let reached = state.t() > published.commit.t
+        || (state.t() == published.commit.t && state.head_commit_id == published.commit.id);
+    Ok(reached.then_some(state))
 }
 
 /// The head at `t` of the ledger `state` holds at its head: a `t` past that

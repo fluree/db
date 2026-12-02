@@ -754,13 +754,17 @@ async fn cached_t(fluree: &Fluree, ledger: &str) -> i64 {
         .t
 }
 
-/// Two instances share one storage and nameservice. The reader caches R; the
-/// writer then commits `ex:r3` to it. A pin past the reader's copy, at the
-/// writer's commit, reads R as published, by `t` and by commit, on both
-/// surfaces, and a pin past the published head is still refused. A pin the
-/// copy holds is answered from it, reading no more of the nameservice than
-/// the live head every pin reads to find its ledger. Unpinned, `rulesFrom`
-/// and a configured `f:rulesSource` read the published head as well.
+/// Instances share one storage and nameservice. Each reader caches R; the
+/// writer then commits `ex:r3` to it. A pin past a reader's copy, at the
+/// writer's commit, reads R as published, by `t`, by commit and by time, on
+/// both surfaces, and a pin past the published head is still refused. The
+/// first such pin brings the copy up to the published ledger, reading its
+/// record once (the rules are then read from the copy, not from a second
+/// load), and requests that pin past it together bring it up once between
+/// them. A pin the copy holds is answered from it, reading no more of the
+/// nameservice than the live head every pin reads to find its ledger.
+/// Unpinned, `rulesFrom` and a configured `f:rulesSource` read the published
+/// head as well.
 #[tokio::test]
 async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
     use crate::support::recording_ns::{Asked, RecordingLookups};
@@ -771,9 +775,11 @@ async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
     let names = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
     let writer = FlureeBuilder::memory()
         .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone()));
-    let recording = Arc::new(RecordingLookups::new(names));
-    let reader =
-        FlureeBuilder::memory().build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+    let recording = Arc::new(RecordingLookups::new(names.clone()));
+    let reader = FlureeBuilder::memory().build_with(
+        storage.clone(),
+        NameServiceMode::ReadOnly(recording.clone()),
+    );
     let (rules_id, model_id, data_id) = (
         "test/rules-from/published-rules:main",
         "test/rules-from/published-model:main",
@@ -781,6 +787,14 @@ async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
     );
     let first = ledgers(&writer, rules_id, model_id, data_id).await;
     assert_eq!(cached_t(&reader, rules_id).await, first.t);
+    // A reader per pin and surface below: each pins past a copy of its own.
+    let mut stale_readers = Vec::new();
+    for _ in 0..6 {
+        let reader = FlureeBuilder::memory()
+            .build_with(storage.clone(), NameServiceMode::ReadOnly(names.clone()));
+        assert_eq!(cached_t(&reader, rules_id).await, first.t);
+        stale_readers.push(reader);
+    }
     let (rows, _) = classes(&reader, data_id, json!({"reasoning": "datalog"}))
         .await
         .expect("configured rules, caching M");
@@ -820,20 +834,56 @@ async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
         (by_commit.as_str(), "pinned by commit"),
         (by_time.as_str(), "pinned by time"),
     ] {
-        let (rows, tally) = classes(&reader, data_id, json!({"rulesFrom": rules_from}))
+        for surface in ["JSON-LD", "SPARQL"] {
+            let reader = stale_readers.pop().expect("a reader per pin and surface");
+            assert_eq!(cached_t(&reader, rules_id).await, first.t, "behind");
+            let answer = match surface {
+                "JSON-LD" => classes(&reader, data_id, json!({"rulesFrom": rules_from})).await,
+                _ => sparql_classes(&reader, data_id, rules_from).await,
+            };
+            let (rows, tally) =
+                answer.unwrap_or_else(|e| panic!("{surface}, {what}: {} {}", e.status, e.error));
+            assert!(
+                has(&rows, "ex:alice", "ex:Candidate"),
+                "{surface}, {what}: {rows:?}"
+            );
+            assert_eq!(
+                tally.rules_source.as_ref(),
+                Some(&published),
+                "{surface}, {what}"
+            );
+            assert_eq!(
+                cached_t(&reader, rules_id).await,
+                second.t,
+                "{surface}, {what}: the copy caught up"
+            );
+        }
+    }
+
+    // The first pin past the copy brings it up, reading R's record once: the
+    // rules, not cached yet, are read from the copy rather than from a second
+    // load. The next reads only the live head, as a pin the copy holds does.
+    let reads_of_r = |from: usize| -> Vec<Asked> {
+        recording.asked()[from..]
+            .iter()
+            .filter(|(_, id)| id == rules_id)
+            .map(|(asked, _)| *asked)
+            .collect()
+    };
+    assert_eq!(cached_t(&reader, rules_id).await, first.t, "behind");
+    for (expected, what) in [
+        (
+            vec![Asked::LiveHead, Asked::Record],
+            "the first pin past the copy",
+        ),
+        (vec![Asked::LiveHead], "the next"),
+    ] {
+        let before = recording.asked().len();
+        classes(&reader, data_id, json!({"rulesFrom": by_t}))
             .await
             .unwrap_or_else(|e| panic!("{what}: {} {}", e.status, e.error));
-        assert!(has(&rows, "ex:alice", "ex:Candidate"), "{what}: {rows:?}");
-        assert_eq!(tally.rules_source.as_ref(), Some(&published), "{what}");
-        let (rows, tally) = sparql_classes(&reader, data_id, rules_from)
-            .await
-            .unwrap_or_else(|e| panic!("SPARQL, {what}: {} {}", e.status, e.error));
-        assert!(has(&rows, "ex:alice", "ex:Candidate"), "SPARQL, {what}");
-        assert_eq!(
-            tally.rules_source.as_ref(),
-            Some(&published),
-            "SPARQL, {what}"
-        );
+        assert_eq!(reads_of_r(before), expected, "{what}");
+        assert_eq!(cached_t(&reader, rules_id).await, second.t, "{what}");
     }
 
     let (rows, tally) = classes(
@@ -886,10 +936,58 @@ async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
     .expect_err("a commit of another ledger");
     assert_eq!(err.status, 404, "{}", err.error);
 
-    // At the copy's own `t`, the copy answers: of R's nameservice entry the
-    // pin reads only the live head. A pin past the copy reads R's record to
-    // load R as published, so the recording would show it.
-    assert_eq!(cached_t(&reader, rules_id).await, first.t, "still behind");
+    // Requests that pin past the copy together bring it up once.
+    let third = store_rules(
+        &writer,
+        rules_id,
+        RULES_GRAPH,
+        vec![account_rule("ex:r4", "ex:FromR4")],
+        false,
+    )
+    .await;
+    assert_eq!(cached_t(&reader, rules_id).await, second.t, "behind again");
+    let before = recording.asked().len();
+    let at_third = format!("{rules_id}@t:{}#{RULES_GRAPH}", third.t);
+    let answers = futures::future::join_all(
+        (0..8).map(|_| classes(&reader, data_id, json!({"rulesFrom": at_third.clone()}))),
+    )
+    .await;
+    for answer in answers {
+        let (rows, _) = answer.expect("a pin past the copy");
+        assert!(has(&rows, "ex:alice", "ex:FromR4"), "{rows:?}");
+    }
+    let records = reads_of_r(before)
+        .into_iter()
+        .filter(|asked| *asked == Asked::Record)
+        .count();
+    assert_eq!(records, 1, "one catch-up for the eight requests");
+    assert_eq!(cached_t(&reader, rules_id).await, third.t);
+}
+
+/// A pin the copy holds reads only R's live head, wherever R's head is, and
+/// so does the same pin again. The request's policy is applied to the rules
+/// ledger at the pin, which is before R's head: it opens R there once for a
+/// commit and the same policy inputs, and the answer is kept, refusal or not.
+#[tokio::test]
+async fn a_pinned_rules_ledger_is_opened_for_policy_once() {
+    use crate::support::recording_ns::{Asked, RecordingLookups};
+    use fluree_db_api::{GovernanceOptions, NameServiceMode};
+    use std::sync::Arc;
+
+    let storage = fluree_db_core::MemoryStorage::new();
+    let names = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let writer = FlureeBuilder::memory()
+        .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone()));
+    let recording = Arc::new(RecordingLookups::new(names));
+    let reader =
+        FlureeBuilder::memory().build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/policy-once-rules:main",
+        "test/rules-from/policy-once-model:main",
+        "test/rules-from/policy-once-data:main",
+    );
+    let first = ledgers(&writer, rules_id, model_id, data_id).await;
+    store_rules(&writer, rules_id, RULES_GRAPH, vec![rule_r3()], false).await;
     let reads_of_r = |from: usize| -> Vec<Asked> {
         recording.asked()[from..]
             .iter()
@@ -897,23 +995,65 @@ async fn a_pin_past_the_cached_rules_ledger_reads_it_as_published() {
             .map(|(asked, _)| *asked)
             .collect()
     };
+    let at_first = format!("{rules_id}@t:{}#{RULES_GRAPH}", first.t);
+    let query = json!({
+        "@context": {"ex": EX},
+        "from": data_id,
+        "select": "?a",
+        "where": {"@id": "?a", "@type": "ex:Candidate"},
+        "rulesFrom": at_first
+    });
+
+    // Ungoverned: the copy answers the pin.
+    classes(&reader, data_id, json!({"rulesFrom": at_first}))
+        .await
+        .expect("a pin the copy holds");
     let before = recording.asked().len();
-    let (rows, tally) = classes(
-        &reader,
-        data_id,
-        json!({"rulesFrom": format!("{rules_id}@t:{}#{RULES_GRAPH}", first.t)}),
-    )
-    .await
-    .expect("a pin the copy holds");
+    let (rows, tally) = classes(&reader, data_id, json!({"rulesFrom": at_first}))
+        .await
+        .expect("a pin the copy holds");
     assert_ran_pinned_rules(&rows, "a pin the copy holds");
     assert_eq!(tally.rules_source.map(|s| s.t), Some(first.t));
     assert_eq!(reads_of_r(before), [Asked::LiveHead]);
+
+    // Governed by the ledgers' defaults.
     let before = recording.asked().len();
-    classes(&reader, data_id, json!({"rulesFrom": by_t}))
-        .await
-        .expect("a pin past the copy");
-    let past = reads_of_r(before);
-    assert!(past.contains(&Asked::Record), "{past:?}");
+    reader.query_connection(&query).await.expect("governed");
+    assert!(
+        reads_of_r(before).contains(&Asked::Record),
+        "R is opened at the pin to apply its policy"
+    );
+    let before = recording.asked().len();
+    let rows = reader.query_connection(&query).await.expect("governed");
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(reads_of_r(before), [Asked::LiveHead], "once");
+
+    // Other policy inputs are another question, asked once too.
+    let allowing = |default_allow: bool| GovernanceOptions {
+        identity: Some(format!("{EX}nobody")),
+        default_allow: Some(default_allow),
+        ..Default::default()
+    };
+    let governed = |opts: GovernanceOptions| {
+        let (reader, query) = (&reader, &query);
+        async move {
+            let view = reader.db(data_id).await.expect("load D");
+            let view = reader.wrap_policy(view, &opts).await.expect("wrap");
+            let mut query = query.clone();
+            query.as_object_mut().unwrap().remove("from");
+            (view.is_root(), reader.query(&view, &query).await)
+        }
+    };
+    let (root, answer) = governed(allowing(true)).await;
+    assert!(root, "an identity no policy names, allowed by default");
+    answer.expect("unrestricted on both ledgers");
+    let before = recording.asked().len();
+    let (_, answer) = governed(allowing(true)).await;
+    answer.expect("unrestricted on both ledgers");
+    assert_eq!(reads_of_r(before), [Asked::LiveHead], "once");
+    let (root, answer) = governed(allowing(false)).await;
+    assert!(!root);
+    assert_eq!(answer.expect_err("restricted").status_code(), 400);
 }
 
 /// `rulesFrom` lets a caller choose the rules a run reasons with, so it is
