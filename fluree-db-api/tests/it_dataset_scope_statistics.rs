@@ -9,6 +9,9 @@
 //! these tests pin the plan through the executed operator tree
 //! (`EXPLAIN ANALYZE`'s profile), and the answers beside it, on both query
 //! surfaces.
+//!
+//! The last tests cover the VALUES join over such a dataset's rows, whose
+//! entity bindings carry their IRI: the hash lane keys them by it.
 
 use crate::support::{assert_index_defaults, genesis_ledger, MemoryFluree};
 use fluree_db_api::{FlureeBuilder, FormatterConfig};
@@ -208,5 +211,131 @@ async fn unfiltered_graph_block_over_another_ledger_seeds() {
                 "{query:?}: the block must seed a near-tie: {report:#}"
             );
         }
+    }
+}
+
+/// The VALUES objects the next tests join: `o0`..`o19`, half the links.
+fn values_objects() -> Vec<String> {
+    (0..20).map(|i| format!("o{i}")).collect()
+}
+
+/// The subjects linked to one of [`values_objects`], with the object.
+fn linked_to_values() -> BTreeSet<(String, String)> {
+    (0..N)
+        .filter(|i| i % 40 < 20)
+        .map(|i| (format!("c{i}"), format!("o{}", i % 40)))
+        .collect()
+}
+
+/// The VALUES held behind an OPTIONAL that binds its variable, so it joins
+/// the rows the OPTIONAL produced rather than seeding them.
+fn values_query(from: &str) -> String {
+    let objects: String = values_objects()
+        .iter()
+        .map(|o| format!("<{EX}{o}> "))
+        .collect();
+    format!(
+        "PREFIX ex: <{EX}>
+         SELECT ?c ?x {from}
+         WHERE {{ ?c ex:status ?v OPTIONAL {{ ?c ex:link ?x }} VALUES ?x {{ {objects}}} }}"
+    )
+}
+
+fn values_jsonld(from: JsonValue) -> JsonValue {
+    let objects: Vec<JsonValue> = values_objects()
+        .iter()
+        .map(|o| json!({"@value": format!("ex:{o}"), "@type": "@id"}))
+        .collect();
+    let mut q = json!({
+        "@context": {"ex": EX},
+        "select": ["?c", "?x"],
+        "where": [
+            {"@id": "?c", "ex:status": "?v"},
+            ["optional", {"@id": "?c", "ex:link": "?x"}],
+            ["values", ["?x", objects]]
+        ]
+    });
+    for (k, v) in from.as_object().expect("dataset keys") {
+        q[k] = v.clone();
+    }
+    q
+}
+
+/// Whether the VALUES join's IRI lane ran in this profile.
+fn iri_lane_ran(report: &JsonValue) -> bool {
+    report.to_string().contains("values_iri_lane")
+}
+
+/// Over a dataset spanning ledgers the rows reaching the VALUES carry their
+/// IRIs, which the id lane cannot key; the IRI lane keys them, one lookup per
+/// row instead of a comparison with every value row. The same query over one
+/// ledger keys by id and never builds it.
+#[tokio::test]
+async fn values_join_over_rows_from_a_dataset_spanning_ledgers_keys_by_iri() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let expected = linked_to_values();
+
+    let spanning = values_query(&format!("FROM <{CASES}> FROM NAMED <{LABELS}>"));
+    let spanning_jsonld = values_jsonld(json!({"from": CASES, "fromNamed": [LABELS]}));
+    for query in [Query::Sparql(&spanning), Query::JsonLd(&spanning_jsonld)] {
+        let (rows, report) = run(&fluree, &query).await;
+        assert_eq!(rows, expected, "{query:?}");
+        assert!(iri_lane_ran(&report), "{query:?}: {report:#}");
+    }
+
+    let single = values_query(&format!("FROM <{CASES}>"));
+    let single_jsonld = values_jsonld(json!({"from": CASES}));
+    for query in [Query::Sparql(&single), Query::JsonLd(&single_jsonld)] {
+        let (rows, report) = run(&fluree, &query).await;
+        assert_eq!(rows, expected, "{query:?}");
+        assert!(!iri_lane_ran(&report), "{query:?}: {report:#}");
+    }
+}
+
+/// An IRI no ledger holds, minted by `IRI()`, is bound as its IRI too, over
+/// one ledger: a VALUES joining it takes the IRI lane, and matches the
+/// constants that name it.
+#[tokio::test]
+async fn values_join_over_minted_iris_keys_by_iri() {
+    const UNSEEN: &str = "http://unseen.example/o";
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    // Sixteen of the twenty minted IRIs, and four nothing mints.
+    let objects: Vec<usize> = (0..16).chain(100..104).collect();
+    let expected: BTreeSet<(String, String)> = (0..N)
+        .filter(|i| i % 20 < 16)
+        .map(|i| (format!("c{i}"), format!("{UNSEEN}{}", i % 20)))
+        .collect();
+
+    let constants: String = objects.iter().map(|o| format!("<{UNSEEN}{o}> ")).collect();
+    let sparql = format!(
+        "PREFIX ex: <{EX}>
+         SELECT ?c ?x FROM <{CASES}>
+         WHERE {{ ?c ex:status ?v
+                  OPTIONAL {{ ?c ex:kind ?k BIND(IRI(CONCAT(\"{UNSEEN}\", STR(?k))) AS ?x) }}
+                  VALUES ?x {{ {constants}}} }}"
+    );
+    let jsonld = json!({
+        "@context": {"ex": EX},
+        "from": CASES,
+        "select": ["?c", "?x"],
+        "where": [
+            {"@id": "?c", "ex:status": "?v"},
+            ["optional",
+                {"@id": "?c", "ex:kind": "?k"},
+                ["bind", "?x", format!("(iri (concat \"{UNSEEN}\" (str ?k)))")]],
+            ["values", ["?x", objects
+                .iter()
+                .map(|o| json!({"@value": format!("{UNSEEN}{o}"), "@type": "@id"}))
+                .collect::<Vec<_>>()]]
+        ]
+    });
+    for query in [Query::Sparql(&sparql), Query::JsonLd(&jsonld)] {
+        let (rows, report) = run(&fluree, &query).await;
+        assert_eq!(rows, expected, "{query:?}");
+        assert!(iri_lane_ran(&report), "{query:?}: {report:#}");
     }
 }
