@@ -40,6 +40,9 @@ use rust_embed::RustEmbed;
 // they are not shipped to users or served to agents.
 #[exclude = "audit/*"]
 #[exclude = "audit-impl/*"]
+// The README's brand assets and their notes (`assets/readme/BRAND.md`): they
+// describe the repository's landing page, not the product.
+#[exclude = "assets/*"]
 pub struct DocsAssets;
 
 /// Pages that are embedded on purpose even though `SUMMARY.md` does not link
