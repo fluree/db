@@ -64,7 +64,7 @@ dropped. Bare strings take their direction from the property's term definition
 or the context default. A null direction clears the default. Explicit value
 objects take their own language and direction. Older versions discarded
 context-derived directions at write time. Restoring them requires the original
-source document because the stored tag contains only the language.
+source document because the stored tag contains only the language. Queries are affected too: see [A context's `@language` and `@direction` narrow a JSON-LD `where` string](#a-contexts-language-and-direction-narrow-a-json-ld-where-string-breaking).
 
 **Specification:** https://www.w3.org/TR/rdf12-concepts/
 
@@ -79,7 +79,7 @@ Fluree supports JSON-LD 1.1:
 - @graph for multiple entities, and named graph objects (an object whose `@id` names the graph and whose `@graph` holds its nodes)
 - @reverse, @included and @nest
 - @value and @type for literals
-- @language for language tags. A context can alias both `@value` and `@language`, so `{"text": "bonjour", "lang": "fr"}` denotes `"bonjour"@fr` under `{"text": "@value", "lang": "@language"}`.
+- @language for language tags. A context can alias `@value`, `@language` and `@direction`, so `{"text": "bonjour", "lang": "fr"}` denotes `"bonjour"@fr` under `{"text": "@value", "lang": "@language"}`.
 - Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped. A term's `@type` and `@language`, and the default `@language`, apply to a bare value; a value object (`{"@value": ...}`) takes only its own
 - A term with `"@type": "@none"` preserves native JSON numbers, booleans and strings. A bare string still takes the applicable language and direction.
 - `@container` values `@list`, `@set`, `@language` and `@index`
@@ -501,7 +501,40 @@ A JSON number of 16 or more significant digits can also read differently; see [A
 
 #### Literal keyword aliases and uncoerced values
 
-An insert or query can now use the context's aliases for `@value` and `@language` inside a value object. Earlier versions could interpret the object as a nested node or lose its language. A property declared with `"@type": "@none"` now accepts an ordinary string, number or boolean. To correct older data that used one of these forms, compare the stored facts with the original document before replacing them.
+An insert or query can now use the context's aliases for `@value`, `@language` and `@direction` inside a value object. Earlier versions could interpret the object as a nested node or lose its language. A property declared with `"@type": "@none"` now accepts an ordinary string, number or boolean. To correct older data that used one of these forms, compare the stored facts with the original document before replacing them.
+
+#### A context's `@language` and `@direction` narrow a JSON-LD `where` string (breaking)
+
+A bare string as a constant object in a JSON-LD `where` matches the term a write under the same context stores. With no language in scope it still matches the text under any string datatype or language tag. With a language in scope, from the context's `@language` or the property's term, it matches only that tag, joined with the `@direction` in scope. Earlier releases matched every tag:
+
+| context | earlier releases | now |
+|---|---|---|
+| none | `"bob"`, `"bob"@en`, `"bob"@fr`, `"bob"@en--rtl` | the same |
+| `"@language": "en"` | all four | `"bob"@en` |
+| `"@language": "en", "@direction": "rtl"` | all four | `"bob"@en--rtl` |
+| term `name` with `"@language": "fr"` | all four | `"bob"@fr` |
+
+The same parser reads an update's `where`, so an update narrows the same way.
+
+**Data written under a context `@direction` by an earlier release stops matching.** Earlier releases dropped a context's `@direction` on write, so `"x"` under `{"@language": "ar", "@direction": "rtl"}` was stored as `"x"@ar`, and the same context now looks for `"x"@ar--rtl`. To match both, filter on the text (`FILTER (STR(?v) = "x")`, or `(= (str ?v) "x")` in JSON-LD) or on the language (`langMatches(LANG(?v), "ar")`). To make the stored values match, rewrite them with their direction from the original documents.
+
+A `where` reads the top-level context and the property's term, but not a property-scoped context (`@context` inside a term definition) on a nested node, so a nested pattern under such a term matches with the top-level context alone. A write applies the scoped context, so query such values with an explicit value object or a variable.
+
+#### A scoped `@language`, and a context's `@direction`, apply on write (breaking)
+
+A property- or type-scoped context's `@language`, and the `@direction` of a context or term, now apply to the bare strings a document writes, as they apply to a top-level `@language`. Earlier releases ignored them: under a property whose scoped context sets `"@language": "de"`, `"x"` was stored as the plain `"x"`, and is now `"x"@de`; under `{"@language": "ar", "@direction": "rtl"}`, `"x"` was `"x"@ar`, and is now `"x"@ar--rtl`.
+
+Data already written keeps its old term. Inserting the same document again adds the new literal beside the old one, and an upsert replaces it. To keep writing the old term, give the value its own value object (`{"@value": "x"}` or `{"@value": "x", "@language": "ar"}`).
+
+#### JSON-LD prefixes are declared as JSON-LD 1.1 defines (breaking)
+
+A term is a prefix, usable in a compact IRI such as `ex:a`, only when its definition is a string IRI ending in a delimiter (`/`, `#`, `:`, `?`, `[`, `]` or `@`), or an object with `"@prefix": true`. Earlier releases read any term as a prefix, so `{"name": "http://schema.org/name"}` expanded `name:x` to `http://schema.org/namex`. Now:
+
+- `ex:a` under `{"ex": {"@id": "http://example.org/"}}` is refused: an object definition is a prefix only with `"@prefix": true`. Under `{"ex": "http://example.org/ns"}` it is refused too, as the IRI does not end in a delimiter. The error says the term is defined but is not a prefix.
+- Output compacts only under prefixes: `http://example.org/a` is written in full under the object definition of `ex` above, where it was `ex:a`, and a term whose IRI ends in `:` now compacts (`urn:x:1` is `u:1` under `{"u": "urn:x:"}`).
+- A ledger's saved default context is read by the same rule when it supplies SPARQL's default prefixes and a JSON-LD query's context, so an entry such as `{"exns": "http://example.org/ns"}` that an earlier release saved from a Turtle or SPARQL namespace no longer works as a prefix there. An entry the context cannot parse with is left out, and the rest still apply.
+
+To keep a term working as a prefix, add `"@prefix": true` to its definition (`{"ex": {"@id": "http://example.org/ns", "@prefix": true}}`), or end its IRI with `/` or `#` if the IRIs it should form allow it. Re-save a ledger's default context the same way.
 
 #### A JSON-LD value object is taken as written (breaking)
 
