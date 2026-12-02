@@ -12,6 +12,7 @@
 //!    avoiding per-row allocations.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::UnresolvedDatatypeConstraint;
@@ -168,35 +169,35 @@ pub fn expand_template(
 /// Escapes characters that are not allowed in IRIs according to RFC 3987.
 fn iri_escape(value: &str) -> String {
     let mut result = String::with_capacity(value.len());
+    push_iri_escaped(&mut result, value);
+    result
+}
 
+/// Append `value`, [`iri_escape`]d, to `out`.
+fn push_iri_escaped(out: &mut String, value: &str) {
     for c in value.chars() {
         match c {
             // Safe characters that don't need escaping
             'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~' => {
-                result.push(c);
+                out.push(c);
             }
             // Sub-delims that are often allowed
             '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' => {
-                result.push(c);
+                out.push(c);
             }
             // Colon and @ are allowed in path segments
             ':' | '@' => {
-                result.push(c);
+                out.push(c);
             }
-            // Encode space as %20
-            ' ' => {
-                result.push_str("%20");
-            }
-            // Percent-encode other characters
+            // Percent-encode other characters (a space as %20)
             _ => {
-                for byte in c.to_string().as_bytes() {
-                    result.push_str(&format!("%{byte:02X}"));
+                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    // Writing to a `String` cannot fail.
+                    let _ = write!(out, "%{byte:02X}");
                 }
             }
         }
     }
-
-    result
 }
 
 /// Whether `iri_escape` always percent-encodes `c` (i.e. `c` can never appear
@@ -828,9 +829,6 @@ pub fn expand_template_from_batch(
     batch: &ColumnBatch,
     row_idx: usize,
 ) -> R2rmlResult<String> {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
     // Single-pass build from the original template's literal/placeholder segments
     // (O4). The previous body did `result.replace(full_match, ..)` once PER
     // placeholder, each a full re-scan + re-alloc of the whole (growing) string —
@@ -838,24 +836,112 @@ pub fn expand_template_from_batch(
     // double-expand a value that happened to contain another placeholder's text.
     // Expanding each placeholder positionally from the ORIGINAL template into one
     // reserved String is one pass, one allocation, and exact R2RML semantics.
+    //
+    // The placeholders are found by hand (`TemplateParts`), not with a regex:
+    // this runs once per row, from every thread of a materialize window, and a
+    // regex there is most of the row's cost and, shared by the window's threads,
+    // serializes them on its cache pool.
     let mut out = String::with_capacity(template.len() + 16);
-    let mut last = 0usize;
-    for cap in PLACEHOLDER_RE.captures_iter(template) {
-        let m = cap.get(0).unwrap();
-        out.push_str(&template[last..m.start()]);
-        let column = &cap[1];
-        match column_value_as_string(batch, column, row_idx) {
-            Some(value) => out.push_str(&iri_escape(&value)),
-            None => {
-                return Err(R2rmlError::Materialization(format!(
-                    "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
-                )));
+    for part in TemplateParts::new(template) {
+        match part {
+            TemplatePart::Literal(text) => out.push_str(text),
+            TemplatePart::Column(column) => {
+                if !push_column_escaped(&mut out, batch, column, row_idx) {
+                    return Err(R2rmlError::Materialization(format!(
+                        "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
+                    )));
+                }
             }
         }
-        last = m.end();
     }
-    out.push_str(&template[last..]);
     Ok(out)
+}
+
+/// Append a column's value at `row_idx`, as [`column_value_as_string`] reads it
+/// and [`iri_escape`]d, to `out`. Returns `false`, appending nothing, when the
+/// column is not found or the value is null.
+fn push_column_escaped(
+    out: &mut String,
+    batch: &ColumnBatch,
+    column: &str,
+    row_idx: usize,
+) -> bool {
+    let Some(col) = batch.column_by_name(column) else {
+        return false;
+    };
+    match col {
+        // An integer's digits and sign need no escaping: write them in place.
+        Column::Int32(v) => {
+            let cell = v.get(row_idx).and_then(|v| *v);
+            cell.is_some_and(|n| write!(out, "{n}").is_ok())
+        }
+        Column::Int64(v) => {
+            let cell = v.get(row_idx).and_then(|v| *v);
+            cell.is_some_and(|n| write!(out, "{n}").is_ok())
+        }
+        Column::String(v) => {
+            let cell = v.get(row_idx).and_then(Option::as_deref);
+            cell.map(|value| push_iri_escaped(out, value)).is_some()
+        }
+        _ => column_to_string(col, row_idx)
+            .map(|value| push_iri_escaped(out, &value))
+            .is_some(),
+    }
+}
+
+/// One piece of a template, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplatePart<'t> {
+    /// Text copied as is.
+    Literal(&'t str),
+    /// A `{column}` placeholder's column.
+    Column(&'t str),
+}
+
+/// A template's pieces: the placeholders the pattern `\{([^}]+)\}` matches, and
+/// the literal text around them. Exactly the regex's leftmost matches: `{` not
+/// followed by a column (`{}`), and a `{` no `}` follows, are literal text.
+struct TemplateParts<'t> {
+    rest: &'t str,
+}
+
+impl<'t> TemplateParts<'t> {
+    fn new(template: &'t str) -> Self {
+        Self { rest: template }
+    }
+}
+
+impl<'t> Iterator for TemplateParts<'t> {
+    type Item = TemplatePart<'t>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        // The leftmost `{` that opens a placeholder, skipping each that does not.
+        let mut from = 0;
+        while let Some(offset) = self.rest[from..].find('{') {
+            let open = from + offset;
+            let Some(len) = self.rest[open + 1..].find('}') else {
+                // No `}` after it: the rest is literal.
+                break;
+            };
+            if len == 0 {
+                from = open + 1;
+                continue;
+            }
+            if open > 0 {
+                let (literal, rest) = self.rest.split_at(open);
+                self.rest = rest;
+                return Some(TemplatePart::Literal(literal));
+            }
+            let close = open + 1 + len;
+            let column = &self.rest[1..close];
+            self.rest = &self.rest[close + 1..];
+            return Some(TemplatePart::Column(column));
+        }
+        Some(TemplatePart::Literal(std::mem::take(&mut self.rest)))
+    }
 }
 
 /// Materialize a subject term from a SubjectMap and a ColumnBatch row
@@ -1361,6 +1447,145 @@ mod tests {
         // Row 2: name is null - should error
         let result = expand_template_from_batch("http://example.org/{name}", &batch, 2);
         assert!(result.is_err());
+    }
+
+    /// The hand-written splitter finds exactly the pieces the regex
+    /// `\{([^}]+)\}` does, over every string of up to seven of the characters
+    /// that matter to it.
+    #[test]
+    fn template_parts_split_where_the_regex_matches() {
+        let re = Regex::new(r"\{([^}]+)\}").unwrap();
+        let by_regex = |template: &str| -> Vec<(String, bool)> {
+            let mut parts = Vec::new();
+            let mut last = 0;
+            for cap in re.captures_iter(template) {
+                let m = cap.get(0).unwrap();
+                if m.start() > last {
+                    parts.push((template[last..m.start()].to_string(), false));
+                }
+                parts.push((cap[1].to_string(), true));
+                last = m.end();
+            }
+            if last < template.len() {
+                parts.push((template[last..].to_string(), false));
+            }
+            parts
+        };
+        let mut strings = vec![String::new()];
+        let mut frontier = strings.clone();
+        for _ in 0..7 {
+            frontier = frontier
+                .iter()
+                .flat_map(|s| ['{', '}', 'a'].into_iter().map(move |c| format!("{s}{c}")))
+                .collect();
+            strings.extend(frontier.iter().cloned());
+        }
+        for template in &strings {
+            let parts: Vec<(String, bool)> = TemplateParts::new(template)
+                .map(|part| match part {
+                    TemplatePart::Literal(text) => (text.to_string(), false),
+                    TemplatePart::Column(column) => (column.to_string(), true),
+                })
+                .collect();
+            assert_eq!(parts, by_regex(template), "template {template:?}");
+        }
+    }
+
+    /// A cell expands to its escaped text ([`column_value_as_string`],
+    /// [`iri_escape`]) whatever its column's type, and a NULL or absent one to no
+    /// term, with nothing of it written.
+    #[test]
+    fn a_template_expands_each_column_type_to_its_escaped_text() {
+        let text = [
+            "plain",
+            "",
+            "a/b",
+            "100%",
+            "x y",
+            "\u{e9}\u{65e5}",
+            "(a+b)=c;d@e:f!",
+            "\"<>\"",
+        ];
+        let columns = vec![
+            (
+                FieldType::Int32,
+                Column::Int32(vec![
+                    Some(i32::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(i32::MAX),
+                    None,
+                ]),
+            ),
+            (
+                FieldType::Int64,
+                Column::Int64(vec![
+                    Some(i64::MIN),
+                    Some(-42),
+                    Some(0),
+                    Some(i64::MAX),
+                    None,
+                ]),
+            ),
+            (
+                FieldType::String,
+                Column::String(
+                    text.iter()
+                        .map(|t| Some((*t).to_string()))
+                        .chain([None])
+                        .collect(),
+                ),
+            ),
+            (
+                FieldType::Boolean,
+                Column::Boolean(vec![Some(true), Some(false), None]),
+            ),
+            (
+                FieldType::Float64,
+                Column::Float64(vec![Some(-0.0), Some(1e21), Some(f64::NAN), None]),
+            ),
+            (
+                FieldType::Date,
+                Column::Date(vec![Some(-1), Some(19_000), None]),
+            ),
+            (
+                FieldType::Timestamp,
+                Column::Timestamp(vec![Some(-1), Some(1_700_000_000_000_001), None]),
+            ),
+            (
+                FieldType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Column::Decimal {
+                    values: vec![Some(-5), Some(4200), None],
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+        ];
+        for (field_type, column) in columns {
+            let rows = column.len();
+            let field = FieldInfo {
+                name: "c".to_string(),
+                field_type,
+                nullable: true,
+                field_id: 1,
+            };
+            let batch =
+                ColumnBatch::new(Arc::new(BatchSchema::new(vec![field])), vec![column]).unwrap();
+            for row in 0..rows {
+                let expanded = expand_template_from_batch("http://ex/{c}/x{c}", &batch, row);
+                match column_value_as_string(&batch, "c", row) {
+                    Some(value) => {
+                        let value = iri_escape(&value);
+                        assert_eq!(expanded.unwrap(), format!("http://ex/{value}/x{value}"));
+                    }
+                    None => assert!(expanded.is_err(), "row {row}"),
+                }
+                assert!(expand_template_from_batch("http://ex/{c}/{nope}", &batch, row).is_err());
+            }
+        }
     }
 
     #[test]
