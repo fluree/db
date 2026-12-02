@@ -20,7 +20,7 @@ A fourth, Fluree AI's hosted extraction pipeline — trained entity rankers, rel
 
 ## How well does it read?
 
-The parsing engine is scored on [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench): 200 public PDFs with hand-checked ground truth, three metrics (NID for reading order and text, TEDS for table structure, MHS for heading structure), and a harness neither written nor tuned by Fluree. Fluree measured its two rows on 2026-10-07 using an earlier parser revision. Scores for the other engines come from the public leaderboard. The table shows the top 8 of 17 engines. Later measurements are available in the [upstream benchmark report](https://github.com/fluree/fluree-doc-parse/blob/03a60762cb2297db01593630c74dd7ba209321f4/docs/benchmarks/README.md).
+The parsing engine is scored on [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench): 200 public PDFs with hand-checked ground truth, three metrics (NID for reading order and text, TEDS for table structure, MHS for heading structure), and a harness neither written nor tuned by Fluree. Fluree measured its two rows on 2026-10-07 using an earlier parser revision. Scores for the other engines come from the public leaderboard. The table shows the top 8 of 17 engines. Later measurements are available in the [upstream benchmark report](https://github.com/fluree/fluree-doc-parse/blob/8a6587629c922b1fcfc4b3f286f0022b5131469d/docs/benchmarks/README.md).
 
 | # | engine | overall | NID | TEDS | MHS | s/doc |
 |---|---|---|---|---|---|---|
