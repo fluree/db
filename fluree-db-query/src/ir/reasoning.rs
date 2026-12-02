@@ -630,6 +630,12 @@ pub struct ReasoningConfig {
     /// `rules_source_g_id` are the whole of which stored rules run: a
     /// digest of the settled reasoning must cover both.
     pub imported_rules: Option<Arc<crate::datalog_rules::ImportedRules>>,
+    /// A non-root view policy governs the request (set upstream, in
+    /// `fluree-db-api`, where reasoning is settled). A policy can read
+    /// derived facts, so the closure decides what the caller sees: a
+    /// capped (partial) closure fails the query rather than answering from
+    /// it, since a rule that did not run may be one the policy relies on.
+    pub under_view_policy: bool,
 }
 
 impl ReasoningConfig {

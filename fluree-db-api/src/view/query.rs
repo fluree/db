@@ -1767,8 +1767,14 @@ impl Fluree {
         // a wrapper carries (the embedding application's) are not taken for
         // the caller's.
         let caller_rules = CallerRules::of(&executable.reasoning.modes);
-        // Likewise the evaluation time the query itself sets.
+        // Likewise the evaluation time and the budget the query itself sets.
         let caller_time = executable.reasoning.modes.evaluation_time.is_some();
+        let caller_budget = {
+            let modes = &executable.reasoning.modes;
+            modes.max_facts.is_some()
+                || modes.max_seconds.is_some()
+                || modes.max_memory_mb.is_some()
+        };
         let mut config_forced = false;
 
         // Apply wrapper reasoning if applicable
@@ -1942,7 +1948,20 @@ impl Fluree {
                      what they derive and what a policy reading derived facts allows",
                 ));
             }
+            // And a budget: one low enough stops the ledger's rules before
+            // they derive what the policy relies on (a class it denies).
+            if caller_budget {
+                return Err(reasoning_input_under_policy(
+                    "reasoningBudget",
+                    "a budget can stop the ledger's rules before they derive what a policy \
+                     reading derived facts relies on",
+                ));
+            }
         }
+        // Execution reads it too: under a view policy, a closure the
+        // ledger's own budget caps fails the query instead of answering from
+        // incomplete reasoning.
+        executable.reasoning.under_view_policy = under_view_policy;
 
         // Carry the pre-resolved `f:rulesSource` graph id (if any)
         // into the executable so `compute_derived_facts` extracts

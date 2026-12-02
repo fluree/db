@@ -5,9 +5,11 @@
 //! `f:query` policy reading derived facts decides from that what a caller
 //! sees. A caller under a non-root view policy may therefore not choose the
 //! inputs that shape the closure: the evaluation time rule bodies read
-//! (`reasoningTime`). Each is refused with a 400, as query-time rules are,
-//! and the same query runs without it, and with it for an unrestricted
-//! caller.
+//! (`reasoningTime`) and the budget they run under (`reasoningBudget`). Each
+//! is refused with a 400, as query-time rules are, and the same query runs
+//! without it, and with it for an unrestricted caller. A closure the
+//! ledger's own budget caps fails such a query rather than answering from
+//! incomplete reasoning.
 
 use crate::support::{genesis_ledger, normalize_rows};
 use fluree_db_api::{FlureeBuilder, GovernanceOptions};
@@ -159,4 +161,192 @@ async fn a_restricted_caller_may_not_set_the_reasoning_time() {
             "{surface}: {err}"
         );
     }
+}
+
+/// People `ex:p0` .. `ex:p9`, each the parent of the next, with `ex:p9` the
+/// root. The administrator's rules derive ancestry, and from it that every
+/// descendant of the root is `ex:Restricted`; the ledger forces datalog on
+/// every request (`f:OverrideNone`), with `extra_reasoning` in its reasoning
+/// defaults.
+async fn restricted_lineage(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    extra_reasoning: &str,
+) {
+    let mut graph = vec![
+        stored_rule(
+            "ex:ancestorRule",
+            json!({
+                "@context": {"ex": EX},
+                "where": {"@id": "?x", "ex:parent": "?y"},
+                "insert": {"@id": "?x", "ex:ancestor": {"@id": "?y"}}
+            }),
+        ),
+        stored_rule(
+            "ex:ancestorStep",
+            json!({
+                "@context": {"ex": EX},
+                "where": {"@id": "?x", "ex:parent": {"ex:ancestor": "?z"}},
+                "insert": {"@id": "?x", "ex:ancestor": {"@id": "?z"}}
+            }),
+        ),
+        stored_rule(
+            "ex:restrictRule",
+            json!({
+                "@context": {"ex": EX},
+                "where": [{"@id": "?x", "ex:ancestor": "?r"}, {"@id": "?r", "@type": "ex:Root"}],
+                "insert": {"@id": "?x", "@type": "ex:Restricted"}
+            }),
+        ),
+    ];
+    for i in 0..10 {
+        let mut person = json!({"@id": format!("ex:p{i}"), "ex:name": format!("P{i}")});
+        if i < 9 {
+            person["ex:parent"] = json!({"@id": format!("ex:p{}", i + 1)});
+        } else {
+            person["@type"] = json!("ex:Root");
+        }
+        graph.push(person);
+    }
+    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = fluree
+        .insert(ledger, &json!({"@context": context(), "@graph": graph}))
+        .await
+        .expect("seed")
+        .ledger;
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:config:main> rdf:type f:LedgerConfig ;
+                                  f:reasoningDefaults <urn:config:reasoning> .
+                <urn:config:reasoning> f:reasoningModes f:datalog ;
+                                       f:overrideControl f:OverrideNone {extra_reasoning} .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("config");
+}
+
+/// Hide every `ex:Restricted` subject's facts.
+fn hiding_restricted() -> Value {
+    json!({
+        "policy": [{
+            "@id": "ex:hideRestricted",
+            "f:required": true,
+            "f:onClass": [{"@id": format!("{EX}Restricted")}],
+            "f:action": "f:view",
+            "f:allow": false
+        }],
+        "default-allow": true
+    })
+}
+
+fn names_query(ledger_id: &str, opts: Value) -> Value {
+    json!({
+        "@context": context(),
+        "from": ledger_id,
+        "select": "?n",
+        "where": {"@id": "?p", "ex:name": "?n"},
+        "opts": opts
+    })
+}
+
+/// A restricted caller's `reasoningBudget` is refused on both surfaces: a
+/// budget low enough stops the forced rules before they derive the class
+/// the policy denies, and the hidden names came back (with `capped: true`).
+/// Without one the rules run to the end and only the root is visible; an
+/// unrestricted caller may still set one.
+#[tokio::test]
+async fn a_restricted_caller_may_not_set_the_reasoning_budget() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/policy-inputs/budget:main";
+    restricted_lineage(&fluree, ledger_id, "").await;
+    let loaded = fluree.ledger(ledger_id).await.expect("load");
+    let names = |result: fluree_db_api::QueryResult| -> Vec<Value> {
+        normalize_rows(&result.to_jsonld(&loaded.snapshot).expect("to_jsonld"))
+    };
+
+    let visible = fluree
+        .query_connection(&names_query(ledger_id, hiding_restricted()))
+        .await
+        .expect("restricted, the forced rules run to the end");
+    assert_eq!(names(visible), vec![json!("P9")]);
+    let mut capped = names_query(ledger_id, json!({}));
+    capped["reasoningBudget"] = json!({"maxFacts": 5});
+    fluree
+        .query_connection(&capped)
+        .await
+        .expect("an unrestricted caller sets the budget");
+
+    let mut opts = hiding_restricted();
+    opts["reasoningBudget"] = json!({"maxFacts": 5});
+    let jsonld = fluree.query_connection(&names_query(ledger_id, opts)).await;
+    let sparql = fluree
+        .query_from()
+        .sparql(&format!(
+            "# PRAGMA reasoning-max-facts: 5\n\
+             PREFIX ex: <{EX}>\n\
+             SELECT ?n FROM <{ledger_id}> WHERE {{ ?p ex:name ?n }}"
+        ))
+        .connection_opts(GovernanceOptions {
+            policy: Some(hiding_restricted()["policy"].clone()),
+            default_allow: Some(true),
+            ..Default::default()
+        })
+        .execute()
+        .await;
+    for (result, surface) in [(jsonld, "JSON-LD"), (sparql, "SPARQL")] {
+        let err = match result {
+            Ok(rows) => panic!("{surface}: the caller's budget was used: {:?}", names(rows)),
+            Err(err) => err,
+        };
+        assert_eq!(err.status_code(), 400, "{surface}: {err}");
+        assert!(
+            err.to_string()
+                .contains("a query's reasoningBudget needs an unrestricted view"),
+            "{surface}: {err}"
+        );
+    }
+}
+
+/// Under a view policy, reasoning the ledger's own budget caps fails the
+/// query, naming the cap, rather than answering from the partial closure,
+/// in which the rule deriving the class the policy denies never ran. An
+/// unrestricted caller is answered from it, as before, with `capped: true`.
+#[tokio::test]
+async fn a_capped_closure_fails_a_query_under_a_view_policy() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/policy-inputs/capped:main";
+    restricted_lineage(&fluree, ledger_id, "; f:reasoningMaxFacts 5").await;
+
+    let root = fluree
+        .query_from()
+        .jsonld(&names_query(ledger_id, json!({})))
+        .track_all()
+        .execute_tracked()
+        .await
+        .expect("an unrestricted caller is answered from the capped closure");
+    assert!(
+        root.reasoning.expect("a reasoning block").capped,
+        "the ledger's budget caps the closure"
+    );
+
+    let err = fluree
+        .query_connection(&names_query(ledger_id, hiding_restricted()))
+        .await
+        .err()
+        .expect("a restricted caller is not answered from a capped closure");
+    assert_eq!(err.status_code(), 400, "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("the reasoning budget (facts) ran out")
+            && msg
+                .contains("under a view policy a query is not answered from incomplete reasoning"),
+        "{msg}"
+    );
 }

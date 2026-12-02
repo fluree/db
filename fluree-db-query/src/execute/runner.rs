@@ -398,6 +398,24 @@ pub async fn prepare_execution_with_config(
             )
             .await?;
 
+            // Under a view policy, a partial closure is refused rather than
+            // answered from: a class or `f:query` policy reads derived facts,
+            // so a rule the budget stopped may be one that hides data. A
+            // cached closure is judged the same way.
+            if query.reasoning.under_view_policy {
+                if let Some(diag) = derived_outcome.diagnostics.as_ref().filter(|d| d.capped) {
+                    return Err(crate::error::QueryError::ResourceLimit(format!(
+                        "the reasoning budget ({}) ran out before reasoning was complete, and \
+                         under a view policy a query is not answered from incomplete reasoning: \
+                         a policy can depend on what the rules that did not finish derive. Ask \
+                         an administrator to raise the ledger's budget \
+                         (f:reasoningMaxFacts / f:reasoningMaxSeconds / f:reasoningMaxMemoryMb), \
+                         or query without a policy",
+                        diag.capped_reason.as_deref().unwrap_or("a limit")
+                    )));
+                }
+            }
+
             // Step 4: Build ontology for OWL2-QL mode (if enabled)
             let reasoning_overlay_for_ontology: Option<ReasoningOverlay<'_>> = derived_outcome
                 .overlay

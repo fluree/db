@@ -162,7 +162,9 @@ Controls OWL/RDFS reasoning applied at query time.
 | `f:overrideControl` | IRI or object | `f:OverrideAll` | Override gating |
 
 `f:schemaSource` is non-overridable. `f:reasoningModes` and the budget fields
-are overridable.
+are overridable, except that a query under a non-root view policy may not set
+a budget (refused with a 400), and under one a closure these budget fields
+cap fails the query rather than answering from incomplete reasoning.
 
 Where `f:overrideControl` does not allow a request to override them, the
 configured modes are the reasoning that request gets, and a query that asks
