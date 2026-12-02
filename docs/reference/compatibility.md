@@ -674,7 +674,7 @@ A query that asked for reasoning it could not have used to be answered without i
 
 On 4.x this does not extend to policy. A request that sends a policy option the ledger's `f:policyDefaults` override control does not allow it (`policy-class`, an inline `policy`, `policy-values`, or `default-allow: true`) is still answered under the configured policy, with the option dropped and only a warning in the server log.
 
-Where a query may override the ledger's default modes and names none, the defaults now run with what the query did send (only there; where the modes are forced, both are refused): its `reasoningTime` (`NOW()` and `TODAY()` in a rule body used to return the commit time) and its inline `ontology` (its axioms used to be dropped, so a query reading what they entail came back empty unless it also named a mode). An explanation of a derived fact (`explain`) is gated on the request's verified identity, as a query is; it was gated as an anonymous request.
+Where a query may override the ledger's default modes and names none, the defaults now run with what the query did send (only there; where the modes are forced, both are refused): its `reasoningTime` (`NOW()` and `TODAY()` in a rule body used to return the commit time) and its inline `ontology` (its axioms used to be dropped, so a query reading what they entail came back empty unless it also named a mode). Under a reasoning wrapper in the Rust API, that ontology replaces the one the wrapper's modes carry rather than merging with it. An explanation of a derived fact (`explain`) is gated on the request's verified identity, as a query is; it was gated as an anonymous request.
 
 #### Rules read from another ledger run as they do in their own (breaking)
 

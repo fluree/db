@@ -108,6 +108,12 @@ pub enum ReasoningModePrecedence {
     /// This is the default:
     /// the wrapper provides convenient defaults, but power users can
     /// override via query JSON.
+    ///
+    /// A query that brings an inline `ontology` replaces the wrapper's own:
+    /// the two are not merged, whether the query names modes or runs the
+    /// wrapper's. An application whose axioms must hold whatever a query
+    /// brings configures them as the ledger's `f:schemaSource`, which a
+    /// query's ontology layers on, or uses `Force`, which refuses one.
     #[default]
     DefaultUnlessQueryOverrides,
 

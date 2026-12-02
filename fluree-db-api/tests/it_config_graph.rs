@@ -8869,6 +8869,69 @@ async fn an_inline_ontology_holds_under_a_configured_default_mode() {
     }
 }
 
+/// Under an application's default reasoning wrapper whose modes carry an
+/// ontology, a query's inline ontology replaces it, with the wrapper's modes
+/// or the query's own; a query that brings none runs the wrapper's.
+#[tokio::test]
+async fn a_querys_ontology_replaces_the_default_wrappers() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/wrapper-ontology:main";
+    let ledger = genesis_ledger(&fluree, ledger_id);
+    fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": {"ex": "http://example.org/"},
+                "@id": "ex:alice",
+                "ex:childName": "Al"
+            }),
+        )
+        .await
+        .expect("seed");
+    let sub_property = |of: &str| {
+        json!({
+            "@context": {
+                "ex": "http://example.org/",
+                "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+            },
+            "@id": "ex:childName",
+            "rdfs:subPropertyOf": {"@id": of}
+        })
+    };
+    let mut modes = fluree_db_query::ir::reasoning::ReasoningModes::rdfs();
+    modes.ontology = Some(sub_property("ex:wrapped"));
+    let values = |property: &'static str, extra: serde_json::Value| {
+        let (fluree, modes) = (&fluree, modes.clone());
+        async move {
+            let mut query = json!({
+                "@context": {"ex": "http://example.org/"},
+                "select": "?v",
+                "where": {"@id": "ex:alice", property: "?v"}
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                query[key] = value.clone();
+            }
+            let default = fluree_db_api::ReasoningModePrecedence::DefaultUnlessQueryOverrides;
+            answer_caller_wrapped(fluree, ledger_id, modes, default, None, &query)
+                .await
+                .expect("query")
+        }
+    };
+
+    assert_eq!(values("ex:wrapped", json!({})).await, json!(["Al"]));
+    for extra in [
+        json!({"ontology": sub_property("ex:asked")}),
+        json!({"reasoning": "rdfs", "ontology": sub_property("ex:asked")}),
+    ] {
+        assert_eq!(values("ex:asked", extra.clone()).await, json!(["Al"]));
+        assert_eq!(
+            values("ex:wrapped", extra.clone()).await,
+            json!([]),
+            "{extra}"
+        );
+    }
+}
+
 /// `f:datalogEnabled false` under `f:OverrideNone`: datalog the query asks
 /// for, by name or with rules, is refused; datalog a reasoning default turns
 /// on is switched off without a word, as before.

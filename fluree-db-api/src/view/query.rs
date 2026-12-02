@@ -1840,8 +1840,9 @@ impl Fluree {
                 //
                 // An ontology turns on no mode, so a query that brings one
                 // without a `"reasoning"` key runs the default's modes, over
-                // its axioms (an embedder's wrapper modes keep their own
-                // ontology when the query brings none). Under `Force` it was
+                // its axioms. They replace an embedder's wrapper's own
+                // ontology, which holds when the query brings none. Under
+                // `Force` it was
                 // refused above, and so was an evaluation time: only a
                 // default the query may override takes either. Query-time
                 // `rules` and `rulesFrom` turn datalog on, so under a

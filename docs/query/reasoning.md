@@ -326,6 +326,8 @@ Semantics:
 - **Additive, not replacing.** Inline axioms layer on top of
   whatever `f:schemaSource` configured for the ledger (same- or
   cross-ledger). Both contribute to the bundle the reasoner sees.
+  An application's own reasoning wrapper in the Rust API is different:
+  a query's `ontology` replaces the ontology the wrapper's modes carry.
 - **Transient.** Axioms never persist. The next query without
   `ontology` runs against only the configured bundle.
 - **Reasoning mode still required.** Inline axioms don't enable
