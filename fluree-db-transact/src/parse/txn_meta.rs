@@ -46,6 +46,7 @@ use crate::error::{Result, TransactError};
 use crate::namespace::NamespaceRegistry;
 use crate::parse::jsonld::{concrete_id, expand_datatype_iri};
 use fluree_db_novelty::{TxnMetaEntry, TxnMetaValue, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES};
+use fluree_graph_json_ld::context::Direction;
 use fluree_graph_json_ld::{property_with_policy, ParsedContext};
 use serde_json::Value;
 
@@ -341,6 +342,13 @@ fn parse_value_object(
         };
         (field("@type")?, field("@language")?)
     };
+    // `@direction` joins the language tag, as the transaction's data stores it.
+    let direction = obj.get("@direction").map(Direction::parse).transpose()?;
+    if datatype.is_some() && direction.is_some_and(|d| d != Direction::Clear) {
+        return Err(TransactError::Parse(
+            "a value object with @type cannot have a base direction".to_string(),
+        ));
+    }
 
     if let Some(type_iri) = datatype {
         // Expand the datatype IRI
@@ -371,7 +379,7 @@ fn parse_value_object(
 
         return Ok(TxnMetaValue::LangString {
             value: value_str.to_string(),
-            lang: lang.to_string(),
+            lang: Direction::language_tag(lang, direction).into_owned(),
         });
     }
 
@@ -499,6 +507,20 @@ mod tests {
             .find(|e| e.predicate_name == "batchId")
             .unwrap();
         assert!(matches!(&batch.value, TxnMetaValue::Long(42)));
+    }
+
+    #[test]
+    fn a_txn_meta_value_keeps_a_base_direction() {
+        let mut ns = test_registry();
+        let json = json!({
+            "@graph": [{ "@id": "http://example.org/alice" }],
+            "http://example.org/note": {"@value": "hi", "@language": "ar", "@direction": "rtl"}
+        });
+        let result = extract_txn_meta(&json, &empty_context(), &mut ns, true).unwrap();
+        assert!(
+            matches!(&result[0].value, TxnMetaValue::LangString { lang, .. } if lang == "ar--rtl"),
+            "{result:?}"
+        );
     }
 
     #[test]

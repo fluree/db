@@ -35,6 +35,7 @@
 use super::ast::{LiteralValue, UnresolvedDatatypeConstraint, UnresolvedPattern, UnresolvedValue};
 use super::error::{ParseError, Result};
 use super::policy::JsonLdParseCtx;
+use fluree_graph_json_ld::context::Direction;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
@@ -240,13 +241,27 @@ fn parse_typed_literal(
         ParseError::InvalidWhere("values object must contain @id or @value/@type".to_string())
     })?;
 
-    let lang = map.get("@language").and_then(|v| v.as_str()).map(Arc::from);
-
     let dt_iri = match map.get("@type").and_then(|v| v.as_str()) {
         Some("@id") => Some(Arc::from("@id")),
         Some(t) => Some(ctx.literal_datatype(t)?),
         None => None,
     };
+
+    // `@direction` joins the language tag, as a transaction stores it.
+    let direction = map
+        .get("@direction")
+        .map(Direction::parse)
+        .transpose()
+        .map_err(|e| ParseError::InvalidWhere(e.to_string()))?;
+    if dt_iri.is_some() && direction.is_some_and(|d| d != Direction::Clear) {
+        return Err(ParseError::InvalidWhere(
+            "a value object with @type cannot have a base direction".into(),
+        ));
+    }
+    let lang = map
+        .get("@language")
+        .and_then(|v| v.as_str())
+        .map(|lang| Arc::from(Direction::language_tag(lang, direction).as_ref()));
 
     // If datatype is @id, treat @value as IRI string
     if matches!(dt_iri.as_deref(), Some("@id")) {
@@ -381,6 +396,25 @@ mod tests {
                 assert_eq!(rows[0].len(), 2);
             }
             _ => panic!("Expected Values pattern"),
+        }
+    }
+
+    #[test]
+    fn a_values_cell_keeps_a_base_direction() {
+        let context = test_context();
+        let ctx = test_parse_ctx(&context);
+        let values_json = json!(["?x", [{"@value": "x", "@language": "ar", "@direction": "rtl"}]]);
+        let UnresolvedPattern::Values { rows, .. } =
+            parse_values_clause(&values_json, &ctx).unwrap()
+        else {
+            panic!("Expected Values pattern");
+        };
+        match &rows[0][0] {
+            UnresolvedValue::Literal {
+                dtc: Some(UnresolvedDatatypeConstraint::LangTag(tag)),
+                ..
+            } => assert_eq!(tag.as_ref(), "ar--rtl"),
+            other => panic!("Expected a language-tagged literal, got {other:?}"),
         }
     }
 
