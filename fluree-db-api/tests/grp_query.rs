@@ -5,6 +5,8 @@ mod support;
 mod it_arena_literal_keys;
 #[path = "it_bounded_overlay_translation.rs"]
 mod it_bounded_overlay_translation;
+#[path = "it_buffered_json_bytes.rs"]
+mod it_buffered_json_bytes;
 #[path = "it_differential_fastpath.rs"]
 mod it_differential_fastpath;
 #[path = "it_filter_pushdown_operators.rs"]
