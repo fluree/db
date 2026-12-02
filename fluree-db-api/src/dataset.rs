@@ -406,11 +406,31 @@ impl GraphSource {
         if self.alias.is_some() {
             return None;
         }
+        self.written_address()
+    }
+
+    /// The address the member's text as written spells, pin included, when it
+    /// names one. The parsed reference holds no pin (the member's time does,
+    /// and a `t` key or a host's snapshot may set that time without the text
+    /// spelling it), so the text is read again for the pin it spells.
+    pub(crate) fn written_address(&self) -> Option<LedgerRef> {
         self.address()?;
-        // The parsed reference holds no pin (the member's time does, and a
-        // `t` key or a host's snapshot may set that time without the name
-        // spelling it), so the name is read again for the pin it spells.
         LedgerRef::parse(self.written()).ok()
+    }
+
+    /// Whether this member and `other` are one member: neither has an alias,
+    /// and both read one address at one time under one per-source policy,
+    /// however each spells it (`FROM NAMED <L@t:2> FROM NAMED <L:main@t:2>`,
+    /// or `{"@id": "L", "t": 2}` and `"L@t:2"`). A dataset keeps the first and
+    /// names it as the first is written, so `GRAPH ?g` binds each solution
+    /// once, as it does for one member written twice alike.
+    pub(crate) fn same_member_as(&self, other: &GraphSource) -> bool {
+        self.alias.is_none()
+            && other.alias.is_none()
+            && self.address().is_some()
+            && self.address() == other.address()
+            && self.at == other.at
+            && self.policy_override == other.policy_override
     }
 }
 
@@ -433,7 +453,7 @@ impl std::str::FromStr for GraphSource {
 /// A subset of `GovernanceOptions` that can be applied per-source.
 /// When present on a `GraphSource`, this policy takes precedence over any
 /// global policy specified in `GovernanceOptions`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcePolicyOverride {
     pub identity: Option<String>,
     pub policy_class: Option<Vec<String>>,

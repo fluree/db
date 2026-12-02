@@ -3471,14 +3471,19 @@ async fn stream_where_into_accumulator(
     // (name, g_id, enumerable, canonical IRI), first entry per name wins.
     let mut named: Vec<(Arc<str>, GraphId, bool, Arc<str>)> = Vec::new();
     if let Some(allowlist) = allowed_named_graphs {
+        // Two names of one graph (`USING NAMED <g> USING NAMED <L#g>`) are one
+        // member: `GRAPH ?g` lists it once, under the first name, and the
+        // second is one more name of it.
+        let mut listed: HashSet<GraphId> = HashSet::new();
         for (iri, alias) in allowlist {
             let Some(g_id) = where_graph(&iri)? else {
                 continue;
             };
             // Explicitly listed, so enumerable even when reserved.
+            let enumerable = listed.insert(g_id);
             let composite = composite_graph_key(&iri);
             let iri: Arc<str> = iri.into();
-            named.push((iri.clone(), g_id, true, iri.clone()));
+            named.push((iri.clone(), g_id, enumerable, iri.clone()));
             named.push((composite, g_id, false, iri.clone()));
             if let Some(alias) = alias {
                 named.push((alias.into(), g_id, false, iri));

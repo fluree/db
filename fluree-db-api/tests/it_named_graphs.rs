@@ -3307,6 +3307,82 @@ async fn test_where_dataset_reads_a_named_graph_by_any_of_its_names() {
     }
 }
 
+/// An update's WHERE dataset that lists one graph twice, by two of its names
+/// (`USING NAMED <g> USING NAMED <L:main#g>`, or the JSON-LD `fromNamed`
+/// twin), holds it once: `GRAPH ?g` binds each solution once, under the first
+/// name, where it used to bind it under both.
+#[tokio::test]
+async fn test_where_dataset_holds_a_graph_listed_twice_once() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = "wdtwice";
+    let g = "http://example.org/g";
+    let seed = format!(
+        r#"PREFIX ex: <http://example.org/>
+           INSERT DATA {{ ex:s1 ex:p "default" . GRAPH <{g}> {{ ex:s2 ex:p "in g" }} }}"#
+    );
+    let mut ledger = run_sparql_update(
+        &fluree,
+        genesis_ledger(&fluree, &format!("{l}:main")),
+        &seed,
+    )
+    .await
+    .ledger;
+    let cases = [
+        (g.to_string(), format!("{l}:main#{g}")),
+        (format!("{l}#{g}"), g.to_string()),
+        (format!("{l}:main"), l.to_string()),
+    ];
+    for (i, (first, second)) in cases.iter().enumerate() {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> INSERT {{ ex:hit{i} ex:graph ?name }} \
+             USING NAMED <{first}> USING NAMED <{second}> \
+             WHERE {{ GRAPH ?g {{ ?s ex:p ?o }} BIND(STR(?g) AS ?name) }}"
+        );
+        ledger = run_sparql_update(&fluree, ledger, &sparql).await.ledger;
+        let jsonld = json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": [first, second],
+            "where": [
+                ["graph", "?g", {"@id": "?s", "ex:p": "?o"}],
+                ["bind", "?name", "(str ?g)"]
+            ],
+            "insert": {"@id": format!("ex:jsonld-hit{i}"), "ex:graph": "?name"}
+        });
+        ledger = fluree
+            .update(ledger, &jsonld)
+            .await
+            .unwrap_or_else(|e| panic!("{jsonld}: {e}"))
+            .ledger;
+        for hit in [format!("hit{i}"), format!("jsonld-hit{i}")] {
+            let found = format!(
+                "SELECT ?g WHERE {{ <http://example.org/{hit}> <http://example.org/graph> ?g }}"
+            );
+            let rows = support::query_sparql(&fluree, &ledger, &found)
+                .await
+                .expect("read the update's writes")
+                .to_jsonld(&ledger.snapshot)
+                .expect("jsonld");
+            let got: Vec<String> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| {
+                    let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+                    v.as_str()
+                        .or_else(|| v["@id"].as_str())
+                        .unwrap_or_else(|| panic!("{hit}: {rows}"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                got,
+                std::slice::from_ref(first),
+                "{hit}: USING NAMED <{first}> USING NAMED <{second}> binds ?g once"
+            );
+        }
+    }
+}
+
 const UNKNOWN_CASE_G1: &str = "http://example.org/g1";
 const UNKNOWN_CASE_NEWG: &str = "http://example.org/newg";
 

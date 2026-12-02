@@ -322,6 +322,8 @@ In this example, both ledgers have a graph with the same IRI (`http://example.or
 - Aliases cannot collide with identifiers (the `@id` values)
 - Duplicate aliases will cause an error
 
+Members without aliases that read one address at one time under one policy are one member, however each `@id` spells it: `["mydb@t:5", "mydb:main@t:5"]` holds one member, named `mydb@t:5`.
+
 ### Graph Selector Values
 
 The `graph` field accepts three types of values:
