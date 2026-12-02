@@ -3119,8 +3119,14 @@ mod tests {
             })
             .collect();
         format!(
-            "flakes={} size={} since={:?}\nproperties={:?}\nclasses={:?}\ngraphs={:?}",
-            stats.flakes, stats.size, stats.historical_since_t, stats.properties, classes, graphs
+            "flakes={} size={} since={:?}\nproperties={:?}\nclasses={:?}\ngraphs={:?}\nlinks={:?}",
+            stats.flakes,
+            stats.size,
+            stats.historical_since_t,
+            stats.properties,
+            classes,
+            graphs,
+            stats.links
         )
     }
 
@@ -3162,8 +3168,9 @@ mod tests {
 
     /// Several commits over an indexed base: new and base facts asserted and
     /// retracted, a type gained and lost, a predicate the index has no ndv
-    /// for, a language-tagged string and commit metadata. Every segment sums
-    /// to what walking every flake gives.
+    /// for, a language-tagged string, commit metadata, and `rdf:reifies`
+    /// links made and removed. Every segment sums to what walking every flake
+    /// gives.
     #[test]
     fn segment_sums_match_the_walk() {
         let (score, name, fresh, class_a) = (
@@ -3182,6 +3189,24 @@ mod tests {
                 string_dt.clone(),
                 t,
                 true,
+                None,
+            )
+        };
+        let link = |reifier: &str, p: &str, t: i64, op: bool| {
+            let term = fluree_db_core::TripleTermValue {
+                s: sid(10, "a1"),
+                p: sid(10, p),
+                o: FlakeValue::Ref(sid(10, "a2")),
+                dt: fluree_db_core::edge::id_datatype_sid(),
+                lang: None,
+            };
+            Flake::new(
+                sid(10, reifier),
+                fluree_db_core::rdf_reifies_sid().clone(),
+                FlakeValue::TripleTerm(Box::new(term)),
+                fluree_db_core::triple_term_datatype_sid().clone(),
+                t,
+                op,
                 None,
             )
         };
@@ -3250,8 +3275,11 @@ mod tests {
                     2,
                     2,
                 ),
+                link("r1", "knows", 2, true),
+                link("r2", "knows", 2, true),
             ],
             vec![
+                link("r3", "likes", 3, true),
                 prop_flake(sid(10, "n1"), fresh.clone(), 1, 3),
                 prop_flake(sid(10, "n2"), fresh.clone(), 1, 3),
                 prop_flake(sid(10, "n3"), fresh.clone(), 2, 3),
@@ -3270,6 +3298,7 @@ mod tests {
                 retracted(prop_flake(sid(10, "n2"), fresh.clone(), 1, 4)),
                 retracted(name_flake("b2", "old", 4)),
                 prop_flake(sid(10, "a1"), score.clone(), 5, 4),
+                link("r2", "knows", 4, false),
             ],
         ];
         for (t, flakes) in (2..).zip(commits) {
@@ -3313,6 +3342,22 @@ mod tests {
             ),
             (2, 2, 2),
             "ndv for a predicate the index has none for comes from the window"
+        );
+        assert!(novelty.has_annotations());
+        assert_eq!(
+            segment_sums::planner_stats(&indexed, &snapshot, &novelty, 4, None)
+                .and_then(|stats| stats.links),
+            Some(vec![
+                LinkStatEntry {
+                    sid: (10, "knows".to_string()),
+                    count: 1
+                },
+                LinkStatEntry {
+                    sid: (10, "likes".to_string()),
+                    count: 1
+                },
+            ]),
+            "a window holding links is still summed, and its links counted"
         );
 
         // A segment past `to_t` cannot be summed whole: the walk answers.
