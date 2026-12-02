@@ -3284,6 +3284,9 @@ pub fn build_where_operators_seeded_with_needed(
                 let augmented_ref = augmented_rwv.as_deref();
 
                 if let Pattern::Optional(inner_patterns) = &patterns[i] {
+                    // A row goal is the required block's: the inner side must
+                    // still produce every match for the rows it is given.
+                    let inner_planning = planning.with_row_goal(None);
                     // Optimization: OPTIONAL { ... binds ?v ... } FILTER(!bound(?v))
                     // behaves like NOT EXISTS { ... } for the inner conjunctive block.
                     // Dispatch through the shared strategy helper so it picks
@@ -3303,7 +3306,7 @@ pub fn build_where_operators_seeded_with_needed(
                                     inner_patterns,
                                     true,
                                     stats.clone(),
-                                    *planning,
+                                    inner_planning,
                                 ));
                                 i += 2;
                                 continue;
@@ -3319,7 +3322,7 @@ pub fn build_where_operators_seeded_with_needed(
                         let builder = GroupedPatternOptionalBuilder::new(
                             required_schema.clone(),
                             grouped_optional_triples,
-                            *planning,
+                            inner_planning,
                         )?;
                         operator = Some(Box::new(
                             OptionalOperator::with_builder(
@@ -3341,7 +3344,7 @@ pub fn build_where_operators_seeded_with_needed(
                                     child,
                                     required_schema,
                                     inner_triple,
-                                    *planning,
+                                    inner_planning,
                                 )
                                 .with_out_schema(augmented_ref),
                             ));
@@ -3356,7 +3359,7 @@ pub fn build_where_operators_seeded_with_needed(
                         required_schema.clone(),
                         inner_patterns.clone(),
                         stats.clone(),
-                        *planning,
+                        inner_planning,
                     );
                     operator = Some(Box::new(
                         OptionalOperator::with_builder(child, required_schema, Box::new(builder))

@@ -221,6 +221,57 @@ async fn a_members_cleanup_evicts_the_holders_cached_state() {
     assert!(manager.get_loaded_handle(&ledger).await.is_none());
 }
 
+/// A translation of novelty's flakes into index form is kept across queries,
+/// values included. A purge's cleanup drops those with what else this process
+/// decoded.
+#[tokio::test]
+async fn cleanup_drops_the_overlay_translations_kept_across_queries() {
+    const PEOPLE: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/translated").await.unwrap();
+    let id = "t/translated:main";
+    let people = |range: std::ops::Range<usize>| -> JsonValue {
+        range
+            .map(|i| {
+                json!({
+                    "@id": format!("http://example.org/p{i}"),
+                    "http://example.org/age": i,
+                    "http://example.org/knows": {"@id": format!("http://example.org/p{}", (i + 1) % PEOPLE)},
+                })
+            })
+            .collect()
+    };
+    insert(&fluree, id, people(0..PEOPLE / 2)).await;
+    fluree.reindex(id, ReindexOptions::default()).await.unwrap();
+    insert(&fluree, id, people(PEOPLE / 2..PEOPLE)).await;
+
+    let held = || fluree_db_query::binary_scan::translated_overlay_ops_held(id);
+    // A join's probes keep one per predicate, a whole-graph scan one more.
+    let join = "SELECT ?a ?age WHERE { ?a <http://example.org/knows> ?b . \
+                ?b <http://example.org/age> ?age }";
+    let scan = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    // Another test's cleanup clears every ledger's: read again if one did.
+    for _ in 0..5 {
+        for (query, rows) in [(join, PEOPLE), (scan, 2 * PEOPLE)] {
+            let result = fluree
+                .graph(id)
+                .query()
+                .sparql(query)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(result.row_count(), rows);
+        }
+        if held() >= 3 {
+            break;
+        }
+    }
+    assert!(held() >= 3, "kept {} translations of novelty", held());
+    fluree.clean_after_purge(&[id.to_string()]).await.unwrap();
+    assert_eq!(held(), 0);
+}
+
 /// On a cluster a purge plans only the jobs every member has installed: a
 /// member that has not still reads the originals, and may write them back.
 #[tokio::test]

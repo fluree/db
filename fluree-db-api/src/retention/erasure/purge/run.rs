@@ -517,6 +517,7 @@ impl Fluree {
         self.leaflet_cache().clear();
         crate::ontology_imports::global_schema_bundle_cache().clear();
         crate::ontology_imports::global_schema_bundle_flakes_cache().clear();
+        fluree_db_query::binary_scan::clear_translated_overlay_ops();
     }
 
     /// The published, unpurged jobs of `name`'s branches, with the branch
