@@ -795,7 +795,7 @@ Earlier data:
 
   `DROP` takes the old graph's history with it and needs an identity without a restricting policy. `CLEAR GRAPH <mydb:main>` in its place keeps the history, and works under policy.
 
-#### Every spelling of a dataset member's address names it
+#### Every spelling of a dataset member's address names it (breaking)
 
 A `GRAPH <name>` (JSON-LD `["graph", name, …]`) used to read a `FROM NAMED` / `fromNamed` member only when it spelled the member's address exactly as the dataset did; any other spelling matched nothing, with no error. It now reads the member whose name spells the same address: `GRAPH <mydb:main@t:5>` reads `FROM NAMED <mydb@t:5>`, and so do `urn:fluree:mydb:main@t:5`, and `mydb:main#http://ex.org/g` for `mydb#http://ex.org/g`. `mydb` and `mydb:main`, `#default` or none, and `@iso:` or `@time:` are spellings of one address. A `?g` bound before `GRAPH ?g` is read the same way. A member keeps its name as written, and `GRAPH ?g` lists it once, under that name.
 
