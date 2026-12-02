@@ -54,8 +54,7 @@ fn pattern_reads_default_graph(pattern: &Pattern) -> bool {
         | Pattern::ShortestPath(_)
         | Pattern::GeoSearch(_)
         | Pattern::S2Search(_)
-        | Pattern::EdgeAnnotation { .. }
-        | Pattern::AnnotationTarget { .. } => true,
+        | Pattern::EdgeAnnotation { .. } => true,
         Pattern::DefaultGraphSource { patterns } => !patterns.is_empty(),
         Pattern::Optional(ps)
         | Pattern::Minus(ps)
@@ -65,6 +64,9 @@ fn pattern_reads_default_graph(pattern: &Pattern) -> bool {
         Pattern::Subquery(sub) => reads_default_graph(&sub.patterns),
         Pattern::Filter(expr) | Pattern::Bind { expr, .. } => embedded(expr),
         Pattern::Unwind { list, .. } => embedded(list),
+        // Decomposes a term the link triple beside it binds; that triple
+        // answers for the graph it reads.
+        Pattern::TermComponents(_) => false,
         Pattern::Graph { .. }
         | Pattern::Service(_)
         | Pattern::Values { .. }

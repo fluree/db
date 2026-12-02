@@ -139,6 +139,7 @@
 //! as a disk limit.
 
 pub(crate) mod collector;
+pub mod reasoning_indexes;
 mod record;
 mod siblings;
 mod sweep;
@@ -151,14 +152,13 @@ pub use siblings::{
     current_sibling_heads, shared_blob_policy_for, shared_refs_of_branches, siblings_of,
 };
 pub use sweep::{
-    execute_sweep, nested_ledgers, nested_prefixes, plan_sweep, BranchIndexHead, SweepPlan,
-    SweepResult,
+    execute_sweep, execute_sweep_while, nested_namespaces, nested_prefixes, plan_sweep,
+    plan_sweep_with, BranchIndexHead, ExtraSweepFiles, SweepPlan, SweepResult,
 };
 
 use crate::error::Result;
 use fluree_db_core::{ContentId, ContentKind, ContentStore};
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 /// What the collector does with a manifest entry that names a blob in the
 /// ledger-wide `@shared/dicts/` namespace. See the module docs.
@@ -225,8 +225,6 @@ pub struct CleanGarbageConfig {
     /// varies widely between ledgers, so derive it from observed per-version
     /// disk use.
     pub hard_max_old_indexes: Option<u32>,
-    /// Optional disk artifact cache for root and garbage-record reads.
-    pub artifact_cache_dir: Option<PathBuf>,
     /// What to do with dictionary blobs the manifests name. Defaults to
     /// [`SharedBlobPolicy::Defer`].
     pub shared_blobs: SharedBlobPolicy,

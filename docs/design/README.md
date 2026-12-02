@@ -8,6 +8,10 @@ Architecture and design documents for Fluree's internal systems. These documents
 
 Why Fluree is fast, layer by layer: integer-ID execution, columnar leaflets with region-selective decompression, directory-only aggregates, the cost model and its tested invariants, the specialized join operators, the 16 fast-path operators and their fallback contract, batched frontier traversal, and where parallelism is and isn't applied. Includes measured head-to-head results and a frank account of current limits.
 
+### [Memory allocator: mimalloc v3 evaluation](mimalloc-v3-evaluation.md)
+
+Why the binaries stay on mimalloc v2.2.4, pinned exactly: the November 2026 measurements of mimalloc v3.4.5, v3.7.0 and v3.7.0 with upstream's huge-page fix on BSBM, DBLP-core and a write and indexing soak, the upstream issues and crate availability behind the decision, and what to check before looking at v3 again.
+
 ### [Query execution and overlay merge](query-execution.md)
 
 How queries run through a single preparation/execution pipeline, how scan operators select the binary-cursor path vs the range fallback, and where overlay novelty merges with indexed data (including graph scoping boundaries).
@@ -42,7 +46,7 @@ Binary columnar index format: branch/leaf/leaflet hierarchy, dictionary artifact
 
 ### [Edge annotations (storage internals)](edge-annotations.md)
 
-On-disk representation of RDF 1.2 edge annotations: the durable `f:reifies*` flake bundle, the derived `EdgeKey ↔ subject` annotation arena, the indexer state machine, and garbage-collection reachability. (User-facing contract lives in [Edge annotations (concept doc)](../concepts/edge-annotations.md).)
+Storage of RDF 1.2 edge annotations: the `rdf:reifies` link as the record, the term dictionary that indexes it, the LPG-mode transaction-time cascade, and ledgers written before links. (User-facing contract lives in [Edge annotations (concept doc)](../concepts/edge-annotations.md).)
 
 ### [Spatial Index](spatial-index.md)
 
@@ -50,7 +54,7 @@ Geospatial indexing internals: inline GeoPoint encoding (packed 60-bit lat/lng f
 
 ### [Namespace allocation and fallback modes](namespace-allocation.md)
 
-How Fluree assigns `ns_code` values for IRIs (prefix trie matching, fallback split modes), including bulk-import preflight mitigation and how the “host-only” fallback persists for future transactions.
+How Fluree assigns `ns_code` values for IRIs (canonical split modes, the `NamedLocal` default for new ledgers), including bulk-import preflight mitigation and how the “host-only” fallback persists for future transactions.
 
 ### [Ontology imports (`f:schemaSource` + `owl:imports`)](ontology-imports.md)
 
@@ -75,6 +79,10 @@ touching the fence, expiry, or eviction semantics of `kv`.
 ### [Raft command queue and replicated state machine](raft-command-queue.md)
 
 How `fluree-db-consensus` replicates writes across a cluster: the queue → stage → apply flow, log entry types, snapshot model, and the rationale behind splitting "decisions" (in the Raft log) from "bytes" (in the shared content-addressed store). Operator-facing recipe lives in [Raft clusters (replicated writes)](../operations/raft-clusters.md).
+
+### [ZK redaction feasibility study](zk-redaction-feasibility.md)
+
+The experiment behind permanent erasure: what RISC Zero proofs about commit blobs can show (redaction, commit authentication and selective disclosure, ancestry), their measured proving cost, and the gate assessment that led to erasure through proved replacements. Its prototype code is no longer in the tree; the study names the commit that holds it.
 
 ## Related Documentation
 

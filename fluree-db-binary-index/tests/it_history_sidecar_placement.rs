@@ -36,6 +36,7 @@ fn hist(p_id: u32, s_id: u64, v: i64, t: u32, op: u8) -> HistEntryV2 {
         o_i: LIST_INDEX_NONE,
         t,
         op,
+        g_id: 0,
     }
 }
 
@@ -56,8 +57,12 @@ fn history_entries_straddle_psot_segment_boundary() {
     assert_eq!(infos.len(), 1, "one leaf");
     let info = &infos[0];
 
-    let handle =
-        FullBlobLeafHandle::new(info.leaf_bytes.clone(), info.sidecar_bytes.clone(), 0).unwrap();
+    let handle = FullBlobLeafHandle::new(
+        info.leaf_bytes.clone(),
+        info.sidecar_bytes.clone().map(Into::into),
+        0,
+    )
+    .unwrap();
     let n_leaflets = handle.dir().entries.len();
     eprintln!("leaflets: {n_leaflets}");
     for i in 0..n_leaflets {
@@ -108,8 +113,12 @@ fn history_survives_leaf_split_at_psot_segment_boundary() {
     assert_eq!(infos[1].last_key.p_id, 2);
 
     let info = &infos[1];
-    let handle =
-        FullBlobLeafHandle::new(info.leaf_bytes.clone(), info.sidecar_bytes.clone(), 0).unwrap();
+    let handle = FullBlobLeafHandle::new(
+        info.leaf_bytes.clone(),
+        info.sidecar_bytes.clone().map(Into::into),
+        0,
+    )
+    .unwrap();
     assert_eq!(handle.dir().entries.len(), 1);
 
     let batch = handle

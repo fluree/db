@@ -46,17 +46,18 @@ use super::iri::IriCompactor;
 use super::{FormatError, Result};
 use crate::QueryResult;
 use fluree_db_core::comparator::IndexType;
+use fluree_db_core::list_index::{self, Item, Leaf};
 use fluree_db_core::query_bounds::RangeOptions;
 use fluree_db_core::range::{RangeMatch, RangeTest};
 use fluree_db_core::value::FlakeValue;
-use fluree_db_core::{Flake, GraphDbRef, LedgerSnapshot, Sid, Tracker};
+use fluree_db_core::{Flake, FlakeMeta, GraphDbRef, LedgerSnapshot, Sid, Tracker};
 use fluree_db_policy::PolicyContext;
 use fluree_db_query::binding::Binding;
 use fluree_db_query::ir::{
     Column, ForwardItem, HydrationSpec, NestedModifiers, NestedOrderKey, NestedSelectSpec, Root,
 };
 use fluree_db_query::QueryPolicyEnforcer;
-use fluree_vocab::namespaces::{BLANK_NODE, FLUREE_DB, JSON_LD, RDF};
+use fluree_vocab::namespaces::{BLANK_NODE, JSON_LD, RDF};
 use fluree_vocab::rdf::{self, TYPE as RDF_TYPE_IRI};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -154,6 +155,8 @@ struct PredicateContext<'a> {
     flakes: &'a [&'a Flake],
     /// Explicit nested selection spec for this predicate (if any).
     explicit_sub_spec: Option<&'a NestedSelectSpec>,
+    /// Only ordinary rdf:type values use the @type keyword's string form.
+    type_strings: bool,
 }
 
 /// Build the forward-predicate allow-list for one hydration level.
@@ -246,6 +249,52 @@ fn reencode_level_for_view(
             reverse: reencode_map(reverse),
         },
     }
+}
+
+/// The formatted leaves `values`, at positions `shown` of nested list
+/// `list`, as the items of its top-level list: each list it holds a
+/// `{"@list": [...]}` of its own. The leaves at `hidden` read as deleted.
+fn nested_list_values(
+    values: Vec<JsonValue>,
+    list: u32,
+    shown: &[i32],
+    hidden: &[i32],
+) -> Vec<JsonValue> {
+    fn json(items: Vec<Item<JsonValue>>) -> Vec<JsonValue> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Value(v) => v,
+                Item::List(inner) => json!({"@list": json(inner)}),
+            })
+            .collect()
+    }
+    let mut leaves: Vec<(Option<JsonValue>, i32)> = values
+        .into_iter()
+        .zip(shown)
+        .map(|(v, &i)| (Some(v), i))
+        .chain(hidden.iter().map(|&i| (None, i)))
+        .collect();
+    leaves.sort_by_key(|(_, i)| *i);
+    let leaves = leaves.into_iter().map(|(v, i)| (v, Leaf::of(list, i)));
+    json(list_index::kept_items(leaves))
+}
+
+/// [`apply_nested_modifiers`] inside each list `value` is, and the lists in
+/// it: a tree's lists are paged and ordered each on its own, as a list is.
+fn apply_inner_list_modifiers(
+    value: &mut JsonValue,
+    modifiers: &NestedModifiers,
+    compactor: &IriCompactor,
+) -> Result<()> {
+    let Some(items) = value.get_mut("@list").and_then(JsonValue::as_array_mut) else {
+        return Ok(());
+    };
+    apply_nested_modifiers(items, modifiers, compactor)?;
+    for inner in items {
+        apply_inner_list_modifiers(inner, modifiers, compactor)?;
+    }
+    Ok(())
 }
 
 /// Order then page a property's materialized values.
@@ -609,7 +658,9 @@ fn merge_values(a: JsonValue, b: JsonValue) -> JsonValue {
     collect_values(b, &mut items);
     let mut out: Vec<JsonValue> = Vec::with_capacity(items.len());
     for it in items {
-        if !out.contains(&it) {
+        // Distinct lists can have identical contents. Their anonymous heads
+        // in different graphs remain distinct even when their JSON matches.
+        if it.get("@list").is_some() || !out.contains(&it) {
             out.push(it);
         }
     }
@@ -695,6 +746,41 @@ async fn format_hydration_column(
                 cache,
             )
             .await
+    }
+}
+
+/// Compact only a sole list under an explicit list-container term. Several
+/// lists need an uncoerced property key; using the term would imply a list of
+/// lists. Return a replacement key when the expanded predicate is needed.
+fn compact_list_property(
+    key: &str,
+    value: &mut JsonValue,
+    compactor: &IriCompactor,
+) -> Option<String> {
+    let entry = compactor.context().get(key)?;
+    if !entry
+        .container
+        .as_ref()
+        .is_some_and(|c| c.contains(&fluree_graph_json_ld::Container::List))
+    {
+        return None;
+    }
+    let sole = match &mut *value {
+        JsonValue::Array(values) if values.len() == 1 => &mut values[0],
+        value => value,
+    };
+    if let Some(members) = sole.as_object_mut().and_then(|o| o.remove("@list")) {
+        *value = members;
+        None
+    } else if value
+        .as_array()
+        .is_some_and(|values| values.iter().any(|v| v.get("@list").is_some()))
+    {
+        entry.id.clone()
+    } else {
+        // Preserve the existing array presentation for ordinary values when
+        // the query context requests a list container.
+        None
     }
 }
 
@@ -828,6 +914,7 @@ impl<'a> DatasetCtx<'a> {
         let mut views: Vec<LedgerView<'a>> = Vec::with_capacity(graph_views.len());
         let mut by_ledger: HashMap<Arc<str>, usize> = HashMap::new();
         let mut default_indices: Vec<usize> = Vec::with_capacity(default_count);
+        let mut unrestricted_default_graphs = HashSet::new();
         for (i, g) in graph_views.iter().enumerate() {
             let mut view_db = g.as_graph_db_ref();
             if let Some(t) = tracker {
@@ -840,7 +927,18 @@ impl<'a> DatasetCtx<'a> {
             });
             // First occurrence wins (a ledger may appear as both default and named).
             by_ledger.entry(Arc::clone(&g.ledger_id)).or_insert(i);
-            if i < default_count {
+            // Repeating a dataset member does not introduce another graph or
+            // another copy of its anonymous lists. Deduplicate unrestricted
+            // views once, keeping different graphs/times and policy-filtered
+            // views (which may expose different facts from the same graph).
+            if i < default_count
+                && (g.policy().is_some_and(|p| !p.wrapper().is_root())
+                    || unrestricted_default_graphs.insert((
+                        Arc::clone(&g.ledger_id),
+                        view_db.g_id,
+                        view_db.t,
+                    )))
+            {
                 default_indices.push(i);
             }
         }
@@ -865,27 +963,13 @@ impl<'a> DatasetCtx<'a> {
     /// resolve cross-ledger refs.
     fn formatter_for(&'a self, idx: usize) -> HydrationFormatter<'a> {
         let view = &self.views[idx];
-        // Mirror `HydrationFormatter::new`: cache one arena reader and the
-        // overlay's `Novelty` downcast per view so annotation lookups share
-        // branch/leaf caches and skip repeated dynamic dispatch.
-        let arena_reader = match (
-            view.db.snapshot.annotation_index.as_ref(),
-            view.db.snapshot.content_store.as_ref(),
-        ) {
-            (Some(root), Some(store)) => Some(
-                fluree_db_binary_index::annotation_arena::AnnotationArenaReader::new(
-                    root,
-                    store.as_ref(),
-                ),
-            ),
-            _ => None,
-        };
+        // Mirror `HydrationFormatter::new`: cache the overlay's `Novelty`
+        // downcast per view.
         let novelty = view
             .db
             .overlay
             .as_any()
             .downcast_ref::<fluree_db_novelty::Novelty>();
-        let arena_dropped_graphs = arena_dropped_graphs(view.db.snapshot, arena_reader.is_some());
         HydrationFormatter {
             db: view.db,
             compactor: &view.compactor,
@@ -893,12 +977,11 @@ impl<'a> DatasetCtx<'a> {
             normalize_arrays: self.normalize_arrays,
             policy: view.policy.as_ref(),
             tracker: self.tracker,
-            arena_reader,
-            arena_dropped_graphs,
             novelty,
             dataset: Some(self),
             active_idx: idx,
             holds_cells: std::sync::OnceLock::new(),
+            hidden_leaves: std::sync::Mutex::default(),
         }
     }
 }
@@ -1121,33 +1204,10 @@ struct HydrationFormatter<'a> {
     policy: Option<&'a PolicyContext>,
     /// Optional execution tracker for fuel/policy tracking.
     tracker: Option<&'a Tracker>,
-    /// Single arena reader reused across every annotation lookup in
-    /// this response. Constructed once on `new()` when the snapshot
-    /// satisfies `has_arena_reader()`. Holds the loaded forward /
-    /// reverse branches plus a per-CID leaf cache, so successive
-    /// edge lookups amortize the CAS reads. `None` falls back to the
-    /// scan path in `inject_annotations`.
-    arena_reader: Option<
-        fluree_db_binary_index::annotation_arena::AnnotationArenaReader<
-            'a,
-            dyn fluree_db_core::storage::ContentStore,
-        >,
-    >,
-    /// The graphs a drop took after the index, as edges name them: the
-    /// arena predates those drops, so an edge of theirs is read from novelty
-    /// alone. Empty without an arena reader or a drop since the index.
-    arena_dropped_graphs: Vec<Option<Sid>>,
     /// Cached downcast of `db.overlay` to the concrete
-    /// `fluree_db_novelty::Novelty` type. Computed once on `new()`
-    /// and reused across every annotation-hydration call site —
-    /// previously each call did its own
-    /// `as_any().downcast_ref::<Novelty>()` (three times per
-    /// ref-valued property: in the gate, in
-    /// `arena_lookup_annotations`, and twice in
-    /// `is_live_annotation_subject`). `None` means the overlay
-    /// isn't the concrete `Novelty` type (test fakes / future
-    /// overlays); callers fall back to the scan path the same way
-    /// they did before.
+    /// `fluree_db_novelty::Novelty` type, for the annotation gate. `None`
+    /// means the overlay isn't the concrete `Novelty` type (test fakes /
+    /// future overlays), which never skips an annotation lookup.
     novelty: Option<&'a fluree_db_novelty::Novelty>,
     /// Dataset context for cross-ledger reference resolution.
     ///
@@ -1167,16 +1227,10 @@ struct HydrationFormatter<'a> {
     /// head a list stored as its triples; read when the crawl first meets a
     /// blank-node value ([`Self::holds_cells`]).
     holds_cells: std::sync::OnceLock<bool>,
-}
-
-/// [`HydrationFormatter::arena_dropped_graphs`] for `snapshot`, when an
-/// arena reader is in use.
-fn arena_dropped_graphs(snapshot: &LedgerSnapshot, has_arena: bool) -> Vec<Option<Sid>> {
-    if has_arena {
-        snapshot.edge_graphs_dropped_since_index()
-    } else {
-        Vec::new()
-    }
+    /// The positions of the nested lists' leaves the view policy hid, by
+    /// subject, predicate and list: a tree reads around them, as if they were
+    /// deleted. Only their places are kept, never their values.
+    hidden_leaves: std::sync::Mutex<HashMap<(Sid, Sid, u32), Vec<i32>>>,
 }
 
 impl<'a> HydrationFormatter<'a> {
@@ -1187,22 +1241,6 @@ impl<'a> HydrationFormatter<'a> {
         policy: Option<&'a PolicyContext>,
         tracker: Option<&'a Tracker>,
     ) -> Self {
-        // Cache one arena reader for the whole response so successive
-        // edge lookups share branch + leaf caches. Constructed only
-        // when both `annotation_index` and `content_store` are set on
-        // the snapshot — otherwise the scan path runs.
-        let arena_reader = match (
-            db.snapshot.annotation_index.as_ref(),
-            db.snapshot.content_store.as_ref(),
-        ) {
-            (Some(root), Some(store)) => Some(
-                fluree_db_binary_index::annotation_arena::AnnotationArenaReader::new(
-                    root,
-                    store.as_ref(),
-                ),
-            ),
-            _ => None,
-        };
         // Cache the overlay's `Novelty` downcast once. The overlay
         // pointer is fixed for the lifetime of the formatter (one
         // hydration response), so doing the dynamic dispatch up
@@ -1212,7 +1250,6 @@ impl<'a> HydrationFormatter<'a> {
             .overlay
             .as_any()
             .downcast_ref::<fluree_db_novelty::Novelty>();
-        let arena_dropped_graphs = arena_dropped_graphs(db.snapshot, arena_reader.is_some());
         Self {
             db,
             compactor,
@@ -1220,12 +1257,11 @@ impl<'a> HydrationFormatter<'a> {
             normalize_arrays: config.normalize_arrays,
             policy,
             tracker,
-            arena_reader,
-            arena_dropped_graphs,
             novelty,
             dataset: None,
             active_idx: 0,
             holds_cells: std::sync::OnceLock::new(),
+            hidden_leaves: std::sync::Mutex::default(),
         }
     }
 
@@ -1311,12 +1347,11 @@ impl<'a> HydrationFormatter<'a> {
             //
             // The check runs **before** `fetch_subject_properties`
             // so it sees the unfiltered annotation membership — a
-            // policy that allows `ex:role` but denies `f:reifies*`
-            // would strip the discriminator from the rendered flake
-            // set, and we'd lose the signal. Going through the
-            // overlay (and arena, when present) sidesteps the
-            // policy filter entirely; annotation membership is a
-            // structural property of the snapshot, not user data.
+            // policy that allows `ex:role` but hides the link would
+            // strip the discriminator from the rendered flake set, and
+            // we'd lose the signal. The membership probe sidesteps the
+            // policy filter; annotation membership is a structural
+            // property of the snapshot, not user data.
             //
             // Only fires at the top of the expansion (`depth.current
             // == 0`) — recursive ref expansion keeps the existing
@@ -1388,20 +1423,9 @@ impl<'a> HydrationFormatter<'a> {
 
             // Format each predicate
             for (pred, mut pred_flakes) in by_pred {
-                // System-fact filter (M1b): the seven `f:reifies*`
-                // predicates encode an annotation's reified edge. They
-                // are system-controlled — never user-data — and must
-                // not leak through wildcard subject hydration. Direct
-                // user mention in queries is already blocked by the
-                // parser firewall in `fluree-db-query::parse`; this
-                // filter closes the wildcard-projection path.
-                //
-                // Explicitly-listed levels can still reach these via
-                // a `Pattern::Triple` lookup at the planner layer
-                // (which is what the `Pattern::EdgeAnnotation` /
-                // `AnnotationTarget` IR expansion does), but those
-                // patterns don't go through hydration.
-                if fluree_db_core::is_reserved_reifies_predicate(&pred) {
+                // The legacy `f:reifies*` bundle predicates are an internal
+                // encoding of annotations, hidden here as from wildcard scans.
+                if fluree_db_core::is_scan_hidden_predicate(&pred) {
                     continue;
                 }
 
@@ -1416,63 +1440,134 @@ impl<'a> HydrationFormatter<'a> {
                     continue;
                 };
 
-                // If these flakes represent an ordered list (`@list`), preserve transaction order
-                // by sorting by the list index stored in FlakeMeta.i.
-                //
-                // NOTE: Even when the caller did not explicitly define @container @list in context,
-                // list assertions carry list indices. Sorting by meta index is the correct behavior
-                // for ordered lists.
-                if pred_flakes
+                // SPOT orders by object, so collect each compact list in
+                // position order. Graph is part of a list's identity.
+                let has_compact = pred_flakes
                     .iter()
-                    .any(|f| f.m.as_ref().and_then(|m| m.i).is_some())
-                {
-                    pred_flakes.sort_by_key(|f| f.m.as_ref().and_then(|m| m.i).unwrap_or(i32::MAX));
+                    .any(|f| f.m.as_ref().and_then(FlakeMeta::place).is_some());
+                if has_compact {
+                    pred_flakes.sort_by_key(|f| {
+                        (
+                            &f.g,
+                            f.m.as_ref()
+                                .and_then(FlakeMeta::place)
+                                .unwrap_or((u32::MAX, i32::MAX)),
+                        )
+                    });
                 }
-
-                // A list stored as an `rdf:first`/`rdf:rest` chain, not
-                // compactly, reads as its members, as a compact list does.
                 let chains = self.stored_list_members(&pred_flakes).await?;
-                let pred_flakes: Vec<&Flake> = if chains.is_empty() {
+                let has_lists = has_compact || !chains.is_empty();
+                let mut chains = chains.iter().peekable();
+                let mut groups: Vec<(bool, Vec<&Flake>)> = Vec::new();
+                let plain = if !has_lists {
+                    // Reuse the predicate buffer for the common non-list case.
                     pred_flakes
                 } else {
-                    pred_flakes
-                        .into_iter()
-                        .enumerate()
-                        .flat_map(|(k, f)| match chains.iter().find(|(at, _)| *at == k) {
-                            Some((_, members)) => members.iter().collect(),
-                            None => vec![f],
-                        })
-                        .collect()
+                    let mut plain = Vec::new();
+                    let mut previous_list = None;
+                    for (k, flake) in pred_flakes.iter().enumerate() {
+                        if let Some((list, _)) = flake.m.as_ref().and_then(FlakeMeta::place) {
+                            let identity = (&flake.g, list);
+                            if previous_list != Some(identity) {
+                                groups.push((true, Vec::new()));
+                                previous_list = Some(identity);
+                            }
+                            groups.last_mut().expect("compact list group").1.push(flake);
+                        } else if chains.peek().is_some_and(|(at, _)| *at == k) {
+                            let (_, members) = chains.next().expect("stored chain");
+                            groups.push((true, members.iter().collect()));
+                        } else {
+                            plain.push(*flake);
+                        }
+                    }
+                    plain
                 };
-
-                let pred_ctx = PredicateContext {
-                    pred: &pred,
-                    flakes: &pred_flakes,
-                    explicit_sub_spec,
-                };
-                let mut values = self
-                    .format_predicate_values(pred_ctx, level, depth, visited, cache)
-                    .await?;
-
-                // Per-value ordering and paging, if this level asked for any.
-                // Applied here, after materialization, because the values are
-                // what they act on — a nested `limit` bounds how many of *this
-                // subject's* values are shown, which the WHERE clause (which
-                // bounds solutions, not values) cannot express.
-                if let Some(modifiers) = level_modifiers {
-                    apply_nested_modifiers(&mut values, modifiers, self.compactor)?;
+                // A list-valued rdf:type cannot use the @type keyword, whose
+                // values must be IRI strings. Its members are ordinary refs.
+                let type_strings = !has_lists;
+                let mut values = Vec::new();
+                for (is_list, members) in groups
+                    .into_iter()
+                    .chain((!plain.is_empty()).then_some((false, plain)))
+                {
+                    let tree = members
+                        .first()
+                        .and_then(|f| f.m.as_ref().and_then(FlakeMeta::place))
+                        .filter(|(list, _)| is_list && list_index::is_nested(*list))
+                        .map(|(list, _)| {
+                            let shown: Vec<i32> = members
+                                .iter()
+                                .map(|f| f.m.as_ref().and_then(|m| m.i).unwrap_or_default())
+                                .collect();
+                            let hidden = self.hidden_leaves_of(&members[0].s, &pred, list);
+                            (list, shown, hidden)
+                        });
+                    let pred_ctx = PredicateContext {
+                        pred: &pred,
+                        flakes: &members,
+                        explicit_sub_spec,
+                        type_strings,
+                    };
+                    let mut formatted = self
+                        .format_predicate_values(pred_ctx, level, depth, visited, cache)
+                        .await?;
+                    if is_list {
+                        self.fold_inner_chains(
+                            &members,
+                            &mut formatted,
+                            &[],
+                            level,
+                            depth,
+                            visited,
+                            cache,
+                        )
+                        .await?;
+                    }
+                    let mut members = formatted;
+                    if let Some((list, shown, hidden)) = tree {
+                        members = nested_list_values(members, list, &shown, &hidden);
+                    }
+                    // Preserve member-level paging/ordering, independently
+                    // inside each list, and across the ordinary values.
+                    if let Some(modifiers) = level_modifiers {
+                        apply_nested_modifiers(&mut members, modifiers, self.compactor)?;
+                        if is_list {
+                            for inner in &mut members {
+                                apply_inner_list_modifiers(inner, modifiers, self.compactor)?;
+                            }
+                        }
+                    }
+                    if is_list {
+                        values.push(json!({"@list": members}));
+                    } else if values.is_empty() {
+                        values = members;
+                    } else {
+                        values.extend(members);
+                    }
                 }
 
                 if !values.is_empty() {
-                    let key = self.format_predicate_key(&pred)?;
-                    if values.len() == 1
+                    let mut key = self.format_predicate_key(&pred)?;
+                    if has_lists && key == "@type" {
+                        key = self.compactor.decode_sid(&pred)?;
+                    }
+                    let mut value = if values.len() == 1
                         && !self.normalize_arrays
                         && !self.force_array_for_key(&key)
                     {
-                        obj.insert(key, values.into_iter().next().unwrap());
+                        values.pop().unwrap()
                     } else {
-                        obj.insert(key, JsonValue::Array(values));
+                        JsonValue::Array(values)
+                    };
+                    // Dataset values stay wrapped until the union is complete.
+                    if has_lists && self.dataset.is_none() {
+                        if let Some(expanded) =
+                            compact_list_property(&key, &mut value, self.compactor)
+                        {
+                            key = expanded;
+                        }
                     }
+                    obj.insert(key, value);
                 }
             }
 
@@ -1640,6 +1735,19 @@ impl<'a> HydrationFormatter<'a> {
 
         // No view could resolve the subject → bare canonical @id.
         match merged {
+            Some(JsonValue::Object(mut obj)) => {
+                let mut renamed = Vec::new();
+                for (key, value) in &mut obj {
+                    if let Some(expanded) = compact_list_property(key, value, self.compactor) {
+                        renamed.push((key.clone(), expanded));
+                    }
+                }
+                for (key, expanded) in renamed {
+                    let value = obj.remove(&key).expect("existing property");
+                    obj.insert(expanded, value);
+                }
+                Ok(JsonValue::Object(obj))
+            }
             Some(v) => Ok(v),
             None => Ok(json!({ "@id": self.compactor.compact_id_iri(&iri) })),
         }
@@ -1709,11 +1817,12 @@ impl<'a> HydrationFormatter<'a> {
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
         let expanded = self.compactor.decode_sid(pred_ctx.pred)?;
-        let is_rdf_type = expanded == RDF_TYPE_IRI;
+        let is_rdf_type = pred_ctx.type_strings && expanded == RDF_TYPE_IRI;
 
         let mut values = Vec::new();
         for flake in pred_ctx.flakes {
             match &flake.o {
+                FlakeValue::TripleTerm(term) => values.push(self.format_triple_term(term)?),
                 FlakeValue::Ref(ref_sid) => {
                     if is_rdf_type {
                         // @type special case: compact IRI string, not {"@id": ...}
@@ -1850,13 +1959,18 @@ impl<'a> HydrationFormatter<'a> {
     }
 
     /// Look up the rendered annotation bodies attached to `flake`'s
-    /// base edge. Returns an empty vec when the ledger has no
-    /// annotations or when the edge has none.
+    /// base edge: the bodies of the reifiers whose `rdf:reifies` link
+    /// names it. Returns an empty vec when the ledger has no annotations
+    /// or when the edge has none.
     ///
     /// Used as the probe step by both the Ref arm (via
     /// `inject_annotations`) and the literal arm (which needs to
     /// decide whether to promote a scalar render to a value-object
     /// shape before injecting).
+    ///
+    /// The link probe bypasses view policy, as membership does: the
+    /// base edge is already visible, and each body renders through
+    /// `format_subject`, which applies policy.
     async fn lookup_annotation_bodies<'b>(
         &'b self,
         flake: &'b Flake,
@@ -1864,34 +1978,21 @@ impl<'a> HydrationFormatter<'a> {
         visited: &'b mut HashSet<Sid>,
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
-        // Zero-cost gate for non-annotation ledgers — mirrors the
-        // cascade fast-path in `fluree_db_transact::stage` so a
-        // hydration query like `select: {"?s": ["*"]}` doesn't pay
-        // a POST scan per ref value when the ledger has never seen
-        // an `f:reifies*` flake. Two signals:
-        //
-        // - `snapshot.has_annotations`: sticky bit on `IndexRoot`,
-        //   set at indexer time when any of the seven reserved
-        //   `f:reifies*` predicate SIDs first appears in the
-        //   predicate dictionary. Zero historical exposure on
-        //   ledgers that never used annotations.
-        // - `novelty.attachments.has_annotations()`: in-memory
-        //   overlay sticky bit, flipped on the first observed
-        //   `f:reifies*` bundle.
-        //
-        // Both must be false to skip safely. We only consult the
-        // overlay when it downcasts cleanly to the concrete
-        // `Novelty` type — for unknown overlay implementations
-        // (test fakes, future variants), keep the scan fallback so
-        // we don't silently miss attachments.
-        if !self.db.snapshot.has_annotations {
-            let novelty_clean = self.novelty.map(|n| !n.attachments.has_annotations());
-            if matches!(novelty_clean, Some(true)) {
-                return Ok(Vec::new());
-            }
+        if !self.may_hold_annotations() {
+            return Ok(Vec::new());
         }
-
-        let edge_key = fluree_db_core::edge::EdgeKey::from_flake(flake);
+        fluree_db_query::term_components::require_link_index(self.db.snapshot)?;
+        // A list element is never reified.
+        if flake.m.as_ref().is_some_and(|m| m.i.is_some()) {
+            return Ok(Vec::new());
+        }
+        let term = FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+            s: flake.s.clone(),
+            p: flake.p.clone(),
+            o: flake.o.clone(),
+            dt: flake.dt.clone(),
+            lang: flake.m.as_ref().and_then(|m| m.lang.clone()),
+        }));
 
         // Span name preserved across the refactor (was emitted by the
         // pre-refactor `inject_annotations`). External tooling
@@ -1901,130 +2002,44 @@ impl<'a> HydrationFormatter<'a> {
         use tracing::Instrument;
         let span = tracing::debug_span!(
             "inject_annotations",
-            edge_in_named_graph = edge_key.g.is_some(),
-            path = tracing::field::Empty,
+            edge_in_named_graph = flake.g.is_some(),
             annotation_count = tracing::field::Empty,
         );
         async {
-            // Arena-backed fast path.
-            if self.arena_reader.is_some() {
-                if let Some(mut ann_sids) = self.arena_lookup_annotations(&edge_key).await? {
-                    tracing::Span::current().record("path", "arena");
-                    tracing::Span::current().record("annotation_count", ann_sids.len());
-                    if ann_sids.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    // Sort by Sid for stable, path-independent output
-                    // order. `merge_live_annotations` already returns
-                    // BTreeMap-sorted today, but pinning the sort here
-                    // keeps arena/scan parity if that helper ever
-                    // changes its collection order.
-                    ann_sids.sort();
-                    return self
-                        .render_annotation_bodies(&ann_sids, depth, visited, cache)
-                        .await;
-                }
-            }
-            tracing::Span::current().record("path", "scan");
-
-            // Scan fallback: POST(f:reifiesSubject, edge.s) → candidate
-            // annotations whose subject points at our base subject. Each
-            // candidate's bundle is decoded and compared against the
-            // base flake's EdgeKey (full structural equality including
-            // `lang` and `dt`) before its body is formatted.
-            let f_reifies_subject = Sid::new(FLUREE_DB, fluree_vocab::db::REIFIES_SUBJECT);
-            let candidate_flakes = self
+            let links = self
                 .db
                 .range(
                     IndexType::Post,
                     RangeTest::Eq,
-                    RangeMatch::predicate_object(
-                        f_reifies_subject,
-                        FlakeValue::Ref(edge_key.s.clone()),
-                    ),
+                    RangeMatch::predicate_object(fluree_db_core::rdf_reifies_sid().clone(), term),
                 )
                 .await
                 .map_err(|e| {
-                    FormatError::InvalidBinding(format!(
-                        "annotation lookup (f:reifiesSubject scan) failed: {e}"
-                    ))
+                    FormatError::InvalidBinding(format!("annotation link lookup failed: {e}"))
                 })?;
-
-            if candidate_flakes.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // First pass: dedupe candidates and filter to those whose
-            // decoded bundle structurally matches `edge_key`. POST
-            // iteration is sorted by `s`, but we sort the matched set
-            // explicitly so the output order is path-independent and
-            // matches the arena fast path (see #3 in the edge-
-            // annotations review).
-            let mut matched_anns: Vec<Sid> = Vec::new();
-            let mut seen: HashSet<Sid> = HashSet::new();
-            for cand in &candidate_flakes {
-                let ann_sid = &cand.s;
-                if !seen.insert(ann_sid.clone()) {
-                    continue;
-                }
-
-                // Structural bundle decode bypasses view policy by
-                // design — same justification as
-                // `is_live_annotation_subject`. The `f:reifies*`
-                // flakes are system-controlled discriminators, not
-                // user data; running them through the policy filter
-                // here would let a policy that incidentally hides
-                // FLUREE_DB-namespace predicates collapse the
-                // bundle decode and drop the annotation entirely,
-                // even when the annotation body would have been
-                // policy-visible. Reaching the body still goes
-                // through `format_subject` below, which applies
-                // policy normally — so user-data visibility is
-                // unchanged.
-                let bundle: Vec<Flake> = self
-                    .db
-                    .range(
-                        IndexType::Spot,
-                        RangeTest::Eq,
-                        RangeMatch::subject(ann_sid.clone()),
-                    )
-                    .await
-                    .map_err(|e| {
-                        FormatError::InvalidBinding(format!(
-                            "annotation bundle scan (SPOT s=ann) failed: {e}"
-                        ))
-                    })?
-                    .into_iter()
-                    .filter(|f| fluree_db_core::is_reserved_reifies_predicate(&f.p))
-                    .collect();
-                if bundle.is_empty() {
-                    continue;
-                }
-
-                let cand_edge = match fluree_db_core::edge::EdgeKey::from_reifies_facts(&bundle) {
-                    Ok(k) => k,
-                    Err(_) => continue,
-                };
-                if cand_edge != edge_key {
-                    continue;
-                }
-
-                matched_anns.push(ann_sid.clone());
-            }
-            matched_anns.sort();
-
-            tracing::Span::current().record("annotation_count", matched_anns.len());
-            self.render_annotation_bodies(&matched_anns, depth, visited, cache)
+            let mut reifiers: Vec<Sid> = links.into_iter().map(|f| f.s).collect();
+            reifiers.sort();
+            reifiers.dedup();
+            tracing::Span::current().record("annotation_count", reifiers.len());
+            self.render_annotation_bodies(&reifiers, depth, visited, cache)
                 .await
         }
         .instrument(span)
         .await
     }
 
-    /// Render the annotation bodies for a list of resolved annotation
-    /// SIDs (arena-fast-path output). Shared with the scan fallback's
-    /// body-rendering loop above through the same wildcard select
-    /// spec.
+    /// False only when neither the index nor novelty has ever held an
+    /// annotation, so hydration of an unannotated ledger pays no probe.
+    fn may_hold_annotations(&self) -> bool {
+        self.db.snapshot.has_annotations
+            || self
+                .novelty
+                .is_none_or(fluree_db_novelty::Novelty::has_annotations)
+    }
+
+    /// Render the annotation bodies of `ann_sids` through a wildcard
+    /// select spec, without the reifiers' `rdf:reifies` links: a link is
+    /// the attachment the body hangs from, not part of it.
     async fn render_annotation_bodies<'b>(
         &'b self,
         ann_sids: &[Sid],
@@ -2036,13 +2051,15 @@ impl<'a> HydrationFormatter<'a> {
             refinements: HashMap::new(),
             reverse: HashMap::new(),
         };
+        let link_key = self.format_predicate_key(fluree_db_core::rdf_reifies_sid())?;
         let mut bodies: Vec<JsonValue> = Vec::with_capacity(ann_sids.len());
         for ann_sid in ann_sids {
             let mut body = self
                 .format_subject(ann_sid, None, &ann_level, depth.descend(), visited, cache)
                 .await?;
-            if ann_sid.namespace_code == BLANK_NODE {
-                if let Some(map) = body.as_object_mut() {
+            if let Some(map) = body.as_object_mut() {
+                map.remove(&link_key);
+                if ann_sid.namespace_code == BLANK_NODE {
                     map.remove("@id");
                 }
             }
@@ -2080,7 +2097,7 @@ impl<'a> HydrationFormatter<'a> {
         wrapper.insert("@value".to_string(), current);
         if let Some(ref meta) = flake.m {
             if let Some(ref lang) = meta.lang {
-                wrapper.insert("@language".to_string(), json!(lang));
+                super::insert_language(&mut wrapper, lang);
                 return Ok(JsonValue::Object(wrapper));
             }
         }
@@ -2092,125 +2109,30 @@ impl<'a> HydrationFormatter<'a> {
         Ok(JsonValue::Object(wrapper))
     }
 
-    /// Returns `true` iff `sid` is a currently-asserted annotation
-    /// subject. Consults the arena reader (when present) and the
-    /// novelty overlay's `AttachmentNovelty` reverse map. Bypasses
-    /// view policy by design — annotation membership is a structural
-    /// snapshot property, and the wildcard-hide rule must hold even
-    /// when policy denies the discriminating `f:reifies*` flakes.
-    ///
-    /// Returns `false` for non-blank-node SIDs without a lookup
-    /// (every caller already gates on `BLANK_NODE`, but the check
-    /// is cheap and keeps the helper safe to use elsewhere).
+    /// Returns `true` iff `sid` is a blank node with a live `rdf:reifies`
+    /// link. Bypasses view policy by design — annotation membership is a
+    /// structural snapshot property, and the wildcard-hide rule must hold
+    /// even when policy denies the link.
     async fn is_live_annotation_subject(&self, sid: &Sid) -> Result<bool> {
-        if sid.namespace_code != BLANK_NODE {
+        if sid.namespace_code != BLANK_NODE || !self.may_hold_annotations() {
             return Ok(false);
         }
-        // Overlay-side: AttachmentNovelty's reverse map answers
-        // "does this ann SID have any live target?" without policy.
-        let novelty_events: Vec<(fluree_db_core::edge::EdgeKey, i64, bool)> = self
-            .novelty
-            .map(|n| n.attachments.collect_reverse_events(sid))
-            .unwrap_or_default();
-        if let Some(reader) = self.arena_reader.as_ref() {
-            let live = reader
-                .current_targets_merged(sid, &novelty_events, self.db.t)
-                .await
-                .map_err(|e| {
-                    FormatError::InvalidBinding(format!("annotation membership lookup failed: {e}"))
-                })?;
-            return Ok(!live.is_empty());
-        }
-        // No arena: try the overlay's current_targets_for first
-        // (the merge helper's edge-cancellation logic over the live
-        // events).
-        let novelty_says_live = self
-            .novelty
-            .is_some_and(|n| n.attachments.current_targets_for(sid).next().is_some());
-        if novelty_says_live {
-            return Ok(true);
-        }
-
-        // Fall back to an indexed-base SPOT probe. Without this, a
-        // ledger whose annotation flakes have rolled into the base
-        // index but never had an arena sealed (M2a scan-fallback
-        // ledgers, or any snapshot opened without a content_store)
-        // would leak the anonymous annotation SID as a top-level
-        // wildcard row — the discriminator (`f:reifiesSubject` on
-        // the SID) is in base storage but neither the arena reader
-        // nor the overlay has it. SPOT(s = sid) is the same shape
-        // `fetch_subject_properties` uses and survives the
-        // blank-node-subject quirk in practice (verified by the
-        // scan-fallback hydration path at `lookup_annotation_bodies`).
-        let f_reifies_subject = Sid::new(FLUREE_DB, fluree_vocab::db::REIFIES_SUBJECT);
-        let flakes = self
+        fluree_db_query::term_components::require_link_index(self.db.snapshot)?;
+        let links = self
             .db
             .range(
                 IndexType::Spot,
                 RangeTest::Eq,
-                RangeMatch::subject(sid.clone()),
+                RangeMatch::subject_predicate(
+                    sid.clone(),
+                    fluree_db_core::rdf_reifies_sid().clone(),
+                ),
             )
             .await
             .map_err(|e| {
-                FormatError::InvalidBinding(format!("annotation membership SPOT probe failed: {e}"))
+                FormatError::InvalidBinding(format!("annotation membership probe failed: {e}"))
             })?;
-        Ok(flakes.iter().any(|f| f.p == f_reifies_subject))
-    }
-
-    /// Arena-backed annotation lookup. Returns `Some(sids)` when the
-    /// arena reader resolved the query, `None` when a precondition
-    /// failed (no cached reader, or the overlay is not the expected
-    /// concrete novelty type) — caller falls back to the M2a scan
-    /// path.
-    ///
-    /// Reuses the formatter's cached `arena_reader` so successive
-    /// edge lookups in the same response amortize branch + leaf
-    /// loads.
-    async fn arena_lookup_annotations(
-        &self,
-        edge_key: &fluree_db_core::edge::EdgeKey,
-    ) -> Result<Option<Vec<Sid>>> {
-        use tracing::Instrument;
-        let span = tracing::debug_span!(
-            "annotation_arena_lookup",
-            live_count = tracing::field::Empty,
-        );
-        async {
-            let Some(reader) = self.arena_reader.as_ref() else {
-                return Ok(None);
-            };
-            // The overlay must be the concrete `Novelty` type so we
-            // can reach `AttachmentNovelty`. If it isn't (test fakes,
-            // future overlay variants), bail to the scan path —
-            // proceeding with an empty novelty event slice would let
-            // the arena report stale indexed attachments while the
-            // overlay still holds unobserved retracts. Downcast was
-            // cached at formatter construction; no per-call dispatch.
-            let Some(novelty) = self.novelty else {
-                return Ok(None);
-            };
-            if self.arena_dropped_graphs.contains(&edge_key.g) {
-                // The arena predates the drop of this edge's graph, which
-                // took all it holds of the edge.
-                let live: Vec<Sid> = novelty
-                    .attachments
-                    .current_annotations_for_at(edge_key, self.db.t)
-                    .collect();
-                tracing::Span::current().record("live_count", live.len());
-                return Ok(Some(live));
-            }
-            let novelty_events = novelty.attachments.collect_forward_events(edge_key);
-            let live = reader
-                .current_annotations_merged(edge_key, &novelty_events, self.db.t)
-                .await
-                .map_err(|e| {
-                    FormatError::InvalidBinding(format!("annotation arena lookup failed: {e}"))
-                })?;
-            tracing::Span::current().record("live_count", live.len());
-            Ok(Some(live))
-        }
-        .instrument(span)
-        .await
+        Ok(!links.is_empty())
     }
 
     /// Format reverse property values
@@ -2244,6 +2166,31 @@ impl<'a> HydrationFormatter<'a> {
     }
 
     /// Format a literal flake value
+    /// A triple term as a JSON-LD-star embedded node; a literal object
+    /// renders as this formatter renders that literal anywhere else.
+    fn format_triple_term(&self, term: &fluree_db_core::TripleTermValue) -> Result<JsonValue> {
+        super::triple_term_node(term, self.compactor, |_| match &term.o {
+            FlakeValue::TripleTerm(inner) => self.format_triple_term(inner),
+            _ => {
+                let meta = term.lang.clone().map(fluree_db_core::FlakeMeta::with_lang);
+                let object = Flake::new(
+                    term.s.clone(),
+                    term.p.clone(),
+                    term.o.clone(),
+                    term.dt.clone(),
+                    0,
+                    true,
+                    meta,
+                );
+                if self.typed {
+                    self.format_typed_literal_value(&object)
+                } else {
+                    self.format_literal_value(&object)
+                }
+            }
+        })
+    }
+
     fn format_literal_value(&self, flake: &Flake) -> Result<JsonValue> {
         let dt_full = self.compactor.decode_sid(&flake.dt)?;
         let dt_compact = self.compactor.compact_sid(&flake.dt)?;
@@ -2266,10 +2213,7 @@ impl<'a> HydrationFormatter<'a> {
         if let Some(ref meta) = flake.m {
             if let Some(ref lang) = meta.lang {
                 return match &flake.o {
-                    FlakeValue::String(s) => Ok(json!({
-                        "@value": s,
-                        "@language": lang
-                    })),
+                    FlakeValue::String(s) => Ok(super::language_tagged(json!(s), lang)),
                     FlakeValue::Null => Ok(JsonValue::Null),
                     _ => Err(FormatError::InvalidBinding(
                         "Language-tagged literals must be strings".to_string(),
@@ -2323,6 +2267,7 @@ impl<'a> HydrationFormatter<'a> {
                 FlakeValue::DayTimeDuration(v) => Ok(JsonValue::String(v.to_string())),
                 FlakeValue::Duration(v) => Ok(JsonValue::String(v.to_string())),
                 FlakeValue::GeoPoint(v) => Ok(JsonValue::String(v.to_string())),
+                FlakeValue::TripleTerm(_) => Ok(JsonValue::String(flake.o.to_string())),
             };
         }
 
@@ -2367,6 +2312,7 @@ impl<'a> HydrationFormatter<'a> {
             FlakeValue::DayTimeDuration(v) => JsonValue::String(v.to_string()),
             FlakeValue::Duration(v) => JsonValue::String(v.to_string()),
             FlakeValue::GeoPoint(v) => JsonValue::String(v.to_string()),
+            FlakeValue::TripleTerm(_) => JsonValue::String(flake.o.to_string()),
         };
 
         Ok(json!({
@@ -2408,10 +2354,7 @@ impl<'a> HydrationFormatter<'a> {
         if let Some(ref meta) = flake.m {
             if let Some(ref lang) = meta.lang {
                 return match &flake.o {
-                    FlakeValue::String(s) => Ok(json!({
-                        "@value": s,
-                        "@language": lang
-                    })),
+                    FlakeValue::String(s) => Ok(super::language_tagged(json!(s), lang)),
                     FlakeValue::Null => Ok(JsonValue::Null),
                     _ => Err(FormatError::InvalidBinding(
                         "Language-tagged literals must be strings".to_string(),
@@ -2465,6 +2408,7 @@ impl<'a> HydrationFormatter<'a> {
             FlakeValue::DayTimeDuration(v) => json!(v.to_string()),
             FlakeValue::Duration(v) => json!(v.to_string()),
             FlakeValue::GeoPoint(v) => json!(v.to_string()),
+            FlakeValue::TripleTerm(_) => json!(flake.o.to_string()),
         };
 
         Ok(json!({
@@ -2530,7 +2474,7 @@ impl<'a> HydrationFormatter<'a> {
 
         if want_language {
             if let Some(lang) = flake.m.as_ref().and_then(|m| m.lang.as_ref()) {
-                obj.insert("@language".to_string(), json!(lang));
+                super::insert_language(&mut obj, lang);
             }
         }
 
@@ -2593,6 +2537,7 @@ impl<'a> HydrationFormatter<'a> {
             FlakeValue::DayTimeDuration(v) => Ok(JsonValue::String(v.to_string())),
             FlakeValue::Duration(v) => Ok(JsonValue::String(v.to_string())),
             FlakeValue::GeoPoint(v) => Ok(JsonValue::String(v.to_string())),
+            FlakeValue::TripleTerm(_) => Ok(JsonValue::String(flake.o.to_string())),
         }
     }
 
@@ -2643,18 +2588,29 @@ impl<'a> HydrationFormatter<'a> {
     }
 
     /// The members of each of `flakes` that names a list stored as an
-    /// `rdf:first`/`rdf:rest` chain, with the flake's position. A list any of
-    /// whose members the view policy hides is left as its head.
+    /// `rdf:first`/`rdf:rest` chain of plain cells (or rdf:nil), with the
+    /// flake's position. A chain whose cell holds other triples is left as its
+    /// head, a node, so the crawl returns them; so is a list any of whose
+    /// members the view policy hides.
     async fn stored_list_members(&self, flakes: &[&Flake]) -> Result<Vec<(usize, Vec<Flake>)>> {
         let mut out = Vec::new();
         for (k, flake) in flakes.iter().enumerate() {
+            // A compact member that happens to reference a chain is still
+            // one member, not another owner edge to splice into this property.
+            if flake.m.as_ref().and_then(FlakeMeta::place).is_some() {
+                continue;
+            }
             let FlakeValue::Ref(head) = &flake.o else {
                 continue;
             };
+            if fluree_db_core::namespaces::is_rdf_nil(head) {
+                out.push((k, Vec::new()));
+                continue;
+            }
             if head.namespace_code != BLANK_NODE || !self.holds_cells().await? {
                 continue;
             }
-            let members = fluree_db_core::rdf_list::chain_members(self.db, head)
+            let members = fluree_db_core::rdf_list::plain_chain_members(self.db, head)
                 .await
                 .map_err(|e| FormatError::InvalidBinding(format!("Failed to read a list: {e}")))?;
             let Some(members) = members else {
@@ -2674,6 +2630,91 @@ impl<'a> HydrationFormatter<'a> {
             out.push((k, members));
         }
         Ok(out)
+    }
+
+    /// `values`, the formatted `members` of a list, with each member that
+    /// heads a list stored as its triples written as that list: a list of
+    /// lists stored before nested lists were stored compactly holds its
+    /// inner lists so. A list whose cell holds other triples, or any of whose
+    /// members the view policy hides, stays a node, as a value heading one
+    /// does, and so does one `within`
+    /// already holds — a cycle through `rdf:first` — or one past a tree's
+    /// depth.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_inner_chains<'b>(
+        &'b self,
+        members: &'b [&'b Flake],
+        values: &'b mut [JsonValue],
+        within: &'b [Sid],
+        level: &'b NestedSelectSpec,
+        depth: DepthBudget,
+        visited: &'b mut HashSet<Sid>,
+        cache: &'b mut HydrationCaches,
+    ) -> BoxFuture<'b, Result<()>> {
+        async move {
+            let first = Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::predicates::RDF_FIRST,
+            );
+            for (k, member) in members.iter().enumerate() {
+                let FlakeValue::Ref(head) = &member.o else {
+                    continue;
+                };
+                if head.namespace_code != BLANK_NODE
+                    || within.contains(head)
+                    || within.len() >= usize::from(list_index::MAX_DEPTH)
+                    || !self.holds_cells().await?
+                {
+                    continue;
+                }
+                // A member the crawl has fetched whole, and whose triples hold
+                // no `rdf:first`, heads no chain: skip the read.
+                if cache
+                    .subject_flakes
+                    .get(head)
+                    .is_some_and(|fetched| !fetched.iter().any(|f| f.p == first))
+                {
+                    continue;
+                }
+                let chain = fluree_db_core::rdf_list::plain_chain_members(self.db, head)
+                    .await
+                    .map_err(|e| {
+                        FormatError::InvalidBinding(format!("Failed to read a list: {e}"))
+                    })?;
+                let Some(chain) = chain else {
+                    continue;
+                };
+                let chain = match self.policy {
+                    Some(policy_ctx) if !policy_ctx.wrapper().is_root() => {
+                        let count = chain.len();
+                        let visible = self.filter_flakes_by_policy(chain, policy_ctx).await?;
+                        if visible.len() != count {
+                            continue;
+                        }
+                        visible
+                    }
+                    _ => chain,
+                };
+                let chain: Vec<&Flake> = chain.iter().collect();
+                let pred_ctx = PredicateContext {
+                    pred: &first,
+                    flakes: &chain,
+                    explicit_sub_spec: None,
+                    type_strings: false,
+                };
+                let mut inner = self
+                    .format_predicate_values(pred_ctx, level, depth, visited, cache)
+                    .await?;
+                let within: Vec<Sid> = within.iter().chain([head]).cloned().collect();
+                self.fold_inner_chains(&chain, &mut inner, &within, level, depth, visited, cache)
+                    .await?;
+                if let Some(value) = values.get_mut(k) {
+                    *value = json!({ "@list": inner });
+                }
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     /// Whether `db` holds any `rdf:first` triple, read once per response:
@@ -2778,9 +2819,14 @@ impl<'a> HydrationFormatter<'a> {
         // across fetches and the original policy context sees them too.
         let enforcer = QueryPolicyEnforcer::new(Arc::new(policy_ctx.clone()));
 
+        let leaf = |f: &Flake| {
+            let (list, i) = f.m.as_ref().and_then(FlakeMeta::place)?;
+            list_index::is_nested(list).then(|| (f.s.clone(), f.p.clone(), list, i))
+        };
+        let leaves: Vec<(Sid, Sid, u32, i32)> = flakes.iter().filter_map(leaf).collect();
         let disabled = Tracker::disabled();
         let tracker = self.tracker.unwrap_or(&disabled);
-        enforcer
+        let kept = enforcer
             .filter_flakes_for_graph(
                 self.db.snapshot,
                 self.db.g_id,
@@ -2790,7 +2836,36 @@ impl<'a> HydrationFormatter<'a> {
                 flakes,
             )
             .await
-            .map_err(|e| FormatError::InvalidBinding(format!("policy filtering failed: {e}")))
+            .map_err(|e| FormatError::InvalidBinding(format!("policy filtering failed: {e}")))?;
+        if !leaves.is_empty() {
+            let shown: HashSet<(Sid, Sid, u32, i32)> = kept.iter().filter_map(leaf).collect();
+            let mut hidden = self
+                .hidden_leaves
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (s, p, list, i) in leaves {
+                if !shown.contains(&(s.clone(), p.clone(), list, i)) {
+                    hidden.entry((s, p, list)).or_default().push(i);
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The positions of `s`'s nested list `list` under `p` the view policy
+    /// hid.
+    fn hidden_leaves_of(&self, s: &Sid, p: &Sid, list: u32) -> Vec<i32> {
+        self.hidden_leaves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(s.clone(), p.clone(), list))
+            .map(|hidden| {
+                let mut hidden = hidden.clone();
+                hidden.sort_unstable();
+                hidden.dedup();
+                hidden
+            })
+            .unwrap_or_default()
     }
 }
 

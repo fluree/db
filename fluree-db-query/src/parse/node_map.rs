@@ -6,8 +6,9 @@
 
 use super::ast::{
     UnresolvedDatatypeConstraint, UnresolvedIndexSearchPattern, UnresolvedIndexSearchTarget,
-    UnresolvedPathExpr, UnresolvedPattern, UnresolvedQuery, UnresolvedTerm,
-    UnresolvedTriplePattern, UnresolvedVectorSearchPattern, UnresolvedVectorSearchTarget,
+    UnresolvedPathExpr, UnresolvedPattern, UnresolvedQuery, UnresolvedTerm, UnresolvedTermObject,
+    UnresolvedTermPattern, UnresolvedTriplePattern, UnresolvedVectorSearchPattern,
+    UnresolvedVectorSearchTarget,
 };
 use super::error::{ParseError, Result};
 use super::graph_name::{classify_written_graph_name, WrittenGraphName};
@@ -782,7 +783,7 @@ fn parse_type_property(
 
     match value {
         JsonValue::String(s) => {
-            let object = parse_object_value(s, ctx, object_var_parsing)?;
+            let object = parse_type_value(s, ctx, object_var_parsing)?;
             query.add_pattern(UnresolvedTriplePattern::new(
                 subject.clone(),
                 predicate,
@@ -795,7 +796,7 @@ fn parse_type_property(
                 let s = item.as_str().ok_or_else(|| {
                     ParseError::InvalidWhere("@type array items must be strings".to_string())
                 })?;
-                let object = parse_object_value(s, ctx, object_var_parsing)?;
+                let object = parse_type_value(s, ctx, object_var_parsing)?;
                 query.add_pattern(UnresolvedTriplePattern::new(
                     subject.clone(),
                     predicate.clone(),
@@ -908,12 +909,16 @@ fn parse_property(
         }
     }
 
-    // Determine if this property is typed as @id or @vocab (reference)
-    let mut is_ref_type = term_type.is_some_and(|t| matches!(t, TypeValue::Id | TypeValue::Vocab));
-
-    // rdf:type always expects an IRI object, even if not annotated in @context.
+    // A string value is a reference when the term is typed `@id` or
+    // `@vocab`, resolved as a write resolves it. rdf:type always expects a
+    // class, read as a `@type` is.
+    let mut string_value = match term_type {
+        Some(TypeValue::Id) => StringValue::Id,
+        Some(TypeValue::Vocab) => StringValue::Vocab,
+        _ => StringValue::Literal,
+    };
     if matches!(predicate, UnresolvedTerm::Iri(ref iri) if iri.as_ref() == RDF_TYPE) {
-        is_ref_type = true;
+        string_value = StringValue::Vocab;
     }
 
     // Get datatype IRI from context if present
@@ -956,15 +961,7 @@ fn parse_property(
             }
             let parsed = parse_value_object(obj, ctx.ctx, ctx.object_var_parsing)?;
             let object = parsed.term;
-
-            // Determine the datatype constraint for the triple pattern.
-            // parsed.dtc (from explicit @type or @language) takes precedence
-            // over the context-level dt_iri.
-            let pattern_dtc = parsed.dtc.or_else(|| {
-                dt_iri
-                    .as_deref()
-                    .map(|iri| UnresolvedDatatypeConstraint::Explicit(Arc::from(iri)))
-            });
+            let pattern_dtc = value_object_dtc(parsed.dtc, &object, dt_iri.as_deref());
 
             // Build the triple pattern
             let pattern = if is_reverse {
@@ -1074,6 +1071,44 @@ fn parse_property(
                 query,
                 ctx,
             );
+        } else if let Some(term) = nested_map
+            .get("@id")
+            .or_else(|| nested_map.get(ctx.ctx.context.id_key.as_str()))
+            .filter(|id| id.is_object())
+        {
+            // A triple term as the value: `{"@id": {"@id": s, p: o}}`.
+            if is_reverse || nested_map.len() > 1 {
+                return Err(ParseError::InvalidWhere(
+                    "a triple term ({\"@id\": {...}}) is a value: it cannot be a \
+                     subject or carry properties"
+                        .to_string(),
+                ));
+            }
+            let id_key = ctx.ctx.context.id_key.as_str();
+            if !term
+                .get("@id")
+                .or_else(|| term.get(id_key))
+                .is_some_and(JsonValue::is_string)
+            {
+                return Err(ParseError::InvalidWhere(
+                    "a triple term must name its subject with @id".to_string(),
+                ));
+            }
+            let term = parse_reifies_edge(
+                term,
+                "a triple term",
+                ctx.ctx,
+                // The term names its subject, so nothing mints one.
+                &mut 0,
+                ctx.nested_counter,
+                ctx.object_var_parsing,
+            )?;
+            query.patterns.push(UnresolvedPattern::TripleTermValue {
+                subject: subject.clone(),
+                predicate,
+                term,
+            });
+            return Ok(());
         } else {
             // Determine the nested subject:
             // - If nested object has an explicit @id, use it (var or IRI).
@@ -1115,7 +1150,7 @@ fn parse_property(
     }
 
     // Parse the object value (non-nested case)
-    let object = parse_json_value(value, is_ref_type, ctx.ctx, ctx.object_var_parsing)?;
+    let object = parse_json_value(value, string_value, ctx.ctx, ctx.object_var_parsing)?;
 
     // Create and add the pattern
     let pattern = build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
@@ -1173,6 +1208,7 @@ fn parse_annotation_target(
     let reifies_val = map.get(REIFIES_KEY).expect("caller checked @reifies");
     let edge = parse_reifies_edge(
         reifies_val,
+        REIFIES_KEY,
         ctx,
         subject_counter,
         nested_counter,
@@ -1309,8 +1345,8 @@ fn parse_edge_annotation(
 ///
 /// Mirrors [`parse_edge_annotation`] but threads the literal through
 /// `parse_value_object` so the base edge carries an
-/// `UnresolvedDatatypeConstraint` derived from `@type` (explicit or
-/// context-coerced) or `@language`. Without that constraint,
+/// `UnresolvedDatatypeConstraint` derived from the value object's own
+/// `@type` or `@language`. Without that constraint,
 /// same-lexical literals of different datatypes (or languages) would
 /// cross-match annotations through the `f:reifiesObject` lookup.
 ///
@@ -1364,7 +1400,15 @@ fn parse_literal_edge_annotation(
     for k in stripped.keys() {
         let allowed = matches!(
             k.as_str(),
-            "@value" | "value" | "@type" | "type" | "@language" | "language" | "@t" | "@op"
+            "@value"
+                | "value"
+                | "@type"
+                | "type"
+                | "@language"
+                | "language"
+                | "@direction"
+                | "@t"
+                | "@op"
         );
         if !allowed {
             return Err(ParseError::InvalidWhere(format!(
@@ -1398,12 +1442,7 @@ fn parse_literal_edge_annotation(
     }
 
     let object = parsed.term;
-
-    // dtc precedence: the value object's parsed `@type`/`@language`
-    // wins; the predicate's context-level dt_iri is the fallback.
-    let pattern_dtc = parsed
-        .dtc
-        .or_else(|| dt_iri.map(|iri| UnresolvedDatatypeConstraint::Explicit(Arc::from(iri))));
+    let pattern_dtc = value_object_dtc(parsed.dtc, &object, dt_iri);
 
     let mut edge = UnresolvedTriplePattern::new(subject.clone(), predicate, object);
     edge.dtc = pattern_dtc;
@@ -1440,30 +1479,27 @@ fn parse_literal_edge_annotation(
     Ok(())
 }
 
-/// Lower the @reifies value (a node-map describing the base triple) to
-/// a single `UnresolvedTriplePattern`.
+/// Lower a node-map describing one triple (an `@reifies` value, or a
+/// triple-term value's `@id`) to its pattern; its object may be a triple
+/// term.
 ///
 /// Reuses the regular `parse_node_map` machinery via a buffer, then
-/// asserts the result is exactly one triple. Multi-triple shapes and
-/// non-triple patterns (paths, value objects) are deferred to v2 with
-/// explicit error messages.
+/// asserts the result is exactly one triple. `what` names the form in
+/// errors.
 fn parse_reifies_edge(
     value: &JsonValue,
+    what: &str,
     ctx: &JsonLdParseCtx,
     subject_counter: &mut u32,
     nested_counter: &mut u32,
     object_var_parsing: bool,
-) -> Result<UnresolvedTriplePattern> {
+) -> Result<UnresolvedTermPattern> {
     let JsonValue::Object(rmap) = value else {
-        return Err(ParseError::InvalidWhere(
-            "@reifies must be a node-map describing the base triple".to_string(),
-        ));
+        return Err(ParseError::InvalidWhere(format!(
+            "{what} must be a node-map describing the base triple"
+        )));
     };
 
-    // Re-using a fresh UnresolvedQuery as a parsing buffer avoids
-    // duplicating node-map traversal. The result must lower to exactly
-    // one Triple; anything else is the deferred multi-triple-reifier
-    // shape.
     let mut buffer = UnresolvedQuery::new(ctx.context.clone());
     parse_node_map(
         rmap,
@@ -1476,19 +1512,27 @@ fn parse_reifies_edge(
 
     if buffer.patterns.len() != 1 {
         return Err(ParseError::InvalidWhere(format!(
-            "@reifies must describe exactly one base triple (got {} patterns); \
+            "{what} must describe exactly one base triple (got {} patterns); \
              multi-triple reifiers are deferred to v2",
             buffer.patterns.len()
         )));
     }
 
     match buffer.patterns.into_iter().next().unwrap() {
-        UnresolvedPattern::Triple(tp) => Ok(tp),
-        _ => Err(ParseError::InvalidWhere(
-            "@reifies must describe a basic triple pattern; \
+        UnresolvedPattern::Triple(tp) => Ok(tp.into()),
+        UnresolvedPattern::TripleTermValue {
+            subject,
+            predicate,
+            term,
+        } => Ok(UnresolvedTermPattern {
+            s: subject,
+            p: predicate,
+            o: UnresolvedTermObject::Term(Box::new(term)),
+        }),
+        _ => Err(ParseError::InvalidWhere(format!(
+            "{what} must describe a basic triple pattern; \
              property paths, lists, and other shapes are deferred to v2"
-                .to_string(),
-        )),
+        ))),
     }
 }
 
@@ -1602,6 +1646,22 @@ struct ParsedValueObject {
     op_var: Option<OpAnnotation>,
 }
 
+/// A value object's datatype constraint. A constant `@value` is taken as
+/// written, as a transaction writes it: JSON-LD gives a term's `@type` only
+/// to a bare value. A variable stands where a bare value would, so it keeps
+/// the term's datatype, as `"?v"` does.
+fn value_object_dtc(
+    explicit: Option<UnresolvedDatatypeConstraint>,
+    object: &UnresolvedTerm,
+    term_dt: Option<&str>,
+) -> Option<UnresolvedDatatypeConstraint> {
+    explicit.or_else(|| {
+        term_dt
+            .filter(|_| object.is_var())
+            .map(|iri| UnresolvedDatatypeConstraint::Explicit(Arc::from(iri)))
+    })
+}
+
 /// `@op` annotation parsed from a value object.
 ///
 /// `Variable` produces a `BIND(op(?v) AS ?out)`; `Constant` produces a
@@ -1636,7 +1696,7 @@ fn parse_value_object(
                 (Some(Arc::from("@id")), None)
             } else {
                 // @type is a constant IRI: the literal matches that datatype only
-                let (expanded, _) = ctx.expand_vocab(dt)?;
+                let expanded = ctx.expand_type(dt)?;
                 (Some(Arc::from(expanded.as_str())), None)
             }
         } else {
@@ -1651,6 +1711,20 @@ fn parse_value_object(
     let (constant_lang, lang_var): (Option<Arc<str>>, Option<Arc<str>>) = match explicit_lang {
         Some(ref l) if is_variable(l) => (None, Some(l.clone())),
         other => (other, None),
+    };
+
+    // `@direction` joins the language tag, as a transaction stores it; with
+    // no language it is dropped there, so it is here.
+    let constant_lang = match (constant_lang, obj.get("@direction")) {
+        (lang, None | Some(JsonValue::Null)) => lang,
+        (lang, Some(JsonValue::String(d))) if d == "ltr" || d == "rtl" => {
+            lang.map(|lang| Arc::from(format!("{lang}--{d}")))
+        }
+        (_, Some(_)) => {
+            return Err(ParseError::InvalidWhere(
+                "@direction is \"ltr\" or \"rtl\"".to_string(),
+            ))
+        }
     };
 
     // Validate: a value object cannot have both a constant non-langString @type and
@@ -1744,7 +1818,7 @@ fn parse_value_object(
             }
         }
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if let Some(i) = fluree_graph_ir::json_integer(n) {
                 UnresolvedTerm::long(i)
             } else if let Some(f) = n.as_f64() {
                 UnresolvedTerm::double(f)
@@ -1848,6 +1922,23 @@ fn parse_nested_node_map(
 }
 
 /// Parse an object value (string that might be a variable or IRI)
+/// A `@type` value: a variable, or the class IRI resolved as the expander
+/// resolves a `@type` on write.
+fn parse_type_value(
+    s: &str,
+    ctx: &JsonLdParseCtx,
+    object_var_parsing: bool,
+) -> Result<UnresolvedTerm> {
+    if is_variable(s) {
+        return Ok(if object_var_parsing {
+            UnresolvedTerm::var(s)
+        } else {
+            UnresolvedTerm::string(s)
+        });
+    }
+    Ok(UnresolvedTerm::iri(ctx.expand_type(s)?))
+}
+
 fn parse_object_value(
     s: &str,
     ctx: &JsonLdParseCtx,
@@ -1860,16 +1951,28 @@ fn parse_object_value(
             Ok(UnresolvedTerm::string(s))
         }
     } else {
-        // Expand as IRI
-        let (expanded, _) = ctx.expand_vocab(s)?;
+        // A reference, resolved as an `@id`.
+        let (expanded, _) = ctx.expand_id(s)?;
         Ok(UnresolvedTerm::iri(expanded))
     }
+}
+
+/// How a property's string value is read.
+#[derive(Clone, Copy)]
+enum StringValue {
+    Literal,
+    /// A reference under a term typed `@id`: resolved as an `@id`, against
+    /// `@base`.
+    Id,
+    /// A reference under a term typed `@vocab`, or a class: resolved as a
+    /// `@type`, against `@vocab` and otherwise `@base`.
+    Vocab,
 }
 
 /// Parse a JSON value to an UnresolvedTerm
 fn parse_json_value(
     value: &JsonValue,
-    is_ref_type: bool,
+    string_value: StringValue,
     ctx: &JsonLdParseCtx,
     object_var_parsing: bool,
 ) -> Result<UnresolvedTerm> {
@@ -1881,17 +1984,16 @@ fn parse_json_value(
                 } else {
                     Ok(UnresolvedTerm::string(s))
                 }
-            } else if is_ref_type {
-                // This is a reference - expand as IRI
-                let (expanded, _) = ctx.expand_vocab(s)?;
-                Ok(UnresolvedTerm::iri(expanded))
             } else {
-                // Plain string literal
-                Ok(UnresolvedTerm::string(s))
+                match string_value {
+                    StringValue::Literal => Ok(UnresolvedTerm::string(s)),
+                    StringValue::Id => Ok(UnresolvedTerm::iri(ctx.expand_id(s)?.0)),
+                    StringValue::Vocab => Ok(UnresolvedTerm::iri(ctx.expand_type(s)?)),
+                }
             }
         }
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if let Some(i) = fluree_graph_ir::json_integer(n) {
                 Ok(UnresolvedTerm::long(i))
             } else if let Some(f) = n.as_f64() {
                 Ok(UnresolvedTerm::double(f))
@@ -1950,7 +2052,7 @@ fn parse_path_alias_usage(
                 UnresolvedTerm::var(s)
             } else {
                 // Treat as IRI reference (property paths traverse refs)
-                let (expanded, _) = ctx.expand_vocab(s)?;
+                let (expanded, _) = ctx.expand_id(s)?;
                 UnresolvedTerm::iri(expanded)
             }
         }
@@ -1969,7 +2071,7 @@ fn parse_path_alias_usage(
             if is_variable(id_str) {
                 UnresolvedTerm::var(id_str)
             } else {
-                let (expanded, _) = ctx.expand_vocab(id_str)?;
+                let (expanded, _) = ctx.expand_id(id_str)?;
                 UnresolvedTerm::iri(expanded)
             }
         }

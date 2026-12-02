@@ -37,11 +37,10 @@
 use crate::error::{IndexerError, Result};
 use crate::gc::collector::PrevIndexChainWalk;
 use fluree_db_binary_index::ChainCasIds;
-use fluree_db_core::storage::{candidate_addresses, content_store_for, ContentStore};
-use fluree_db_core::{ContentId, LedgerId, LedgerName, Storage};
+use fluree_db_core::storage::{candidate_addresses, ContentStore};
+use fluree_db_core::{ContentId, LedgerId, Storage, StorageBackend, StorageNamespace, StorageRoot};
 use fluree_db_nameservice::NsRecord;
 use std::collections::HashSet;
-use std::path::Path;
 
 /// Addresses per batch delete. Matches the S3 `DeleteObjects` maximum, so
 /// on an object store a batch is one request.
@@ -65,10 +64,23 @@ const BRANCH_WALK_CONCURRENCY: usize = 8;
 /// missing one branch would orphan dicts that branch still reads.
 #[derive(Debug, Clone)]
 pub struct BranchIndexHead {
-    /// Full ledger id (`name:branch`), which selects the storage prefix.
+    /// Full ledger id (`name:branch`).
     pub ledger_id: LedgerId,
+    /// Where the branch's artifacts live.
+    pub namespace: StorageNamespace,
     /// The branch's published index root, when it has one.
     pub index_head_id: Option<ContentId>,
+}
+
+impl BranchIndexHead {
+    /// The branch as `record` describes it.
+    pub fn of(record: &NsRecord) -> Self {
+        Self {
+            ledger_id: record.ledger_id.clone(),
+            namespace: record.storage_namespace(),
+            index_head_id: record.index_head_id.clone(),
+        }
+    }
 }
 
 /// Index artifacts a sweep would reclaim, and what it examined to decide.
@@ -91,36 +103,62 @@ pub struct SweepResult {
     pub failures: Vec<(String, String)>,
 }
 
-/// Determine which index artifacts under `ledger_name` are orphaned.
+/// Determine which index artifacts under the ledger's `root` are orphaned.
 ///
 /// Returns a plan; nothing is deleted. Callers that intend to reclaim must
 /// hold the ledger's index build excluded for the whole span of planning and
 /// deleting — a build publishes its artifacts before the root that references
 /// them, so a concurrent build's output is indistinguishable from an orphan.
 ///
-/// `artifact_cache_dir` serves root reads from the local disk cache that
-/// builds and the collector already populate, turning the walk's one read per
-/// root into a local hit. Cached roots outlive their blobs in two cases —
-/// a crash between a release and its cache eviction, or a release by another
-/// process — so a cached chain can run past where storage ends it. The walk
-/// stops there anyway; see [`chain_cas_ids`].
+/// The chains are read through `backend`'s content stores, so a remote
+/// backend fronted by the disk cache serves roots that builds and the
+/// collector already populated as local hits. Cached roots outlive their blobs
+/// in two cases — a crash between a release and its cache eviction, or a
+/// release by another process — so a cached chain can run past where storage
+/// ends it. The walk stops there anyway; see [`chain_cas_ids`]. `storage` is
+/// what the sweep lists, and what its plan deletes from.
 ///
 /// The sweep is also a bulk writer of that cache: every root in the chain is
-/// written on its first read, and with no `data_dir` configured the directory
-/// is the one the read path uses for leaves. The cache evicts by write order
-/// rather than access order, so a long chain that fills the budget evicts the
-/// longest-resident leaves first, which are the hot ones. Query latency that
-/// dips after a sweep on a full cache is that, not a fault in the sweep.
+/// written on its first read, into the directory the read path uses for
+/// leaves. The cache evicts by write order rather than access order, so a
+/// long chain that fills the budget evicts the longest-resident leaves first,
+/// which are the hot ones. Query latency that dips after a sweep on a full
+/// cache is that, not a fault in the sweep.
 ///
-/// `nested` names the other ledgers whose storage can sit under this one's
-/// prefixes (see [`nested_ledgers`]); their files are never this ledger's
-/// orphans.
+/// `nested` names the branches of other ledgers whose storage can sit under
+/// this one's prefixes (see [`nested_namespaces`]); their files are never this
+/// ledger's orphans.
 pub async fn plan_sweep<S>(
     storage: &S,
-    ledger_name: &LedgerName,
+    backend: &StorageBackend,
+    root: &StorageRoot,
     branches: &[BranchIndexHead],
-    nested: &[LedgerId],
-    artifact_cache_dir: Option<&Path>,
+    nested: &[StorageNamespace],
+) -> Result<SweepPlan>
+where
+    S: Storage + Clone,
+{
+    plan_sweep_with(storage, backend, root, branches, &[], nested).await
+}
+
+/// Files a namespace keeps outside its `index/` that a sweep also reclaims:
+/// the folders to list, and the ids in them that are live.
+#[derive(Clone, Debug)]
+pub struct ExtraSweepFiles {
+    pub namespace: StorageNamespace,
+    pub folders: Vec<&'static str>,
+    pub live: Vec<ContentId>,
+}
+
+/// [`plan_sweep`], also listing `extra`'s folders and keeping their live
+/// files.
+pub async fn plan_sweep_with<S>(
+    storage: &S,
+    backend: &StorageBackend,
+    root: &StorageRoot,
+    branches: &[BranchIndexHead],
+    extra: &[ExtraSweepFiles],
+    nested: &[StorageNamespace],
 ) -> Result<SweepPlan>
 where
     S: Storage + Clone,
@@ -130,10 +168,32 @@ where
     // Walking the chains and listing the prefixes touch disjoint storage and
     // neither informs the other, so planning waits for the slower of the two
     // rather than their sum.
-    let (live, scanned) = futures::try_join!(
-        live_addresses(storage, &method, branches, artifact_cache_dir),
-        swept_addresses(storage, &method, ledger_name, branches, nested),
+    let (mut live, mut scanned) = futures::try_join!(
+        live_addresses(backend, &method, branches),
+        swept_addresses(storage, &method, root, branches, nested),
     )?;
+    for files in extra {
+        for id in &files.live {
+            let candidates = candidate_addresses(&method, &files.namespace, id);
+            if candidates.is_empty() {
+                return Err(IndexerError::StorageRead(format!(
+                    "cannot locate CID {id} (unrecognised codec {}); refusing to sweep",
+                    id.codec()
+                )));
+            }
+            live.extend(candidates);
+        }
+        for folder in &files.folders {
+            let prefix = format!(
+                "fluree:{method}://{}/{folder}/",
+                files.namespace.branch_prefix()
+            );
+            let listed = storage.list_prefix(&prefix).await.map_err(|e| {
+                IndexerError::StorageRead(format!("cannot list {prefix}: {e}; refusing to sweep"))
+            })?;
+            scanned.extend(listed);
+        }
+    }
 
     // The difference is only sound if the listing names files the way the
     // live set does. A listing in another form (a Windows path's `\` once)
@@ -144,7 +204,7 @@ where
         let Some(head) = branch.index_head_id.as_ref() else {
             continue;
         };
-        let listed = candidate_addresses(&method, &branch.ledger_id, head)
+        let listed = candidate_addresses(&method, &branch.namespace, head)
             .iter()
             .any(|address| scanned.contains(address));
         if !listed {
@@ -160,7 +220,7 @@ where
     orphans.sort();
 
     tracing::debug!(
-        ledger_name = %ledger_name,
+        root = %root,
         branches = branches.len(),
         scanned = scanned.len(),
         live = live.len(),
@@ -189,6 +249,20 @@ pub async fn execute_sweep<S>(storage: &S, plan: &SweepPlan) -> SweepResult
 where
     S: Storage,
 {
+    execute_sweep_while(storage, plan, &|| true).await
+}
+
+/// [`execute_sweep`], issuing each batch of deletes only while `held` says
+/// the exclusion the plan relies on still stands — an index fence window can
+/// lapse. Deletes not issued are recorded as failures, for the next run.
+pub async fn execute_sweep_while<S>(
+    storage: &S,
+    plan: &SweepPlan,
+    held: &(dyn Fn() -> bool + Sync),
+) -> SweepResult
+where
+    S: Storage,
+{
     use futures::stream::StreamExt;
 
     // A backlog is the whole reason a sweep runs, so the delete count is the
@@ -198,12 +272,24 @@ where
     // These are address deletes, not releases: the plan comes from a storage
     // listing and carries no CID, so nothing here evicts a cached copy. An
     // orphan is a blob no index chain reaches, so no later walk reads the
-    // entry it leaves behind; `evict_cached_cid`'s doc lists this among the
-    // states the cache does not clear.
+    // entry it leaves behind.
     let batches: Vec<_> = plan
         .orphans
         .chunks(RELEASE_BATCH)
-        .map(|chunk| storage.delete_many(chunk))
+        .map(|chunk| async move {
+            if !held() {
+                return chunk
+                    .iter()
+                    .map(|address| {
+                        let lapsed = fluree_db_core::Error::io(
+                            "the sweep's index fence window lapsed".to_string(),
+                        );
+                        (address.clone(), lapsed)
+                    })
+                    .collect();
+            }
+            storage.delete_many(chunk).await
+        })
         .collect();
     let failed: Vec<Vec<(String, fluree_db_core::Error)>> = futures::stream::iter(batches)
         .buffer_unordered(RELEASE_CONCURRENCY)
@@ -237,20 +323,16 @@ where
 /// Walks each branch's full chain rather than only its retained window: a root
 /// past retention is still referenced until the collector truncates it, and
 /// treating it as orphaned here would race that decision.
-async fn live_addresses<S>(
-    storage: &S,
+async fn live_addresses(
+    backend: &StorageBackend,
     method: &str,
     branches: &[BranchIndexHead],
-    artifact_cache_dir: Option<&Path>,
-) -> Result<HashSet<String>>
-where
-    S: Storage + Clone,
-{
+) -> Result<HashSet<String>> {
     use futures::stream::{StreamExt, TryStreamExt};
 
     let walks: Vec<_> = branches
         .iter()
-        .map(|branch| branch_live_addresses(storage, method, branch, artifact_cache_dir))
+        .map(|branch| branch_live_addresses(backend, method, branch))
         .collect();
 
     futures::stream::iter(walks)
@@ -263,27 +345,23 @@ where
 }
 
 /// Every address one branch's index chain reaches.
-async fn branch_live_addresses<S>(
-    storage: &S,
+async fn branch_live_addresses(
+    backend: &StorageBackend,
     method: &str,
     branch: &BranchIndexHead,
-    artifact_cache_dir: Option<&Path>,
-) -> Result<HashSet<String>>
-where
-    S: Storage + Clone,
-{
+) -> Result<HashSet<String>> {
     let Some(head) = branch.index_head_id.as_ref() else {
         return Ok(HashSet::new());
     };
-    let store = content_store_for(storage.clone(), &branch.ledger_id);
-    let reachable = chain_cas_ids(&store, head, &branch.ledger_id, artifact_cache_dir).await?;
+    let store = backend.content_store(&branch.namespace);
+    let reachable = chain_cas_ids(store.as_ref(), head, &branch.ledger_id).await?;
 
     let mut addresses = HashSet::new();
     for id in &reachable {
         // An unrecognised codec is fatal rather than skipped: the sweep
         // cannot locate the blob, so it cannot establish that any address
         // is safe to delete.
-        let candidates = candidate_addresses(method, &branch.ledger_id, id);
+        let candidates = candidate_addresses(method, &branch.namespace, id);
         if candidates.is_empty() {
             return Err(IndexerError::StorageRead(format!(
                 "cannot locate CID {id} (unrecognised codec {}); refusing to sweep",
@@ -321,17 +399,13 @@ where
 /// for a later run, which is the direction that costs a deferral rather than
 /// a live artifact. The roots beyond the ending were already unreachable and
 /// contribute nothing either way.
-async fn chain_cas_ids<C>(
-    store: &C,
+async fn chain_cas_ids(
+    store: &dyn ContentStore,
     head: &ContentId,
     ledger_id: &str,
-    artifact_cache_dir: Option<&Path>,
-) -> Result<HashSet<ContentId>>
-where
-    C: ContentStore,
-{
+) -> Result<HashSet<ContentId>> {
     let mut chain_ids = ChainCasIds::new();
-    let mut walk = PrevIndexChainWalk::new(store, head, artifact_cache_dir);
+    let mut walk = PrevIndexChainWalk::new(store, head);
     let mut expanded_any = false;
 
     // One root at a time: only the CIDs outlive each step, so a long chain
@@ -388,9 +462,9 @@ where
 async fn swept_addresses<S>(
     storage: &S,
     method: &str,
-    ledger_name: &LedgerName,
+    root: &StorageRoot,
     branches: &[BranchIndexHead],
-    nested: &[LedgerId],
+    nested: &[StorageNamespace],
 ) -> Result<HashSet<String>>
 where
     S: Storage,
@@ -399,13 +473,10 @@ where
     for branch in branches {
         prefixes.push(format!(
             "fluree:{method}://{}/index/",
-            branch.ledger_id.path_prefix()
+            branch.namespace.branch_prefix()
         ));
     }
-    prefixes.push(format!(
-        "fluree:{method}://{}/dicts/",
-        ledger_name.shared_prefix()
-    ));
+    prefixes.push(format!("fluree:{method}://{}/dicts/", root.shared_prefix()));
     let foreign = nested_prefixes(method, nested);
 
     let mut scanned = HashSet::new();
@@ -424,23 +495,24 @@ where
 }
 
 /// Address prefixes that `nested` ledgers own: each branch's directory and
-/// the ledger's `@shared/` namespace. Not the whole name, which for a ledger
-/// named `{parent}/{branch}` is the parent branch's own directory.
+/// the ledger's `@shared/` namespace. Not the whole root: a root at the
+/// name, for a ledger named `{parent}/{branch}`, is the parent branch's own
+/// directory.
 ///
 /// A branch an earlier release let begin with `/` has the prefix
-/// `{name}//{branch}`. A backend that keeps keys verbatim lists it that way
-/// and a filesystem lists `{name}/{branch}`, so both spellings are owned.
-pub fn nested_prefixes(method: &str, nested: &[LedgerId]) -> Vec<String> {
+/// `{root}//{branch}`. A backend that keeps keys verbatim lists it that way
+/// and a filesystem lists `{root}/{branch}`, so both spellings are owned.
+pub fn nested_prefixes(method: &str, nested: &[StorageNamespace]) -> Vec<String> {
     let mut prefixes: Vec<String> = nested
         .iter()
-        .flat_map(|id| [id.path_prefix(), id.shared_prefix()])
+        .flat_map(|namespace| [namespace.branch_prefix(), namespace.shared_prefix()])
         .flat_map(|prefix| {
             let collapsed = prefix
                 .split('/')
                 .filter(|segment| !segment.is_empty())
                 .collect::<Vec<_>>()
                 .join("/");
-            [collapsed, prefix]
+            [collapsed, prefix.to_string()]
         })
         .map(|prefix| format!("fluree:{method}://{prefix}/"))
         .collect();
@@ -449,20 +521,39 @@ pub fn nested_prefixes(method: &str, nested: &[LedgerId]) -> Vec<String> {
     prefixes
 }
 
-/// The ledgers whose storage can nest under `ledger_name`'s: every recorded
-/// ledger (retracted included) whose name extends `ledger_name/`.
-pub fn nested_ledgers(records: &[NsRecord], ledger_name: &LedgerName) -> Vec<LedgerId> {
-    let prefix = format!("{ledger_name}/");
-    records
+/// Of `namespaces`, the branches of every ledger that keeps storage, those
+/// that can nest under `root`: the ones whose root extends `root/`.
+pub fn nested_namespaces(
+    namespaces: &[StorageNamespace],
+    root: &StorageRoot,
+) -> Vec<StorageNamespace> {
+    let prefix = format!("{root}/");
+    let mut nested: Vec<StorageNamespace> = namespaces
         .iter()
-        .filter(|r| r.ledger_id.name().starts_with(&prefix))
-        .map(|r| r.ledger_id.clone())
-        .collect()
+        .filter(|namespace| namespace.root().as_str().starts_with(&prefix))
+        .cloned()
+        .collect();
+    nested.sort_by(|a, b| a.branch_prefix().cmp(b.branch_prefix()));
+    nested.dedup();
+    nested
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backend_of<S: Storage + Clone + 'static>(storage: &S) -> StorageBackend {
+        StorageBackend::Managed(std::sync::Arc::new(storage.clone()))
+    }
+
+    /// `storage` fronted by the disk cache at `cache_dir`, as a remote
+    /// storage is assembled.
+    fn cached_backend<S: Storage + Clone + 'static>(
+        storage: &S,
+        cache_dir: &std::path::Path,
+    ) -> StorageBackend {
+        backend_of(storage).with_disk_cache(cache_dir)
+    }
     use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
     use fluree_db_binary_index::BinaryPrevIndexRef;
     use fluree_db_core::content_kind::DictKind;
@@ -472,8 +563,8 @@ mod tests {
 
     const NAME: &str = "mydb";
 
-    fn name(s: &str) -> LedgerName {
-        LedgerName::parse(s).unwrap()
+    fn root(s: &str) -> StorageRoot {
+        StorageRoot::parse(s).unwrap()
     }
     const MAIN: &str = "mydb:main";
 
@@ -530,7 +621,7 @@ mod tests {
             // and lands at an address of its own.
             let manifest = fluree_db_binary_index::format::branch::build_branch_bytes(
                 fluree_db_binary_index::RunSortOrder::Spot,
-                t as u16,
+                t as fluree_db_core::GraphId,
                 &[],
             );
             let (branch_cid, branch_addr) =
@@ -565,6 +656,7 @@ mod tests {
             .iter()
             .map(|(ledger_id, head)| BranchIndexHead {
                 ledger_id: LedgerId::parse(ledger_id).unwrap(),
+                namespace: StorageNamespace::parse_legacy(ledger_id).unwrap(),
                 index_head_id: (*head).cloned(),
             })
             .collect()
@@ -607,7 +699,7 @@ mod tests {
         }
 
         let branches = heads(&[(MAIN, roots.last())]);
-        let unaware = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let unaware = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
         for addr in [&child_commit, &child_dict] {
@@ -617,15 +709,24 @@ mod tests {
             );
         }
 
-        let records = [
-            fluree_db_nameservice::NsRecord::new(MAIN),
-            fluree_db_nameservice::NsRecord::new(&child),
+        let namespaces = [
+            StorageNamespace::parse_legacy(MAIN).unwrap(),
+            StorageNamespace::legacy(&child),
         ];
-        let nested = nested_ledgers(&records, &name(NAME));
-        assert_eq!(nested, vec![child]);
-        let plan = plan_sweep(&storage, &name(NAME), &branches, &nested, None)
-            .await
-            .unwrap();
+        let nested = nested_namespaces(&namespaces, &root(NAME));
+        assert_eq!(
+            nested,
+            [StorageNamespace::parse_legacy("mydb/main/index/child:main").unwrap()]
+        );
+        let plan = plan_sweep(
+            &storage,
+            &backend_of(&storage),
+            &root(NAME),
+            &branches,
+            &nested,
+        )
+        .await
+        .unwrap();
         for addr in [&child_commit, &child_dict] {
             assert!(
                 !plan.orphans.contains(addr),
@@ -645,20 +746,29 @@ mod tests {
         storage.write_bytes(&orphan, b"leaf").await.unwrap();
         let branches = heads(&[(MAIN, roots.last())]);
 
-        let unaware = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let unaware = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
         assert!(unaware.orphans.contains(&orphan), "fixture has no orphan");
 
-        let records = [
-            fluree_db_nameservice::NsRecord::new(MAIN),
-            fluree_db_nameservice::NsRecord::new("mydb/main:trunk"),
+        let namespaces = [
+            StorageNamespace::parse_legacy(MAIN).unwrap(),
+            StorageNamespace::parse_legacy("mydb/main:trunk").unwrap(),
         ];
-        let nested = nested_ledgers(&records, &name(NAME));
-        assert_eq!(nested, [LedgerId::parse("mydb/main:trunk").unwrap()]);
-        let plan = plan_sweep(&storage, &name(NAME), &branches, &nested, None)
-            .await
-            .unwrap();
+        let nested = nested_namespaces(&namespaces, &root(NAME));
+        assert_eq!(
+            nested,
+            [StorageNamespace::parse_legacy("mydb/main:trunk").unwrap()]
+        );
+        let plan = plan_sweep(
+            &storage,
+            &backend_of(&storage),
+            &root(NAME),
+            &branches,
+            &nested,
+        )
+        .await
+        .unwrap();
         assert!(plan.orphans.contains(&orphan), "{:?}", plan.orphans);
     }
 
@@ -680,10 +790,10 @@ mod tests {
 
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await
         .unwrap();
@@ -745,12 +855,18 @@ mod tests {
         let branches = heads(&[(MAIN, roots.last())]);
         let cache_dir = empty_cache_dir("parity");
 
-        let uncached = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let uncached = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
-        let cached = plan_sweep(&storage, &name(NAME), &branches, &[], Some(&cache_dir))
-            .await
-            .unwrap();
+        let cached = plan_sweep(
+            &storage,
+            &cached_backend(&storage, &cache_dir),
+            &root(NAME),
+            &branches,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_cache_populated(&cache_dir);
 
         assert_eq!(cached.orphans, uncached.orphans);
@@ -787,23 +903,44 @@ mod tests {
         // and the manifest it routed through the way the collector does —
         // but *without* evicting either from the cache, which is what a crash
         // between the two leaves behind.
-        plan_sweep(&storage, &name(NAME), &branches, &[], Some(&cache_dir))
-            .await
-            .unwrap();
+        plan_sweep(
+            &storage,
+            &cached_backend(&storage, &cache_dir),
+            &root(NAME),
+            &branches,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_cache_populated(&cache_dir);
 
         let (oldest_root, oldest_manifest_addr) = &chain[0];
-        let oldest_addr = candidate_addresses("memory", MAIN, oldest_root)[0].clone();
+        let oldest_addr = candidate_addresses(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            oldest_root,
+        )[0]
+        .clone();
         storage.delete(&oldest_addr).await.unwrap();
         storage.delete(oldest_manifest_addr).await.unwrap();
 
-        let cached = plan_sweep(&storage, &name(NAME), &branches, &[], Some(&cache_dir))
-            .await
-            .expect("a released root ends the chain rather than failing the plan");
+        let cached = plan_sweep(
+            &storage,
+            &cached_backend(&storage, &cache_dir),
+            &root(NAME),
+            &branches,
+            &[],
+        )
+        .await
+        .expect("a released root ends the chain rather than failing the plan");
 
         // The retained roots are still reachable, so nothing live is claimed.
         for (root, manifest_addr) in &chain[1..] {
-            let root_addr = &candidate_addresses("memory", MAIN, root)[0];
+            let root_addr = &candidate_addresses(
+                "memory",
+                &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+                root,
+            )[0];
             assert!(
                 !cached.orphans.contains(root_addr),
                 "a root the chain still reaches must stay live"
@@ -839,9 +976,15 @@ mod tests {
         let branches = heads(&[(MAIN, head)]);
         let cache_dir = empty_cache_dir("released-head");
 
-        plan_sweep(&storage, &name(NAME), &branches, &[], Some(&cache_dir))
-            .await
-            .unwrap();
+        plan_sweep(
+            &storage,
+            &cached_backend(&storage, &cache_dir),
+            &root(NAME),
+            &branches,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_cache_populated(&cache_dir);
 
         // Release the head and the manifest it routes through, leaving the
@@ -849,11 +992,23 @@ mod tests {
         // configuration; it is the shape a lifecycle rule, an operator
         // cleanup, or a partial restore leaves.
         let (head_root, head_manifest_addr) = chain.last().unwrap();
-        let head_addr = candidate_addresses("memory", MAIN, head_root)[0].clone();
+        let head_addr = candidate_addresses(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            head_root,
+        )[0]
+        .clone();
         storage.delete(&head_addr).await.unwrap();
         storage.delete(head_manifest_addr).await.unwrap();
 
-        let result = plan_sweep(&storage, &name(NAME), &branches, &[], Some(&cache_dir)).await;
+        let result = plan_sweep(
+            &storage,
+            &cached_backend(&storage, &cache_dir),
+            &root(NAME),
+            &branches,
+            &[],
+        )
+        .await;
 
         assert!(
             result.is_err(),
@@ -891,16 +1046,20 @@ mod tests {
 
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, Some(&severed))]),
             &[],
-            None,
         )
         .await
         .unwrap();
 
         for (t, root) in stranded.iter().enumerate() {
-            let addr = candidate_addresses("memory", MAIN, root);
+            let addr = candidate_addresses(
+                "memory",
+                &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+                root,
+            );
             assert!(
                 plan.orphans.contains(&addr[0]),
                 "pre-severance root t={} is unreachable and must be reclaimable",
@@ -943,15 +1102,19 @@ mod tests {
 
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, main_roots.last()), (feature, feature_roots.last())]),
             &[],
-            None,
         )
         .await
         .unwrap();
 
-        let feature_dict_addr = &candidate_addresses("memory", MAIN, &feature_dict)[0];
+        let feature_dict_addr = &candidate_addresses(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            &feature_dict,
+        )[0];
         assert!(
             !plan.orphans.contains(feature_dict_addr),
             "a dict the feature branch still references must not be reclaimed"
@@ -989,10 +1152,10 @@ mod tests {
         let roots = write_chain(&storage, MAIN, 2, &live).await;
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await
         .unwrap();
@@ -1018,8 +1181,12 @@ mod tests {
     async fn a_live_dict_at_its_legacy_address_survives() {
         let storage = MemoryStorage::new();
         let dict = dict_cid(b"legacy-dict");
-        let legacy =
-            legacy_dict_address("memory", MAIN, &dict).expect("dict CIDs carry a legacy address");
+        let legacy = legacy_dict_address(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            &dict,
+        )
+        .expect("dict CIDs carry a legacy address");
         // Written only at the pre-migration location.
         storage.write_bytes(&legacy, b"dict").await.unwrap();
 
@@ -1027,10 +1194,10 @@ mod tests {
 
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await
         .unwrap();
@@ -1070,7 +1237,7 @@ mod tests {
             .unwrap();
 
         let branches = heads(&[(MAIN, Some(&severed))]);
-        let plan = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let plan = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
         assert_eq!(plan.orphans.len(), 3, "the three stranded roots");
@@ -1088,7 +1255,7 @@ mod tests {
             "the dict it references survives"
         );
 
-        let after = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let after = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
         assert!(
@@ -1114,7 +1281,7 @@ mod tests {
             .unwrap();
 
         let branches = heads(&[(MAIN, Some(&severed))]);
-        let plan = plan_sweep(&storage, &name(NAME), &branches, &[], None)
+        let plan = plan_sweep(&storage, &backend_of(&storage), &root(NAME), &branches, &[])
             .await
             .unwrap();
         assert!(!plan.orphans.is_empty());
@@ -1183,12 +1350,12 @@ mod tests {
         async fn content_write_bytes_with_hash(
             &self,
             kind: ContentKind,
-            ledger_id: &str,
+            namespace: &fluree_db_core::StorageNamespace,
             content_hash_hex: &str,
             bytes: &[u8],
         ) -> fluree_db_core::Result<fluree_db_core::ContentWriteResult> {
             self.inner
-                .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+                .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
                 .await
         }
     }
@@ -1256,12 +1423,12 @@ mod tests {
         async fn content_write_bytes_with_hash(
             &self,
             kind: ContentKind,
-            ledger_id: &str,
+            namespace: &StorageNamespace,
             content_hash_hex: &str,
             bytes: &[u8],
         ) -> fluree_db_core::Result<fluree_db_core::ContentWriteResult> {
             self.0
-                .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+                .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
                 .await
         }
     }
@@ -1281,12 +1448,13 @@ mod tests {
         let dict = dict_cid(b"live-dict");
         let roots = write_chain(&inner, MAIN, 2, &dict).await;
 
+        let backend = backend_of(&inner);
         let result = plan_sweep(
             &BackslashListing(inner),
-            &name(NAME),
+            &backend,
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await;
 
@@ -1307,16 +1475,21 @@ mod tests {
         let roots = write_chain(&inner, MAIN, 3, &dict).await;
 
         let storage = FailsToReadOne {
-            address: candidate_addresses("memory", MAIN, &roots[1])[0].clone(),
+            address: candidate_addresses(
+                "memory",
+                &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+                &roots[1],
+            )[0]
+            .clone(),
             inner,
         };
 
         let result = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await;
 
@@ -1346,23 +1519,31 @@ mod tests {
         let roots = write_chain(&storage, MAIN, 3, &dict).await;
 
         // Simulate a prior GC having released the oldest root.
-        let oldest = candidate_addresses("memory", MAIN, &roots[0]);
+        let oldest = candidate_addresses(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            &roots[0],
+        );
         storage.delete(&oldest[0]).await.unwrap();
 
         let plan = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await
         .expect("a collected chain still plans");
 
         assert!(
-            !plan
-                .orphans
-                .contains(&candidate_addresses("memory", MAIN, &roots[1])[0]),
+            !plan.orphans.contains(
+                &candidate_addresses(
+                    "memory",
+                    &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+                    &roots[1]
+                )[0]
+            ),
             "roots still reachable above the truncation stay live"
         );
         assert!(
@@ -1381,7 +1562,11 @@ mod tests {
         let roots = write_chain(&storage, MAIN, 3, &dict).await;
 
         // Corrupt the middle root in place: still present, no longer decodable.
-        let middle = candidate_addresses("memory", MAIN, &roots[1]);
+        let middle = candidate_addresses(
+            "memory",
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+            &roots[1],
+        );
         storage
             .write_bytes(&middle[0], b"not a FIR6 root")
             .await
@@ -1389,10 +1574,10 @@ mod tests {
 
         let result = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, roots.last())]),
             &[],
-            None,
         )
         .await;
 
@@ -1411,10 +1596,10 @@ mod tests {
 
         let result = plan_sweep(
             &storage,
-            &name(NAME),
+            &backend_of(&storage),
+            &root(NAME),
             &heads(&[(MAIN, Some(&missing))]),
             &[],
-            None,
         )
         .await;
 

@@ -92,6 +92,14 @@ pub const DATATYPE_LIMIT_EXCEEDED: &str = "err:db/DatatypeLimitExceeded";
 /// Commit conflict (concurrent modification)
 pub const COMMIT_CONFLICT: &str = "err:db/CommitConflict";
 
+/// A write from a writer that loaded the ledger before it was dropped,
+/// restored or replaced; reloading the ledger is the only way forward
+pub const FENCED: &str = "err:db/Fenced";
+
+/// A create, drop, restore or purge refused because another holds the name
+/// or the dropped ledger; retrying once that finishes may succeed
+pub const LIFECYCLE_CONFLICT: &str = "err:db/LifecycleConflict";
+
 /// Every commit attempt the server made lost its race with other writers to
 /// the same ledger.
 ///
@@ -109,11 +117,23 @@ pub const COMMIT_CONTENTION: &str = "err:db/CommitContention";
 /// once the index loads.
 pub const INDEX_NOT_LOADED: &str = "err:db/IndexNotLoaded";
 
+/// A cluster's leadership changed while the write was in flight: the node it
+/// reached was no longer the leader, or a new leader's snapshot replaced the
+/// state the write was waiting on.
+///
+/// Retryable, surfaced as HTTP 503 with `Retry-After`. Retry with the same
+/// `Idempotency-Key`: the write may have committed.
+pub const LEADER_CHANGED: &str = "err:db/LeaderChanged";
+
 /// Empty transaction (no flakes)
 pub const EMPTY_TRANSACTION: &str = "err:db/EmptyTransaction";
 
 /// Graph source not found
 pub const GRAPH_SOURCE_NOT_FOUND: &str = "err:db/GraphSourceNotFound";
+
+/// A graph source over a ledger that was dropped and its name reused: it
+/// indexes nothing from the new ledger until it is recreated over it
+pub const GRAPH_SOURCE_SUSPENDED: &str = "err:db/GraphSourceSuspended";
 
 /// The graph source was dropped, so it can no longer be synced (HTTP 409)
 pub const GRAPH_SOURCE_RETRACTED: &str = "err:db/GraphSourceRetracted";
@@ -137,6 +157,12 @@ pub const GRAPH_NOT_FOUND: &str = "err:db/GraphNotFound";
 
 /// A commit reference that names no commit of the ledger
 pub const COMMIT_NOT_FOUND: &str = "err:db/CommitNotFound";
+
+/// A read needs history the ledger's retention suppressed (HTTP 410)
+pub const HISTORY_UNAVAILABLE: &str = "err:db/HistoryUnavailable";
+
+/// A replica cannot confirm it holds a ledger's current removal journal (HTTP 503)
+pub const REPLICA_NOT_CURRENT: &str = "err:db/ReplicaNotCurrent";
 
 /// Graph source index stale
 pub const GRAPH_SOURCE_STALE: &str = "err:db/GraphSourceStale";
@@ -349,6 +375,9 @@ pub const BM25: &str = "err:system/Bm25Error";
 
 /// Index timeout
 pub const INDEX_TIMEOUT: &str = "err:system/IndexTimeout";
+
+/// A `strict` reasoning query found no reasoning index at its snapshot in time
+pub const REASONING_INDEX_NOT_READY: &str = "err:query/ReasoningIndexNotReady";
 
 /// Indexing disabled
 pub const INDEXING_DISABLED: &str = "err:system/IndexingDisabled";

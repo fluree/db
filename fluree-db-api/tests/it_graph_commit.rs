@@ -17,7 +17,7 @@ async fn seed_two_commits(
     fluree: &MemoryFluree,
     ledger_id: &str,
 ) -> (fluree_db_api::LedgerState, i64, i64) {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     let tx1 = json!({
         "@context": {"ex": "http://example.org/"},
@@ -160,7 +160,7 @@ async fn commit_t_resolves_indexed_commit_from_txn_meta_post_lookup() {
 /// Seed a ledger with users, identity, and policy rules for SSN restriction.
 /// Returns the ledger state after setup (t=1) with policies loaded.
 async fn seed_ledger_with_policy(fluree: &MemoryFluree, ledger_id: &str) -> (LedgerState, i64) {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     // Insert users + identity + policies in one transaction
     let setup = json!({
@@ -249,6 +249,59 @@ async fn commit_show_without_policy_returns_all_flakes() {
         ssn_flakes.len(),
         2,
         "unfiltered should see both SSN flakes, got: {ssn_flakes:?}"
+    );
+}
+
+#[tokio::test]
+async fn commit_show_resolves_triple_terms() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/commit-show-triple-terms:main";
+    let turtle = r#"
+        @prefix ex: <http://example.org/> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        ex:claim rdf:reifies <<( ex:carol ex:says <<( ex:dave ex:label "hi"@en )>> )>> .
+    "#;
+    let t = fluree
+        .insert_turtle(genesis_ledger(&fluree, ledger_id).await, turtle)
+        .await
+        .expect("insert")
+        .ledger
+        .t();
+
+    let detail = fluree
+        .graph(ledger_id)
+        .commit_t(t)
+        .execute()
+        .await
+        .expect("commit show");
+    let link = detail
+        .flakes
+        .iter()
+        .find(|f| f.p.ends_with("reifies"))
+        .expect("the rdf:reifies link");
+    // A triple term is the flake tuple it names, without the operation.
+    let ex = |name: &str| format!("http://example.org/{name}");
+    let triple_term = "https://ns.flur.ee/db#tripleTerm";
+    assert_eq!(
+        serde_json::to_value(link).unwrap(),
+        json!([
+            ex("claim"),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies",
+            [
+                ex("carol"),
+                ex("says"),
+                [
+                    ex("dave"),
+                    ex("label"),
+                    "hi",
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+                    {"lang": "en"}
+                ],
+                triple_term
+            ],
+            triple_term,
+            true
+        ])
     );
 }
 
@@ -378,7 +431,7 @@ async fn commit_show_prefix_with_identity_filters_flakes_by_policy() {
     // Extract the SHA-256 hex digest from the CID, then take a prefix.
     // resolve_commit_prefix expects a hex digest prefix, not a CID string prefix.
     let cid: ContentId = by_t.id.parse().expect("parse CID");
-    let hex_digest = cid.digest_hex();
+    let hex_digest = cid.address_digest();
     let prefix = &hex_digest[..12];
 
     // Resolve via prefix WITHOUT policy → should see both SSNs

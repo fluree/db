@@ -537,6 +537,7 @@ async fn graph_source_storage_applies_the_instances_identity_context() {
         delete: None,
         order_by: None,
         model: None,
+        model_instance: None,
         default_allow: None,
     };
     let resolved = base
@@ -680,6 +681,7 @@ async fn an_endpoint_override_cannot_redirect_an_allowlisted_ambient_read() {
         delete: None,
         order_by: None,
         model: None,
+        model_instance: None,
         default_allow: None,
     };
     let err = crate::FlureeBuilder::memory()
@@ -750,6 +752,7 @@ async fn a_catalog_cannot_place_a_table_on_the_local_filesystem() {
         delete: None,
         order_by: None,
         model: None,
+        model_instance: None,
         default_allow: None,
     };
     let err = crate::FlureeBuilder::memory()
@@ -833,6 +836,7 @@ async fn tenants_whose_resolvers_differ_only_in_scope_id_share_no_client_or_cach
         delete: None,
         order_by: None,
         model: None,
+        model_instance: None,
         default_allow: None,
     };
     let raw = config.to_json().unwrap();

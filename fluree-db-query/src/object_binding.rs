@@ -8,14 +8,6 @@ use fluree_db_core::{DatatypeConstraint, FlakeValue, GraphId, Sid, NO_ARENA_GRAP
 use fluree_vocab::xsd_names;
 use std::sync::{Arc, OnceLock};
 
-fn encoded_i_val(o_i: u32) -> i32 {
-    if o_i == u32::MAX {
-        i32::MIN
-    } else {
-        o_i as i32
-    }
-}
-
 /// Encoded representation for an inline numeric o_type, or `None` if the type
 /// has no well-known `dt_id` and must stay on the materialized path.
 ///
@@ -64,7 +56,7 @@ pub(crate) fn inline_numeric_encoded_lit(
     o_type: u16,
     o_key: u64,
     p_id: u32,
-    o_i: u32,
+    o_i: u64,
     t: i64,
 ) -> Option<Binding> {
     inline_numeric_encoding(o_type).map(|(o_kind, dt_id)| Binding::EncodedLit {
@@ -73,7 +65,7 @@ pub(crate) fn inline_numeric_encoded_lit(
         p_id,
         dt_id,
         lang_id: 0,
-        i_val: encoded_i_val(o_i),
+        i_val: o_i,
         t,
         arena_g_id: NO_ARENA_GRAPH,
     })
@@ -94,7 +86,7 @@ pub(crate) fn late_materialized_object_binding(
     o_key: u64,
     p_id: u32,
     t: i64,
-    o_i: u32,
+    o_i: u64,
     op: Option<bool>,
     g_id: GraphId,
 ) -> Option<Binding> {
@@ -138,7 +130,7 @@ pub(crate) fn late_materialized_object_binding(
                 p_id,
                 dt_id,
                 lang_id,
-                i_val: encoded_i_val(o_i),
+                i_val: o_i,
                 t,
                 arena_g_id: NO_ARENA_GRAPH,
             })
@@ -149,7 +141,7 @@ pub(crate) fn late_materialized_object_binding(
             p_id,
             dt_id: DatatypeDictId::JSON.as_u16(),
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
             arena_g_id: NO_ARENA_GRAPH,
         }),
@@ -159,23 +151,44 @@ pub(crate) fn late_materialized_object_binding(
             p_id,
             dt_id: DatatypeDictId::VECTOR.as_u16(),
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
             arena_g_id: g_id,
         }),
-        // The arena holds overflow integers and decimals alike, so `dt_id` is
-        // a placeholder: decode, then resolve via
-        // `BinaryIndexStore::resolve_dt_id_sid_for_value`.
-        DecodeKind::NumBigArena => Some(Binding::EncodedLit {
-            o_kind: ObjKind::NUM_BIG.as_u8(),
+        DecodeKind::TripleTermDict => Some(Binding::EncodedLit {
+            o_kind: ObjKind::TRIPLE_TERM.as_u8(),
             o_key,
             p_id,
-            dt_id: DatatypeDictId::DECIMAL.as_u16(),
+            dt_id: 0,
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
-            arena_g_id: g_id,
+            arena_g_id: NO_ARENA_GRAPH,
         }),
+        // A typed `xsd:integer` or `xsd:decimal` carries its reserved
+        // `dt_id`. A by-value row (`NUM_BIG_OVERFLOW`, a `main` root) holds
+        // either, so it carries `NUM_BIG_BY_VALUE`, which
+        // `BinaryIndexStore::resolve_dt_id_sid_for_value` resolves from the
+        // decoded value. The other integer subtypes have no reserved `dt_id`
+        // and stay materialized, as `xsd:int` does.
+        DecodeKind::NumBigArena => {
+            let dt_id = match ot {
+                OType::NUM_BIG_INTEGER => DatatypeDictId::INTEGER,
+                OType::NUM_BIG_DECIMAL => DatatypeDictId::DECIMAL,
+                OType::NUM_BIG_OVERFLOW => DatatypeDictId::NUM_BIG_BY_VALUE,
+                _ => return None,
+            };
+            Some(Binding::EncodedLit {
+                o_kind: ObjKind::NUM_BIG.as_u8(),
+                o_key,
+                p_id,
+                dt_id: dt_id.as_u16(),
+                lang_id: 0,
+                i_val: o_i,
+                t,
+                arena_g_id: g_id,
+            })
+        }
         // Inline integer/float values whose datatype has a reserved dict id:
         // keep them encoded so they hash/compare/clone as cheap ints through
         // DISTINCT and joins, with materialization deferred to projection.
@@ -194,11 +207,18 @@ pub(crate) fn late_materialized_object_binding(
                 p_id,
                 dt_id,
                 lang_id: 0,
-                i_val: encoded_i_val(o_i),
+                i_val: o_i,
                 t,
                 arena_g_id: NO_ARENA_GRAPH,
             })
         }
+        // Inline decimals decode cheaply from `o_key` alone (no arena, unlike
+        // NUM_BIG), so we decline the encoded fast path and let the caller
+        // materialize a `FlakeValue::Decimal`. That keeps them on the ordinary
+        // value path for equality/aggregate surfaces, where they compare by
+        // canonical BigDecimal against decoded sources (VALUES, BIND, novelty,
+        // and arena-backed decimals on other roots).
+        DecodeKind::Decimal => None,
         _ => None,
     }
 }
@@ -340,6 +360,12 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
                         0,
                     )
                 }
+                // A link scan binds a term as its handle.
+                (FlakeValue::TripleTerm(term), _) => {
+                    let (_, handle) =
+                        crate::binary_scan::compose_term_handle(term, dicts.store, None).ok()?;
+                    (ObjKind::TRIPLE_TERM.as_u8(), handle, 0, 0)
+                }
                 _ => return None,
             };
             Some(Binding::EncodedLit {
@@ -348,7 +374,7 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
                 p_id: p_id.unwrap_or(0),
                 dt_id,
                 lang_id,
-                i_val: i32::MIN,
+                i_val: fluree_db_core::list_index::NONE,
                 t: t.unwrap_or(0),
                 arena_g_id: NO_ARENA_GRAPH,
             })
@@ -483,15 +509,19 @@ impl<'a> TermDicts<'a> {
         self.novel_subjects?.find_subject(ns_code, name)
     }
 
-    /// The string-dictionary id of `value`, persisted first, then novelty.
+    /// The string-dictionary id of `value`, novelty first, then persisted.
     /// `None` also when the dictionary cannot be read.
+    ///
+    /// The novelty dictionary holds only strings the persisted one doesn't,
+    /// so the order changes no answer; a novelty string skips the persisted
+    /// lookup, which for a long string hashes it to probe for a key the tree
+    /// can't hold.
     #[inline]
     fn string_id(&self, value: &str) -> Option<u32> {
-        match self.store.find_string_id(value) {
-            Ok(Some(str_id)) => Some(str_id),
-            Ok(None) => self.novel_strings?.find_string(value),
-            Err(_) => None,
+        if let Some(str_id) = self.novel_strings.and_then(|n| n.find_string(value)) {
+            return Some(str_id);
         }
+        self.store.find_string_id(value).ok().flatten()
     }
 
     /// [`IriId`] of persisted predicate `p_id`'s IRI.
@@ -938,6 +968,67 @@ impl ScopeCrossing {
             .map_err(|e| crate::error::QueryError::Internal(e.to_string()))
     }
 
+    /// Whether bindings leave the scope as they are: the outer context reads
+    /// the scope's store, so there is nothing to decode on the way out.
+    #[inline]
+    pub(crate) fn leaves_unchanged(&self) -> bool {
+        self.leave.is_none()
+    }
+
+    /// [`Self::leave`] for a column, or for `rows` of it. A column that
+    /// leaves unchanged is cloned without visiting each binding through
+    /// `leave`, as [`Self::enter_batch`] does on the way in.
+    pub(crate) fn leave_column(
+        &self,
+        column: &[Binding],
+        rows: Option<&[usize]>,
+    ) -> crate::error::Result<Vec<Binding>> {
+        use crate::group_aggregate::TryCollectVec;
+        match (rows, self.leaves_unchanged()) {
+            (None, true) => Ok(column.to_vec()),
+            (Some(rows), true) => Ok(rows.iter().map(|&row| column[row].clone()).collect()),
+            (None, false) => column
+                .iter()
+                .map(|b| self.leave(b.clone()))
+                .try_collect_vec(),
+            (Some(rows), false) => rows
+                .iter()
+                .map(|&row| self.leave(column[row].clone()))
+                .try_collect_vec(),
+        }
+    }
+
+    /// A batched scope's output in `schema`: the parent columns (the first
+    /// `parent_len`) as they came in, and the scope's own columns leaving
+    /// through [`Self::leave_column`]. When nothing decodes and `batch` holds
+    /// every column, the columns are moved out of it rather than copied.
+    pub(crate) fn leave_batch(
+        &self,
+        batch: crate::binding::Batch,
+        schema: &std::sync::Arc<[crate::var_registry::VarId]>,
+        parent_len: usize,
+    ) -> crate::error::Result<crate::binding::Batch> {
+        let moves = self.leaves_unchanged()
+            && schema.iter().enumerate().all(|(i, var)| {
+                // A repeated var would be dropped by `project_owned`.
+                batch.column(*var).is_some() && !schema[..i].contains(var)
+            });
+        if moves {
+            return Ok(batch.project_owned(schema));
+        }
+        let rows = batch.len();
+        let columns = schema
+            .iter()
+            .enumerate()
+            .map(|(i, var)| match batch.column(*var) {
+                Some(col) if i < parent_len => Ok(col.to_vec()),
+                Some(col) => self.leave_column(col, None),
+                None => Ok(vec![Binding::Unbound; rows]),
+            })
+            .collect::<crate::error::Result<Vec<Vec<Binding>>>>()?;
+        Ok(crate::binding::Batch::new(schema.clone(), columns)?)
+    }
+
     /// `binding`, bound inside the scope, decoded when the outer context
     /// cannot decode it.
     pub(crate) fn leave(&self, binding: Binding) -> crate::error::Result<Binding> {
@@ -991,6 +1082,129 @@ pub(crate) fn materialized_object_binding(
 mod tests {
     use super::*;
 
+    /// A column leaves a scope as it is when the crossing has nothing to
+    /// decode, whole or by rows. With a decoder, every encoded binding goes
+    /// through it, which over an empty store fails rather than passing a
+    /// store's id out to a context that can't read it; a decoded binding
+    /// passes either way.
+    #[test]
+    fn a_column_leaves_unchanged_only_when_nothing_decodes() {
+        let encoded = Binding::EncodedSid {
+            s_id: 7,
+            t: None,
+            op: None,
+        };
+        let decoded = Binding::lit(
+            fluree_db_core::FlakeValue::Long(1),
+            fluree_db_core::Sid::new(2, "long"),
+        );
+        let column = vec![encoded.clone(), decoded.clone(), encoded.clone()];
+
+        let same_store = ScopeCrossing {
+            enter: None,
+            leave: None,
+        };
+        assert!(same_store.leaves_unchanged());
+        assert_eq!(same_store.leave_column(&column, None).unwrap(), column);
+        assert_eq!(
+            same_store.leave_column(&column, Some(&[2, 1])).unwrap(),
+            vec![encoded.clone(), decoded.clone()]
+        );
+
+        let decoding = ScopeCrossing {
+            enter: None,
+            leave: Some(fluree_db_binary_index::TermView::new(
+                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty()),
+                None,
+            )),
+        };
+        assert!(!decoding.leaves_unchanged());
+        assert!(decoding.leave_column(&column, None).is_err());
+        assert!(decoding.leave_column(&column, Some(&[0])).is_err());
+        assert_eq!(
+            decoding.leave_column(&column, Some(&[1])).unwrap(),
+            vec![decoded]
+        );
+    }
+
+    /// A batch that leaves a scope unchanged has its columns moved out, not
+    /// copied: each output column is the input's own buffer, in the scope's
+    /// order. A column the batch lacks is still bound to nothing, and with a
+    /// decoder the scope's columns still go through it.
+    #[test]
+    fn a_batch_that_leaves_unchanged_moves_its_columns() {
+        use crate::binding::Batch;
+        use crate::var_registry::VarId;
+        use std::sync::Arc;
+
+        let long = |i: i64| {
+            Binding::lit(
+                fluree_db_core::FlakeValue::Long(i),
+                fluree_db_core::Sid::new(2, "long"),
+            )
+        };
+        let encoded = Binding::EncodedSid {
+            s_id: 7,
+            t: None,
+            op: None,
+        };
+        let (p, s, o, extra) = (VarId(0), VarId(1), VarId(2), VarId(9));
+        // The inner order differs from the scope's, with a column it drops.
+        let inner = || {
+            Batch::new(
+                Arc::from(vec![s, extra, p, o]),
+                vec![
+                    vec![long(1), long(2)],
+                    vec![long(9), long(9)],
+                    vec![encoded.clone(), encoded.clone()],
+                    vec![long(5), long(6)],
+                ],
+            )
+            .unwrap()
+        };
+        let buffer = |b: &Batch, v| b.column(v).unwrap().as_ptr();
+        let schema: Arc<[VarId]> = Arc::from(vec![p, s, o]);
+
+        let same_store = ScopeCrossing {
+            enter: None,
+            leave: None,
+        };
+        let batch = inner();
+        let before = [buffer(&batch, p), buffer(&batch, s), buffer(&batch, o)];
+        let out = same_store.leave_batch(batch, &schema, 1).unwrap();
+        assert_eq!(out.schema(), &schema[..]);
+        assert_eq!(
+            [buffer(&out, p), buffer(&out, s), buffer(&out, o)],
+            before,
+            "the columns are moved, not copied"
+        );
+        assert_eq!(out.column(s).unwrap(), &[long(1), long(2)]);
+
+        let missing: Arc<[VarId]> = Arc::from(vec![p, s, VarId(7)]);
+        let out = same_store.leave_batch(inner(), &missing, 1).unwrap();
+        assert_eq!(out.schema(), &missing[..]);
+        assert_eq!(
+            out.column(VarId(7)).unwrap(),
+            &[Binding::Unbound, Binding::Unbound]
+        );
+
+        let decoding = ScopeCrossing {
+            enter: None,
+            leave: Some(fluree_db_binary_index::TermView::new(
+                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty()),
+                None,
+            )),
+        };
+        // The encoded `p` is a parent column, which passes as it is.
+        let parent_first: Arc<[VarId]> = Arc::from(vec![p, s]);
+        let out = decoding.leave_batch(inner(), &parent_first, 1).unwrap();
+        assert_eq!(out.column(p).unwrap(), &[encoded.clone(), encoded.clone()]);
+        // As a scope column it goes through the decoder, which over an empty
+        // store fails rather than passing the store's id out.
+        let scope_first: Arc<[VarId]> = Arc::from(vec![s, p]);
+        assert!(decoding.leave_batch(inner(), &scope_first, 1).is_err());
+    }
+
     #[test]
     fn late_materialized_object_binding_keeps_dates_encoded() {
         let binding = late_materialized_object_binding(
@@ -998,7 +1212,7 @@ mod tests {
             12_345,
             7,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )
@@ -1018,13 +1232,33 @@ mod tests {
     }
 
     #[test]
+    fn late_materialized_object_binding_declines_inline_decimal() {
+        // Inline decimals decode cheaply, so the encoded fast path declines and
+        // the caller materializes a FlakeValue::Decimal — they never become an
+        // EncodedLit (which would need every equality surface to learn NUM_DEC).
+        use fluree_db_core::value_id::ObjKey;
+        let binding = late_materialized_object_binding(
+            OType::XSD_DECIMAL_INLINE.as_u16(),
+            ObjKey::encode_decimal(&"19.99".parse().unwrap())
+                .unwrap()
+                .as_u64(),
+            7,
+            0,
+            fluree_db_core::list_index::NONE,
+            None,
+            0,
+        );
+        assert!(binding.is_none());
+    }
+
+    #[test]
     fn late_materialized_object_binding_keeps_datetime_encoded() {
         let binding = late_materialized_object_binding(
             OType::XSD_DATE_TIME.as_u16(),
             98_765,
             11,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )
@@ -1053,9 +1287,16 @@ mod tests {
             (OType::FULLTEXT, DatatypeDictId::FULL_TEXT, 0),
             (OType::lang_string(3), DatatypeDictId::LANG_STRING, 3),
         ] {
-            let binding =
-                late_materialized_object_binding(o_type.as_u16(), 42, 5, 0, u32::MAX, None, 0)
-                    .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
+            let binding = late_materialized_object_binding(
+                o_type.as_u16(),
+                42,
+                5,
+                0,
+                fluree_db_core::list_index::NONE,
+                None,
+                0,
+            )
+            .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
             assert!(
                 matches!(
                     binding,
@@ -1090,8 +1331,16 @@ mod tests {
                 "{o_type:?} is expected to be a string-dictionary type"
             );
             assert!(
-                late_materialized_object_binding(o_type.as_u16(), 42, 5, 0, u32::MAX, None, 0)
-                    .is_none(),
+                late_materialized_object_binding(
+                    o_type.as_u16(),
+                    42,
+                    5,
+                    0,
+                    fluree_db_core::list_index::NONE,
+                    None,
+                    0
+                )
+                .is_none(),
                 "{o_type:?} must not borrow another datatype's dictionary id"
             );
         }
@@ -1106,8 +1355,16 @@ mod tests {
         use crate::binding::is_string_dict_term;
 
         for o_type in [OType::XSD_STRING, OType::FULLTEXT, OType::lang_string(1)] {
-            let b = late_materialized_object_binding(o_type.as_u16(), 1, 1, 0, u32::MAX, None, 0)
-                .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
+            let b = late_materialized_object_binding(
+                o_type.as_u16(),
+                1,
+                1,
+                0,
+                fluree_db_core::list_index::NONE,
+                None,
+                0,
+            )
+            .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
             assert!(is_string_dict_term(&b), "encoded {o_type:?}");
         }
         // What the decode lane declines arrives materialized, and the mirror
@@ -1126,7 +1383,7 @@ mod tests {
             1,
             1,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )

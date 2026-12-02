@@ -31,6 +31,7 @@ pub struct ExportBuilder<'a> {
     graph_iri: Option<String>,
     context_override: Option<serde_json::Value>,
     time_spec: Option<TimeSpec>,
+    preload_max_links: u64,
 }
 
 impl<'a> ExportBuilder<'a> {
@@ -45,7 +46,15 @@ impl<'a> ExportBuilder<'a> {
             graph_iri: None,
             context_override: None,
             time_spec: None,
+            preload_max_links: crate::export_annotations::PRELOAD_MAX_LINKS,
         }
+    }
+
+    /// Read links up front only when the index counts at most `n`.
+    #[cfg(test)]
+    pub(crate) fn preload_max_links(mut self, n: u64) -> Self {
+        self.preload_max_links = n;
+        self
     }
 
     /// Set the output format (default: `Turtle`).
@@ -86,13 +95,10 @@ impl<'a> ExportBuilder<'a> {
         self
     }
 
-    /// Emit edge annotations as the raw `f:reifies*` system facts, the output
-    /// every release before RDF 1.2 annotation syntax produced.
-    ///
-    /// Kept as an escape hatch for consumers pinned to those bytes. Note that
-    /// Fluree's own JSON-LD and Turtle write surfaces reject hand-written
-    /// `f:reifies*` triples, so this output is re-ingestible only through the
-    /// bulk-import path.
+    /// Write each annotation as its stored `rdf:reifies` link,
+    /// `r rdf:reifies <<( s p o )>>`, rather than as annotation syntax on the
+    /// base edge. JSON-LD has no triple-term syntax, so a JSON-LD export
+    /// keeps `@annotation`.
     pub fn raw_reifies(mut self) -> Self {
         self.raw_reifies = true;
         self
@@ -175,7 +181,7 @@ impl<'a> ExportBuilder<'a> {
         &self,
         registry: &'r GraphRegistry,
         to_t: i64,
-    ) -> Vec<(u16, &'r str)> {
+    ) -> Vec<(fluree_db_core::GraphId, &'r str)> {
         registry
             .iter_entries()
             .filter(|(g_id, _)| self.system_graphs || !export::is_system_graph(*g_id))
@@ -191,7 +197,7 @@ impl<'a> ExportBuilder<'a> {
     fn omitted_named_graph_count(
         &self,
         registry: &GraphRegistry,
-        target: Option<u16>,
+        target: Option<fluree_db_core::GraphId>,
         to_t: i64,
     ) -> u64 {
         // Zero whenever the caller chose which graphs it wanted — either all
@@ -216,7 +222,11 @@ impl<'a> ExportBuilder<'a> {
     /// Resolve a graph IRI to a `(g_id, iri)` pair via the graph registry, as
     /// of `to_t`: a graph a drop after `to_t` took is refused, as a query
     /// naming it as of `to_t` is.
-    fn resolve_graph_iri(&self, registry: &GraphRegistry, to_t: i64) -> Result<(u16, String)> {
+    fn resolve_graph_iri(
+        &self,
+        registry: &GraphRegistry,
+        to_t: i64,
+    ) -> Result<(fluree_db_core::GraphId, String)> {
         let iri = self.graph_iri.as_deref().unwrap();
         let existing = registry.existing_graph_id(iri, to_t).map_err(|floor| {
             ApiError::Query(fluree_db_query::QueryError::GraphDropped {
@@ -238,6 +248,7 @@ impl<'a> ExportBuilder<'a> {
     /// Returns export statistics (triples written, rows skipped).
     pub async fn write_to<W: Write>(self, writer: &mut W) -> Result<ExportStats> {
         self.validate()?;
+        self.fluree.ensure_read_ready(&self.ledger_id).await?;
 
         let ledger = self.fluree.ledger(&self.ledger_id).await?;
 
@@ -257,7 +268,7 @@ impl<'a> ExportBuilder<'a> {
         {
             Some(store) => store,
             None => {
-                let mut store = BinaryIndexStore::empty(self.fluree.binary_store_cache_dir());
+                let mut store = BinaryIndexStore::empty();
                 store
                     .augment_namespace_codes(&ledger.snapshot.shared_namespaces())
                     .map_err(io_err)?;
@@ -271,6 +282,19 @@ impl<'a> ExportBuilder<'a> {
             Some(spec) => time_resolve::resolve_time_spec(&ledger, spec).await?,
             None => ledger.t(),
         };
+        // An export as of an earlier point reads every predicate.
+        if to_t < ledger.t() {
+            self.fluree
+                .refuse_suppressed_history(
+                    &ledger.snapshot.ledger_id,
+                    crate::retention::suppression::HistoricalRead {
+                        to_t,
+                        from_t: None,
+                        reads: || crate::retention::suppression::Reads::Everything,
+                    },
+                )
+                .await?;
+        }
 
         // Resolve the target graph if a specific graph was requested
         let target_graph = if self.graph_iri.is_some() {
@@ -283,17 +307,17 @@ impl<'a> ExportBuilder<'a> {
         let overlay: &dyn fluree_db_core::OverlayProvider = ledger.novelty.as_ref();
         let dict_novelty = &ledger.dict_novelty;
 
-        // Forward annotation lookup, chosen once for the whole export. `None`
-        // on a ledger that has never carried an annotation — and on
-        // `raw_reifies()`, which keeps the pre-RDF-1.2 output byte for byte.
-        let annotations = if self.raw_reifies {
+        // Edge → reifier lookup for the whole export. `None` on a
+        // ledger that has never carried an annotation — and on
+        // `raw_reifies()`, which writes the links as triples.
+        let annotations = if self.raw_reifies && !matches!(self.format, ExportFormat::JsonLd) {
             None
         } else {
-            AnnotationProbe::for_ledger(&ledger, to_t).await?
+            AnnotationProbe::for_ledger(&ledger, to_t, self.preload_max_links).await?
         };
         // `EdgeKey.g` for a graph being scanned. Computed per graph rather
         // than per row, and not at all when nothing will probe it.
-        let graph_sid_of = |g_id: u16| -> Option<fluree_db_core::Sid> {
+        let graph_sid_of = |g_id: fluree_db_core::GraphId| -> Option<fluree_db_core::Sid> {
             if annotations.is_none() || g_id == 0 {
                 return None;
             }

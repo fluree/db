@@ -51,7 +51,7 @@ struct Case {
 async fn novelty_only_terms_compare_equal_across_representations() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/novelty-encoded-equality:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let base = json!({
         "@context": ctx(),
@@ -266,7 +266,7 @@ async fn assert_cases(fluree: &fluree_db_api::Fluree, ledger_id: &str, cases: &[
 async fn blank_node_subjects_compare_equal_across_representations() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/novelty-encoded-equality-bnode:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let mut graph = vec![json!({"@id": "_:p", "@type": "ex:Person"})];
     graph.extend((0..1000).map(|i| json!({"@id": format!("ex:a{i}"), "ex:knows": {"@id": "_:p"}})));

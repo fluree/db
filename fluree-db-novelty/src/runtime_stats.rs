@@ -1,16 +1,16 @@
 use crate::Novelty;
 use async_trait::async_trait;
 use fluree_db_core::comparator::IndexType;
-use fluree_db_core::index_stats::union_per_graph_classes;
+use fluree_db_core::index_stats::{sort_classes, union_per_graph_classes, CLASS_UNION_GRAPH};
 use fluree_db_core::is_rdf_type;
 use fluree_db_core::range_provider::{RangeProvider, RangeQuery};
 use fluree_db_core::{
     ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphId, GraphPropertyStatEntry,
-    GraphStatsEntry, IndexStats, LedgerSnapshot, OverlayProvider, PropertyStatEntry, RangeMatch,
-    RangeOptions, RangeTest, RuntimePredicateId, RuntimeSmallDicts, Sid, ValueTypeTag,
+    GraphStatsEntry, IndexStats, LedgerSnapshot, LinkStatEntry, OverlayProvider, PropertyStatEntry,
+    RangeMatch, RangeOptions, RangeTest, RuntimePredicateId, RuntimeSmallDicts, SharedList, Sid,
+    ValueTypeTag,
 };
 use fluree_db_core::{Flake, FlakeMeta, FlakeValue};
-use fluree_vocab::namespaces::FLUREE_COMMIT;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -468,6 +468,13 @@ pub async fn assemble_full_stats_with(
     // means deciding which pass owns class attribution for the two-pass
     // assembly, which is a bigger change than reconciliation; see the residuals
     // list on #1391.
+    // The per-graph class tables in the index's statistics store: the
+    // first pass filed its class deltas onto the union, and this one does
+    // the same.
+    let mut store_classes = StoreClasses::of(indexed).map(|mut store| {
+        store.union = stats.classes.take();
+        store
+    });
     let mut class_index = GraphClassIndex::default();
     for (props_by_subject, gained_only) in [(subject_props, false), (restated_props, true)] {
         for ((g_id, subject), props) in props_by_subject {
@@ -475,29 +482,26 @@ pub async fn assemble_full_stats_with(
                 continue;
             };
             let gained = gained_classes.get(&(g_id, subject.clone()));
+            let class_sids = class_sids
+                .iter()
+                .filter(|class_sid| !gained_only || gained.is_some_and(|g| g.contains(*class_sid)));
+            if let Some(union) = store_classes.as_mut().and_then(|s| s.union.as_mut()) {
+                for class_sid in class_sids.clone() {
+                    let class_entry = class_index.entry(CLASS_UNION_GRAPH, union, class_sid);
+                    attribute_properties(class_entry, &props, g_id, &graph_subject_classes);
+                }
+            }
+            if !StoreClasses::per_graph(&store_classes, g_id) {
+                continue;
+            }
             let graph_entry = get_or_insert_graph_entry(graphs, &mut graph_index, g_id);
-            let classes = graph_entry.classes.get_or_insert_with(Vec::new);
-
+            let classes = graph_entry
+                .classes
+                .get_or_insert_with(SharedList::default)
+                .make_mut();
             for class_sid in class_sids {
-                if gained_only && !gained.is_some_and(|gained| gained.contains(class_sid)) {
-                    continue;
-                }
                 let class_entry = class_index.entry(g_id, classes, class_sid);
-                for (property_sid, delta) in &props {
-                    let prop_usage = get_or_insert_class_property(class_entry, property_sid);
-                    merge_datatypes(&mut prop_usage.datatypes, &delta.datatypes);
-                    merge_langs(&mut prop_usage.langs, &delta.langs);
-
-                    for target in &delta.ref_targets {
-                        if let Some(target_classes) =
-                            graph_subject_classes.get(&(g_id, target.clone()))
-                        {
-                            for target_class in target_classes {
-                                increment_ref_class(&mut prop_usage.ref_classes, target_class, 1);
-                            }
-                        }
-                    }
-                }
+                attribute_properties(class_entry, &props, g_id, &graph_subject_classes);
             }
         }
     }
@@ -505,23 +509,81 @@ pub async fn assemble_full_stats_with(
     graphs.sort_by_key(|entry| entry.g_id);
     for graph in graphs.iter_mut() {
         if let Some(classes) = &mut graph.classes {
-            classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
-            for class in classes.iter_mut() {
-                class
-                    .properties
-                    .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
-                for prop in &mut class.properties {
-                    prop.datatypes.sort_by_key(|entry| entry.0);
-                    prop.langs.sort_by(|a, b| a.0.cmp(&b.0));
-                    prop.ref_classes
-                        .sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
+            classes.sort_canonical();
+        }
+    }
+
+    match store_classes {
+        Some(store_classes) => store_classes.finish(&mut stats),
+        None => stats.classes = union_per_graph_classes(graphs),
+    }
+    Ok(stats)
+}
+
+/// File one subject's property deltas under one of its classes.
+fn attribute_properties(
+    class_entry: &mut ClassStatEntry,
+    props: &HashMap<Sid, PropertyDelta>,
+    g_id: GraphId,
+    graph_subject_classes: &HashMap<(GraphId, Sid), Vec<Sid>>,
+) {
+    for (property_sid, delta) in props {
+        let prop_usage = get_or_insert_class_property(class_entry, property_sid);
+        merge_datatypes(&mut prop_usage.datatypes, &delta.datatypes);
+        merge_langs(&mut prop_usage.langs, &delta.langs);
+        for target in &delta.ref_targets {
+            if let Some(target_classes) = graph_subject_classes.get(&(g_id, target.clone())) {
+                for target_class in target_classes {
+                    increment_ref_class(&mut prop_usage.ref_classes, target_class, 1);
                 }
             }
         }
     }
+}
 
-    stats.classes = union_per_graph_classes(graphs);
-    Ok(stats)
+/// How a merge files class statistics when the index keeps its per-graph
+/// class tables in its statistics store rather than with the stats: each
+/// class delta goes onto the ledger-wide union, which is the sum of the
+/// per-graph tables, and onto a graph's own table only when the caller
+/// loaded that graph's base table into the stats it merges into. Every other
+/// graph's table comes out unknown, since novelty alone is not its table.
+struct StoreClasses {
+    /// The base union, `None` when it is unknown.
+    union: Option<Vec<ClassStatEntry>>,
+    /// The graphs whose base tables the caller loaded.
+    loaded: FxHashSet<GraphId>,
+}
+
+impl StoreClasses {
+    fn of(indexed: &IndexStats) -> Option<Self> {
+        indexed.class_placement.detail_in_store().then(|| Self {
+            union: indexed.classes.clone(),
+            loaded: indexed
+                .graphs
+                .iter()
+                .flatten()
+                .filter(|g| g.classes.is_some())
+                .map(|g| g.g_id)
+                .collect(),
+        })
+    }
+
+    /// Whether a class delta in `g_id` goes onto its own table.
+    fn per_graph(this: &Option<Self>, g_id: GraphId) -> bool {
+        this.as_ref().is_none_or(|s| s.loaded.contains(&g_id))
+    }
+
+    fn finish(self, stats: &mut IndexStats) {
+        stats.classes = self.union.map(|mut union| {
+            sort_classes(&mut union);
+            union
+        });
+        for graph in stats.graphs.iter_mut().flatten() {
+            if !self.loaded.contains(&graph.g_id) {
+                graph.classes = None;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,10 +638,11 @@ fn assemble_fast_stats_inner(
     );
     let mut ndv_acc: FxHashMap<(u16, &str), NdvAcc<'_>> = FxHashMap::default();
     let counts_only = class_detail == ClassDetail::CountsOnly;
+    let mut store_classes = (!counts_only).then(|| StoreClasses::of(indexed)).flatten();
     // With per-graph base stats the class table is re-derived by
     // `union_per_graph_classes` after the loop, so this accumulator is unused.
     let classes_from_graphs = indexed.graphs.as_ref().is_some_and(|g| !g.is_empty());
-    let track_class_data = !counts_only && !classes_from_graphs;
+    let track_class_data = !counts_only && !classes_from_graphs && store_classes.is_none();
     let mut class_data = if track_class_data {
         build_class_data(indexed)
     } else {
@@ -597,6 +660,7 @@ fn assemble_fast_stats_inner(
         .map(|(idx, entry)| (entry.g_id, idx))
         .collect();
     let mut flakes_delta: i64 = 0;
+    let mut link_deltas: HashMap<Sid, i64> = HashMap::new();
     let mut graph_subject_classes: HashMap<(GraphId, Sid), HashSet<Sid>> = HashMap::new();
     // The subset of `graph_subject_classes` whose membership is new relative to
     // the base index — see [`RestatedAttribution`]. Only built when this pass
@@ -631,10 +695,20 @@ fn assemble_fast_stats_inner(
                     let data = class_data.entry(class_sid.clone()).or_default();
                     data.count_delta += delta;
                 }
-                let graph_entry = get_or_insert_graph_entry(&mut graphs, &mut graph_index, g_id);
-                let classes = graph_entry.classes.get_or_insert_with(Vec::new);
-                let class_entry = class_index.entry(g_id, classes, class_sid);
-                class_entry.count = ((class_entry.count as i64) + delta).max(0) as u64;
+                if let Some(union) = store_classes.as_mut().and_then(|s| s.union.as_mut()) {
+                    let class_entry = class_index.entry(CLASS_UNION_GRAPH, union, class_sid);
+                    class_entry.count = ((class_entry.count as i64) + delta).max(0) as u64;
+                }
+                if StoreClasses::per_graph(&store_classes, g_id) {
+                    let graph_entry =
+                        get_or_insert_graph_entry(&mut graphs, &mut graph_index, g_id);
+                    let classes = graph_entry
+                        .classes
+                        .get_or_insert_with(SharedList::default)
+                        .make_mut();
+                    let class_entry = class_index.entry(g_id, classes, class_sid);
+                    class_entry.count = ((class_entry.count as i64) + delta).max(0) as u64;
+                }
 
                 let subject_classes = graph_subject_classes
                     .entry((g_id, flake.s.clone()))
@@ -658,6 +732,12 @@ fn assemble_fast_stats_inner(
             continue;
         }
 
+        if let FlakeValue::TripleTerm(term) = &flake.o {
+            if fluree_db_core::is_rdf_reifies(&flake.p) {
+                *link_deltas.entry(term.p.clone()).or_insert(0) += delta;
+            }
+        }
+
         let datatype_tag = runtime_datatype_tag(flake);
         let sid_key = (flake.p.namespace_code, &*flake.p.name);
         if !indexed_ndv.contains(&sid_key) {
@@ -676,6 +756,13 @@ fn assemble_fast_stats_inner(
             if let Some(p_id) = stats_lookup.runtime_predicate_id_for_sid(&flake.p) {
                 let graph_entry = get_or_insert_graph_entry(&mut graphs, &mut graph_index, g_id);
                 let prop_entry = get_or_insert_graph_property(graph_entry, p_id);
+                // The summary and table describe the index snapshot;
+                // novelty's flakes are not netted against them, so the
+                // summary no longer holds and the table is only an estimate.
+                prop_entry.integers = None;
+                if let Some(values) = prop_entry.values.as_mut() {
+                    values.exact = false;
+                }
                 prop_entry.count = ((prop_entry.count as i64) + delta).max(0) as u64;
                 prop_entry.last_modified_t = prop_entry.last_modified_t.max(flake.t);
                 update_graph_property_datatypes(prop_entry, flake, delta);
@@ -704,9 +791,26 @@ fn assemble_fast_stats_inner(
                     let prop = class.properties.entry(flake.p.clone()).or_default();
                     prop.count_delta += class_delta;
                 }
+                if let Some(union) = store_classes.as_mut().and_then(|s| s.union.as_mut()) {
+                    let class_entry = class_index.entry(CLASS_UNION_GRAPH, union, class_sid);
+                    let prop_usage = get_or_insert_class_property(class_entry, &flake.p);
+                    update_class_property_usage(
+                        prop_usage,
+                        flake,
+                        class_delta,
+                        &graph_subject_classes,
+                        g_id,
+                    );
+                }
+                if !StoreClasses::per_graph(&store_classes, g_id) {
+                    continue;
+                }
 
                 let graph_entry = get_or_insert_graph_entry(&mut graphs, &mut graph_index, g_id);
-                let classes = graph_entry.classes.get_or_insert_with(Vec::new);
+                let classes = graph_entry
+                    .classes
+                    .get_or_insert_with(SharedList::default)
+                    .make_mut();
                 let class_entry = class_index.entry(g_id, classes, class_sid);
                 let prop_usage = get_or_insert_class_property(class_entry, &flake.p);
                 update_class_property_usage(
@@ -739,12 +843,19 @@ fn assemble_fast_stats_inner(
         properties: finalize_properties(indexed, property_deltas, &novelty_ndv),
         classes: None,
         graphs: None,
+        graph_classes: None,
         historical_since_t: indexed.historical_since_t,
+        links: finalize_links(indexed, snapshot, link_deltas),
+        class_placement: indexed.class_placement,
     };
-    if graphs.is_empty() {
-        // The base's per-graph section is `None` or empty, so this copies nothing.
+    if graphs.is_empty() || indexed.graphs_unfilled() {
+        // The base's per-graph section is `None` or empty, so this copies
+        // nothing; or it is unknown, and novelty alone is not the graphs'.
         stats.graphs = indexed.graphs.clone();
+        stats.graph_classes = indexed.graph_classes.clone();
         stats.classes = match class_detail {
+            // The union the store keeps, moved by novelty: `StoreClasses::finish`.
+            ClassDetail::Full if store_classes.is_some() => None,
             ClassDetail::Full => {
                 debug_assert!(
                     track_class_data,
@@ -757,20 +868,9 @@ fn assemble_fast_stats_inner(
     } else {
         graphs.sort_by_key(|entry| entry.g_id);
         for graph in &mut graphs {
-            graph.properties.sort_by_key(|entry| entry.p_id);
+            graph.properties.sort_by_p_id();
             if let Some(classes) = &mut graph.classes {
-                classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
-                for class in classes.iter_mut() {
-                    class
-                        .properties
-                        .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
-                    for prop in &mut class.properties {
-                        prop.datatypes.sort_by_key(|entry| entry.0);
-                        prop.langs.sort_by(|a, b| a.0.cmp(&b.0));
-                        prop.ref_classes
-                            .sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
-                    }
-                }
+                classes.sort_canonical();
             }
         }
         stats.classes = match class_detail {
@@ -778,6 +878,9 @@ fn assemble_fast_stats_inner(
             ClassDetail::CountsOnly => counts_only_classes(indexed, class_count_deltas),
         };
         stats.graphs = Some(graphs);
+    }
+    if let Some(store_classes) = store_classes {
+        store_classes.finish(&mut stats);
     }
     stats
 }
@@ -1098,7 +1201,7 @@ impl<'a> NoveltyDeltaResolver<'a> {
         // ordering contract above: the subject namespace is an identity
         // component, so the skipped set is disjoint by identity from the
         // resolved set and no run is left half-consumed.
-        if flake.s.namespace_code == FLUREE_COMMIT {
+        if fluree_db_core::commit_subject::is_commit_sid(&flake.s) {
             return if flake.op { 1 } else { -1 };
         }
         // Contiguity is what lets per-identity state live in a per-run vec
@@ -1209,7 +1312,7 @@ fn include_in_runtime_stats(flake: &Flake, to_t: i64) -> bool {
     if flake.t > to_t {
         return false;
     }
-    if flake.s.namespace_code == FLUREE_COMMIT {
+    if fluree_db_core::commit_subject::is_commit_sid(&flake.s) {
         return false;
     }
     if let Some(g) = &flake.g {
@@ -1231,8 +1334,45 @@ fn graph_id_for_flake(snapshot: &LedgerSnapshot, flake: &Flake) -> GraphId {
         .unwrap_or(0)
 }
 
+/// The base's live-link counts moved by novelty's links. A ledger never
+/// indexed starts from none; a base whose counts are unknown stays unknown.
+fn finalize_links(
+    indexed: &IndexStats,
+    snapshot: &LedgerSnapshot,
+    deltas: HashMap<Sid, i64>,
+) -> Option<Vec<LinkStatEntry>> {
+    let base: &[LinkStatEntry] = match &indexed.links {
+        Some(links) => links,
+        None if snapshot.t == 0 => &[],
+        None => return None,
+    };
+    let mut counts: HashMap<(u16, String), i64> = base
+        .iter()
+        .map(|l| (l.sid.clone(), l.count as i64))
+        .collect();
+    for (sid, delta) in deltas {
+        *counts
+            .entry((sid.namespace_code, sid.name.to_string()))
+            .or_insert(0) += delta;
+    }
+    let mut links: Vec<LinkStatEntry> = counts
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(sid, n)| LinkStatEntry {
+            sid,
+            count: n as u64,
+        })
+        .collect();
+    links.sort_by(|a, b| a.sid.cmp(&b.sid));
+    Some(links)
+}
+
 fn indexed_t(indexed: &IndexStats, snapshot: &LedgerSnapshot) -> i64 {
-    if indexed.graphs.is_some() || indexed.properties.is_some() || indexed.classes.is_some() {
+    if indexed.graphs.is_some()
+        || indexed.graphs_unfilled()
+        || indexed.properties.is_some()
+        || indexed.classes.is_some()
+    {
         snapshot.t
     } else {
         0
@@ -1252,8 +1392,8 @@ fn get_or_insert_graph_entry<'a>(
         g_id,
         flakes: 0,
         size: 0,
-        properties: Vec::new(),
-        classes: Some(Vec::new()),
+        properties: SharedList::default(),
+        classes: Some(SharedList::default()),
     });
     graph_index.insert(g_id, idx);
     &mut graphs[idx]
@@ -1263,14 +1403,15 @@ fn get_or_insert_graph_property(
     graph_entry: &mut GraphStatsEntry,
     p_id: RuntimePredicateId,
 ) -> &mut GraphPropertyStatEntry {
-    if let Some(idx) = graph_entry
-        .properties
+    // Copies this graph's table only, if another snapshot shares it.
+    let properties = graph_entry.properties.make_mut();
+    if let Some(idx) = properties
         .iter()
         .position(|entry| entry.p_id == p_id.as_u32())
     {
-        return &mut graph_entry.properties[idx];
+        return &mut properties[idx];
     }
-    graph_entry.properties.push(GraphPropertyStatEntry {
+    properties.push(GraphPropertyStatEntry {
         p_id: p_id.as_u32(),
         count: 0,
         ndv_values: 0,
@@ -1279,8 +1420,10 @@ fn get_or_insert_graph_property(
         datatypes: Vec::new(),
         observed_datatypes: Vec::new(),
         historical_datatypes: Vec::new(),
+        integers: None,
+        values: None,
     });
-    graph_entry.properties.last_mut().expect("just inserted")
+    properties.last_mut().expect("just inserted")
 }
 
 /// Position index over each graph's `GraphStatsEntry::classes`, so class
@@ -1793,6 +1936,7 @@ mod tests {
             (ValueTypeTag::JSON_LD_ID.as_u8(), 5),
         ];
         IndexStats {
+            graph_classes: None,
             flakes: 6,
             size: 60,
             properties: Some(vec![PropertyStatEntry {
@@ -1808,6 +1952,8 @@ mod tests {
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -1876,6 +2022,7 @@ mod tests {
         let p = sid(10, "p");
         let datatypes = vec![(ValueTypeTag::JSON_LD_ID.as_u8(), 5)];
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 5,
             size: 50,
             properties: Some(vec![PropertyStatEntry {
@@ -1891,6 +2038,8 @@ mod tests {
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         assert_eq!(
             fluree_db_core::StatsView::from_db_stats(&indexed).is_property_ref_only(&p),
@@ -1998,12 +2147,15 @@ mod tests {
     fn fast_stats_match_across_segment_boundaries() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let alice = sid(10, "alice");
         let bob = sid(10, "bob");
@@ -2077,6 +2229,7 @@ mod tests {
     #[test]
     fn fast_stats_updates_graph_datatypes() {
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 1,
             size: 10,
             properties: Some(vec![PropertyStatEntry {
@@ -2094,10 +2247,12 @@ mod tests {
                 g_id: 0,
                 flakes: 1,
                 size: 10,
-                properties: vec![],
-                classes: Some(vec![]),
+                properties: vec![].into(),
+                classes: Some(vec![].into()),
             }]),
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut novelty = Novelty::new(1);
@@ -2137,6 +2292,7 @@ mod tests {
         let property = sid(10, "name");
         let subject = sid(10, "alice");
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
@@ -2149,14 +2305,19 @@ mod tests {
                 g_id: 0,
                 flakes: 0,
                 size: 0,
-                properties: vec![],
-                classes: Some(vec![ClassStatEntry {
-                    class_sid: person.clone(),
-                    count: 1,
-                    properties: Vec::new(),
-                }]),
+                properties: vec![].into(),
+                classes: Some(
+                    vec![ClassStatEntry {
+                        class_sid: person.clone(),
+                        count: 1,
+                        properties: Vec::new(),
+                    }]
+                    .into(),
+                ),
             }]),
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let snapshot = LedgerSnapshot::genesis("test:main");
         let mut novelty = Novelty::new(1);
@@ -2255,12 +2416,15 @@ mod tests {
             provider.clone() as std::sync::Arc<dyn fluree_db_core::RangeProvider>
         );
         let indexed = IndexStats {
+            graph_classes: None,
             historical_since_t: None,
             flakes: 1,
             size: 0,
             properties: Some(Vec::new()),
             classes: None,
             graphs: None,
+            links: None,
+            class_placement: Default::default(),
         };
         (snapshot, indexed, provider)
     }
@@ -2511,6 +2675,7 @@ mod tests {
             let mut f = string_flake(&s, &p, "a", t, true, None);
             f.m = Some(fluree_db_core::FlakeMeta {
                 i: Some(i),
+                list: 0,
                 ..Default::default()
             });
             f
@@ -2617,6 +2782,7 @@ mod tests {
         let (snapshot, _, provider) =
             reconciling_snapshot(vec![string_flake(&s, &p, "a", 1, true, None)]);
         let indexed = IndexStats {
+            graph_classes: None,
             historical_since_t: None,
             flakes: 1,
             size: 0,
@@ -2632,6 +2798,8 @@ mod tests {
             }]),
             classes: None,
             graphs: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let mut novelty = Novelty::new(0);
         novelty
@@ -2679,6 +2847,7 @@ mod tests {
     /// Indexed stats for a base holding `alice ex:name "n"` under `classes`.
     fn indexed_with_classes(classes: Option<Vec<ClassStatEntry>>) -> IndexStats {
         IndexStats {
+            graph_classes: None,
             historical_since_t: None,
             flakes: 1,
             size: 0,
@@ -2697,9 +2866,11 @@ mod tests {
                 g_id: 0,
                 flakes: 1,
                 size: 0,
-                properties: vec![],
-                classes,
+                properties: vec![].into(),
+                classes: classes.map(Into::into),
             }]),
+            links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -2982,7 +3153,7 @@ mod tests {
     fn sorted_planner_projection(stats: &IndexStats) -> String {
         let mut stats = stats.clone();
         for graph in stats.graphs.iter_mut().flatten() {
-            for property in &mut graph.properties {
+            for property in graph.properties.make_mut() {
                 property.datatypes.sort_unstable();
             }
         }
@@ -3015,6 +3186,7 @@ mod tests {
             )
         };
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 40,
             size: 400,
             properties: Some(vec![
@@ -3053,10 +3225,15 @@ mod tests {
                     datatypes: vec![(ValueTypeTag::INTEGER.as_u8(), 20)],
                     observed_datatypes: vec![ValueTypeTag::INTEGER.as_u8()],
                     historical_datatypes: vec![],
-                }],
+                    integers: None,
+                    values: None,
+                }]
+                .into(),
                 classes: None,
             }]),
             historical_since_t: Some(0),
+            links: None,
+            class_placement: Default::default(),
         };
 
         let mut novelty = Novelty::new(1);
@@ -3168,6 +3345,7 @@ mod tests {
             class_entry(&c, 1, &[(&score, 1)]),
         ];
         let indexed = IndexStats {
+            graph_classes: None,
             flakes: 10,
             size: 100,
             properties: Some(vec![PropertyStatEntry {
@@ -3194,10 +3372,15 @@ mod tests {
                     datatypes: vec![(ValueTypeTag::INTEGER.as_u8(), 5)],
                     observed_datatypes: vec![ValueTypeTag::INTEGER.as_u8()],
                     historical_datatypes: vec![],
-                }],
-                classes: Some(base_classes),
+                    integers: None,
+                    values: None,
+                }]
+                .into(),
+                classes: Some(base_classes.into()),
             }]),
             historical_since_t: Some(0),
+            links: None,
+            class_placement: Default::default(),
         };
 
         let mut novelty = Novelty::new(1);
@@ -3228,6 +3411,113 @@ mod tests {
             classes: HashMap::new(),
         };
         (indexed, novelty, lookup)
+    }
+
+    /// With the per-graph class tables in the statistics store, a merge
+    /// files class deltas onto the union, which comes out as the inline
+    /// merge's; a graph's own table comes out only when its base was loaded.
+    #[tokio::test]
+    async fn a_merge_over_class_tables_in_the_store_moves_the_union_as_inline() {
+        use fluree_db_core::index_stats::ClassPlacement;
+        let (inline, novelty, lookup) = class_transition_fixture();
+        let mut stored = inline.clone();
+        stored.class_placement = ClassPlacement::DetailInStore;
+        for graph in stored.graphs.iter_mut().flatten() {
+            graph.classes = None;
+        }
+        let mut loaded = stored.clone();
+        let base_table = inline.graphs.as_ref().unwrap()[0].classes.clone().unwrap();
+        loaded.put_graph_classes(0, base_table);
+        // Per-graph property stats left unread too (an unreadable store at
+        // install): the union still moves, and the graphs stay unknown.
+        let mut unfilled = stored.clone();
+        unfilled.graphs = None;
+        unfilled.mark_graphs_in_store();
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let fast = |indexed: &IndexStats| {
+            assemble_fast_stats(indexed, &snapshot, &novelty, 3, Some(&lookup))
+        };
+        let full = |indexed: IndexStats| {
+            let (snapshot, novelty, lookup) = (&snapshot, &novelty, &lookup);
+            async move {
+                assemble_full_stats(&indexed, snapshot, novelty, novelty, 3, lookup)
+                    .await
+                    .unwrap()
+            }
+        };
+        let graph_classes = |stats: &IndexStats| {
+            stats.graphs.as_ref().unwrap()[0]
+                .classes
+                .as_ref()
+                .map(|c| c.to_vec())
+        };
+        for (inline, stored, loaded, unfilled) in [
+            (fast(&inline), fast(&stored), fast(&loaded), fast(&unfilled)),
+            (
+                full(inline.clone()).await,
+                full(stored.clone()).await,
+                full(loaded.clone()).await,
+                full(unfilled.clone()).await,
+            ),
+        ] {
+            assert!(inline.classes.is_some());
+            assert_eq!(unfilled.classes, inline.classes);
+            assert!(unfilled.graphs_unfilled());
+            assert_eq!(stored.classes, inline.classes);
+            assert_eq!(
+                graph_classes(&stored),
+                None,
+                "novelty alone is not the table"
+            );
+            assert_eq!(loaded.classes, inline.classes);
+            assert_eq!(graph_classes(&loaded), graph_classes(&inline));
+        }
+    }
+
+    /// A merge copies only the tables of the graphs its window touches: an
+    /// untouched graph keeps the indexed property and class tables.
+    #[test]
+    fn a_merge_shares_the_tables_of_graphs_its_window_does_not_touch() {
+        let (mut indexed, novelty, lookup) = class_transition_fixture();
+        let touched = indexed.graphs.as_ref().unwrap()[0].clone();
+        indexed.graphs.as_mut().unwrap().push(GraphStatsEntry {
+            g_id: 2,
+            properties: touched.properties.to_vec().into(),
+            classes: touched.classes.as_ref().map(|c| c.to_vec().into()),
+            ..touched
+        });
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let indexed = Arc::new(indexed);
+        let full = assemble_fast_stats(&indexed, &snapshot, &novelty, 3, Some(&lookup));
+        let planner = assemble_planner_stats(&indexed, &snapshot, &novelty, 3, Some(&lookup));
+
+        let graph = |stats: &IndexStats, g_id| {
+            stats
+                .graphs
+                .iter()
+                .flatten()
+                .find(|g| g.g_id == g_id)
+                .cloned()
+                .expect("graph in the stats")
+        };
+        let (base_touched, base_untouched) = (graph(&indexed, 0), graph(&indexed, 2));
+        for (merge, stats) in [("full", &full), ("planner", &*planner)] {
+            assert!(
+                SharedList::ptr_eq(&base_untouched.properties, &graph(stats, 2).properties),
+                "{merge}: the untouched graph's property table is the indexed one"
+            );
+            assert!(
+                !SharedList::ptr_eq(&base_touched.properties, &graph(stats, 0).properties),
+                "{merge}: the touched graph's property table is its own"
+            );
+        }
+        assert!(
+            SharedList::ptr_eq(
+                base_untouched.classes.as_ref().unwrap(),
+                graph(&full, 2).classes.as_ref().unwrap()
+            ),
+            "the untouched graph's class table is the indexed one"
+        );
     }
 
     /// The planner's merge may drop class property usage, but everything the
@@ -3269,7 +3559,7 @@ mod tests {
                 .graphs
                 .iter()
                 .flatten()
-                .all(|graph| graph.classes.as_ref().is_none_or(Vec::is_empty)),
+                .all(|graph| graph.classes.as_ref().is_none_or(|c| c.is_empty())),
             "planner stats carry no per-graph class entries"
         );
         assert!(
@@ -3342,5 +3632,80 @@ mod tests {
 
         let merged = assemble_planner_stats(&indexed, &genesis, &novelty, 3, Some(&lookup));
         assert!(!Arc::ptr_eq(&merged, &indexed), "a real window must merge");
+    }
+
+    /// Novelty's links move the base's live-link counts by inner predicate. A
+    /// ledger never indexed counts from none; a base without counts stays
+    /// unknown.
+    #[test]
+    fn novelty_links_move_the_live_link_counts() {
+        let knows = sid(10, "knows");
+        let likes = sid(10, "likes");
+        let link = |reifier: &str, p: &Sid, t: i64, op: bool| {
+            let term = fluree_db_core::TripleTermValue {
+                s: sid(10, "alice"),
+                p: p.clone(),
+                o: FlakeValue::Ref(sid(10, "bob")),
+                dt: fluree_db_core::edge::id_datatype_sid(),
+                lang: None,
+            };
+            Flake::new(
+                sid(10, reifier),
+                fluree_db_core::rdf_reifies_sid().clone(),
+                FlakeValue::TripleTerm(Box::new(term)),
+                fluree_db_core::triple_term_datatype_sid().clone(),
+                t,
+                op,
+                None,
+            )
+        };
+        let mut novelty = Novelty::new(1);
+        novelty
+            .apply_commit(
+                vec![link("r1", &knows, 2, true), link("r2", &likes, 2, true)],
+                2,
+                &HashMap::new(),
+            )
+            .expect("links");
+        novelty
+            .apply_commit(vec![link("r3", &knows, 3, false)], 3, &HashMap::new())
+            .expect("retract");
+
+        let mut indexed = mixed_property_index(&sid(10, "p"));
+        indexed.links = Some(vec![LinkStatEntry {
+            sid: (10, "knows".to_string()),
+            count: 5,
+        }]);
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        snapshot.t = 1;
+        let merged = assemble_fast_stats(&indexed, &snapshot, &novelty, 3, None);
+        assert_eq!(
+            merged.links,
+            Some(vec![
+                LinkStatEntry {
+                    sid: (10, "knows".to_string()),
+                    count: 5
+                },
+                LinkStatEntry {
+                    sid: (10, "likes".to_string()),
+                    count: 1
+                },
+            ])
+        );
+
+        indexed.links = None;
+        let merged = assemble_fast_stats(&indexed, &snapshot, &novelty, 3, None);
+        assert_eq!(merged.links, None, "unknown base counts stay unknown");
+
+        let genesis = LedgerSnapshot::genesis("test:main");
+        let merged = assemble_fast_stats(&IndexStats::default(), &genesis, &novelty, 3, None);
+        assert_eq!(
+            merged.links,
+            Some(vec![LinkStatEntry {
+                sid: (10, "likes".to_string()),
+                count: 1
+            }]),
+            "a ledger never indexed counts its novelty's links"
+        );
     }
 }

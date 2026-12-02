@@ -67,7 +67,7 @@ fn apply_loaded_db_repopulates_dict_novelty_for_remaining_overlay_strings() {
     let mut new_snapshot = LedgerSnapshot::genesis("test:main");
     new_snapshot.t = 2;
     new_snapshot.string_watermark = 2;
-    state.apply_loaded_db(new_snapshot, None).unwrap();
+    state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
     // Novelty at t<=2 cleared; t=3 remains active.
     assert_eq!(state.novelty.iter_index(IndexType::Spot).count(), 1);
@@ -118,7 +118,7 @@ fn apply_loaded_db_trims_an_unshared_dict_novelty_in_place() {
     let mut new_snapshot = LedgerSnapshot::genesis("test:main");
     new_snapshot.t = 2;
     new_snapshot.string_watermark = 2;
-    state.apply_loaded_db(new_snapshot, None).unwrap();
+    state.apply_loaded_db(new_snapshot, None, 0).unwrap();
 
     assert_eq!(
         std::sync::Arc::as_ptr(&state.dict_novelty),

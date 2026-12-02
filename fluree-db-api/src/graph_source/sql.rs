@@ -376,7 +376,8 @@ impl crate::Fluree {
         let graph_source_id = config.graph_source_id();
         info!(graph_source_id = %graph_source_id, "Creating SQL graph source");
         config.validate()?;
-        let mut model_warnings = self.validate_source_model(config.model.as_deref()).await?;
+        let (model_instance, mut model_warnings) =
+            self.validate_source_model(config.model.as_deref()).await?;
 
         let registered = self
             .register_r2rml_mapping(
@@ -396,6 +397,7 @@ impl crate::Fluree {
         let compiled_for_probe = registered.compiled;
 
         let mut gs_config = config.to_gs_config(&mapping_address);
+        gs_config.model_instance = model_instance;
         let mut mapping_warnings = Vec::new();
         let connection_tested = match build_sql_client(&gs_config, self.identity_context()).await {
             Ok(client) => match client.execute_collect("SELECT 1").await {
@@ -493,10 +495,11 @@ impl crate::Fluree {
             crate::ApiError::Config(format!("graph source '{graph_source_id}' has no mapping"))
         })?;
         let bytes = if let Ok(cid) = mapping_ref.source.parse::<fluree_db_core::ContentId>() {
-            self.content_store(graph_source_id)
+            self.graph_source_store(graph_source_id)?
                 .get(&cid)
                 .await
                 .map_err(|e| crate::ApiError::Config(format!("read mapping: {e}")))?
+                .into_vec()
         } else {
             let storage = self.admin_storage().ok_or_else(|| {
                 crate::ApiError::Config(
@@ -1029,10 +1032,15 @@ pub(crate) fn mapping_source(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn policy_config(record: &GraphSourceRecord) -> (Option<String>, Option<bool>) {
-    SqlGsConfig::from_json(&record.config)
-        .ok()
-        .map_or((None, None), |c| (c.model, c.default_allow))
+pub(crate) fn policy_config(record: &GraphSourceRecord) -> super::r2rml::SourcePolicy {
+    SqlGsConfig::from_json(&record.config).ok().map_or_else(
+        super::r2rml::SourcePolicy::default,
+        |c| super::r2rml::SourcePolicy {
+            model: c.model,
+            model_instance: c.model_instance,
+            default_allow: c.default_allow,
+        },
+    )
 }
 
 #[cfg(test)]

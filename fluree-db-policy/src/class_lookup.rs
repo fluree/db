@@ -95,8 +95,8 @@ pub async fn lookup_subject_classes(
 ///
 /// A prefetch for checks that then resolve one subject at a time: without the
 /// empty entry, each check of an untyped subject reads its `rdf:type` again.
-/// Does nothing for an overlay with no content version: no check can take
-/// the state its entries would be cached under.
+/// Does nothing for a state shared with nothing: no check can take the state
+/// its entries would be cached under.
 ///
 /// # Arguments
 ///
@@ -112,7 +112,7 @@ pub async fn populate_class_cache(
     if !state.is_shared() {
         return Ok(());
     }
-    populate(state, subjects, db, policy_ctx, true).await
+    populate(&state, subjects, db, policy_ctx, true).await
 }
 
 /// Populate the class cache under `state`, the state the caller then reads
@@ -123,7 +123,7 @@ pub async fn populate_class_cache(
 /// subjects once, so an entry for an untyped one would be an insert nobody
 /// reads.
 pub async fn populate_class_cache_in(
-    state: crate::evaluate::ClassState,
+    state: &crate::evaluate::ClassState,
     subjects: &[Sid],
     db: GraphDbRef<'_>,
     policy_ctx: &crate::evaluate::PolicyContext,
@@ -132,7 +132,7 @@ pub async fn populate_class_cache_in(
 }
 
 async fn populate(
-    state: crate::evaluate::ClassState,
+    state: &crate::evaluate::ClassState,
     subjects: &[Sid],
     db: GraphDbRef<'_>,
     policy_ctx: &crate::evaluate::PolicyContext,
@@ -149,21 +149,20 @@ async fn populate(
     // resolves per batch and hydration re-asks per subject fetch, so without
     // this every subject pays the index lookup (a leaflet decode) at least
     // twice.
-    let uncached = policy_ctx.retain_uncached(state, subjects);
+    let mut uncached = policy_ctx.retain_uncached(state, subjects);
     if uncached.is_empty() {
         return Ok(());
     }
-    let class_map = lookup_subject_classes(&uncached, db).await?;
+    uncached.sort();
+    uncached.dedup();
+    let mut class_map = lookup_subject_classes(&uncached, db).await?;
 
-    if cache_untyped {
-        for subject in uncached {
-            if !class_map.contains_key(&subject) {
-                policy_ctx.cache_subject_classes(state, subject, Vec::new());
-            }
+    for subject in uncached {
+        match class_map.remove(&subject) {
+            Some(classes) => policy_ctx.cache_subject_classes(state, subject, classes),
+            None if cache_untyped => policy_ctx.cache_subject_classes(state, subject, Vec::new()),
+            None => {}
         }
-    }
-    for (subject, classes) in class_map {
-        policy_ctx.cache_subject_classes(state, subject, classes);
     }
 
     Ok(())

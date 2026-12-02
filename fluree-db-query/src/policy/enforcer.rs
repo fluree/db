@@ -4,8 +4,10 @@
 
 use super::QueryPolicyExecutor;
 use crate::error::Result;
-use fluree_db_core::{Flake, GraphId, LedgerSnapshot, OverlayProvider, Sid, Tracker};
-use fluree_db_policy::{is_schema_flake, ClassState, PolicyContext};
+use fluree_db_core::{
+    Flake, FlakeValue, GraphDbRef, GraphId, LedgerSnapshot, OverlayProvider, Sid, Tracker,
+};
+use fluree_db_policy::{is_schema_flake, is_schema_predicate, ClassState, PolicyContext};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,8 +19,9 @@ use std::sync::Arc;
 /// (see [`PolicySet::covers_predicate`](fluree_db_policy::PolicySet::covers_predicate)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateCoverage {
-    /// A view restriction may apply to flakes with this predicate; the per-flake
-    /// filtered scan fallback is required.
+    /// A view restriction may apply to flakes with this predicate, or a deny
+    /// default meets a schema predicate (whose schema flakes stay visible); the
+    /// per-flake filtered scan fallback is required.
     Covered,
     /// No restriction can apply and the effective default is allow — every flake
     /// with this predicate is visible, so a fast path may run unfiltered.
@@ -87,9 +90,24 @@ impl QueryPolicyEnforcer {
             PredicateCoverage::Covered
         } else if wrapper.default_allow() {
             PredicateCoverage::UncoveredAllow
+        } else if is_schema_predicate(predicate) {
+            // Schema flakes stay visible under a deny default; filter rather
+            // than fold to empty.
+            PredicateCoverage::Covered
         } else {
             PredicateCoverage::UncoveredDeny
         }
+    }
+
+    /// Whether the view policy can hide any flake at all. Gates the lanes'
+    /// triple-term check: an uncovered predicate's term rows are hidden only
+    /// through the restrictions on the triples they name.
+    pub fn view_restricts_anything(&self) -> bool {
+        let view = self.policy.view_set();
+        !(view.by_property.is_empty()
+            && view.by_class.is_empty()
+            && view.by_subject.is_empty()
+            && view.defaults.is_empty())
     }
 
     /// Filter a batch of flakes by policy using explicit graph parameters.
@@ -128,12 +146,20 @@ impl QueryPolicyEnforcer {
         // Create executor using the GRAPH's snapshot/overlay/to_t (not ctx-level!)
         let executor = QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t);
         let classes = self
-            .subject_classes(snapshot, g_id, overlay, to_t, &flakes)
+            .subject_classes(GraphDbRef::new(snapshot, g_id, overlay, to_t), &flakes)
             .await?;
 
         let mut result = Vec::with_capacity(flakes.len());
 
         for flake in flakes {
+            // A term names its triple even under a schema predicate, so it is
+            // checked before the schema exemption.
+            if !self
+                .term_visible(&classes, &flake.o, &executor, tracker)
+                .await?
+            {
+                continue;
+            }
             // Schema flakes always allowed
             if is_schema_flake(&flake.p, &flake.o) {
                 result.push(flake);
@@ -186,17 +212,28 @@ impl QueryPolicyEnforcer {
             return Ok(true);
         }
 
+        // Create executor using the GRAPH's snapshot/overlay/to_t
+        let executor = QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t);
+        let classes = self
+            .subject_classes(
+                GraphDbRef::new(snapshot, g_id, overlay, to_t),
+                std::slice::from_ref(flake),
+            )
+            .await?;
+        // Before the schema exemption: a term names its triple under any predicate.
+        if !self
+            .term_visible(&classes, &flake.o, &executor, tracker)
+            .await?
+        {
+            return Ok(false);
+        }
+
         // Schema flakes always allowed
         if is_schema_flake(&flake.p, &flake.o) {
             return Ok(true);
         }
 
-        // Create executor using the GRAPH's snapshot/overlay/to_t
-        let executor = QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t);
-        let subject_classes = self
-            .subject_classes(snapshot, g_id, overlay, to_t, std::slice::from_ref(flake))
-            .await?
-            .of(&self.policy, &flake.s);
+        let subject_classes = classes.of(&self.policy, &flake.s);
 
         // Async policy check
         self.policy
@@ -212,39 +249,76 @@ impl QueryPolicyEnforcer {
             .map_err(|e| crate::error::QueryError::Policy(e.to_string()))
     }
 
-    /// Resolve the classes of every subject the checks of `flakes` read,
-    /// under the state they read with. Callers need no prefetch: a miss reads
-    /// as no classes, so the check resolves its own.
+    /// A triple-term object shows the triple it names, so a flake holding one
+    /// (an `rdf:reifies` link) is visible only when that triple would be, and
+    /// so on through a nested term. Other objects pass.
+    async fn term_visible(
+        &self,
+        subject_classes: &SubjectClasses,
+        object: &FlakeValue,
+        executor: &QueryPolicyExecutor<'_>,
+        tracker: &Tracker,
+    ) -> Result<bool> {
+        let mut object = object;
+        while let FlakeValue::TripleTerm(term) = object {
+            let classes = subject_classes.of(&self.policy, &term.s);
+            let allowed = self
+                .policy
+                .allow_view_flake_async(&term.s, &term.p, &term.o, &classes, executor, tracker)
+                .await
+                .map_err(|e| crate::error::QueryError::Policy(e.to_string()))?;
+            if !allowed {
+                return Ok(false);
+            }
+            object = &term.o;
+        }
+        Ok(true)
+    }
+
+    /// Resolve, under the state they read with, the classes of every subject
+    /// the checks of `flakes` read: each non-schema flake's, and those of the
+    /// triple terms among their objects, which `term_visible` checks like any
+    /// flake subject. Callers need no prefetch: a miss reads as no classes, so
+    /// the check resolves its own.
     ///
-    /// An overlay with no content version shares its lookups with nothing, so
-    /// they stay in a map of this call's own: in the context's cache they
-    /// would be entries no later check reads, kept for the context's life.
+    /// A state shared with nothing keeps its lookups in a map of this call's
+    /// own: in the context's cache they would be entries no later check
+    /// reads, kept for the context's life.
     async fn subject_classes(
         &self,
-        snapshot: &LedgerSnapshot,
-        g_id: GraphId,
-        overlay: &dyn OverlayProvider,
-        to_t: i64,
+        db: GraphDbRef<'_>,
         flakes: &[Flake],
     ) -> Result<SubjectClasses> {
         if !self.policy.wrapper().has_class_policies() {
             return Ok(SubjectClasses::Local(HashMap::new()));
         }
-        let mut subjects: Vec<Sid> = flakes
-            .iter()
-            .filter(|f| !is_schema_flake(&f.p, &f.o))
-            .map(|f| f.s.clone())
-            .collect();
-        subjects.sort();
-        subjects.dedup();
-        let db = fluree_db_core::GraphDbRef::new(snapshot, g_id, overlay, to_t);
-        let state = ClassState::new(g_id, overlay, to_t);
+        let subjects = flakes.iter().flat_map(|flake| {
+            let terms = std::iter::successors(Some(&flake.o), |object| match object {
+                FlakeValue::TripleTerm(term) => Some(&term.o),
+                _ => None,
+            })
+            .filter_map(|object| match object {
+                FlakeValue::TripleTerm(term) => Some(&term.s),
+                _ => None,
+            });
+            let own = (!is_schema_flake(&flake.p, &flake.o)).then_some(&flake.s);
+            own.into_iter().chain(terms)
+        });
+        let state = ClassState::of(db);
         if state.is_shared() {
-            fluree_db_policy::populate_class_cache_in(state, &subjects, db, &self.policy)
-                .await
-                .map_err(|e| crate::error::QueryError::Policy(e.to_string()))?;
+            let mut uncached = self.policy.retain_uncached_iter(&state, subjects);
+            if !uncached.is_empty() {
+                uncached.sort();
+                uncached.dedup();
+                fluree_db_policy::populate_class_cache_in(&state, &uncached, db, &self.policy)
+                    .await
+                    .map_err(|e| crate::error::QueryError::Policy(e.to_string()))?;
+            }
             Ok(SubjectClasses::Shared(state))
         } else {
+            let mut subjects: Vec<Sid> = subjects.cloned().collect();
+            subjects.sort();
+            subjects.dedup();
             fluree_db_policy::lookup_subject_classes(&subjects, db)
                 .await
                 .map(SubjectClasses::Local)
@@ -282,7 +356,7 @@ impl SubjectClasses {
     fn of(&self, policy: &PolicyContext, subject: &Sid) -> Vec<Sid> {
         match self {
             Self::Shared(state) => policy
-                .get_cached_subject_classes(*state, subject)
+                .get_cached_subject_classes(state, subject)
                 .unwrap_or_default(),
             Self::Local(classes) => classes.get(subject).cloned().unwrap_or_default(),
         }
@@ -300,7 +374,7 @@ impl std::fmt::Debug for QueryPolicyEnforcer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_db_core::{FlakeValue, GraphDbRef, IndexType};
+    use fluree_db_core::{GraphDbRef, IndexType};
     use fluree_db_policy::{
         build_policy_set, PolicyAction, PolicyRestriction, PolicySet, PolicyValue, PolicyWrapper,
         TargetMode,
@@ -443,5 +517,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, vec![name("bob")]);
+    }
+
+    /// `rdf:type` (a schema predicate) is uncovered under an allow default
+    /// unless a rule can reach it; under a deny default it is never folded to
+    /// empty.
+    #[test]
+    fn rdf_type_coverage_follows_rules_and_default() {
+        let rdf_type = Sid::new(fluree_vocab::namespaces::RDF, "type");
+        let restriction = |mode: TargetMode, target: Sid| PolicyRestriction {
+            id: "r".into(),
+            target_mode: mode,
+            targets: [target.clone()].into_iter().collect(),
+            action: PolicyAction::View,
+            verbs: None,
+            value: PolicyValue::Deny,
+            required: false,
+            message: None,
+            class_policy: mode == TargetMode::OnClass,
+            for_classes: if mode == TargetMode::OnClass {
+                [target].into_iter().collect()
+            } else {
+                HashSet::new()
+            },
+            class_check_needed: mode == TargetMode::OnClass,
+        };
+        let classify = |rules: Vec<PolicyRestriction>, default_allow: bool, p: &Sid| {
+            let view = build_policy_set(rules, None, PolicyAction::View, None);
+            let wrapper = PolicyWrapper::new(
+                view,
+                PolicySet::default(),
+                false,
+                default_allow,
+                HashMap::new(),
+            );
+            QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(wrapper, None)))
+                .classify_view_predicate(p)
+        };
+        let on_ssn = || vec![restriction(TargetMode::OnProperty, ex("ssn"))];
+
+        assert_eq!(
+            classify(on_ssn(), true, &rdf_type),
+            PredicateCoverage::UncoveredAllow
+        );
+        assert_eq!(
+            classify(on_ssn(), false, &rdf_type),
+            PredicateCoverage::Covered
+        );
+        assert_eq!(
+            classify(on_ssn(), false, &ex("name")),
+            PredicateCoverage::UncoveredDeny
+        );
+        assert_eq!(
+            classify(
+                vec![restriction(TargetMode::OnProperty, rdf_type.clone())],
+                true,
+                &rdf_type
+            ),
+            PredicateCoverage::Covered
+        );
+        assert_eq!(
+            classify(
+                vec![restriction(TargetMode::OnClass, ex("Admin"))],
+                true,
+                &rdf_type
+            ),
+            PredicateCoverage::Covered
+        );
     }
 }

@@ -33,7 +33,7 @@ GRAPH ex:side { ex:f ex:next ex:a . ex:f ex:reach ex:g . }
 
 async fn trig_ledger(ledger_id: &str, trig: &str) -> MemoryLedger {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree
         .stage_owned(ledger)
         .upsert_turtle(trig)

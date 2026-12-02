@@ -29,6 +29,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
+mod collect;
+mod erasure;
+pub use collect::{CollectCommand, CollectState, Intent};
+pub use erasure::{
+    generation, holder_state, view_generation, ActivateErasure, Activation, ActivationRefusal,
+    Cleaned, CleanupState, ErasureCommand, ErasureState, HolderState, Incarnation, Installed,
+};
+
 /// Postcard-friendly mirror of [`TrackingTally`].
 ///
 /// `TrackingTally` uses `#[serde(skip_serializing_if = "Option::is_none")]`
@@ -91,6 +99,7 @@ impl From<RecordedReasoningTally> for fluree_db_core::tracking::ReasoningTally {
             capped_rules: Vec::new(),
             pending_rules: Vec::new(),
             evaluation_time: None,
+            index: None,
         }
     }
 }
@@ -391,6 +400,10 @@ pub enum PoisonReason {
     /// Worker panicked. Last-resort variant; the rest are typed
     /// to encourage operator-friendly error reporting.
     WorkerPanic { message: String },
+    /// The transaction's novelty is at or above the ledger's novelty
+    /// ceiling, so it cannot commit however far novelty drains.
+    /// (Appended: variants are positional.)
+    NoveltyDeltaTooLarge { error: String },
 }
 
 /// Reason a head-mutating admin command cleared a per-branch
@@ -493,13 +506,13 @@ pub struct NameServiceState {
     #[serde(default)]
     pub queue_config: QueueConfig,
     /// Per-`alias:branch` operational status pushed via
-    /// [`fluree_db_nameservice::StatusPublisher::push_status`]. The
+    /// [`fluree_db_nameservice::StatusPublisher::push_status_fenced`]. The
     /// read path falls back to [`StatusValue::initial`] when the
     /// branch is registered but no record lives here.
     #[serde(default)]
     pub status: HashMap<String, StoredStatus>,
     /// Per-`alias:branch` configuration pushed via
-    /// [`fluree_db_nameservice::ConfigPublisher::push_config`]. The
+    /// [`fluree_db_nameservice::ConfigPublisher::push_config_fenced`]. The
     /// read path falls back to [`ConfigValue::unborn`] when the
     /// branch is registered but no record lives here.
     #[serde(default)]
@@ -534,6 +547,142 @@ pub struct NameServiceState {
     /// this set on every membership change so newly-added voters
     /// start eligible and removed voters disappear from both sets.
     pub configured_voters: BTreeSet<NodeId>,
+    /// Name bindings, keyed by ledger name. Appended after every
+    /// field above, so a snapshot taken before bindings still decodes
+    /// through [`NameServiceStateV1`].
+    pub bindings: HashMap<String, VersionedJson>,
+    /// The dropped-ledger registry, keyed by instance id.
+    pub dropped: HashMap<String, VersionedJson>,
+    /// The fence and frozen flag of each branch created under a binding.
+    pub fences: HashMap<RefKey, FenceState>,
+    /// Permanent erasure: generations, holds and activations.
+    pub erasure: ErasureState,
+    /// Collection's open intents.
+    pub collect: CollectState,
+    /// What members cleaned after a purge; see [`CleanupState`].
+    pub erasure_cleanup: CleanupState,
+    /// The log index of the membership in force: what a check of every
+    /// member, such as collection's enabling, is bound to.
+    pub membership_index: u64,
+    /// Per-`name:branch` reasoning-indexes documents, as JSON.
+    pub reasoning_indexes: HashMap<String, StoredReasoningIndexes>,
+    /// Each branch's index head revision, the record's `index_seq`: the log
+    /// index of the command that last changed the head. It rises with every
+    /// change, and every member derives the same one whichever snapshot it
+    /// restored from; a head no member saw change since a snapshot without
+    /// revisions has none (`0`).
+    pub index_seqs: HashMap<RefKey, u64>,
+}
+
+/// A branch's reasoning-indexes document: its compare-and-swap version and the
+/// document as JSON, which postcard cannot carry structurally (it holds
+/// internally tagged enums and open JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReasoningIndexes {
+    pub v: i64,
+    pub json: String,
+}
+
+/// A name binding or dropped-ledger entry: its version, and the value as
+/// JSON, since postcard cannot carry the flattened shapes those types
+/// serialize to. A deleted item keeps its version with `json: None`, so
+/// versions never repeat for a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedJson {
+    pub version: u64,
+    pub json: Option<String>,
+}
+
+/// The fence a branch's writers must present, and whether a drop has
+/// frozen the branch.
+///
+/// Lineage normally lives on the branch's [`RefEntry`], which exists only
+/// once the branch has a head. While it is unborn, its source branch and
+/// child count are kept here, and its first head moves them onto the entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceState {
+    pub fence: u64,
+    pub frozen: bool,
+    pub source_branch: Option<String>,
+    pub children: u32,
+}
+
+/// An unborn branch's source branch and child count, for the [`RefEntry`]
+/// its first head creates.
+fn unborn_lineage(state: &NameServiceState, key: &RefKey) -> (Option<String>, u32) {
+    state
+        .fences
+        .get(key)
+        .map(|f| (f.source_branch.clone(), f.children))
+        .unwrap_or_default()
+}
+
+/// A branch record for [`Command::InsertBranchRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FencedBranchRecord {
+    pub key: RefKey,
+    /// `None` only for a record written before fencing.
+    pub fence: Option<u64>,
+    pub frozen: bool,
+    pub retracted: bool,
+    /// Commit head and its t; `None` for an unborn branch.
+    pub head: Option<(ContentId, i64)>,
+    pub index: Option<IndexState>,
+    pub source_branch: Option<String>,
+    pub branches: u32,
+    pub applied_at_millis: u64,
+}
+
+/// [`NameServiceState`] as snapshotted before name bindings. Postcard is
+/// positional, so a snapshot an earlier release took decodes only in this
+/// shape.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct NameServiceStateV1 {
+    refs: HashMap<RefKey, RefEntry>,
+    ledgers: HashMap<String, LedgerRecord>,
+    retracted: HashSet<RefKey>,
+    idempotency: HashMap<IdempotencyCacheKey, ApplyOutcome>,
+    queues: HashMap<RefKey, VecDeque<QueueEntry>>,
+    next_queue_id: u64,
+    recently_cleared: HashMap<RefKey, ClearMarker>,
+    evicted_idempotency_count: u64,
+    queue_config: QueueConfig,
+    status: HashMap<String, StoredStatus>,
+    config: HashMap<String, StoredConfig>,
+    graph_sources: HashMap<String, GraphSourceRecord>,
+    worker_eligible_voters: BTreeSet<NodeId>,
+    configured_voters: BTreeSet<NodeId>,
+}
+
+impl From<NameServiceStateV1> for NameServiceState {
+    fn from(v1: NameServiceStateV1) -> Self {
+        Self {
+            refs: v1.refs,
+            ledgers: v1.ledgers,
+            retracted: v1.retracted,
+            idempotency: v1.idempotency,
+            queues: v1.queues,
+            next_queue_id: v1.next_queue_id,
+            recently_cleared: v1.recently_cleared,
+            evicted_idempotency_count: v1.evicted_idempotency_count,
+            queue_config: v1.queue_config,
+            status: v1.status,
+            config: v1.config,
+            graph_sources: v1.graph_sources,
+            worker_eligible_voters: v1.worker_eligible_voters,
+            configured_voters: v1.configured_voters,
+            bindings: HashMap::new(),
+            dropped: HashMap::new(),
+            fences: HashMap::new(),
+            erasure: ErasureState::default(),
+            collect: CollectState::default(),
+            erasure_cleanup: CleanupState::default(),
+            membership_index: 0,
+            reasoning_indexes: HashMap::new(),
+            index_seqs: HashMap::new(),
+        }
+    }
 }
 
 /// Replicated commands the state machine accepts.
@@ -619,14 +768,14 @@ pub enum Command {
     /// every node's content store act in sync.
     ReleaseContent { id: ContentId },
     /// Compare-and-set one branch's commit or index head. Mirrors
-    /// the [`fluree_db_nameservice::RefPublisher::compare_and_set_ref`]
+    /// the [`fluree_db_nameservice::RefPublisher::compare_and_set_ref_fenced`]
     /// contract: returns [`Response::RefCasConflict`] on mismatch
     /// and enforces per-kind monotonicity on the update
     /// (`new.t > current.t` for [`RefKind::CommitHead`],
     /// `new.t >= current.t` for [`RefKind::IndexHead`]).
     CompareAndSetRef(RefCas),
     /// CAS push for one branch's operational status. Mirrors the
-    /// [`fluree_db_nameservice::StatusPublisher::push_status`]
+    /// [`fluree_db_nameservice::StatusPublisher::push_status_fenced`]
     /// contract: returns [`Response::StatusConflict`] when `expected`
     /// doesn't match the current value, and enforces
     /// `new.v > current.v`. The current value is
@@ -640,7 +789,7 @@ pub enum Command {
         new: StoredStatus,
     },
     /// CAS push for one branch's configuration. Mirrors the
-    /// [`fluree_db_nameservice::ConfigPublisher::push_config`]
+    /// [`fluree_db_nameservice::ConfigPublisher::push_config_fenced`]
     /// contract: returns [`Response::ConfigConflict`] when `expected`
     /// doesn't match the current value, and enforces
     /// `new.v > current.v`. The current value is
@@ -712,6 +861,106 @@ pub enum Command {
     /// ineligible (no new worker assignments rendezvous to it);
     /// restored contact flips it back to eligible.
     SetWorkerEligibility(WorkerEligibility),
+    /// Compare-and-swap a name binding: see
+    /// [`fluree_db_nameservice::LedgerRegistry::cas_binding`].
+    CasBinding {
+        name: String,
+        expected: Option<u64>,
+        json: Option<String>,
+    },
+    /// Compare-and-swap a dropped-ledger registry entry: see
+    /// [`fluree_db_nameservice::LedgerRegistry::cas_dropped`].
+    CasDropped {
+        instance: String,
+        expected: Option<u64>,
+        json: Option<String>,
+    },
+    /// Register a branch with its fence, unless the branch exists.
+    InsertBranchRecord(FencedBranchRecord),
+    /// Freeze a branch if it carries `fence`, draining its queue.
+    FreezeBranch {
+        key: RefKey,
+        fence: u64,
+        applied_at_millis: u64,
+    },
+    /// Remove a branch and everything kept for it if it carries `fence`.
+    /// Unlike [`Self::PurgeBranch`], does not refuse a branch with
+    /// children: a drop removes every branch of the ledger.
+    DeleteBranch {
+        key: RefKey,
+        fence: u64,
+        applied_at_millis: u64,
+    },
+    /// `command`, a write to one branch, by a writer holding `fence`:
+    /// applied only while the branch carries that fence and is not
+    /// frozen. The same write unwrapped is an unfenced write, which a
+    /// fenced branch refuses. See [`fenced_branch`] for the writes
+    /// covered.
+    Fenced { fence: u64, command: Box<Command> },
+    /// Give a branch registered before fencing its first fence; applied
+    /// when it carries none or already carries `fence`.
+    AdoptBranch { key: RefKey, fence: u64 },
+    /// Clear a retracted graph source's index pointer, so one created
+    /// again under its name can publish from `t` 0. A no-op on a live or
+    /// missing record.
+    ResetGraphSourceIndex { name: String, branch: String },
+    /// Clear a branch's frozen mark if it carries `fence`: a drop that froze
+    /// it and wrote nothing else is undone. (Appended: variants are
+    /// positional in the log.)
+    ThawBranch { key: RefKey, fence: u64 },
+    /// `command` staged on a view of the listed branches at these erasure
+    /// generations: applied only while each branch still holds its
+    /// generation. A write to a branch an erasure has reached must be
+    /// wrapped; see [`erasure`]. Outermost: it may wrap a
+    /// [`Self::Fenced`] write, not the other way round.
+    AtGeneration {
+        generations: Vec<(RefKey, u64)>,
+        command: Box<Command>,
+    },
+    /// Permanent erasure; see [`ErasureCommand`].
+    Erasure(ErasureCommand),
+    /// Collection; see [`CollectCommand`].
+    Collect(CollectCommand),
+    /// `command` from a writer that began having loaded every intent
+    /// numbered below `seen`: refused once an intent from `seen` on is
+    /// deleting, since the writer may have stored one of its addresses
+    /// unchecked. Outermost: it may wrap [`Self::AtGeneration`].
+    Seen { seen: u64, command: Box<Command> },
+    /// Clear the index head of `key`'s branch if it is frozen: a purge
+    /// released its index, and nothing loads a frozen branch.
+    ClearFrozenIndex { key: RefKey },
+    /// [`Self::PublishGraphSourceIndex`], also replacing a head at the same
+    /// `t`: an index rebuilt from the same state, as a purge rebuilds one.
+    RewriteGraphSourceIndex {
+        name: String,
+        branch: String,
+        index_id: ContentId,
+        index_t: i64,
+    },
+    /// Compare-and-swap a branch's reasoning-indexes document on its version.
+    /// Always wrapped in [`Command::Fenced`]. (Appended: variants are
+    /// positional in the log.)
+    PushReasoningIndexes {
+        ledger_id: String,
+        expected_v: i64,
+        new: StoredReasoningIndexes,
+    },
+    /// Complete the queue front of a branch with no head whose entry
+    /// changed nothing; see [`NoOpCompletion`]. (Appended: variants are
+    /// positional in the log.)
+    CompleteNoOp(NoOpCompletion),
+}
+
+impl Command {
+    /// The write a wrapper carries, once the state machine has admitted it.
+    pub fn admitted(&self) -> &Command {
+        match self {
+            Command::Seen { command, .. }
+            | Command::AtGeneration { command, .. }
+            | Command::Fenced { command, .. } => command.admitted(),
+            command => command,
+        }
+    }
 }
 
 /// Postcard-safe JSON value tree with deterministic encoding:
@@ -972,6 +1221,24 @@ pub struct StagedHead {
     pub flake_count: u64,
 }
 
+/// Payload for [`Command::CompleteNoOp`]: the queue entry a worker staged
+/// against a branch with no head, and that changed nothing.
+///
+/// [`Command::ApplyHead`] completes a no-op on a branch with a head by
+/// republishing that head. A branch with none has nothing to republish,
+/// and an `ApplyHead` there would create its head. The entry is recorded
+/// with [`fluree_db_transact::CommitReceipt::no_op`]'s receipt at `t` 0, the receipt the same
+/// transaction gets outside a cluster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoOpCompletion {
+    pub ledger_id: String,
+    pub branch: String,
+    pub queue_id: u64,
+    pub applied_at_millis: u64,
+    /// See [`StagedHead::tally`].
+    pub tally: Option<RecordedTally>,
+}
+
 /// Payload for [`Command::PoisonQueueEntry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryPoisoning {
@@ -1028,13 +1295,12 @@ pub struct RefCas {
     pub applied_at_millis: u64,
 }
 
-/// Payload for [`Command::CreateLedger`].
+/// Payload for [`Command::CreateLedger`], which registered a branch before
+/// name bindings. Nothing proposes it now; it stays so a log written then
+/// still replays.
 ///
 /// `ledger_id` is the bare ledger name (no branch suffix); `branch`
-/// names the branch to register on that ledger. The trait surface
-/// (`LedgerLifecycle::init`) takes the full `name:branch` form; the
-/// adapter at `RaftNameService::init` splits it before building this
-/// command.
+/// names the branch to register on that ledger.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewLedger {
     pub ledger_id: String,
@@ -1300,6 +1566,98 @@ pub enum Response {
     /// Command was understood but no state change resulted (e.g.,
     /// [`Command::ReleaseContent`]).
     NoOp,
+    /// A registry compare-and-swap wrote; `version` is `None` after a
+    /// delete.
+    RegistryCasUpdated { version: Option<u64> },
+    /// A registry compare-and-swap found another version.
+    RegistryCasConflict { actual: Option<VersionedJson> },
+    /// [`Command::InsertBranchRecord`] registered the branch.
+    BranchRecordInserted,
+    /// [`Command::InsertBranchRecord`] found the branch already there.
+    BranchRecordExists,
+    /// A fenced branch command found no such branch.
+    FenceMissing,
+    /// A fenced branch command found another fence, or none.
+    FenceMismatch,
+    /// A fenced branch command applied.
+    FenceApplied,
+    /// A [`Command::Fenced`] write found its branch frozen.
+    FenceFrozen,
+    /// [`Command::FreezeBranch`] froze the branch.
+    BranchFrozen {
+        ledger_id: String,
+        released_envelopes: Vec<(String, ContentId)>,
+    },
+    /// [`Command::DeleteBranch`] removed the branch.
+    BranchDeleted {
+        ledger_id: String,
+        released_envelopes: Vec<(String, ContentId)>,
+    },
+    /// [`Command::ResetGraphSourceIndex`] cleared the index pointer.
+    GraphSourceIndexReset,
+    /// A write staged on a view of erasure generation `presented` (`None`:
+    /// presented none) of a branch now at `current`. Nothing applied; the
+    /// writer stages again on a current view.
+    ErasureGenerationMoved {
+        ledger_id: String,
+        current: u64,
+        presented: Option<u64>,
+    },
+    /// A head advance on a branch held while an erasure activation is
+    /// prepared. The queue entry stays at the front.
+    ErasureHeld {
+        ledger_id: String,
+        until_millis: u64,
+    },
+    /// [`ErasureCommand::Hold`] or [`ErasureCommand::Release`] applied.
+    ErasureHoldApplied,
+    /// [`ErasureCommand::Activate`] applied as activation `activation`.
+    ErasureActivated { activation: u64 },
+    /// [`ErasureCommand::Activate`] refused; nothing changed.
+    ErasureActivationRefused { refusal: ActivationRefusal },
+    /// [`ErasureCommand::Ready`] recorded.
+    ErasureReadyRecorded,
+    /// [`ErasureCommand::Ready`] claimed an activation not applied yet.
+    ErasureActivationUnknown { activation: u64 },
+    /// [`ErasureCommand::Track`] applied.
+    ErasureTracking,
+    /// [`CollectCommand::Condemn`] applied, or found the intent open, as
+    /// intent `number`.
+    Condemned { number: u64 },
+    /// [`CollectCommand::Spare`]: the address stays.
+    Spared,
+    /// [`CollectCommand::Spare`] after deletion began; the writer waits for
+    /// the intent to close.
+    SpareRefused { number: u64 },
+    /// Intent `number` is not open: completed, so nothing of it remains to
+    /// be deleted.
+    IntentClosed { number: u64 },
+    /// [`CollectCommand::Delete`] began deletion; `spared` stays.
+    Deleting { spared: Vec<String> },
+    /// A [`Command::Seen`] write began before loading intent `deleting`,
+    /// whose deletion has begun; or, with `None`, a write carried no `Seen`
+    /// once the cluster collects. Nothing applied; the writer stages again.
+    CollectionMoved { deleting: Option<u64> },
+    /// [`CollectCommand::Enable`] applied.
+    CollectionEnabled,
+    /// [`Command::ClearFrozenIndex`]: whether the branch was frozen, and
+    /// its index head cleared.
+    FrozenIndexCleared { cleared: bool },
+    /// [`ErasureCommand::Purged`] recorded, at log index `index` (the first
+    /// such record, for one proposed again).
+    ErasurePurgeRecorded { index: u64 },
+    /// [`ErasureCommand::Cleaned`] recorded.
+    ErasureCleanedRecorded,
+    /// [`CollectCommand::Enable`] checked the members of a membership since
+    /// replaced (`current` is its log index); nothing changed.
+    MembershipMoved { current: u64 },
+    /// [`Command::PushReasoningIndexes`] wrote the document.
+    ReasoningIndexesUpdated,
+    /// [`Command::PushReasoningIndexes`] found another version; `actual` is
+    /// `None` when the branch is not registered.
+    ReasoningIndexesConflict {
+        actual: Option<StoredReasoningIndexes>,
+    },
 }
 
 /// Which cap [`Response::QueueFull`] tripped — useful so clients
@@ -1367,10 +1725,58 @@ impl NameServiceState {
         Ok(postcard::to_allocvec(self)?)
     }
 
+    /// This state as a 4.x release snapshots it ([`NameServiceStateV1`]),
+    /// without anything appended since.
+    #[cfg(test)]
+    pub(crate) fn to_v1_snapshot(&self) -> Vec<u8> {
+        postcard::to_allocvec(&NameServiceStateV1 {
+            refs: self.refs.clone(),
+            ledgers: self.ledgers.clone(),
+            retracted: self.retracted.clone(),
+            idempotency: self.idempotency.clone(),
+            queues: self.queues.clone(),
+            next_queue_id: self.next_queue_id,
+            recently_cleared: self.recently_cleared.clone(),
+            evicted_idempotency_count: self.evicted_idempotency_count,
+            queue_config: self.queue_config,
+            status: self.status.clone(),
+            config: self.config.clone(),
+            graph_sources: self.graph_sources.clone(),
+            worker_eligible_voters: self.worker_eligible_voters.clone(),
+            configured_voters: self.configured_voters.clone(),
+        })
+        .expect("a state encodes")
+    }
+
+    /// `snapshot`, of a state with no reasoning indexes or index counts, cut
+    /// short within its erasure state: without the empty reasoning-indexes
+    /// and index-count maps appended after it (one byte each), and one byte
+    /// more.
+    #[cfg(test)]
+    pub(crate) fn cut_within_erasure_state(snapshot: &[u8]) -> &[u8] {
+        &snapshot[..snapshot.len() - 3]
+    }
+
     /// Restore state machine state from snapshot bytes produced by
     /// [`Self::to_snapshot`].
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        Ok(postcard::from_bytes(bytes)?)
+        // Newest layout first: postcard ignores trailing bytes, so an
+        // older layout would decode a newer snapshot and drop its tail.
+        // For the same reason an older layout is taken only when it is the
+        // whole snapshot: a damaged newer one must not restore without
+        // its tail.
+        fn whole<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
+            match postcard::take_from_bytes(bytes) {
+                Ok((value, [])) => Some(value),
+                _ => None,
+            }
+        }
+        match postcard::from_bytes(bytes) {
+            Ok(state) => Ok(state),
+            Err(e) => whole::<NameServiceStateV1>(bytes)
+                .map(Self::from)
+                .ok_or(e.into()),
+        }
     }
 }
 
@@ -1379,6 +1785,156 @@ impl NameServiceState {
 /// this command, used as a deterministic alternative to wall-clock
 /// time for any state-machine bookkeeping that needs it.
 pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> Response {
+    let command = match command {
+        Command::Seen { seen, command } => match collect::refused_by(state, seen) {
+            Some(deleting) => {
+                return Response::CollectionMoved {
+                    deleting: Some(deleting),
+                }
+            }
+            None => *command,
+        },
+        command if collect::unfenced(state, &command) => {
+            return Response::CollectionMoved { deleting: None }
+        }
+        command => command,
+    };
+    let (command, generations) = match command {
+        Command::AtGeneration {
+            generations,
+            command,
+        } => (*command, Some(generations)),
+        command => (command, None),
+    };
+    if let Some(refused) = erasure::admit(state, &command, generations.as_deref()) {
+        return refused;
+    }
+    let adds_holders = erasure::adds_holders(&command);
+    let importing = erasure::importing(state, &command);
+    let refs = state.refs.len();
+    let index_key = index_branch(&command);
+    let index_before = index_key
+        .as_ref()
+        .map(|(key, _)| state.refs.get(key).and_then(|r| r.index.clone()));
+    let response = apply_fenced(state, command, log_index);
+    if let (Some((key, ends)), Some(before)) = (index_key, index_before) {
+        note_index_change(state, key, ends, before, log_index);
+    }
+    let imported = importing
+        .is_some_and(|(key, before)| state.refs.get(&key).map(|r| &r.head) != before.as_ref());
+    if state.erasure.tracking && (adds_holders || imported || state.refs.len() > refs) {
+        state.erasure.holder_set += 1;
+    }
+    response
+}
+
+fn apply_fenced(state: &mut NameServiceState, command: Command, log_index: u64) -> Response {
+    let (command, presented) = match command {
+        Command::Fenced { fence, command } => (*command, Some(fence)),
+        command => (command, None),
+    };
+    match fenced_branch(&command) {
+        Some(key) => {
+            if let Some(refused) = check_presented_fence(state, &key, presented) {
+                return refused;
+            }
+        }
+        None if presented.is_some() => return Response::FenceMismatch,
+        None => {}
+    }
+    apply_admitted(state, command, log_index)
+}
+
+/// The branch whose index head `command` may change, and whether the
+/// command ends the branch (a drop or a purge). A branch deleted outright
+/// forgets its revision in `delete_branch`.
+fn index_branch(command: &Command) -> Option<(RefKey, bool)> {
+    match command {
+        Command::Fenced { command, .. } => index_branch(command),
+        Command::AdvanceIndexHead(args) | Command::RewriteIndexHead(args) => {
+            Some((RefKey::new(&args.ledger_id, &args.branch), false))
+        }
+        Command::ResetHead {
+            ledger_id, branch, ..
+        } => Some((RefKey::new(ledger_id, branch), false)),
+        Command::DropBranch {
+            ledger_id, branch, ..
+        }
+        | Command::PurgeBranch {
+            ledger_id, branch, ..
+        } => Some((RefKey::new(ledger_id, branch), true)),
+        Command::CompareAndSetRef(args) => {
+            Some((RefKey::new(&args.ledger_id, &args.branch), false))
+        }
+        Command::ClearFrozenIndex { key } => Some((key.clone(), false)),
+        Command::InsertBranchRecord(record) => Some((record.key.clone(), false)),
+        _ => None,
+    }
+}
+
+/// Record that `key`'s index head changed from `before` at `log_index` in
+/// [`NameServiceState::index_seqs`]. A reset to an unborn branch, which
+/// removes its ref, is a change like any other; a drop or purge that
+/// removes the branch's ref forgets its revision, which a branch created
+/// again under the name does not need: its revisions are later log indexes.
+fn note_index_change(
+    state: &mut NameServiceState,
+    key: RefKey,
+    ends: bool,
+    before: Option<IndexState>,
+    log_index: u64,
+) {
+    let after = state.refs.get(&key).and_then(|r| r.index.clone());
+    if ends && !state.refs.contains_key(&key) {
+        state.index_seqs.remove(&key);
+    } else if after != before {
+        state.index_seqs.insert(key, log_index);
+    }
+}
+
+/// The branch a write covered by the fence changes. The commit worker's
+/// [`Command::ApplyHead`] is not covered: it names the queue entry it
+/// applies, and a drop clears the branch's queue, so an entry staged
+/// before a drop can never apply after it.
+fn fenced_branch(command: &Command) -> Option<RefKey> {
+    let of_id = |ledger_id: &str| {
+        split_ledger_id(ledger_id)
+            .ok()
+            .map(|(name, branch)| RefKey::new(name, branch))
+    };
+    match command {
+        Command::AdvanceIndexHead(args) | Command::RewriteIndexHead(args) => {
+            Some(RefKey::new(&args.ledger_id, &args.branch))
+        }
+        Command::ResetHead {
+            ledger_id, branch, ..
+        } => Some(RefKey::new(ledger_id, branch)),
+        Command::CompareAndSetRef(args) => Some(RefKey::new(&args.ledger_id, &args.branch)),
+        Command::PushStatus { ledger_id, .. } => of_id(ledger_id),
+        Command::PushConfig(args) => of_id(&args.ledger_id),
+        Command::PushReasoningIndexes { ledger_id, .. } => of_id(ledger_id),
+        _ => None,
+    }
+}
+
+/// Refuse a write presenting `presented` unless `key`'s branch admits it:
+/// a fenced branch takes only its own fence and nothing once frozen, and
+/// an unfenced one takes only unfenced writes.
+fn check_presented_fence(
+    state: &NameServiceState,
+    key: &RefKey,
+    presented: Option<u64>,
+) -> Option<Response> {
+    match (state.fences.get(key), presented) {
+        (Some(f), Some(p)) if f.fence == p && f.frozen => Some(Response::FenceFrozen),
+        (Some(f), Some(p)) if f.fence == p => None,
+        (Some(_), _) => Some(Response::FenceMismatch),
+        (None, Some(_)) => Some(Response::FenceMissing),
+        (None, None) => None,
+    }
+}
+
+fn apply_admitted(state: &mut NameServiceState, command: Command, log_index: u64) -> Response {
     match command {
         Command::AdvanceIndexHead(args) => advance_index_head(state, args),
         Command::RewriteIndexHead(args) => rewrite_index_head(state, args),
@@ -1420,6 +1976,11 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
             } = *args;
             apply_versioned_push(&state.ledgers, &mut state.config, ledger_id, expected, new)
         }
+        Command::PushReasoningIndexes {
+            ledger_id,
+            expected_v,
+            new,
+        } => apply_push_reasoning_indexes(state, ledger_id, expected_v, new),
         Command::PublishGraphSource {
             name,
             branch,
@@ -1432,7 +1993,22 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
             branch,
             index_id,
             index_t,
-        } => apply_publish_graph_source_index(state, name, branch, index_id, index_t),
+        } => apply_publish_graph_source_index(state, name, branch, index_id, index_t, false),
+        Command::RewriteGraphSourceIndex {
+            name,
+            branch,
+            index_id,
+            index_t,
+        } => apply_publish_graph_source_index(state, name, branch, index_id, index_t, true),
+        Command::ClearFrozenIndex { key } => {
+            let frozen = state.fences.get(&key).is_some_and(|f| f.frozen);
+            if frozen {
+                if let Some(entry) = state.refs.get_mut(&key) {
+                    entry.index = None;
+                }
+            }
+            Response::FrozenIndexCleared { cleared: frozen }
+        }
         Command::RetractGraphSource { name, branch } => {
             apply_retract_graph_source(state, name, branch)
         }
@@ -1440,12 +2016,269 @@ pub fn apply(state: &mut NameServiceState, command: Command, log_index: u64) -> 
         // commits; see docs/design/raft-command-queue.md.
         Command::EnqueueCommand(args) => apply_enqueue_command(state, log_index, args),
         Command::ApplyHead(args) => apply_head(state, log_index, args),
+        Command::CompleteNoOp(args) => apply_complete_no_op(state, log_index, args),
         Command::PoisonQueueEntry(args) => apply_poison_queue_entry(state, log_index, args),
         Command::EvictIdempotency {
             cutoff_millis,
             marker_cutoff_millis,
         } => apply_evict_idempotency(state, cutoff_millis, marker_cutoff_millis),
         Command::SetWorkerEligibility(args) => apply_set_worker_eligibility(state, args),
+        Command::CasBinding {
+            name,
+            expected,
+            json,
+        } => cas_versioned_json(&mut state.bindings, name, expected, json),
+        Command::CasDropped {
+            instance,
+            expected,
+            json,
+        } => cas_versioned_json(&mut state.dropped, instance, expected, json),
+        Command::InsertBranchRecord(record) => insert_branch_record(state, log_index, record),
+        Command::FreezeBranch {
+            key,
+            fence,
+            applied_at_millis,
+        } => freeze_branch(state, key, fence, applied_at_millis),
+        Command::DeleteBranch {
+            key,
+            fence,
+            applied_at_millis,
+        } => delete_branch(state, key, fence, applied_at_millis),
+        Command::AdoptBranch { key, fence } => adopt_branch(state, key, fence),
+        Command::ThawBranch { key, fence } => {
+            if let Some(refused) = check_fence(state, &key, fence) {
+                return refused;
+            }
+            if let Some(f) = state.fences.get_mut(&key) {
+                f.frozen = false;
+            }
+            Response::FenceApplied
+        }
+        Command::ResetGraphSourceIndex { name, branch } => {
+            match state
+                .graph_sources
+                .get_mut(&format_ledger_id(&name, &branch))
+            {
+                Some(record) if record.retracted => {
+                    record.index_id = None;
+                    record.index_t = 0;
+                    Response::GraphSourceIndexReset
+                }
+                _ => Response::NoOp,
+            }
+        }
+        Command::Erasure(command) => erasure::apply(state, command, log_index),
+        Command::Collect(command) => collect::apply(state, command, log_index),
+        // A wrapper nested in a wrapper covers no single branch write.
+        Command::Fenced { .. } | Command::AtGeneration { .. } | Command::Seen { .. } => {
+            Response::FenceMismatch
+        }
+    }
+}
+
+/// Compare-and-swap one versioned item; see
+/// [`fluree_db_nameservice::LedgerRegistry`] for the arguments.
+fn cas_versioned_json(
+    map: &mut HashMap<String, VersionedJson>,
+    key: String,
+    expected: Option<u64>,
+    json: Option<String>,
+) -> Response {
+    let current = map.get(&key);
+    let actual = current.filter(|v| v.json.is_some()).cloned();
+    if actual.as_ref().map(|v| v.version) != expected {
+        return Response::RegistryCasConflict { actual };
+    }
+    let version = current.map_or(1, |v| v.version + 1);
+    let deleted = json.is_none();
+    map.insert(key, VersionedJson { version, json });
+    Response::RegistryCasUpdated {
+        version: (!deleted).then_some(version),
+    }
+}
+
+/// Whether `key` is a registered branch.
+fn is_registered(state: &NameServiceState, key: &RefKey) -> bool {
+    state
+        .ledgers
+        .get(&key.ledger_name)
+        .is_some_and(|l| l.branches.iter().any(|b| b == &key.branch))
+}
+
+/// The outcome of checking `key`'s fence: `None` to proceed.
+fn check_fence(state: &NameServiceState, key: &RefKey, fence: u64) -> Option<Response> {
+    if !is_registered(state, key) {
+        return Some(Response::FenceMissing);
+    }
+    match state.fences.get(key) {
+        Some(f) if f.fence == fence => None,
+        _ => Some(Response::FenceMismatch),
+    }
+}
+
+fn insert_branch_record(
+    state: &mut NameServiceState,
+    log_index: u64,
+    record: FencedBranchRecord,
+) -> Response {
+    let key = record.key;
+    if is_registered(state, &key) {
+        return Response::BranchRecordExists;
+    }
+    if !restoring(state, &key.ledger_name) {
+        // A ledger new to the key: a retry it receives must not be
+        // answered with an earlier ledger's receipt under the name.
+        let ledger_id = key.ledger_id();
+        state
+            .idempotency
+            .retain(|cached, _| cached.ledger_id != ledger_id);
+    }
+    state
+        .ledgers
+        .entry(key.ledger_name.clone())
+        .or_insert_with(|| LedgerRecord {
+            created_at_millis: record.applied_at_millis,
+            created_index: log_index,
+            branches: Vec::new(),
+        })
+        .branches
+        .push(key.branch.clone());
+    if let Some(source) = &record.source_branch {
+        erasure::inherit(state, &key, &RefKey::new(&key.ledger_name, source));
+    }
+    let born = record.head.is_some();
+    match record.head {
+        Some((head, t)) => {
+            state.refs.insert(
+                key.clone(),
+                RefEntry {
+                    head,
+                    t,
+                    last_advanced_at_millis: record.applied_at_millis,
+                    last_advanced_index: log_index,
+                    index: record.index,
+                    source_branch: record.source_branch.clone(),
+                    branches: record.branches,
+                },
+            );
+        }
+        None => {
+            state.refs.remove(&key);
+        }
+    }
+    if record.retracted {
+        state.retracted.insert(key.clone());
+    } else {
+        state.retracted.remove(&key);
+    }
+    match record.fence {
+        Some(fence) => {
+            state.fences.insert(
+                key,
+                FenceState {
+                    fence,
+                    frozen: record.frozen,
+                    source_branch: if born { None } else { record.source_branch },
+                    children: if born { 0 } else { record.branches },
+                },
+            );
+        }
+        None => {
+            state.fences.remove(&key);
+        }
+    }
+    Response::BranchRecordInserted
+}
+
+/// Whether `name`'s binding is a restore of a dropped ledger: the ledger
+/// its idempotency answers were recorded for, which keeps them.
+fn restoring(state: &NameServiceState, name: &str) -> bool {
+    let instance = state
+        .bindings
+        .get(name)
+        .and_then(|b| b.json.as_deref())
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|binding| binding.get("instance")?.as_str().map(str::to_string));
+    instance.is_some_and(|instance| {
+        state
+            .dropped
+            .get(&instance)
+            .is_some_and(|entry| entry.json.is_some())
+    })
+}
+
+fn freeze_branch(
+    state: &mut NameServiceState,
+    key: RefKey,
+    fence: u64,
+    applied_at_millis: u64,
+) -> Response {
+    if let Some(refused) = check_fence(state, &key, fence) {
+        return refused;
+    }
+    if let Some(f) = state.fences.get_mut(&key) {
+        f.frozen = true;
+    }
+    let released_envelopes =
+        clear_queue_for_admin(state, &key, ClearReason::BranchRetracted, applied_at_millis);
+    Response::BranchFrozen {
+        ledger_id: key.ledger_id(),
+        released_envelopes,
+    }
+}
+
+fn delete_branch(
+    state: &mut NameServiceState,
+    key: RefKey,
+    fence: u64,
+    applied_at_millis: u64,
+) -> Response {
+    if let Some(refused) = check_fence(state, &key, fence) {
+        return refused;
+    }
+    let full = key.ledger_id();
+    state.refs.remove(&key);
+    state.retracted.remove(&key);
+    state.fences.remove(&key);
+    state.status.remove(&full);
+    state.config.remove(&full);
+    state.reasoning_indexes.remove(&full);
+    state.index_seqs.remove(&key);
+    if let Some(ledger) = state.ledgers.get_mut(&key.ledger_name) {
+        ledger.branches.retain(|b| b != &key.branch);
+        if ledger.branches.is_empty() {
+            state.ledgers.remove(&key.ledger_name);
+        }
+    }
+    let released_envelopes =
+        clear_queue_for_admin(state, &key, ClearReason::BranchPurged, applied_at_millis);
+    Response::BranchDeleted {
+        ledger_id: full,
+        released_envelopes,
+    }
+}
+
+/// The child count lives on the branch's [`RefEntry`], or on its
+/// [`FenceState`] while it is unborn.
+fn adopt_branch(state: &mut NameServiceState, key: RefKey, fence: u64) -> Response {
+    if !is_registered(state, &key) {
+        return Response::FenceMissing;
+    }
+    match state.fences.get(&key) {
+        Some(f) if f.fence == fence => Response::FenceApplied,
+        Some(_) => Response::FenceMismatch,
+        None => {
+            state.fences.insert(
+                key,
+                FenceState {
+                    fence,
+                    frozen: false,
+                    source_branch: None,
+                    children: 0,
+                },
+            );
+            Response::FenceApplied
+        }
     }
 }
 
@@ -1648,8 +2481,9 @@ fn create_branch(state: &mut NameServiceState, log_index: u64, args: NewBranch) 
         src.branches = src.branches.saturating_add(1);
     }
 
+    let key = RefKey::new(&ledger_id, &branch);
     state.refs.insert(
-        RefKey::new(&ledger_id, &branch),
+        key.clone(),
         RefEntry {
             head: head.clone(),
             t,
@@ -1660,6 +2494,7 @@ fn create_branch(state: &mut NameServiceState, log_index: u64, args: NewBranch) 
             branches: 0,
         },
     );
+    erasure::inherit(state, &key, &source_key);
 
     Response::BranchCreated {
         ledger_id: full,
@@ -1761,7 +2596,7 @@ fn reset_head(
         .refs
         .get(&key)
         .map(|r| (r.source_branch.clone(), r.branches))
-        .unwrap_or_default();
+        .unwrap_or_else(|| unborn_lineage(state, &key));
     let index = index_head_id.map(|head| IndexState { head, t: index_t });
     state.refs.insert(
         key.clone(),
@@ -2012,7 +2847,10 @@ fn apply_compare_and_set_ref(
         .refs
         .get(&key)
         .map(|r| (r.index.clone(), r.source_branch.clone(), r.branches))
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            let (source, children) = unborn_lineage(state, &key);
+            (None, source, children)
+        });
     match kind {
         RefKind::CommitHead => {
             // `new.id = None` on a commit head is rejected as a
@@ -2148,6 +2986,38 @@ fn apply_versioned_push<T: VersionedValue>(
     T::updated()
 }
 
+/// [`Command::PushReasoningIndexes`]: the version check only. An absent
+/// document reads as version 0; the publication rules run in the proposer.
+fn apply_push_reasoning_indexes(
+    state: &mut NameServiceState,
+    ledger_id: String,
+    expected_v: i64,
+    new: StoredReasoningIndexes,
+) -> Response {
+    let Ok((name, branch)) = split_ledger_id(&ledger_id) else {
+        return Response::ReasoningIndexesConflict { actual: None };
+    };
+    let registered = state
+        .ledgers
+        .get(&name)
+        .is_some_and(|l| l.branches.iter().any(|b| b == &branch));
+    if !registered {
+        return Response::ReasoningIndexesConflict { actual: None };
+    }
+    let current = state.reasoning_indexes.get(&ledger_id).cloned();
+    let current_v = current.as_ref().map_or(0, |c| c.v);
+    if current_v != expected_v || new.v <= current_v {
+        return Response::ReasoningIndexesConflict {
+            actual: Some(current.unwrap_or(StoredReasoningIndexes {
+                v: 0,
+                json: String::new(),
+            })),
+        };
+    }
+    state.reasoning_indexes.insert(ledger_id, new);
+    Response::ReasoningIndexesUpdated
+}
+
 fn apply_publish_graph_source(
     state: &mut NameServiceState,
     name: String,
@@ -2178,18 +3048,21 @@ fn apply_publish_graph_source(
     Response::GraphSourcePublished
 }
 
+/// Publish a graph source's index head at a higher `t`, or at the same `t`
+/// when `allow_equal`.
 fn apply_publish_graph_source_index(
     state: &mut NameServiceState,
     name: String,
     branch: String,
     index_id: ContentId,
     index_t: i64,
+    allow_equal: bool,
 ) -> Response {
     let graph_source_id = format_ledger_id(&name, &branch);
     let Some(record) = state.graph_sources.get_mut(&graph_source_id) else {
         return Response::GraphSourceNotFound { graph_source_id };
     };
-    if index_t <= record.index_t {
+    if index_t < record.index_t || (index_t == record.index_t && !allow_equal) {
         return Response::GraphSourceIndexStale {
             current_t: record.index_t,
         };
@@ -2515,6 +3388,7 @@ fn apply_head(state: &mut NameServiceState, log_index: u64, args: StagedHead) ->
                 existing.last_advanced_index = log_index;
             }
             None => {
+                let (source_branch, branches) = unborn_lineage(state, &ref_key);
                 state.refs.insert(
                     ref_key.clone(),
                     RefEntry {
@@ -2523,8 +3397,8 @@ fn apply_head(state: &mut NameServiceState, log_index: u64, args: StagedHead) ->
                         last_advanced_at_millis: applied_at_millis,
                         last_advanced_index: log_index,
                         index: None,
-                        source_branch: None,
-                        branches: 0,
+                        source_branch,
+                        branches,
                     },
                 );
             }
@@ -2569,6 +3443,79 @@ fn apply_head(state: &mut NameServiceState, log_index: u64, args: StagedHead) ->
         ledger_id: full_ledger_id,
         commit_id,
         commit_t,
+        released_envelope,
+    }
+}
+
+/// Pop the queue front of a branch with no head and record it as a
+/// no-op; the branch keeps no head. See [`NoOpCompletion`].
+fn apply_complete_no_op(
+    state: &mut NameServiceState,
+    log_index: u64,
+    args: NoOpCompletion,
+) -> Response {
+    let NoOpCompletion {
+        ledger_id,
+        branch,
+        queue_id,
+        applied_at_millis,
+        tally,
+    } = args;
+    let full_ledger_id = format_ledger_id(&ledger_id, &branch);
+    let ref_key = RefKey::new(&ledger_id, &branch);
+    if state.retracted.contains(&ref_key) {
+        return Response::LedgerRetracted {
+            ledger_id: full_ledger_id,
+        };
+    }
+    let entry = match pop_validated_front(state, &ref_key, &full_ledger_id, queue_id) {
+        Ok(entry) => entry,
+        Err(resp) => return *resp,
+    };
+    // Staged on a view with no head while the branch has one: that view
+    // lagged. The entry goes back to the front to be staged again.
+    if let Some(current_t) = state.refs.get(&ref_key).map(|r| r.t) {
+        state
+            .queues
+            .get_mut(&ref_key)
+            .expect("queue still present; just popped from it")
+            .push_front(entry);
+        return Response::QueueDesync {
+            ledger_id: full_ledger_id,
+            requested_queue_id: queue_id,
+            reason: DesyncReason::HeadNotMonotonic {
+                current_t,
+                proposed_t: 0,
+            },
+        };
+    }
+    drop_queue_if_empty(state, &ref_key);
+
+    let commit_id = fluree_db_transact::CommitReceipt::no_op_commit_id();
+    let released_envelope = match entry.idempotency {
+        Some(key) => {
+            state.idempotency.insert(
+                key,
+                ApplyOutcome::Applied(ApplyRecord {
+                    request_cid: entry.request_cid,
+                    body_cid: entry.body_cid,
+                    body_kind: entry.body_kind,
+                    recorded_at_millis: applied_at_millis,
+                    head: commit_id.clone(),
+                    t: 0,
+                    recorded_index: log_index,
+                    tally,
+                    flake_count: 0,
+                }),
+            );
+            None
+        }
+        None => Some(entry.request_cid),
+    };
+    Response::HeadApplied {
+        ledger_id: full_ledger_id,
+        commit_id,
+        commit_t: 0,
         released_envelope,
     }
 }
@@ -3565,6 +4512,79 @@ mod tests {
         );
     }
 
+    /// A ledger created under a name a dropped ledger held does not answer a
+    /// retry with the dropped one's receipt; a restore of the dropped ledger
+    /// is the same ledger, and keeps it.
+    #[test]
+    fn a_new_ledger_under_a_name_forgets_the_dropped_ones_idempotency() {
+        let cached = IdempotencyCacheKey::new(
+            "mydb:main",
+            IdempotencyKey::new("k1").expect("test key fits cap"),
+        );
+        let receipt = ApplyOutcome::Applied(ApplyRecord {
+            request_cid: cid(7),
+            body_cid: cid(7),
+            body_kind: BodyKind::JsonLdInsert,
+            recorded_at_millis: 2_000,
+            head: cid(2),
+            t: 5,
+            recorded_index: 3,
+            tally: None,
+            flake_count: 0,
+        });
+        let dropped = "01JB8ZK4X5Y6Z7A8B9C0D1E2F3";
+        let insert = |state: &mut NameServiceState, instance: &str| {
+            state.bindings.insert(
+                "mydb".into(),
+                VersionedJson {
+                    version: 1,
+                    json: Some(format!(r#"{{"instance":"{instance}"}}"#)),
+                },
+            );
+            apply(
+                state,
+                Command::InsertBranchRecord(FencedBranchRecord {
+                    key: RefKey::new("mydb", "main"),
+                    fence: Some(7),
+                    frozen: false,
+                    retracted: false,
+                    head: None,
+                    index: None,
+                    source_branch: None,
+                    branches: 0,
+                    applied_at_millis: 0,
+                }),
+                9,
+            )
+        };
+        let with_entries = || {
+            let mut state = NameServiceState::new();
+            state.idempotency.insert(cached.clone(), receipt.clone());
+            state.dropped.insert(
+                dropped.into(),
+                VersionedJson {
+                    version: 2,
+                    json: Some("{}".into()),
+                },
+            );
+            state
+        };
+
+        let mut created = with_entries();
+        assert_eq!(
+            insert(&mut created, "01JB8ZK4X5Y6Z7A8B9C0D1E2F4"),
+            Response::BranchRecordInserted
+        );
+        assert!(created.idempotency.is_empty());
+
+        let mut restored = with_entries();
+        assert_eq!(
+            insert(&mut restored, dropped),
+            Response::BranchRecordInserted
+        );
+        assert!(restored.idempotency.contains_key(&cached));
+    }
+
     #[test]
     fn release_content_is_a_noop_at_state_machine_level() {
         let mut state = NameServiceState::new();
@@ -3614,6 +4634,74 @@ mod tests {
         assert_eq!(state, restored);
     }
 
+    /// A snapshot an earlier release took, before name bindings were
+    /// appended to the state, still restores: deployed clusters hold
+    /// bare-postcard snapshots in that layout.
+    #[test]
+    fn pre_binding_snapshot_restores() {
+        let mut state = NameServiceState::new();
+        create_ledger_with_genesis(&mut state, "test/db");
+        seed_head(&mut state, "test/db", "main", cid(1), 1);
+        let v1 = NameServiceStateV1 {
+            refs: state.refs.clone(),
+            ledgers: state.ledgers.clone(),
+            retracted: state.retracted.clone(),
+            idempotency: state.idempotency.clone(),
+            queues: state.queues.clone(),
+            next_queue_id: state.next_queue_id,
+            recently_cleared: state.recently_cleared.clone(),
+            evicted_idempotency_count: state.evicted_idempotency_count,
+            queue_config: state.queue_config,
+            status: state.status.clone(),
+            config: state.config.clone(),
+            graph_sources: state.graph_sources.clone(),
+            worker_eligible_voters: state.worker_eligible_voters.clone(),
+            configured_voters: state.configured_voters.clone(),
+        };
+        let bytes = postcard::to_allocvec(&v1).unwrap();
+        assert_eq!(NameServiceState::from_snapshot(&bytes).unwrap(), state);
+
+        // And a snapshot in the current layout is not mistaken for the old
+        // one once it holds lifecycle state.
+        apply(
+            &mut state,
+            Command::CasBinding {
+                name: "test/db".into(),
+                expected: None,
+                json: Some("{}".into()),
+            },
+            5,
+        );
+        let restored = NameServiceState::from_snapshot(&state.to_snapshot().unwrap()).unwrap();
+        assert_eq!(restored.bindings.len(), 1);
+    }
+
+    /// Reasoning-indexes documents survive a snapshot.
+    #[test]
+    fn snapshots_keep_reasoning_indexes() {
+        let mut state = NameServiceState::new();
+        create_ledger_with_genesis(&mut state, "test/db");
+        seed_head(&mut state, "test/db", "main", cid(1), 1);
+        let response = apply(
+            &mut state,
+            Command::PushReasoningIndexes {
+                ledger_id: "test/db:main".into(),
+                expected_v: 0,
+                new: StoredReasoningIndexes {
+                    v: 1,
+                    json: "{\"v\":1}".into(),
+                },
+            },
+            7,
+        );
+        assert_eq!(response, Response::ReasoningIndexesUpdated);
+        let bytes = state.to_snapshot().unwrap();
+        let restored = NameServiceState::from_snapshot(&bytes).unwrap();
+        assert_eq!(restored.reasoning_indexes.len(), 1);
+        // A damaged one is refused.
+        assert!(NameServiceState::from_snapshot(&bytes[..bytes.len() - 1]).is_err());
+    }
+
     // -------------------------------------------------------------
     // AdvanceIndexHead — apply path
     // -------------------------------------------------------------
@@ -3642,6 +4730,85 @@ mod tests {
             .refs
             .get(&RefKey::new(ledger, branch))
             .expect("ref present")
+    }
+
+    /// Every member derives a branch's index head revision from the log:
+    /// two restored from snapshots without revisions, taken either side of
+    /// a publication, agree once they replay to the same entry. A reset to
+    /// an unborn branch is a change too, so the revision keeps rising.
+    #[test]
+    fn index_head_revisions_agree_across_restores() {
+        let key = RefKey::new("test/db", "main");
+        let mut early = ledger_with_commit_at_t10();
+        let mut late = early.clone();
+        apply(&mut late, advance_index("test/db", "main", cid(42), 10), 5);
+        late.index_seqs.clear();
+        apply(&mut early, advance_index("test/db", "main", cid(42), 10), 5);
+        for state in [&mut early, &mut late] {
+            let rewrite = Command::RewriteIndexHead(NewIndexHead {
+                ledger_id: "test/db".into(),
+                branch: "main".into(),
+                new_index_head: cid(43),
+                t: 10,
+                applied_at_millis: 3_000,
+            });
+            apply(state, rewrite, 9);
+        }
+        assert_eq!(early.index_seqs.get(&key), Some(&9));
+        assert_eq!(late.index_seqs, early.index_seqs);
+
+        let reset = Command::ResetHead {
+            ledger_id: "test/db".into(),
+            branch: "main".into(),
+            snapshot: ResetHeadSnapshot {
+                commit_head_id: None,
+                commit_t: 0,
+                index_head_id: None,
+                index_t: 0,
+            },
+            applied_at_millis: 4_000,
+        };
+        apply(&mut early, reset, 11);
+        assert!(!early.refs.contains_key(&key), "an unborn branch");
+        assert_eq!(early.index_seqs.get(&key), Some(&11));
+        seed_head(&mut early, "test/db", "main", cid(1), 10);
+        apply(
+            &mut early,
+            advance_index("test/db", "main", cid(44), 10),
+            12,
+        );
+        assert_eq!(early.index_seqs.get(&key), Some(&12));
+    }
+
+    /// A dropped branch takes its index head revision with it, so no
+    /// snapshot keeps an entry for a branch that is gone.
+    #[test]
+    fn a_dropped_branch_forgets_its_index_head_revision() {
+        let mut state = ledger_with_commit_at_t10();
+        apply(
+            &mut state,
+            create_branch_cmd_helper("test/db", "feature", "main", None),
+            2,
+        );
+        seed_head(&mut state, "test/db", "feature", cid(1), 10);
+        apply(
+            &mut state,
+            advance_index("test/db", "feature", cid(42), 10),
+            4,
+        );
+        let key = RefKey::new("test/db", "feature");
+        assert_eq!(state.index_seqs.get(&key), Some(&4));
+        apply(
+            &mut state,
+            Command::DropBranch {
+                ledger_id: "test/db".into(),
+                branch: "feature".into(),
+                applied_at_millis: 0,
+            },
+            5,
+        );
+        assert!(!state.refs.contains_key(&key));
+        assert!(!state.index_seqs.contains_key(&key));
     }
 
     #[test]
@@ -4117,6 +5284,54 @@ mod tests {
         assert_eq!(record.head, cid(42));
     }
 
+    /// A branch created before its source had a commit keeps its source and
+    /// child count, held for it while it was unborn, across its first
+    /// queued commit.
+    #[test]
+    fn apply_head_keeps_an_unborn_branchs_lineage() {
+        let mut state = NameServiceState::new();
+        apply(&mut state, create_ledger("test/db"), 1);
+        let inserted = apply(
+            &mut state,
+            Command::InsertBranchRecord(FencedBranchRecord {
+                key: RefKey::new("test/db", "dev"),
+                fence: Some(7),
+                frozen: false,
+                retracted: false,
+                head: None,
+                index: None,
+                source_branch: Some("main".into()),
+                branches: 1,
+                applied_at_millis: 0,
+            }),
+            2,
+        );
+        assert!(
+            matches!(inserted, Response::BranchRecordInserted),
+            "{inserted:?}"
+        );
+        let queue_id = match apply(&mut state, enqueue("test/db", "dev", 7, None), 3) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        let applied = apply(
+            &mut state,
+            apply_head_cmd("test/db", "dev", queue_id, cid(42), 1),
+            4,
+        );
+        assert!(
+            matches!(applied, Response::HeadApplied { .. }),
+            "{applied:?}"
+        );
+
+        let entry = state
+            .refs
+            .get(&RefKey::new("test/db", "dev"))
+            .expect("born");
+        assert_eq!(entry.source_branch.as_deref(), Some("main"));
+        assert_eq!(entry.branches, 1);
+    }
+
     #[test]
     fn apply_head_drops_queue_when_drained_empty() {
         // Draining the last entry removes the queue from the map
@@ -4356,6 +5571,145 @@ mod tests {
             state.idempotency.get(&key),
             Some(ApplyOutcome::Applied(_))
         ));
+    }
+
+    fn complete_no_op_cmd(ledger_id: &str, branch: &str, queue_id: u64) -> Command {
+        Command::CompleteNoOp(NoOpCompletion {
+            ledger_id: ledger_id.into(),
+            branch: branch.into(),
+            queue_id,
+            applied_at_millis: 1_000,
+            tally: None,
+        })
+    }
+
+    #[test]
+    fn a_no_op_on_a_branch_with_no_head_completes_and_leaves_it_without_one() {
+        let mut state = NameServiceState::new();
+        apply(&mut state, create_ledger("test/db"), 1);
+        let key = body_kid("noop");
+        let qid = match apply(
+            &mut state,
+            enqueue("test/db", "main", 8, Some(key.clone())),
+            2,
+        ) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        let no_op_id = fluree_db_transact::CommitReceipt::no_op_commit_id();
+        match apply(&mut state, complete_no_op_cmd("test/db", "main", qid), 3) {
+            Response::HeadApplied {
+                commit_id,
+                commit_t,
+                released_envelope,
+                ..
+            } => {
+                assert_eq!(commit_id, no_op_id);
+                assert_eq!(commit_t, 0);
+                assert_eq!(released_envelope, None, "the record keeps the envelope");
+            }
+            other => panic!("expected HeadApplied, got {other:?}"),
+        }
+
+        let ref_key = RefKey::new("test/db", "main");
+        assert!(state.queues.get(&ref_key).is_none_or(VecDeque::is_empty));
+        assert!(!state.refs.contains_key(&ref_key), "still no head");
+        match state.idempotency.get(&key) {
+            Some(ApplyOutcome::Applied(record)) => {
+                assert_eq!(record.head, no_op_id);
+                assert_eq!(record.t, 0);
+                assert_eq!(record.flake_count, 0);
+            }
+            other => panic!("expected a recorded no-op, got {other:?}"),
+        }
+        assert!(matches!(
+            apply(&mut state, enqueue("test/db", "main", 8, Some(key)), 4),
+            Response::IdempotencyHit { .. }
+        ));
+
+        // The branch's first commit still lands after it.
+        let qid = match apply(&mut state, enqueue("test/db", "main", 9, None), 5) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        assert!(matches!(
+            apply(
+                &mut state,
+                apply_head_cmd("test/db", "main", qid, cid(20), 1),
+                6
+            ),
+            Response::HeadApplied { commit_t: 1, .. }
+        ));
+        assert_eq!(state.refs.get(&ref_key).map(|r| r.t), Some(1));
+    }
+
+    #[test]
+    fn a_no_op_staged_without_a_head_goes_back_once_the_branch_has_one() {
+        let mut state = NameServiceState::new();
+        apply(&mut state, create_ledger("test/db"), 1);
+        let first = match apply(&mut state, enqueue("test/db", "main", 7, None), 2) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        apply(
+            &mut state,
+            apply_head_cmd("test/db", "main", first, cid(20), 1),
+            3,
+        );
+        let key = body_kid("noop");
+        let qid = match apply(
+            &mut state,
+            enqueue("test/db", "main", 8, Some(key.clone())),
+            4,
+        ) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        match apply(&mut state, complete_no_op_cmd("test/db", "main", qid), 5) {
+            Response::QueueDesync {
+                reason:
+                    DesyncReason::HeadNotMonotonic {
+                        current_t: 1,
+                        proposed_t: 0,
+                    },
+                ..
+            } => {}
+            other => panic!("expected HeadNotMonotonic, got {other:?}"),
+        }
+        let ref_key = RefKey::new("test/db", "main");
+        let front = state.queues.get(&ref_key).and_then(|q| q.front());
+        assert_eq!(front.map(|e| e.queue_id), Some(qid), "back at the front");
+        assert!(!state.idempotency.contains_key(&key));
+        assert_eq!(
+            state.refs.get(&ref_key).map(|r| r.head.clone()),
+            Some(cid(20))
+        );
+    }
+
+    #[test]
+    fn a_keyless_no_op_without_a_head_releases_its_envelope() {
+        let mut state = NameServiceState::new();
+        apply(&mut state, create_ledger("test/db"), 1);
+        let qid = match apply(&mut state, enqueue("test/db", "main", 8, None), 2) {
+            Response::Enqueued { queue_id, .. } => queue_id,
+            other => panic!("not Enqueued: {other:?}"),
+        };
+        assert!(matches!(
+            apply(&mut state, complete_no_op_cmd("test/db", "main", qid), 3),
+            Response::HeadApplied { released_envelope: Some(released), .. } if released == cid(8)
+        ));
+    }
+
+    /// Log entries and recorded outcomes are positional: these can only be
+    /// appended.
+    #[test]
+    fn the_no_op_completion_and_the_novelty_reason_are_appended() {
+        let complete = complete_no_op_cmd("test/db", "main", 1);
+        assert_eq!(postcard::to_allocvec(&complete).unwrap()[0], 36);
+        let reason = PoisonReason::NoveltyDeltaTooLarge {
+            error: String::new(),
+        };
+        assert_eq!(postcard::to_allocvec(&reason).unwrap(), vec![6, 0]);
     }
 
     #[test]

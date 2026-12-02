@@ -103,7 +103,7 @@ async fn nested_nodes_land_in_the_selector_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let jsonld = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-nested-jsonld:main"),
+        genesis_ledger(&fluree, "it/scope-nested-jsonld:main").await,
         &json!({
             "@context": ctx(),
             "@graph": [{
@@ -131,7 +131,7 @@ async fn nested_nodes_land_in_the_selector_graph() {
 
     let sparql = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-nested-sparql:main"),
+        genesis_ledger(&fluree, "it/scope-nested-sparql:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              INSERT DATA {{ GRAPH <{G}> {{
@@ -155,7 +155,7 @@ async fn list_items_share_the_list_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-list:main"),
+        genesis_ledger(&fluree, "it/scope-list:main").await,
         &json!({
             "@context": ctx(),
             "@graph": [{
@@ -178,7 +178,7 @@ async fn list_items_share_the_list_graph() {
 #[tokio::test]
 async fn node_selector_beats_the_update_graph_key_for_the_subtree() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "it/scope-update-key:main");
+    let ledger = genesis_ledger(&fluree, "it/scope-update-key:main").await;
     let ledger = fluree
         .update(
             ledger,
@@ -201,7 +201,7 @@ async fn node_selector_beats_the_update_graph_key_for_the_subtree() {
 
     let twin = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-update-key-sparql:main"),
+        genesis_ledger(&fluree, "it/scope-update-key-sparql:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              WITH <{G}> INSERT {{ GRAPH <{G2}> {{ ex:a ex:child ex:b . ex:b ex:name \"b\" }} }}
@@ -220,7 +220,7 @@ async fn delete_of_a_nested_node_retracts_in_its_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-delete:main"),
+        genesis_ledger(&fluree, "it/scope-delete:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              INSERT DATA {{ GRAPH <{G2}> {{ ex:e ex:child ex:f . ex:f ex:q \"6\" }} }}"
@@ -254,7 +254,7 @@ async fn upsert_of_a_nested_node_replaces_in_its_graph_only() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-upsert:main"),
+        genesis_ledger(&fluree, "it/scope-upsert:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              INSERT DATA {{
@@ -298,7 +298,7 @@ async fn variable_graph_writes_the_where_bound_graph() {
     );
     let ledger = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-var-jsonld:main"),
+        genesis_ledger(&fluree, "it/scope-var-jsonld:main").await,
         &seed,
     )
     .await;
@@ -329,7 +329,7 @@ async fn variable_graph_writes_the_where_bound_graph() {
 
     let twin = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-var-sparql:main"),
+        genesis_ledger(&fluree, "it/scope-var-sparql:main").await,
         &seed,
     )
     .await;
@@ -354,7 +354,7 @@ async fn config_keyword_writes_the_config_graph() {
     let ledger_id = "it/scope-config-keyword:main";
     insert(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#"},
             "@graph": [{
@@ -385,7 +385,7 @@ async fn named_graph_object_content_lands_in_its_graph() {
     let ng = "http://example.org/NG";
     let jsonld = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-named-graph:main"),
+        genesis_ledger(&fluree, "it/scope-named-graph:main").await,
         &json!({
             "@context": ctx(),
             "@id": "ex:NG",
@@ -400,7 +400,7 @@ async fn named_graph_object_content_lands_in_its_graph() {
 
     let twin = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-named-graph-sparql:main"),
+        genesis_ledger(&fluree, "it/scope-named-graph-sparql:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              INSERT DATA {{ ex:NG ex:label \"w\" .
@@ -426,7 +426,7 @@ async fn sync_refuses_a_named_graph_object() {
     let ledger_id = "it/scope-sync-named-graph:main";
     insert(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({"@context": ctx(), "@id": "ex:seed", "ex:p": 1}),
     )
     .await;
@@ -453,7 +453,7 @@ async fn anonymous_nodes_in_separate_graph_items_stay_distinct() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
         .update(
-            genesis_ledger(&fluree, "it/scope-anon-items:main"),
+            genesis_ledger(&fluree, "it/scope-anon-items:main").await,
             &json!({
                 "@context": ctx(),
                 "insert": [
@@ -544,7 +544,7 @@ async fn annotations_follow_their_edge_into_the_graph() {
         ),
     ];
     for (i, (what, update, doc)) in cases.into_iter().enumerate() {
-        let ledger = genesis_ledger(&fluree, &format!("it/scope-annotation-{i}:main"));
+        let ledger = genesis_ledger(&fluree, &format!("it/scope-annotation-{i}:main")).await;
         let result = if update {
             fluree.update(ledger, &doc).await
         } else {
@@ -589,7 +589,7 @@ async fn annotation_under_a_default_graph_name_lands_in_the_default_graph() {
     for (what, ledger_id, graph) in cases {
         let ledger = fluree
             .update(
-                genesis_ledger(&fluree, ledger_id),
+                genesis_ledger(&fluree, ledger_id).await,
                 &json!({"@context": ctx(), "graph": graph, "insert": edge}),
             )
             .await
@@ -626,7 +626,7 @@ async fn annotation_under_a_graph_named_through_the_address_anchors_to_that_grap
             json!({"@context": ctx(), "insert": [["graph", through, edge]]})
         };
         let ledger = fluree
-            .update(genesis_ledger(&fluree, &ledger_id), &doc)
+            .update(genesis_ledger(&fluree, &ledger_id).await, &doc)
             .await
             .unwrap_or_else(|e| panic!("{what}: an annotated edge under {through}: {e}"))
             .ledger;
@@ -669,7 +669,7 @@ async fn node_level_graph_in_where_resolves_names_like_templates() {
     let ledger_id = "it/scope-where-names:main";
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": ctx(),
             "@graph": [
@@ -793,7 +793,7 @@ async fn where_default_is_the_ledger_default_graph() {
 
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-move-graph:main"),
+        genesis_ledger(&fluree, "it/scope-move-graph:main").await,
         &seed,
     )
     .await;
@@ -815,7 +815,7 @@ async fn where_default_is_the_ledger_default_graph() {
 
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-move-from:main"),
+        genesis_ledger(&fluree, "it/scope-move-from:main").await,
         &seed,
     )
     .await;
@@ -837,7 +837,7 @@ async fn where_default_is_the_ledger_default_graph() {
 
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-move-sparql:main"),
+        genesis_ledger(&fluree, "it/scope-move-sparql:main").await,
         &seed,
     )
     .await;
@@ -874,7 +874,7 @@ async fn where_default_leaves_a_graph_named_at_default_alone() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-move-at-default:main"),
+        genesis_ledger(&fluree, "it/scope-move-at-default:main").await,
         &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "moved"}),
     )
     .await;
@@ -987,7 +987,8 @@ async fn where_reads_urn_default_as_the_default_graph() {
             genesis_ledger(
                 &fluree,
                 &format!("it/scope-urn-default-{}:main", case.len()),
-            ),
+            )
+            .await,
             &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "moved"}),
         )
         .await;
@@ -1016,7 +1017,7 @@ async fn where_reads_urn_default_as_the_default_graph() {
     .into_iter()
     .enumerate()
     {
-        let ledger = genesis_ledger(&fluree, &format!("it/scope-urn-default-alias-{i}:main"));
+        let ledger = genesis_ledger(&fluree, &format!("it/scope-urn-default-alias-{i}:main")).await;
         let err = fluree
             .update(
                 ledger,
@@ -1054,7 +1055,7 @@ async fn where_default_reads_the_default_graph_under_from_named() {
     ] {
         let ledger = insert(
             &fluree,
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "moved"}),
         )
         .await;
@@ -1092,7 +1093,7 @@ async fn where_default_is_not_a_graph_registered_as_urn_default() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-move-legacy:main"),
+        genesis_ledger(&fluree, "it/scope-move-legacy:main").await,
         &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "moved"}),
     )
     .await;
@@ -1149,7 +1150,7 @@ async fn node_level_graph_in_where_scopes_the_pattern() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-where-graph:main"),
+        genesis_ledger(&fluree, "it/scope-where-graph:main").await,
         &format!(
             "PREFIX ex: <http://example.org/>
              INSERT DATA {{ GRAPH <{G}> {{ ex:s ex:p \"in-g\" }} ex:s ex:p \"in-default\" }}"
@@ -1215,7 +1216,7 @@ async fn subquery_names_graphs_as_its_where_does() {
         async move {
             let ledger = insert(
                 fluree,
-                genesis_ledger(fluree, ledger_id),
+                genesis_ledger(fluree, ledger_id).await,
                 &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "moved"}),
             )
             .await;
@@ -1313,7 +1314,7 @@ async fn from_named_names_must_each_mean_one_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = insert(
         &fluree,
-        genesis_ledger(&fluree, "it/scope-from-named-names:main"),
+        genesis_ledger(&fluree, "it/scope-from-named-names:main").await,
         &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "seed"}),
     )
     .await;
@@ -1403,7 +1404,7 @@ async fn from_lists_and_by_name_reads() {
         async move {
             let ledger = insert(
                 fluree,
-                genesis_ledger(fluree, ledger_id),
+                genesis_ledger(fluree, ledger_id).await,
                 &json!({"@context": ctx(), "@id": "ex:a", "ex:p": "in-default"}),
             )
             .await;

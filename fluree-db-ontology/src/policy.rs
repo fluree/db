@@ -268,6 +268,7 @@ pub fn nt(term: &Term) -> String {
     match term {
         Term::Iri(iri) => format!("<{iri}>"),
         Term::BlankNode(id) => format!("_:{}", id.as_str()),
+        Term::TripleTerm(t) => format!("<<( {} {} {} )>>", nt(&t[0]), nt(&t[1]), nt(&t[2])),
         Term::Literal { .. } => {
             let (text, lang, datatype) = literal(term).unwrap_or_default();
             match lang {

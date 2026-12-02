@@ -5,10 +5,12 @@
 //! Tracks replaced CIDs for garbage collection.
 
 use fluree_db_binary_index::format::branch::LeafEntry;
-use fluree_db_binary_index::format::index_root::{DefaultGraphOrder, IndexRoot, NamedGraphRouting};
+use fluree_db_binary_index::format::index_root::{
+    DefaultGraphOrder, IndexRoot, NamedGraphRouting, PoolMember, PoolRouting,
+};
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
-use fluree_db_binary_index::{DictRefs, GraphArenaRefs};
+use fluree_db_binary_index::{DictRefs, GraphArenaRefs, StatsStoreRefs};
 use fluree_db_core::ContentId;
 use fluree_db_core::{IndexSchema, IndexStats};
 use std::collections::BTreeMap;
@@ -51,6 +53,87 @@ impl IncrementalRootBuilder {
         self.root.index_t = t;
     }
 
+    /// Take `g_id` out of the pooled tree's graphs: it now has a dedicated
+    /// tree, and this build's pool update purges its rows and history.
+    pub fn remove_from_pool(&mut self, g_id: fluree_db_core::GraphId) {
+        if let Some(pool) = self.root.pool.as_mut() {
+            pool.members.retain(|m| m.g_id != g_id);
+        }
+    }
+
+    /// Replace the pooled tree's branch for one pooled order, creating the
+    /// pool if the root has none.
+    ///
+    /// **GC note**: Records the old branch CID as replaced, like
+    /// [`Self::set_named_graph_branch`].
+    pub fn set_pool_branch(&mut self, order: RunSortOrder, branch_cid: ContentId) {
+        let pool = self.root.pool.get_or_insert_with(|| PoolRouting {
+            members: Vec::new(),
+            orders: Vec::new(),
+            deltas: Vec::new(),
+        });
+        if let Some(entry) = pool.orders.iter_mut().find(|(o, _)| *o == order) {
+            self.replaced_cids.push(entry.1.clone());
+            entry.1 = branch_cid;
+        } else {
+            pool.orders.push((order, branch_cid));
+        }
+    }
+
+    /// Append a delta run to a pooled secondary order.
+    pub fn append_pool_delta_run(
+        &mut self,
+        order: RunSortOrder,
+        run: fluree_db_binary_index::PoolDeltaRun,
+    ) {
+        let Some(pool) = self.root.pool.as_mut() else {
+            return;
+        };
+        match pool.deltas.iter_mut().find(|(o, _)| *o == order) {
+            Some((_, runs)) => runs.push(run),
+            None => pool.deltas.push((order, vec![run])),
+        }
+    }
+
+    /// Drop a pooled secondary order's delta runs: this build folds them into
+    /// its base.
+    ///
+    /// **GC note**: Records the runs as replaced.
+    pub fn clear_pool_delta(&mut self, order: RunSortOrder) {
+        if let Some(pool) = self.root.pool.as_mut() {
+            if let Some(at) = pool.deltas.iter().position(|(o, _)| *o == order) {
+                let (_, runs) = pool.deltas.remove(at);
+                self.replaced_cids.extend(runs.into_iter().map(|r| r.cid));
+            }
+        }
+    }
+
+    /// Admit `joined` to the pool and apply this build's per-graph changes
+    /// in rows and history to its members' sizes.
+    pub fn update_pool_members(
+        &mut self,
+        joined: &[fluree_db_core::GraphId],
+        deltas: &crate::run_index::build::incremental_leaf::GraphDeltas,
+    ) {
+        let Some(pool) = self.root.pool.as_mut() else {
+            return;
+        };
+        for &g_id in joined {
+            if let Err(at) = pool.members.binary_search_by_key(&g_id, |m| m.g_id) {
+                pool.members.insert(at, PoolMember::new(g_id));
+            }
+        }
+        let apply =
+            |size: u32, delta: i64| (i64::from(size) + delta).clamp(0, i64::from(u32::MAX)) as u32;
+        for (&g_id, delta) in deltas {
+            if let Ok(at) = pool.members.binary_search_by_key(&g_id, |m| m.g_id) {
+                let m = &mut pool.members[at];
+                m.rows = apply(m.rows, delta.rows);
+                m.history = apply(m.history, delta.history);
+            }
+        }
+    }
+
     /// Replace the default graph's leaf entries for one sort order.
     ///
     /// If an existing entry for `order` exists, it is replaced; otherwise appended.
@@ -79,7 +162,7 @@ impl IncrementalRootBuilder {
     /// also pass leaf-level replaced CIDs via `add_replaced_cids()`.
     pub fn set_named_graph_branch(
         &mut self,
-        g_id: u16,
+        g_id: fluree_db_core::GraphId,
         order: RunSortOrder,
         branch_cid: ContentId,
     ) {
@@ -106,6 +189,18 @@ impl IncrementalRootBuilder {
     }
 
     /// Update subject and string watermarks.
+    /// Replace the triple-term dictionary refs, recording the old reverse
+    /// tree's CIDs that the update superseded as garbage. Packs only append,
+    /// so none are replaced here.
+    pub fn set_term_dict(
+        &mut self,
+        refs: Option<fluree_db_binary_index::TermDictRefs>,
+        replaced: Vec<ContentId>,
+    ) {
+        self.root.term_dict = refs;
+        self.replaced_cids.extend(replaced);
+    }
+
     pub fn set_watermarks(&mut self, subject_watermarks: Vec<u64>, string_watermark: u32) {
         self.root.subject_watermarks = subject_watermarks;
         self.root.string_watermark = string_watermark;
@@ -118,8 +213,8 @@ impl IncrementalRootBuilder {
 
     /// Update inline predicate SIDs.
     ///
-    /// Also OR-updates `has_annotations` whenever any of the seven
-    /// reserved `f:reifies*` predicate SIDs appears in the new dict.
+    /// Also OR-updates `has_annotations` whenever `rdf:reifies` or a
+    /// legacy `f:reifies*` predicate SID appears in the new dict.
     /// The full-rebuild path computes the same bit at root-assembly
     /// time, but the incremental path clones the old root and would
     /// otherwise carry forward `has_annotations: false` even when the
@@ -128,10 +223,7 @@ impl IncrementalRootBuilder {
     /// reindexes (predicate dicts only accumulate).
     pub fn set_predicate_sids(&mut self, sids: Vec<(u16, String)>) {
         let saw_reifies = sids.iter().any(|(ns, name)| {
-            fluree_db_core::is_reserved_reifies_predicate(&fluree_db_core::Sid::new(
-                *ns,
-                name.as_str(),
-            ))
+            fluree_db_core::is_annotation_predicate(&fluree_db_core::Sid::new(*ns, name.as_str()))
         });
         self.root.has_annotations |= saw_reifies;
         self.root.predicate_sids = sids;
@@ -205,72 +297,45 @@ impl IncrementalRootBuilder {
         self.root.sketch_ref = cid;
     }
 
-    /// Replace the on-disk annotation arena pointer.
-    ///
-    /// Pass `Some(_)` after building the new arena and writing its
-    /// branch + leaf blobs to CAS. The encoder enforces the truth-
-    /// table invariant that any populated `annotation_index` implies
-    /// `has_annotations = true` on the wire (see
-    /// `fluree_db_core::annotation_index`), so callers don't need to
-    /// flip the sticky bit separately.
-    ///
-    /// `previous_leaf_cids` must enumerate **every** leaf CID
-    /// referenced by the arena currently in `root.annotation_index`.
-    /// `new_leaf_cids` must enumerate every leaf CID referenced by
-    /// `new_index` (empty when `new_index` is `None`).
-    /// `ContentStore::release` deletes exact CIDs (not child graphs),
-    /// so without these lists the old leaves leak when the new root
-    /// supersedes the chain. The orchestrator computes these sets from
-    /// [`PersistedArenaResult`](crate::build::annotation_arena::PersistedArenaResult);
-    /// pass empty `Vec`s when there's no previous arena. Old branch
-    /// CIDs are reconciled automatically from `root.annotation_index`.
-    ///
-    /// Old CIDs (branches + leaves) that the **new** arena still
-    /// references are NOT recorded as garbage. Content-addressed
-    /// storage means a re-sealed unchanged arena (e.g. the `Augment`
-    /// path on a continuously-running ledger whose overlay still holds
-    /// pre-index events matching the base arena) produces identical
-    /// CIDs; recording them would let GC delete leaves/branches the
-    /// new live root still points at. Mirrors `set_dict_refs`.
-    pub fn set_annotation_index(
-        &mut self,
-        new_index: Option<fluree_db_core::AnnotationIndexRoot>,
-        previous_leaf_cids: Vec<ContentId>,
-        new_leaf_cids: Vec<ContentId>,
-    ) {
-        // CIDs the new arena references (branches + leaves).
-        let mut new_cids: HashSet<ContentId> = HashSet::new();
-        if let Some(new) = new_index.as_ref() {
-            new_cids.insert(new.forward_branch_cid.clone());
-            new_cids.insert(new.reverse_branch_cid.clone());
+    /// Point the new root at its class family, retiring every object of the
+    /// base's that `refs` no longer names.
+    pub fn set_class_store(&mut self, refs: Option<fluree_db_binary_index::ClassStoreRefs>) {
+        let kept: HashSet<&ContentId> = refs
+            .iter()
+            .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
+            .collect();
+        if let Some(old) = &self.root.class_store {
+            self.replaced_cids
+                .extend(old.cids().filter(|cid| !kept.contains(*cid)).cloned());
         }
-        new_cids.extend(new_leaf_cids);
+        self.root.class_store = refs;
+    }
 
-        // CIDs the old arena referenced (branches + leaves).
-        let mut old_cids: HashSet<ContentId> = HashSet::new();
-        if let Some(prev) = self.root.annotation_index.as_ref() {
-            old_cids.insert(prev.forward_branch_cid.clone());
-            old_cids.insert(prev.reverse_branch_cid.clone());
+    /// Replace the statistics store references.
+    ///
+    /// **GC note**: records every object the old references held that the
+    /// new ones do not, and a legacy sketch, which the store replaces.
+    pub fn set_stats_store(&mut self, refs: Option<StatsStoreRefs>) {
+        let kept: HashSet<ContentId> = refs
+            .iter()
+            .flat_map(StatsStoreRefs::cids)
+            .cloned()
+            .collect();
+        if let Some(old) = self.root.stats_store.take() {
+            self.replaced_cids
+                .extend(old.cids().filter(|cid| !kept.contains(*cid)).cloned());
         }
-        old_cids.extend(previous_leaf_cids);
+        if let Some(sketch) = self.root.sketch_ref.take() {
+            self.replaced_cids.push(sketch);
+        }
+        self.root.stats_store = refs;
+    }
 
-        // Only old CIDs the new arena no longer references are garbage.
-        let mut replaced: Vec<ContentId> = old_cids.difference(&new_cids).cloned().collect();
-        // Keep ordering deterministic for garbage manifest stability.
-        replaced.sort_by_key(std::string::ToString::to_string);
-        self.replaced_cids.extend(replaced);
-        // Sticky bit: flip `had_annotation_arena` to `true` the
-        // moment any arena is sealed, and *never* clear it on
-        // subsequent calls — including when this call sets
-        // `new_index = None` (defensive drop). Without this, the
-        // post-drop root would look identical to a fresh import
-        // and the provider's bootstrap base-index scan-fallback
-        // could resurrect a live-only `Authoritative` arena,
-        // losing historical retract/reassert rows.
-        if new_index.is_some() {
-            self.root.had_annotation_arena = true;
-        }
-        self.root.annotation_index = new_index;
+    /// Drop the base root's legacy annotation arena, which the new root does
+    /// not carry, recording its blobs as garbage.
+    pub fn release_legacy_annotation_arena(&mut self, arena_cids: Vec<ContentId>) {
+        self.root.legacy_annotation_arena = None;
+        self.replaced_cids.extend(arena_cids);
     }
 
     /// Fold this pass's list-row observation into the sticky
@@ -297,19 +362,7 @@ impl IncrementalRootBuilder {
     }
 
     /// Consume the builder, returning the final root and all replaced CIDs.
-    pub fn build(mut self) -> (IndexRoot, Vec<ContentId>) {
-        // Sticky-bit coercion: see the canonical contract on
-        // `IndexRoot.had_annotation_arena` in
-        // `fluree-db-binary-index/src/format/index_root.rs`. Every
-        // indexer-produced root with `has_annotations = true`
-        // sets the bit so the provider's base-index scan-fallback
-        // can't later resurrect a live-only `Authoritative` arena
-        // from a defensive-drop or no-seal pass. Bulk import is
-        // the only path that leaves the bit false (it bypasses
-        // this builder entirely; see `fluree-db-api/src/import.rs`).
-        if self.root.has_annotations {
-            self.root.had_annotation_arena = true;
-        }
+    pub fn build(self) -> (IndexRoot, Vec<ContentId>) {
         (self.root, self.replaced_cids)
     }
 }
@@ -355,10 +408,7 @@ fn collect_dict_cids(refs: &DictRefs) -> Vec<ContentId> {
 mod tests {
     use super::*;
     use fluree_db_binary_index::{DictPackRefs, DictTreeRefs};
-    use fluree_db_core::{
-        ns_encoding::NsSplitMode, AnnotationIndexRoot, AnnotationStats, ContentKind,
-        SubjectIdEncoding,
-    };
+    use fluree_db_core::{ns_encoding::NsSplitMode, ContentKind, SubjectIdEncoding};
 
     fn cid(label: &[u8]) -> ContentId {
         ContentId::new(ContentKind::IndexLeaf, label)
@@ -401,52 +451,34 @@ mod tests {
             prev_index: None,
             garbage: None,
             sketch_ref: None,
+            stats_store: None,
             has_annotations: false,
-            annotation_index: None,
-            had_annotation_arena: false,
+            legacy_annotation_arena: None,
+            term_dict: None,
             has_list_meta: None,
             graph_drops: Vec::new(),
             o_type_table: IndexRoot::build_o_type_table(&[], &[]),
             ns_split_mode: NsSplitMode::default(),
-        }
-    }
-
-    fn arena(fwd: ContentId, rev: ContentId) -> AnnotationIndexRoot {
-        AnnotationIndexRoot {
-            version: 1,
-            max_t: 5,
-            forward_branch_cid: fwd,
-            reverse_branch_cid: rev,
-            stats: AnnotationStats::default(),
+            decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
+            pool: None,
+            class_store: None,
         }
     }
 
     #[test]
-    fn set_annotation_index_keeps_unchanged_reseal_cids_out_of_garbage() {
-        // STOR-1: re-sealing an unchanged arena produces identical
-        // content-addressed CIDs. The live CIDs must NOT enter the
-        // garbage manifest, or GC deletes data the new root references.
-        let fwd = cid(b"fwd-branch");
-        let rev = cid(b"rev-branch");
-        let leaf_a = cid(b"leaf-a");
-        let leaf_b = cid(b"leaf-b");
-
+    fn releasing_a_legacy_arena_drops_it_and_records_its_blobs() {
         let mut root = minimal_root();
-        root.annotation_index = Some(arena(fwd.clone(), rev.clone()));
+        root.legacy_annotation_arena = Some(fluree_db_binary_index::LegacyAnnotationArena {
+            forward_branch_cid: cid(b"fwd-branch"),
+            reverse_branch_cid: cid(b"rev-branch"),
+        });
         let mut b = IncrementalRootBuilder::from_old_root(root, "test");
-        // Same branches + same leaves (byte-identical re-seal).
-        b.set_annotation_index(
-            Some(arena(fwd.clone(), rev.clone())),
-            vec![leaf_a.clone(), leaf_b.clone()],
-            vec![leaf_a.clone(), leaf_b.clone()],
-        );
-        let (_root, garbage) = b.build();
-        for c in [&fwd, &rev, &leaf_a, &leaf_b] {
-            assert!(
-                !garbage.contains(c),
-                "unchanged re-seal must not GC live arena CID {c}"
-            );
-        }
+        let blobs = vec![cid(b"fwd-branch"), cid(b"rev-branch"), cid(b"leaf")];
+        b.release_legacy_annotation_arena(blobs.clone());
+        let (root, garbage) = b.build();
+        assert!(root.legacy_annotation_arena.is_none());
+        assert_eq!(garbage, blobs);
     }
 
     #[test]
@@ -460,6 +492,73 @@ mod tests {
         let (root, garbage) = b.build();
         assert_eq!(root.sketch_ref, Some(new));
         assert_eq!(garbage, vec![old]);
+    }
+
+    #[test]
+    fn set_stats_store_retires_what_the_new_refs_drop_and_the_legacy_sketch() {
+        use fluree_db_binary_index::StatsSegmentRef;
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let seg = |first, tag: &[u8]| StatsSegmentRef {
+            first,
+            last: first,
+            entries: 10,
+            cid: cid(tag),
+        };
+        let mut root = minimal_root();
+        root.sketch_ref = Some(cid(b"legacy"));
+        root.stats_store = Some(StatsStoreRefs {
+            hot: Some(cid(b"hot-1")),
+            segments: vec![seg((0, 0), b"a"), seg((5, 0), b"b")],
+        });
+        let mut b = IncrementalRootBuilder::from_old_root(root, "test");
+        let new = StatsStoreRefs {
+            hot: Some(cid(b"hot-2")),
+            segments: vec![seg((0, 0), b"a"), seg((5, 0), b"b2"), seg((9, 0), b"c")],
+        };
+        b.set_stats_store(Some(new.clone()));
+        let (root, mut garbage) = b.build();
+        assert_eq!(root.stats_store, Some(new));
+        assert_eq!(root.sketch_ref, None);
+        garbage.sort();
+        let mut want = vec![cid(b"hot-1"), cid(b"b"), cid(b"legacy")];
+        want.sort();
+        assert_eq!(garbage, want, "segment a is kept; the rest is garbage");
+    }
+
+    #[test]
+    fn set_class_store_retires_what_the_new_refs_drop() {
+        use fluree_db_binary_index::format::class_store::ClassKey;
+        use fluree_db_binary_index::{ClassSegmentRef, ClassStoreRefs};
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let seg = |g_id, tag: &[u8]| {
+            let key = ClassKey {
+                g_id,
+                class: fluree_db_core::Sid::new(100, "C"),
+            };
+            ClassSegmentRef {
+                first: key.clone(),
+                last: key,
+                records: 1,
+                cid: cid(tag),
+            }
+        };
+        let mut root = minimal_root();
+        root.class_store = Some(ClassStoreRefs {
+            hot: Some(cid(b"hot-1")),
+            segments: vec![seg(1, b"a"), seg(5, b"b")],
+        });
+        let mut b = IncrementalRootBuilder::from_old_root(root, "test");
+        let new = ClassStoreRefs {
+            hot: None,
+            segments: vec![seg(1, b"a"), seg(5, b"b2")],
+        };
+        b.set_class_store(Some(new.clone()));
+        let (root, mut garbage) = b.build();
+        assert_eq!(root.class_store, Some(new));
+        garbage.sort();
+        let mut want = vec![cid(b"hot-1"), cid(b"b")];
+        want.sort();
+        assert_eq!(garbage, want, "segment a is kept; the rest is garbage");
     }
 
     #[test]
@@ -482,32 +581,5 @@ mod tests {
         root.ledger_id = "db:main".to_string();
         let (root, _) = IncrementalRootBuilder::from_old_root(root, "db:dev").build();
         assert_eq!(root.ledger_id, "db:dev");
-    }
-
-    #[test]
-    fn set_annotation_index_retires_changed_arena_cids() {
-        // Control: when the arena genuinely changes, the old now-unused
-        // CIDs ARE retired to garbage, but CIDs the new arena still
-        // references (the shared reverse branch) are kept.
-        let old_fwd = cid(b"fwd-old");
-        let rev = cid(b"rev-shared");
-        let old_leaf = cid(b"leaf-old");
-
-        let mut root = minimal_root();
-        root.annotation_index = Some(arena(old_fwd.clone(), rev.clone()));
-        let mut b = IncrementalRootBuilder::from_old_root(root, "test");
-        let new_fwd = cid(b"fwd-new");
-        b.set_annotation_index(
-            Some(arena(new_fwd.clone(), rev.clone())),
-            vec![old_leaf.clone()],
-            Vec::new(), // new arena references no leaves
-        );
-        let (_root, garbage) = b.build();
-        assert!(garbage.contains(&old_fwd), "changed forward branch retired");
-        assert!(garbage.contains(&old_leaf), "unused old leaf retired");
-        assert!(
-            !garbage.contains(&rev),
-            "reverse branch still referenced by new arena must be kept"
-        );
     }
 }

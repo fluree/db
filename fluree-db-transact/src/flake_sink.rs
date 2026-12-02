@@ -8,12 +8,11 @@ use crate::generate::{infer_datatype, validate_value_dt_pair, DT_STRING};
 use crate::lists::PendingList;
 use crate::namespace::{NamespaceRegistry, NsAllocator};
 use crate::value_convert::{convert_native_literal, convert_string_literal, LiteralCheck};
-#[cfg(test)]
-use fluree_db_core::edge::EdgeKey;
+use fluree_db_core::ledger_config::ListStorage;
 use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::{Flake, FlakeMeta, FlakeValue, Sid};
 use fluree_graph_ir::syntax::reserved_blank_label;
-use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkResult, TermId};
+use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, TermId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -76,6 +75,8 @@ pub struct FlakeSink<'a> {
     /// Surfaced by `finish()` so the caller fails the whole transaction
     /// rather than silently committing a partial flake set.
     invariant_error: Option<TransactError>,
+    /// How the ledger stores lists.
+    list_storage: ListStorage,
 }
 
 impl<'a> FlakeSink<'a> {
@@ -97,7 +98,16 @@ impl<'a> FlakeSink<'a> {
             t,
             txn_id,
             invariant_error: None,
+            list_storage: ListStorage::Compact,
         }
+    }
+
+    /// Store lists as `list_storage` says: under [`ListStorage::Rdf`] each
+    /// `( … )` is the cells it denotes, and a chain written out stays as
+    /// written.
+    pub fn with_list_storage(mut self, list_storage: ListStorage) -> Self {
+        self.list_storage = list_storage;
+        self
     }
 
     /// Consume the sink and return the accumulated flakes, or surface the
@@ -134,20 +144,27 @@ impl<'a> FlakeSink<'a> {
             .into_iter()
             .map(|(members, cells)| PendingList::new(members, cells))
             .collect();
+        if self.list_storage == ListStorage::Rdf {
+            let mut flakes = self.flakes;
+            flakes.extend(lists.into_iter().flat_map(PendingList::into_chain));
+            return Ok((flakes, Vec::new()));
+        }
         let minted = self
             .ns_registry
             .blank_node_sid(&format!("{}-", self.txn_id))
             .name;
-        let (flakes, chained) = crate::lists::chain_lists(self.flakes, |sid| {
+        let is_cell = |sid: &Sid| {
             sid.namespace_code == fluree_vocab::namespaces::BLANK_NODE
                 && sid.name.starts_with(minted.as_ref())
-        });
+        };
+        let (flakes, chained) = crate::lists::chain_lists(self.flakes, is_cell);
         lists.extend(
             chained
                 .into_iter()
                 .enumerate()
                 .map(|(i, members)| PendingList::new(members, format!("{}--x{i}-", self.txn_id))),
         );
+        let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
         Ok((flakes, lists))
     }
 
@@ -198,9 +215,9 @@ impl<'a> FlakeSink<'a> {
 
         // Reserved-predicate firewall (mirrors the JSON-LD and SPARQL UPDATE
         // surfaces): a user-authored `f:reifies*` statement must not reach
-        // stage. Annotations are minted only through the RDF 1.2 annotation
-        // syntax (`~` / `{| |}` / `<< >>`), which arrives via
-        // `emit_reified_triple` and builds a complete, validated bundle.
+        // stage. These predicates are the retired attachment encoding; the
+        // RDF 1.2 annotation syntax (`~` / `{| |}` / `<< >>`) arrives via
+        // `emit_reified_triple` and writes the `rdf:reifies` link.
         // Bulk import (`ImportSink`) is the administrative bootstrap path and
         // deliberately stays permissive so an export round-trips.
         if fluree_db_core::is_reserved_reifies_predicate(&p) {
@@ -223,6 +240,23 @@ impl<'a> FlakeSink<'a> {
 
         let (o, dtc) = self.resolve_object(object)?;
 
+        // `rdf:reifies` names a triple term; any other object is a data
+        // error, and one the link lowering would read as a reifier of
+        // nothing. The reified-triple forms never reach here: the parser
+        // hands them to `emit_reified_triple`.
+        if fluree_db_core::is_rdf_reifies(&p) && !matches!(o, FlakeValue::TripleTerm(_)) {
+            let e = TransactError::UnsupportedFeature(
+                "'rdf:reifies' takes a triple term as its object; write the reified-triple \
+                 form (`<< s p o >>` or `~ <reifier>`) rather than an ordinary object"
+                    .to_string(),
+            );
+            tracing::error!("FlakeSink: rdf:reifies with a non-term object, aborting — {e}");
+            if self.invariant_error.is_none() {
+                self.invariant_error = Some(e);
+            }
+            return None;
+        }
+
         let dt = dtc.datatype().clone();
         let lang = dtc.lang_tag().map(std::string::ToString::to_string);
 
@@ -243,6 +277,28 @@ impl<'a> FlakeSink<'a> {
 
         Some(Flake::new(s, p, o, dt, self.t, true, meta))
     }
+}
+
+/// The triple-term value of a resolved `<<( s p o )>>`.
+pub(crate) fn triple_term_value(
+    s: Option<Sid>,
+    p: Option<Sid>,
+    o: Option<(FlakeValue, DatatypeConstraint)>,
+) -> Result<FlakeValue, SinkError> {
+    let (Some(s), Some(p), Some((o, dtc))) = (s, p, o) else {
+        return Err(SinkError::rejected(
+            "a triple term's subject and predicate must be IRIs or blank nodes",
+        ));
+    };
+    Ok(FlakeValue::TripleTerm(Box::new(
+        fluree_db_core::TripleTermValue {
+            s,
+            p,
+            o,
+            dt: dtc.datatype().clone(),
+            lang: dtc.lang_tag().map(str::to_string),
+        },
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -368,11 +424,29 @@ impl GraphSink for FlakeSink<'_> {
         true
     }
 
-    /// Turtle-star reifier attachment → the durable `f:reifies*` bundle,
-    /// built by the shared [`crate::generate::flakes::reified_triple_bundle`]
-    /// (bit-identical with the JSON-LD `@annotation` lowering and with
-    /// `ImportSink`'s bulk path). The base triple has already been emitted
-    /// by the parser via `emit_triple`.
+    fn supports_triple_terms(&self) -> bool {
+        true
+    }
+
+    fn term_triple(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+    ) -> Result<TermId, SinkError> {
+        let term = triple_term_value(
+            self.resolve_sid(subject),
+            self.resolve_sid(predicate),
+            self.resolve_object(object),
+        )?;
+        Ok(self.add_term(ResolvedTerm::Literal {
+            value: term,
+            dtc: DatatypeConstraint::Explicit(fluree_db_core::triple_term_datatype_sid().clone()),
+        }))
+    }
+
+    /// The reified triple's link; the parser has already emitted the base
+    /// triple through `emit_triple`.
     fn emit_reified_triple(
         &mut self,
         subject: TermId,
@@ -393,10 +467,10 @@ impl GraphSink for FlakeSink<'_> {
             return Ok(());
         };
 
-        match crate::generate::flakes::reified_triple_bundle(None, s, p, o, &dtc, &ann, self.t) {
-            Ok(bundle) => self.flakes.extend(bundle),
+        match crate::generate::flakes::reified_triple_link(None, s, p, o, &dtc, &ann, self.t) {
+            Ok(link) => self.flakes.push(link),
             Err(e) => {
-                tracing::error!("FlakeSink: invariant violation in reifier bundle, aborting — {e}");
+                tracing::error!("FlakeSink: invariant violation in reified triple, aborting — {e}");
                 if self.invariant_error.is_none() {
                     self.invariant_error = Some(e);
                 }
@@ -656,15 +730,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_reified_triple_emits_jsonld_compatible_bundle() {
-        // Ref-object, default-graph: exactly Subject + Predicate + Object —
-        // NO f:reifiesDatatype (the JSON-LD-compatible shape), and the
-        // bundle decodes back to the base edge's EdgeKey.
-        use fluree_db_core::namespaces::{
-            is_reifies_datatype, is_reifies_object, is_reifies_predicate, is_reifies_subject,
-        };
+    /// The base flake and the term its link names.
+    fn base_and_term(flakes: &[Flake]) -> (&Flake, &fluree_db_core::TripleTermValue) {
+        assert_eq!(flakes.len(), 2, "base + link: {flakes:?}");
+        let (base, link) = (&flakes[0], &flakes[1]);
+        assert!(fluree_db_core::is_rdf_reifies(&link.p));
+        assert_eq!(link.s.name.as_ref(), "reifier");
+        assert_eq!(link.dt, *fluree_db_core::triple_term_datatype_sid());
+        assert!(link.op && link.t == base.t && link.g.is_none());
+        match &link.o {
+            FlakeValue::TripleTerm(term) => (base, term),
+            other => panic!("link object is not a triple term: {other:?}"),
+        }
+    }
 
+    #[test]
+    fn test_reified_triple_emits_link() {
         let (mut ns, t, txn_id) = make_sink();
         let mut sink = FlakeSink::new(&mut ns, t, txn_id);
 
@@ -676,37 +757,15 @@ mod tests {
         sink.emit_reified_triple(s, p, o, r).unwrap();
 
         let flakes = sink.into_flakes().expect("no invariant violation");
-        // 1 base + 3 bundle flakes.
-        assert_eq!(flakes.len(), 4);
-        let base = &flakes[0];
-        let bundle = &flakes[1..];
-        assert!(bundle.iter().any(|f| is_reifies_subject(&f.p)));
-        assert!(bundle.iter().any(|f| is_reifies_predicate(&f.p)));
-        assert!(bundle.iter().any(|f| is_reifies_object(&f.p)));
-        assert!(
-            !bundle.iter().any(|f| is_reifies_datatype(&f.p)),
-            "JSON-LD-compatible bundle must omit f:reifiesDatatype: {bundle:?}"
-        );
-        for f in bundle {
-            assert!(f.op, "assertion bundle");
-            assert_eq!(f.t, t);
-            assert!(f.g.is_none(), "plain Turtle is default-graph");
-        }
-        let decoded = EdgeKey::from_reifies_facts(bundle).expect("bundle decodes");
+        let (base, term) = base_and_term(&flakes);
         assert_eq!(
-            decoded,
-            EdgeKey::from_flake(base),
-            "decoded EdgeKey must equal the base edge's EdgeKey"
+            (&term.s, &term.p, &term.o, &term.dt, &term.lang),
+            (&base.s, &base.p, &base.o, &base.dt, &None)
         );
     }
 
     #[test]
-    fn test_reified_triple_lang_literal_bundle_carries_lang() {
-        // Language-tagged object: bundle adds f:reifiesLang and the
-        // f:reifiesObject flake carries m.lang (cascade symmetry with the
-        // JSON-LD writer — see EdgeKey docs / BUGS-2).
-        use fluree_db_core::namespaces::{is_reifies_lang, is_reifies_object};
-
+    fn test_reified_lang_literal_link_carries_lang() {
         let (mut ns, t, txn_id) = make_sink();
         let mut sink = FlakeSink::new(&mut ns, t, txn_id);
 
@@ -718,26 +777,9 @@ mod tests {
         sink.emit_reified_triple(s, p, o, r).unwrap();
 
         let flakes = sink.into_flakes().expect("no invariant violation");
-        // 1 base + 4 bundle flakes (S, P, O, Lang).
-        assert_eq!(flakes.len(), 5);
-        let base = &flakes[0];
-        let bundle = &flakes[1..];
-        let obj = bundle
-            .iter()
-            .find(|f| is_reifies_object(&f.p))
-            .expect("f:reifiesObject");
-        assert_eq!(
-            obj.m.as_ref().and_then(|m| m.lang.as_deref()),
-            Some("fr"),
-            "f:reifiesObject must carry m.lang"
-        );
-        let lang = bundle
-            .iter()
-            .find(|f| is_reifies_lang(&f.p))
-            .expect("f:reifiesLang");
-        assert!(matches!(&lang.o, FlakeValue::String(l) if l == "fr"));
-        let decoded = EdgeKey::from_reifies_facts(bundle).expect("bundle decodes");
-        assert_eq!(decoded, EdgeKey::from_flake(base));
+        let (base, term) = base_and_term(&flakes);
+        assert_eq!((&term.o, &term.dt), (&base.o, &base.dt));
+        assert_eq!(term.lang.as_deref(), Some("fr"));
     }
 
     #[test]

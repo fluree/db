@@ -330,7 +330,7 @@ async fn typed_literal_deletes_across_surfaces() {
 async fn ill_typed_literals_keep_their_lexical_form() {
     let fluree = memory_fluree();
     let refusing = fluree
-        .create_ledger("typed-literal-index:ill-typed-refused")
+        .create_ledger("typed-literal-index/ill-typed-refused:main")
         .await
         .expect("create");
     let refused = fluree
@@ -348,7 +348,7 @@ async fn ill_typed_literals_keep_their_lexical_form() {
         "{refused}"
     );
 
-    let ledger_id = "typed-literal-index:ill-typed";
+    let ledger_id = "typed-literal-index/ill-typed:main";
     let ledger = support::ledger_with_stored_ill_typed_literals(
         &fluree,
         ledger_id,
@@ -485,7 +485,7 @@ async fn an_upsert_replaces_a_stored_ill_typed_literal() {
     let upsert = json!({"@id": format!("{EX}a"), format!("{EX}int"): 5});
     let expected = vec![("int".to_string(), "5".to_string(), "integer".to_string())];
     for indexed in [false, true] {
-        let ledger_id = format!("typed-literal-index:ill-typed-upsert-{indexed}");
+        let ledger_id = format!("typed-literal-index/ill-typed-upsert-{indexed}:main");
         let mut ledger = support::ledger_with_stored_ill_typed_literals(
             &fluree,
             &ledger_id,

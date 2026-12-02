@@ -85,6 +85,17 @@ impl LocalCommitter {
 
 #[async_trait]
 impl Committer for LocalCommitter {
+    /// From the ledger's cached state, which the operation loads anyway.
+    /// Without a ledger cache that would be a load per call, so it is not
+    /// answered.
+    async fn ledger_instance(&self, ledger_id: &str) -> Option<u128> {
+        if !self.fluree.is_caching_enabled() {
+            return None;
+        }
+        let handle = self.fluree.ledger_cached(ledger_id).await.ok()?;
+        Some(handle.instance_bits().await)
+    }
+
     async fn transact(
         &self,
         request: TransactionRequest,
@@ -106,6 +117,23 @@ impl Committer for LocalCommitter {
             .get_or_load(&ledger_id)
             .await
             .map_err(execution_failure)?;
+
+        // A retention batch is exact retractions against one head: it commits
+        // or reports the head moved, and is never re-staged.
+        if let TransactionBody::Retention { batch } = &body {
+            let batch = decode_retention_batch(batch)?;
+            let receipt = self
+                .fluree
+                .commit_retention_batch(ledger_id.as_str(), batch)
+                .await
+                .map_err(execution_failure)?;
+            return Ok(TransactionReceipt {
+                idempotency_key,
+                commit: receipt,
+                tally: None,
+                cypher_return: None,
+            });
+        }
 
         // Bounded reconcile-and-retry around stage + commit. See
         // [`is_retryable_txn_conflict`] for the conflict variants that
@@ -179,6 +207,9 @@ impl Committer for LocalCommitter {
                     staged.upsert_turtle(text.as_str())
                 }
                 TransactionBody::Sparql(query) => staged.sparql_update(query.as_str()),
+                TransactionBody::Retention { .. } => {
+                    unreachable!("a retention batch commits before staging")
+                }
                 TransactionBody::Cypher { .. } => {
                     match cypher_txn.expect("cypher_txn is Some for a Cypher body") {
                         CypherWriteUnderLock::Resolved(resolved) => {
@@ -351,7 +382,13 @@ impl Committer for LocalCommitter {
             commits,
             blobs,
             merged_commits,
+            commit_ids,
+            merged_commit_ids,
             governance,
+            erasure_frames,
+            base_erasures,
+            retention,
+            authority,
         } = request;
 
         let payload = PushCommitsRequest {
@@ -364,11 +401,22 @@ impl Committer for LocalCommitter {
             // could not resolve is not distinguished here yet.
             missing_blobs: Vec::new(),
             merged_commits: merged_commits.into_iter().map(Base64Bytes).collect(),
+            commit_ids,
+            merged_commit_ids,
+            erasure_frames: erasure_frames.into_iter().map(Base64Bytes).collect(),
+            base_erasures,
+            retention,
         };
 
         let response = self
             .fluree
-            .push_commits(&ledger_id, payload, &governance, &self.index_config)
+            .push_commits_with(
+                &ledger_id,
+                payload,
+                &governance,
+                &self.index_config,
+                authority,
+            )
             .await
             .map_err(execution_failure)?;
 
@@ -411,28 +459,83 @@ impl SubmissionLookup for LocalCommitter {
 /// `err:db/DatatypeLimitExceeded`, a commit reference that names no commit
 /// (404 + `err:db/CommitNotFound`), and commit contention (503 +
 /// `err:db/CommitContention`, which an `Execution` status would leave
-/// unsettled).
-pub(crate) fn execution_failure(err: ApiError) -> SubmissionError {
-    match &err {
+/// unsettled). A stale writer and a lifecycle conflict keep theirs too,
+/// rather than reading as a retryable commit conflict: 409 + `err:db/Fenced`
+/// or `err:db/LifecycleConflict`.
+/// A [`TransactionBody::Retention`] payload.
+pub(crate) fn decode_retention_batch(
+    hex_batch: &str,
+) -> Result<fluree_db_api::retention::RetentionBatch, SubmissionError> {
+    let malformed = |message: String| SubmissionError::Execution {
+        status: 400,
+        message,
+    };
+    let bytes = hex::decode(hex_batch).map_err(|e| malformed(format!("retention batch: {e}")))?;
+    fluree_db_api::retention::RetentionBatch::decode(&bytes)
+        .map_err(|e| malformed(format!("retention batch: {e}")))
+}
+
+/// How a commit's novelty check refused a transaction.
+pub(crate) enum NoveltyRefusal {
+    /// Novelty is too full for this transaction now; an index build that
+    /// drains it makes room.
+    Drainable,
+    /// The transaction alone reaches the ceiling, so no drain makes room.
+    TooLarge,
+}
+
+/// The novelty refusal `err` is, if it is one. The split mirrors the
+/// commit check (`current + delta >= max`): a delta at or above the
+/// ceiling fails even against drained novelty.
+pub(crate) fn novelty_refusal(err: &ApiError) -> Option<NoveltyRefusal> {
+    match err {
         ApiError::Transact(fluree_db_api::TransactError::NoveltyWouldExceed {
             delta_bytes,
             max_bytes,
             ..
-        }) if delta_bytes >= max_bytes => SubmissionError::NoveltyDeltaTooLarge {
-            message: err.to_string(),
-        },
+        }) if delta_bytes >= max_bytes => Some(NoveltyRefusal::TooLarge),
         ApiError::Transact(
             fluree_db_api::TransactError::NoveltyAtMax
             | fluree_db_api::TransactError::NoveltyWouldExceed { .. },
-        ) => SubmissionError::NoveltyBackpressure {
-            message: err.to_string(),
-        },
+        ) => Some(NoveltyRefusal::Drainable),
+        _ => None,
+    }
+}
+
+pub(crate) fn execution_failure(err: ApiError) -> SubmissionError {
+    use fluree_db_nameservice::NameServiceError;
+    match novelty_refusal(&err) {
+        Some(NoveltyRefusal::TooLarge) => {
+            return SubmissionError::NoveltyDeltaTooLarge {
+                message: err.to_string(),
+            }
+        }
+        Some(NoveltyRefusal::Drainable) => {
+            return SubmissionError::NoveltyBackpressure {
+                message: err.to_string(),
+            }
+        }
+        None => {}
+    }
+    match &err {
         ApiError::Transact(fluree_db_api::TransactError::DatatypeLimitExceeded { .. }) => {
             SubmissionError::DatatypeLimitExceeded {
                 message: err.to_string(),
             }
         }
         ApiError::CommitNotFound(message) => SubmissionError::CommitNotFound {
+            message: message.clone(),
+        },
+        ApiError::NameService(NameServiceError::Fenced(id))
+        | ApiError::Transact(fluree_db_api::TransactError::Nameservice(
+            NameServiceError::Fenced(id),
+        )) => SubmissionError::Fenced {
+            message: id.clone(),
+        },
+        ApiError::NameService(NameServiceError::Conflict(message))
+        | ApiError::Transact(fluree_db_api::TransactError::Nameservice(
+            NameServiceError::Conflict(message),
+        )) => SubmissionError::LifecycleConflict {
             message: message.clone(),
         },
         ApiError::ConfigUnavailable(_)
@@ -607,5 +710,34 @@ mod tests {
                 found: "b".into(),
             },
         )));
+    }
+
+    /// A stale writer and a lifecycle conflict keep their identity through
+    /// the committer, in either shape the API raises them, rather than
+    /// flattening to a 409 the server reads as a retryable commit conflict.
+    #[test]
+    fn a_stale_writer_and_a_lifecycle_conflict_keep_their_identity() {
+        use fluree_db_api::TransactError;
+        use fluree_db_nameservice::NameServiceError;
+        for err in [
+            ApiError::NameService(NameServiceError::fenced("mydb:main")),
+            ApiError::Transact(TransactError::Nameservice(NameServiceError::fenced(
+                "mydb:main",
+            ))),
+        ] {
+            assert!(
+                matches!(execution_failure(err), SubmissionError::Fenced { ref message } if message == "mydb:main")
+            );
+        }
+        for err in [
+            ApiError::NameService(NameServiceError::conflict("restoring")),
+            ApiError::Transact(TransactError::Nameservice(NameServiceError::conflict(
+                "restoring",
+            ))),
+        ] {
+            assert!(
+                matches!(execution_failure(err), SubmissionError::LifecycleConflict { ref message } if message == "restoring")
+            );
+        }
     }
 }

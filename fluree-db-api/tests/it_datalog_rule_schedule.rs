@@ -25,7 +25,7 @@ const MAX_ITERATIONS: usize = 100;
 
 pub(crate) async fn ledger_with(ledger_id: &str, data: Value) -> MemoryLedger {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree.insert(ledger, &data).await.expect("seed").ledger
 }
 
@@ -250,7 +250,7 @@ async fn a_fact_retracted_at_the_query_t_is_still_derived() {
     ];
     for (shape, body) in shapes {
         let fluree = FlureeBuilder::memory().build_memory();
-        let ledger = genesis_ledger(&fluree, &format!("datalog/retracted-at-t-{shape}:main"));
+        let ledger = genesis_ledger(&fluree, &format!("datalog/retracted-at-t-{shape}:main")).await;
         let mut graph: Vec<Value> = (0..NODES - 1)
             .map(|i| json!({"@id": format!("ex:n{i}"), "ex:next": {"@id": format!("ex:n{}", i + 1)}}))
             .collect();
@@ -388,7 +388,8 @@ async fn random_programs_derive_the_same_facts_under_both_schedules() {
             .map(|_| graph[rng.gen_range(0..12)].clone())
             .collect();
         let fluree = FlureeBuilder::memory().build_memory();
-        let ledger = genesis_ledger(&fluree, &format!("datalog/schedule-random-{program}:main"));
+        let ledger =
+            genesis_ledger(&fluree, &format!("datalog/schedule-random-{program}:main")).await;
         let ctx = json!({"ex": "http://example.org/"});
         let ledger = fluree
             .insert(ledger, &json!({"@context": ctx, "@graph": graph}))

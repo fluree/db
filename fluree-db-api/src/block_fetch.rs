@@ -29,6 +29,7 @@
 use crate::dataset::GovernanceOptions;
 use crate::policy_builder;
 use fluree_db_binary_index::format::leaf::{decode_leaf_dir_v3_with_base, decode_leaf_header_v3};
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::read::column_loader::load_leaflet_columns;
 use fluree_db_binary_index::read::column_types::ColumnProjection;
 use fluree_db_binary_index::{BinaryGraphView, BinaryIndexStore};
@@ -260,7 +261,7 @@ pub fn decode_leaf_block(
             let o_type = batch.o_type.get_or(i, 0);
             let o_key = batch.o_key.get(i);
             let t_u32 = batch.t.get_or(i, 0);
-            let o_i = batch.o_i.get_or(i, u32::MAX);
+            let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
 
             // Subject: resolve to IRI then encode to Sid.
             let s_iri = store
@@ -320,21 +321,7 @@ pub fn decode_leaf_block(
                 }
             };
 
-            let lang = store
-                .resolve_lang_tag(o_type)
-                .map(std::string::ToString::to_string);
-            let meta = if lang.is_some() || o_i != u32::MAX {
-                Some(fluree_db_core::FlakeMeta {
-                    lang,
-                    i: if o_i != u32::MAX {
-                        Some(o_i as i32)
-                    } else {
-                        None
-                    },
-                })
-            } else {
-                None
-            };
+            let meta = fluree_db_core::FlakeMeta::from_packed(store.resolve_lang_tag(o_type), o_i);
 
             // Basic sanity: o_type should always be valid.
             let _ = OType::from_u16(o_type);
@@ -428,7 +415,7 @@ pub async fn apply_policy_filter(
 ///
 /// This is the primary entry point for block retrieval. It:
 /// 1. Checks the CID's content kind against the allowlist
-/// 2. Derives the storage address internally from `(storage_method, kind, ledger_id, digest)`
+/// 2. Derives the storage address internally from `(storage_method, kind, namespace, digest)`
 /// 3. Reads raw bytes from storage
 /// 4. Detects whether the block is an FLI3 leaf (defense-in-depth, even when kind is `IndexLeaf`)
 /// 5. Under `PolicyEnforced`: leaf blocks are always decoded+filtered (never raw)
@@ -445,7 +432,7 @@ pub async fn apply_policy_filter(
 /// - **`TrustedInternal`**: all blocks returned as raw bytes.
 pub async fn fetch_and_decode_block<S: Storage + Clone + 'static>(
     storage: &S,
-    ledger_id: &str,
+    namespace: &fluree_db_core::StorageNamespace,
     cid: &ContentId,
     ledger_ctx: Option<&LedgerBlockContext<'_>>,
     mode: &EnforcementMode,
@@ -462,7 +449,7 @@ pub async fn fetch_and_decode_block<S: Storage + Clone + 'static>(
 
     // 3. Derive storage address internally
     let method = storage.storage_method();
-    let address = content_address(method, kind, ledger_id, &cid.digest_hex());
+    let address = content_address(method, kind, namespace, &cid.address_digest());
 
     // 4. Read raw bytes from storage
     let bytes = storage.read_bytes(&address).await.map_err(|e| {

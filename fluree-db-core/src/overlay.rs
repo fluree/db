@@ -202,6 +202,13 @@ pub trait OverlayProvider: Send + Sync {
         None
     }
 
+    /// The graphs this overlay holds flakes for, when the implementation can
+    /// list them without walking flakes. `None` (the default) means unknown:
+    /// a caller must then assume any graph may have changed.
+    fn overlay_graph_ids(&self) -> Option<Vec<GraphId>> {
+        None
+    }
+
     /// Upper bound on the flakes [`Self::for_each_overlay_flake`] visits for
     /// the same range, unfiltered by `to_t`, when the implementation can
     /// answer without walking them. `None` (the default) means unknown; as
@@ -272,6 +279,10 @@ impl OverlayProvider for NoOverlay {
 
     fn is_effectively_empty(&self) -> bool {
         true
+    }
+
+    fn overlay_graph_ids(&self) -> Option<Vec<GraphId>> {
+        Some(Vec::new())
     }
 
     fn list_predicates(&self) -> Option<std::sync::Arc<std::collections::HashSet<Sid>>> {

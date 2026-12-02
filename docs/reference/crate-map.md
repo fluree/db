@@ -215,7 +215,7 @@ fluree-db/
 - `Term` - Variable or constant in object position (includes literals)
 - `DatatypeConstraint` - Explicit datatype (`Explicit(Sid)`) or language tag
   (`LangTag`; implies `rdf:langString` datatype)
-- `PatternEstimate` - Cardinality classification (Source, Reducer, Expander, Deferred)
+- `PatternEstimate` - Cardinality classification (Source, Expander, Deferred)
 
 **Dependencies:**
 - fluree-db-core
@@ -303,7 +303,7 @@ fluree-db/
 **Key Types:**
 - `NameService` trait (includes `branch_records`, `create_branch`, `drop_branch`)
 - `Publisher` trait (commit/index publishing)
-- `NsRecord` - Nameservice record (includes `source_branch` for ancestry and `branches` child count for reference counting)
+- `NsRecord` - Nameservice record (includes `source_branch` for ancestry, and `branches`, the child count its name binding lists)
 - `FileNameService`
 
 **Dependencies:**

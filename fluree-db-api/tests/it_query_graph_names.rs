@@ -13,7 +13,7 @@ fn ctx() -> Value {
 
 async fn ledger(fluree: &fluree_db_api::Fluree, ledger_id: &str) -> MemoryLedger {
     fluree
-        .stage_owned(genesis_ledger(fluree, ledger_id))
+        .stage_owned(genesis_ledger(fluree, ledger_id).await)
         .upsert_turtle(
             "@prefix ex: <http://example.org/ns/> .\n\
              @prefix schema: <http://schema.org/> .\n\

@@ -37,12 +37,17 @@ pub struct LedgerConfig {
     pub transact: Option<TransactDefaults>,
     /// Full-text indexing defaults (`f:fullTextDefaults`).
     pub full_text: Option<FullTextDefaults>,
+    /// Retention policy (`f:retentionDefaults`). Durable state policy: no
+    /// request-time override and no override control.
+    pub retention: Option<RetentionDefaults>,
     /// Serving-posture defaults (`f:servingDefaults`). Ledger-scoped:
     /// never merged per-graph and not subject to override control.
     pub serving: Option<ServingDefaults>,
     /// Query defaults (`f:queryDefaults`). Ledger-scoped: never merged
     /// per-graph and not subject to override control.
     pub query: Option<QueryDefaults>,
+    /// Indexing defaults (`f:indexingDefaults`).
+    pub indexing: Option<IndexingDefaults>,
     /// Per-graph config overrides (`f:graphOverrides`).
     pub graph_overrides: Vec<GraphConfig>,
 }
@@ -67,6 +72,8 @@ pub struct ResolvedConfig {
     pub transact: Option<TransactDefaults>,
     /// Effective full-text indexing defaults.
     pub full_text: Option<FullTextDefaults>,
+    /// Effective retention policy.
+    pub retention: Option<RetentionDefaults>,
 }
 
 // ============================================================================
@@ -90,8 +97,8 @@ pub struct PolicyDefaults {
     pub policy_source: Option<GraphSourceRef>,
     /// `f:policyClass` — default policy classes to apply.
     pub policy_class: Option<Vec<String>>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 /// SHACL validation defaults from the config graph (`f:shaclDefaults`).
@@ -107,8 +114,8 @@ pub struct ShaclDefaults {
     pub additional_data_sources: Vec<GraphSourceRef>,
     /// `f:validationMode` — reject or warn on validation failure.
     pub validation_mode: Option<ValidationMode>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 /// Reasoning defaults from the config graph (`f:reasoningDefaults`).
@@ -142,8 +149,8 @@ pub struct ReasoningDefaults {
     /// a correctness control, not a tuning knob: a capped closure is
     /// incomplete. `None` means derive it from the effective fact cap.
     pub max_memory_mb: Option<u64>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 /// One entry in `f:ontologyImportMap`.
@@ -167,8 +174,8 @@ pub struct DatalogDefaults {
     pub rules_source: Option<GraphSourceRef>,
     /// `f:allowQueryTimeRules` — allow query-time rule injection.
     pub allow_query_time_rules: Option<bool>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 /// Serving-posture defaults from the config graph (`f:servingDefaults`).
@@ -207,6 +214,105 @@ pub struct QueryDefaults {
     pub union_default_graph: Option<bool>,
 }
 
+/// What a ledger's data is (`f:dataModel`).
+///
+/// Ledger-scoped and fixed: set by the ledger's first transaction, if that
+/// transaction writes only config, and never changed after. No override
+/// control and no request option: it decides how the data is stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataModel {
+    /// `f:listStorage`. `None` when absent, which is [`ListStorage::Compact`].
+    pub list_storage: Option<ListStorage>,
+    /// What this release does not know in the group: a field other than
+    /// `f:listStorage`, or a value of it that is neither of the two list
+    /// storages. A release that finds any writes nothing to the ledger.
+    pub unknown: Vec<String>,
+}
+
+/// How a ledger stores lists (`f:listStorage`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListStorage {
+    /// `f:CompactLists`: a list's members are values of the property holding
+    /// it, each carrying its place in the list.
+    #[default]
+    Compact,
+    /// `f:RdfLists`: a list is the `rdf:first`/`rdf:rest` triples RDF
+    /// defines, stored and read as written.
+    Rdf,
+}
+
+impl DataModel {
+    /// No field is set.
+    pub fn is_empty(&self) -> bool {
+        self.list_storage.is_none() && self.unknown.is_empty()
+    }
+
+    /// The ledger's list storage, or what this release does not know about
+    /// its data model.
+    pub fn list_storage(&self) -> Result<ListStorage, &[String]> {
+        match self.unknown.is_empty() {
+            true => Ok(self.list_storage.unwrap_or_default()),
+            false => Err(&self.unknown),
+        }
+    }
+}
+
+/// Indexing defaults from the config graph (`f:indexingDefaults`).
+///
+/// These shape the physical index, never query results, so a request cannot
+/// override them. A change takes effect at the ledger's next index build;
+/// until then readers follow the placement the current index root records.
+#[derive(Debug, Clone, Default)]
+pub struct IndexingDefaults {
+    /// `f:graphPlacement`. On `f:LedgerConfig`, the default for user named
+    /// graphs; on `f:GraphConfig`, its target graph's own placement.
+    pub graph_placement: Option<GraphPlacement>,
+}
+
+/// Where the indexer keeps a user named graph's rows (`f:graphPlacement`).
+/// The default graph and the reserved system graphs always keep their own
+/// trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphPlacement {
+    /// `f:PlacementAuto` — the indexer places the graph; a small one shares
+    /// the pooled tree with other small graphs.
+    #[default]
+    Auto,
+    /// `f:PlacementDedicated` — the graph keeps its own trees whatever its
+    /// size. A pooled graph moves out at the next index build.
+    Dedicated,
+}
+
+/// The placement an index build applies to user named graphs: the ledger
+/// default and per-graph overrides by graph IRI. Overrides naming the default
+/// graph or a system graph are dropped — those graphs always keep their own
+/// trees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphPlacementIntent {
+    pub default: GraphPlacement,
+    pub overrides: Vec<(String, GraphPlacement)>,
+}
+
+impl GraphPlacementIntent {
+    pub fn from_config(config: &LedgerConfig) -> Self {
+        let placement =
+            |indexing: &Option<IndexingDefaults>| indexing.as_ref().and_then(|i| i.graph_placement);
+        let overrides = config
+            .graph_overrides
+            .iter()
+            .filter(|gc| {
+                gc.target_graph != fluree_vocab::config_iris::DEFAULT_GRAPH
+                    && gc.target_graph != fluree_vocab::config_iris::TXN_META_GRAPH
+            })
+            .filter_map(|gc| Some((gc.target_graph.clone(), placement(&gc.indexing)?)))
+            .collect();
+        Self {
+            default: placement(&config.indexing).unwrap_or_default(),
+            overrides,
+        }
+    }
+}
+
 /// Full-text indexing defaults from the config graph (`f:fullTextDefaults`).
 ///
 /// Declares properties whose string values should be BM25-indexed without
@@ -226,8 +332,8 @@ pub struct FullTextDefaults {
     pub default_language: Option<String>,
     /// `f:property` — one entry per property to full-text index.
     pub properties: Vec<FullTextProperty>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 /// A configured full-text property (`f:FullTextProperty`).
@@ -239,6 +345,73 @@ pub struct FullTextDefaults {
 pub struct FullTextProperty {
     /// `f:target` — IRI of the property being indexed.
     pub target: String,
+}
+
+/// Retention policy from the config graph (`f:retentionDefaults`).
+///
+/// One entry per governed predicate. Entries merge by `f:target`, and each
+/// field merges on its own: an absent field inherits, while an explicit
+/// `false` / `0` overrides what it would inherit (see [`Self::merge_over`]).
+/// Retention is durable state policy, so it has no override control and no
+/// request-time override; it changes only by transacting the config graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionDefaults {
+    /// `f:property` — one entry per governed predicate.
+    pub properties: Vec<RetentionProperty>,
+    /// What the reader could not accept. A non-empty list blocks retention
+    /// processing for the ledger rather than reading as "no policy".
+    pub problems: Vec<String>,
+}
+
+/// A retention property entry (`f:RetentionProperty`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionProperty {
+    /// `f:target` — IRI of the governed predicate.
+    pub target: String,
+    /// `f:noHistory` — `None` inherits; system default `false`.
+    pub no_history: Option<bool>,
+    /// `f:ttl` — `None` inherits; `Some(0)` disables an inherited
+    /// duration for future assertions.
+    pub ttl_seconds: Option<u64>,
+}
+
+impl RetentionDefaults {
+    /// Merge `self` (a graph's entries) over `base` (the ledger-wide ones).
+    ///
+    /// Entries pair up by target, and each field of a paired entry takes
+    /// `self`'s value when set and `base`'s otherwise, so overriding
+    /// `noHistory` keeps an inherited TTL. Unpaired entries from either side
+    /// are kept; an empty `self` leaves `base` as it is.
+    pub fn merge_over(&self, base: &Self) -> Self {
+        let mut properties = base.properties.clone();
+        for entry in &self.properties {
+            match properties.iter_mut().find(|p| p.target == entry.target) {
+                Some(slot) => {
+                    slot.no_history = entry.no_history.or(slot.no_history);
+                    slot.ttl_seconds = entry.ttl_seconds.or(slot.ttl_seconds);
+                }
+                None => properties.push(entry.clone()),
+            }
+        }
+        let mut problems = base.problems.clone();
+        problems.extend(self.problems.iter().cloned());
+        Self {
+            properties,
+            problems,
+        }
+    }
+
+    /// The entry for `target`, if any.
+    pub fn property(&self, target: &str) -> Option<&RetentionProperty> {
+        self.properties.iter().find(|p| p.target == target)
+    }
+
+    /// Whether any entry, once resolved, schedules expiry or drops history.
+    pub fn is_active(&self) -> bool {
+        self.properties
+            .iter()
+            .any(|p| p.ttl_seconds.is_some_and(|s| s > 0) || p.no_history == Some(true))
+    }
 }
 
 /// Transact-time constraint defaults from the config graph (`f:transactDefaults`).
@@ -255,16 +428,16 @@ pub struct TransactDefaults {
     /// Multiple sources are supported for additive per-graph merging.
     /// Defaults to `[defaultGraph]` (g_id=0) when empty and uniqueEnabled is true.
     pub constraints_sources: Vec<GraphSourceRef>,
-    /// Override control for this setting group.
-    pub override_control: OverrideControl,
+    /// Override control for this setting group; `None` when it names none.
+    pub override_control: Option<OverrideControl>,
 }
 
 // ============================================================================
 // Empty setting groups
 // ============================================================================
 //
-// A group node that sets nothing (no field, and the default override
-// control) reads the same as no group at all: every consumer treats an unset
+// A group node that sets nothing (no field, and no override control) reads
+// the same as no group at all: every consumer treats an unset
 // field as the system default. The config reader normalizes such a group to
 // absent, which keeps the choice among several group pointers deterministic
 // (an empty group never wins over a populated one).
@@ -275,7 +448,7 @@ impl PolicyDefaults {
         self.default_allow.is_none()
             && self.policy_source.is_none()
             && self.policy_class.is_none()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
     }
 }
 
@@ -286,7 +459,7 @@ impl ShaclDefaults {
             && self.shapes_source.is_none()
             && self.additional_data_sources.is_empty()
             && self.validation_mode.is_none()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
     }
 }
 
@@ -300,7 +473,7 @@ impl ReasoningDefaults {
             && self.max_facts.is_none()
             && self.max_seconds.is_none()
             && self.max_memory_mb.is_none()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
     }
 }
 
@@ -310,7 +483,7 @@ impl DatalogDefaults {
         self.enabled.is_none()
             && self.rules_source.is_none()
             && self.allow_query_time_rules.is_none()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
     }
 }
 
@@ -335,7 +508,14 @@ impl FullTextDefaults {
     pub fn is_empty(&self) -> bool {
         self.default_language.is_none()
             && self.properties.is_empty()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
+    }
+}
+
+impl RetentionDefaults {
+    /// No field is set.
+    pub fn is_empty(&self) -> bool {
+        self.properties.is_empty() && self.problems.is_empty()
     }
 }
 
@@ -344,7 +524,7 @@ impl TransactDefaults {
     pub fn is_empty(&self) -> bool {
         self.unique_enabled.is_none()
             && self.constraints_sources.is_empty()
-            && self.override_control.is_default()
+            && self.override_control.is_none()
     }
 }
 
@@ -374,6 +554,10 @@ pub struct GraphConfig {
     pub transact: Option<TransactDefaults>,
     /// Full-text indexing overrides for this graph.
     pub full_text: Option<FullTextDefaults>,
+    /// Retention overrides for this graph.
+    pub retention: Option<RetentionDefaults>,
+    /// Indexing overrides for this graph.
+    pub indexing: Option<IndexingDefaults>,
 }
 
 // ============================================================================
@@ -385,13 +569,16 @@ pub struct GraphConfig {
 ///
 /// Permissiveness ordering: `None` < `IdentityRestricted` < `AllowAll`.
 ///
-/// Default is `AllowAll` (existing query behavior is unrestricted).
-#[derive(Debug, Clone, Default)]
+/// A group that names no `f:overrideControl` holds `None` in its
+/// `Option<OverrideControl>`, and there is no single meaning for that: a
+/// request may override a setting the config left as a default, but not a
+/// guarantee it wrote. Each gate says which it is, through
+/// [`Self::permits_default_override`] or [`Self::permits_guarantee_override`].
+#[derive(Debug, Clone)]
 pub enum OverrideControl {
     /// No overrides permitted, regardless of identity.
     None,
     /// Any request can override.
-    #[default]
     AllowAll,
     /// Only requests with a verified identity in `allowed_identities` can override.
     IdentityRestricted {
@@ -400,9 +587,34 @@ pub enum OverrideControl {
 }
 
 impl OverrideControl {
-    /// The control an absent `f:overrideControl` means (`AllowAll`).
-    pub fn is_default(&self) -> bool {
-        matches!(self, OverrideControl::AllowAll)
+    /// Whether a request may override a setting that is a default (reasoning
+    /// modes, datalog, inline shapes): permitted unless the group's control
+    /// says otherwise.
+    pub fn permits_default_override(
+        control: Option<&Self>,
+        request_identity: Option<&crate::VerifiedIdentity>,
+    ) -> bool {
+        control.is_none_or(|c| c.permits_override(request_identity))
+    }
+
+    /// Whether a request may override a guarantee the config wrote (its policy
+    /// defaults, a SHACL `reject`): only a control the group names can permit
+    /// it.
+    pub fn permits_guarantee_override(
+        control: Option<&Self>,
+        request_identity: Option<&crate::VerifiedIdentity>,
+    ) -> bool {
+        control.is_some_and(|c| c.permits_override(request_identity))
+    }
+
+    /// The control of a per-graph group merged over the ledger-wide group's:
+    /// one named on only one side applies as named, and when both name one the
+    /// stricter wins ([`Self::effective_min`]).
+    pub fn merge_per_graph(ledger_wide: Option<&Self>, per_graph: Option<&Self>) -> Option<Self> {
+        match (ledger_wide, per_graph) {
+            (Some(lw), Some(pg)) => Some(lw.effective_min(pg)),
+            (lw, pg) => lw.or(pg).cloned(),
+        }
     }
 
     /// Permissiveness level for ordering comparisons.
@@ -729,10 +941,79 @@ mod tests {
     }
 
     #[test]
-    fn override_control_default_is_allow_all() {
+    fn placement_intent_keeps_user_graph_overrides() {
+        let indexing = |p| {
+            Some(IndexingDefaults {
+                graph_placement: Some(p),
+            })
+        };
+        let config = LedgerConfig {
+            indexing: indexing(GraphPlacement::Dedicated),
+            graph_overrides: vec![
+                GraphConfig {
+                    target_graph: "http://ex/g".into(),
+                    indexing: indexing(GraphPlacement::Auto),
+                    ..Default::default()
+                },
+                GraphConfig {
+                    target_graph: fluree_vocab::config_iris::DEFAULT_GRAPH.into(),
+                    indexing: indexing(GraphPlacement::Auto),
+                    ..Default::default()
+                },
+                GraphConfig {
+                    target_graph: "http://ex/no-placement".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let intent = GraphPlacementIntent::from_config(&config);
+        assert_eq!(intent.default, GraphPlacement::Dedicated);
+        assert_eq!(
+            intent.overrides,
+            vec![("http://ex/g".to_string(), GraphPlacement::Auto)]
+        );
+        assert_eq!(
+            GraphPlacementIntent::from_config(&LedgerConfig::default()).default,
+            GraphPlacement::Auto
+        );
+    }
+
+    #[test]
+    fn an_absent_control_permits_defaults_but_not_guarantees() {
+        let anyone = crate::VerifiedIdentity::new("did:key:anyone");
+        for identity in [None, Some(&anyone)] {
+            assert!(OverrideControl::permits_default_override(None, identity));
+            assert!(!OverrideControl::permits_guarantee_override(None, identity));
+        }
+        let all = OverrideControl::AllowAll;
+        assert!(OverrideControl::permits_guarantee_override(
+            Some(&all),
+            None
+        ));
+        let none = OverrideControl::None;
+        assert!(!OverrideControl::permits_default_override(
+            Some(&none),
+            Some(&anyone)
+        ));
+    }
+
+    #[test]
+    fn merge_per_graph_keeps_a_control_named_on_either_side() {
+        let none = OverrideControl::None;
+        let all = OverrideControl::AllowAll;
+        assert!(OverrideControl::merge_per_graph(None, None).is_none());
         assert!(matches!(
-            OverrideControl::default(),
-            OverrideControl::AllowAll
+            OverrideControl::merge_per_graph(None, Some(&all)),
+            Some(OverrideControl::AllowAll)
+        ));
+        assert!(matches!(
+            OverrideControl::merge_per_graph(Some(&none), None),
+            Some(OverrideControl::None)
+        ));
+        assert!(matches!(
+            OverrideControl::merge_per_graph(Some(&all), Some(&none)),
+            Some(OverrideControl::None)
         ));
     }
 }

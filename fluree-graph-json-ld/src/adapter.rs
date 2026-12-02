@@ -10,6 +10,12 @@
 //! - Handles `@type` → `rdf:type` conversion
 //! - Handles language-tagged strings and typed literals
 //! - Handles `@json` typed values with canonical normalization
+//! - Reads a number by its value, as JSON-LD converts it to RDF: `1.0` is
+//!   the integer `1` (see [`fluree_graph_ir::JsonNumber`])
+//! - RDF 1.2: a triple term is `{"@id": {"@id": s, p: o}}`; `@annotation` on
+//!   a value makes each annotation node a reifier of the triple the value
+//!   completes; a node's `@reifies` makes the node a reifier of the triple it
+//!   names, without asserting it
 //!
 //! # Graph scoping
 //!
@@ -23,10 +29,13 @@
 //!
 //! [`to_graph_events_scoped`] writes the statements of a named graph as quads
 //! ([`fluree_graph_ir::GraphSink::emit_quad`]) and asks the caller to resolve
-//! each graph name. [`to_graph_events`] has no resolver and refuses graph
-//! scoping with [`AdapterError::Unsupported`], as does a sink without quad
-//! support: folding the statements into the default graph would lose data.
-//! (A top-level envelope is unwrapped by expansion and never reaches the
+//! each graph name. [`to_graph_events`] writes a JSON-LD named graph under
+//! its `@id`, an IRI or a blank node, and refuses a graph selector, which
+//! only a ledger can resolve.
+//! A sink without quad support refuses any named graph with
+//! [`AdapterError::Unsupported`], as it refuses reifiers it cannot hold:
+//! folding the statements into the default graph would lose data. (A
+//! top-level envelope is unwrapped by expansion and never reaches the
 //! adapter.)
 //!
 //! `@reverse` and `@included` are read as the transaction parser reads them:
@@ -58,8 +67,8 @@
 
 use crate::graph_shape::{node_graph, NodeGraph};
 use crate::is_keyword_form;
-use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, TermId};
-use fluree_vocab::{rdf, reifies_iris};
+use fluree_graph_ir::{Datatype, GraphSink, JsonNumber, LiteralValue, TermId};
+use fluree_vocab::rdf;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +78,24 @@ use std::sync::Arc;
 /// BlankId expects labels WITHOUT the `_:` prefix.
 fn strip_blank_prefix(id: &str) -> &str {
     id.strip_prefix("_:").unwrap_or(id)
+}
+
+/// A node or blank-node reference: `_:label` or an IRI.
+///
+/// A JSON-LD blank-node label is any string, so it can start with `-`, like
+/// the `-bN` labels sinks mint for anonymous nodes. Such a label gets one
+/// more `-`, which keeps it apart from every mint.
+fn node_term<S: GraphSink>(id: &str, sink: &mut S) -> TermId {
+    if id.starts_with("_:") {
+        let label = strip_blank_prefix(id);
+        if label.starts_with('-') {
+            sink.term_blank(Some(&format!("-{label}")))
+        } else {
+            sink.term_blank(Some(label))
+        }
+    } else {
+        sink.term_iri(id)
+    }
 }
 
 /// Error type for adapter operations
@@ -98,7 +125,8 @@ pub enum GraphNameRef<'a> {
     /// relative or absolute, or a keyword such as `default`.
     Selector(&'a str),
     /// The (expanded) `@id` of a JSON-LD named graph, already checked by
-    /// [`node_graph`]: not a blank node and not a variable.
+    /// [`node_graph`]: an IRI or a blank node (`_:label`), not a variable.
+    /// A ledger writer refuses a blank node ([`crate::iri_named_graph`]).
     NamedGraph(&'a str),
 }
 
@@ -118,15 +146,16 @@ enum ProcessedValue {
 #[derive(Debug, Clone, Copy)]
 enum Scope {
     Default,
-    /// A named graph, by its IRI term.
+    /// A named graph, by its IRI or blank-node term.
     Named(TermId),
 }
 
 /// Convert expanded JSON-LD to GraphSink events
 ///
 /// The input must be expanded JSON-LD (output of `expand()`). This function
-/// walks the expanded structure and emits triple events to the sink. Graph
-/// scoping is refused; [`to_graph_events_scoped`] writes it.
+/// walks the expanded structure and emits triple events to the sink. A
+/// JSON-LD named graph is written under its `@id`, an IRI or a blank node; a
+/// graph selector is refused, and [`to_graph_events_scoped`] writes it.
 ///
 /// # Arguments
 ///
@@ -153,20 +182,62 @@ enum Scope {
 /// assert_eq!(graph.len(), 1);
 /// ```
 pub fn to_graph_events<S: GraphSink>(expanded: &Value, sink: &mut S) -> Result<()> {
-    to_graph_events_scoped(expanded, sink, |_| {
-        Err(AdapterError::Unsupported(
-            "JSON-LD `@graph` graph scoping is not supported here".to_string(),
-        ))
-    })
+    convert(expanded, sink, named_graphs_only)
+}
+
+/// The resolver with no ledger behind it: a JSON-LD named graph keeps its
+/// name, and a graph selector is refused.
+fn named_graphs_only(name: GraphNameRef<'_>) -> Result<Option<String>> {
+    match name {
+        GraphNameRef::NamedGraph(iri) => Ok(Some(iri.to_string())),
+        GraphNameRef::Selector(_) => Err(AdapterError::Unsupported(
+            "a JSON-LD `@graph` graph selector is not supported here".to_string(),
+        )),
+    }
+}
+
+/// A JSON number as the literal it is read as: by its value, as JSON-LD
+/// converts it to RDF (see [`JsonNumber`]), so `1.0` is the integer `1`.
+struct Number(JsonNumber);
+
+fn read_number(n: &serde_json::Number) -> Option<Number> {
+    JsonNumber::read(n).map(Number)
+}
+
+impl Number {
+    /// The datatype of the number written with no `@type`.
+    fn datatype(&self) -> Datatype {
+        match self.0 {
+            JsonNumber::Integer(_) | JsonNumber::BigInteger(_) => Datatype::xsd_integer(),
+            JsonNumber::Double(_) => Datatype::xsd_double(),
+        }
+    }
+
+    fn term<S: GraphSink>(self, datatype: Datatype, sink: &mut S) -> TermId {
+        match self.0 {
+            JsonNumber::Integer(i) => sink.term_literal_value(LiteralValue::Integer(i), datatype),
+            JsonNumber::BigInteger(digits) => sink.term_literal(&digits, datatype, None),
+            JsonNumber::Double(f) => sink.term_literal_value(LiteralValue::Double(f), datatype),
+        }
+    }
 }
 
 /// Convert expanded JSON-LD to GraphSink events, writing each statement to
 /// its graph (see the [module docs](self)).
 ///
 /// `resolve` names each graph the document writes: `Ok(None)` is the default
-/// graph, `Ok(Some(iri))` the named graph `iri` (absolute), and an error
-/// refuses the document. A named graph needs a sink that supports quads.
+/// graph, `Ok(Some(name))` the named graph `name` (an absolute IRI, or a
+/// blank node `_:label`), and an error refuses the document. A named graph
+/// needs a sink that supports quads.
 pub fn to_graph_events_scoped<S, F>(expanded: &Value, sink: &mut S, resolve: F) -> Result<()>
+where
+    S: GraphSink,
+    F: FnMut(GraphNameRef<'_>) -> Result<Option<String>>,
+{
+    convert(expanded, sink, resolve)
+}
+
+fn convert<S, F>(expanded: &Value, sink: &mut S, resolve: F) -> Result<()>
 where
     S: GraphSink,
     F: FnMut(GraphNameRef<'_>) -> Result<Option<String>>,
@@ -176,6 +247,7 @@ where
         resolve,
         selectors: HashMap::new(),
         named_graphs: HashMap::new(),
+        spines: Vec::new(),
     };
     match expanded {
         Value::Array(arr) => {
@@ -206,6 +278,10 @@ struct Walk<'s, S, F> {
     /// walk ends none).
     selectors: HashMap<String, Scope>,
     named_graphs: HashMap<String, Scope>,
+    /// Each list a list holds, as its head and items: the chain of fresh
+    /// cells JSON-LD's RDF conversion writes for it, written with the
+    /// statement's nested nodes ([`Self::nested_nodes`]).
+    spines: Vec<(TermId, Vec<TermId>)>,
 }
 
 impl<S, F> Walk<'_, S, F>
@@ -224,13 +300,13 @@ where
         }
         let scope = match (self.resolve)(name)? {
             None => Scope::Default,
-            Some(iri) => {
+            Some(name) => {
                 if !self.sink.supports_quads() {
                     return Err(AdapterError::Unsupported(format!(
-                        "graph <{iri}>: this sink cannot write named graphs"
+                        "JSON-LD `@graph` names graph <{name}>, which this destination cannot hold"
                     )));
                 }
-                Scope::Named(self.sink.term_iri(&iri))
+                Scope::Named(node_term(&name, self.sink))
             }
         };
         match name {
@@ -260,6 +336,25 @@ where
                 .emit_quad_list_item(subject, predicate, object, graph, index),
         };
         Ok(emitted?)
+    }
+
+    /// `reifier` reifies `s p o` in `scope`.
+    fn emit_reification(
+        &mut self,
+        scope: Scope,
+        (s, p, o): (TermId, TermId, TermId),
+        reifier: TermId,
+    ) -> Result<()> {
+        if !self.sink.supports_reified_triples() {
+            return Err(AdapterError::InvalidStructure(
+                "this destination does not hold reifiers (@annotation, @reifies)".to_string(),
+            ));
+        }
+        match scope {
+            Scope::Default => self.sink.emit_reified_triple(s, p, o, reifier)?,
+            Scope::Named(g) => self.sink.emit_quad_reified_triple(s, p, o, reifier, g)?,
+        }
+        Ok(())
     }
 
     /// Process a single node in the expanded JSON-LD, in `scope` unless it
@@ -299,11 +394,7 @@ where
             let id_str = id_val.as_str().ok_or_else(|| {
                 AdapterError::InvalidStructure("@id must be a string".to_string())
             })?;
-            if id_str.starts_with("_:") {
-                self.sink.term_blank(Some(strip_blank_prefix(id_str)))
-            } else {
-                self.sink.term_iri(id_str)
-            }
+            node_term(id_str, self.sink)
         } else {
             // Anonymous blank node
             self.sink.term_blank(None)
@@ -312,8 +403,17 @@ where
         // Process each predicate-object pair
         for (key, value) in obj {
             match key.as_str() {
-                // Handled above, or (`@index`) carries no statement.
-                "@id" | "@graph" | "@index" => continue,
+                // Handled above, or by the statement this node completes
+                // (`@annotation`), or (`@index`) carries no statement.
+                "@id" | "@graph" | "@index" | "@annotation" => continue,
+                // This node reifies each triple named, without asserting it.
+                "@reifies" => {
+                    for reified in as_values(value) {
+                        let triple = self.triple_parts(reified, scope)?;
+                        self.emit_reification(scope, triple, subject_id)?;
+                    }
+                    continue;
+                }
                 // Nodes described alongside this one, with no linking statement.
                 "@included" => {
                     for node in node_items(value, "@included")? {
@@ -329,11 +429,21 @@ where
                         ));
                     };
                     for (property, values) in properties {
+                        // As the transaction parser refuses it.
+                        if property.starts_with('@') {
+                            return Err(AdapterError::Unsupported(format!(
+                                "@reverse may hold only property IRIs, not {property:?}"
+                            )));
+                        }
                         let predicate_id = self.sink.term_iri(property);
                         for node in node_items(values, "a reverse property's value")? {
-                            if let ProcessedValue::Single(node_id) = self.value(node, scope)? {
+                            let mut nested = Vec::new();
+                            if let ProcessedValue::Single(node_id) =
+                                self.value(node, scope, &mut nested)?
+                            {
                                 self.emit(scope, node_id, predicate_id, subject_id, None)?;
                             }
+                            self.nested_nodes(nested, scope)?;
                         }
                     }
                     continue;
@@ -362,7 +472,7 @@ where
 
                 for type_val in types {
                     if let Some(type_iri) = type_val.as_str() {
-                        let object_id = self.sink.term_iri(type_iri);
+                        let object_id = node_term(type_iri, self.sink);
                         self.emit(scope, subject_id, rdf_type_id, object_id, None)?;
                     }
                 }
@@ -372,14 +482,6 @@ where
             // Regular predicate (expanded IRI)
             let predicate_id = self.sink.term_iri(key);
 
-            // A reifier bundle in a named graph names that graph, which is
-            // the graph of the edge it reifies: `f:reifiesGraph` beside its
-            // `f:reifiesSubject`, as the transaction parser writes it.
-            let anchor = match scope {
-                Scope::Named(graph) if key == reifies_iris::SUBJECT => Some(graph),
-                _ => None,
-            };
-
             // Process values (always an array in expanded form)
             let values = match value {
                 Value::Array(arr) => arr.iter().collect::<Vec<_>>(),
@@ -387,14 +489,13 @@ where
             };
 
             for val in values {
-                match self.value(val, scope)? {
+                // A node object a value holds is described after the
+                // statement that points to it, as the document reads.
+                let mut nested = Vec::new();
+                match self.value(val, scope, &mut nested)? {
                     ProcessedValue::Single(object_id) => {
                         self.emit(scope, subject_id, predicate_id, object_id, None)?;
-                        if let Some(graph) = anchor {
-                            let reifies_graph = self.sink.term_iri(reifies_iris::GRAPH);
-                            self.sink
-                                .emit_quad(subject_id, reifies_graph, graph, graph)?;
-                        }
+                        self.annotate(val, (subject_id, predicate_id, object_id), scope)?;
                     }
                     ProcessedValue::List(items) => {
                         for (index, object_id) in items {
@@ -403,6 +504,7 @@ where
                     }
                     ProcessedValue::None => {}
                 }
+                self.nested_nodes(nested, scope)?;
             }
         }
 
@@ -416,29 +518,70 @@ where
         Ok(subject_id)
     }
 
-    /// Process a value, in `scope`, and return the processed result
-    fn value(&mut self, value: &Value, scope: Scope) -> Result<ProcessedValue> {
+    /// Describe the node objects [`Self::value`] named, each under the
+    /// subject it was given.
+    fn nested_nodes(&mut self, nested: Vec<(&Value, TermId)>, scope: Scope) -> Result<()> {
+        for (head, items) in std::mem::take(&mut self.spines) {
+            let (first, rest, nil) = (
+                self.sink.term_iri(rdf::FIRST),
+                self.sink.term_iri(rdf::REST),
+                self.sink.term_iri(rdf::NIL),
+            );
+            let mut cell = head;
+            for (k, item) in items.iter().enumerate() {
+                self.emit(scope, cell, first, *item, None)?;
+                let next = if k + 1 == items.len() {
+                    nil
+                } else {
+                    self.sink.term_blank(None)
+                };
+                self.emit(scope, cell, rest, next, None)?;
+                cell = next;
+            }
+        }
+        for (node, subject) in nested {
+            self.node(node, scope, Some(subject))?;
+        }
+        Ok(())
+    }
+
+    /// Process a value, in `scope`, and return the processed result. A node
+    /// object in it is named here and pushed onto `nested`, to be described
+    /// by [`Self::nested_nodes`] once the statement pointing to it is out.
+    fn value<'v>(
+        &mut self,
+        value: &'v Value,
+        scope: Scope,
+        nested: &mut Vec<(&'v Value, TermId)>,
+    ) -> Result<ProcessedValue> {
         match value {
             Value::Object(obj) => {
+                // A triple term: `{"@id": {"@id": s, p: o}}`.
+                if let Some(Value::Object(term)) = obj.get("@id") {
+                    if obj.keys().any(|k| k != "@id" && k != "@annotation") {
+                        return Err(AdapterError::InvalidStructure(
+                            "a triple term ({\"@id\": {...}}) is a value and cannot carry properties"
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(ProcessedValue::Single(self.triple_term(term, scope)?));
+                }
+
                 // Check for @id (reference to another node)
                 if let Some(id_val) = obj.get("@id") {
                     // An embedded node object carrying more than a bare `@id`
-                    // asserts its own triples (JSON-LD embedded-node semantics);
-                    // recurse so they aren't silently dropped. A `{"@id": ...}`
-                    // singleton is a pure reference.
-                    if obj.len() > 1 {
-                        let subject_id = self.node(value, scope, None)?;
-                        return Ok(ProcessedValue::Single(subject_id));
-                    }
+                    // (an `@annotation` aside) asserts its own triples
+                    // (JSON-LD embedded-node semantics); recurse so they
+                    // aren't silently dropped. A `{"@id": ...}` singleton is
+                    // a pure reference.
                     let id_str = id_val.as_str().ok_or_else(|| {
                         AdapterError::InvalidStructure("@id must be a string".to_string())
                     })?;
-                    let term_id = if id_str.starts_with("_:") {
-                        self.sink.term_blank(Some(strip_blank_prefix(id_str)))
-                    } else {
-                        self.sink.term_iri(id_str)
-                    };
-                    return Ok(ProcessedValue::Single(term_id));
+                    let subject_id = node_term(id_str, self.sink);
+                    if obj.keys().any(|k| k != "@id" && k != "@annotation") {
+                        nested.push((value, subject_id));
+                    }
+                    return Ok(ProcessedValue::Single(subject_id));
                 }
 
                 // Check for @value (literal)
@@ -448,14 +591,19 @@ where
 
                 // Check for @list
                 if let Some(list_val) = obj.get("@list") {
-                    return self.list(list_val, scope);
+                    if obj.contains_key("@annotation") {
+                        return Err(AdapterError::InvalidStructure(
+                            "an @annotation names one triple, and a @list is several".to_string(),
+                        ));
+                    }
+                    return self.list(list_val, nested);
                 }
 
                 // Nested/embedded node without @id - allocate blank node first,
                 // then process the node using that same blank node as subject.
                 // This ensures the object edge and embedded node triples share identity.
                 let subject_id = self.sink.term_blank(None);
-                self.node(value, scope, Some(subject_id))?;
+                nested.push((value, subject_id));
                 Ok(ProcessedValue::Single(subject_id))
             }
             // Direct scalar values (shouldn't happen in properly expanded JSON-LD)
@@ -464,21 +612,13 @@ where
                 Datatype::xsd_string(),
                 None,
             ))),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(ProcessedValue::Single(self.sink.term_literal_value(
-                        LiteralValue::Integer(i),
-                        Datatype::xsd_integer(),
-                    )))
-                } else if let Some(f) = n.as_f64() {
-                    Ok(ProcessedValue::Single(self.sink.term_literal_value(
-                        LiteralValue::Double(f),
-                        Datatype::xsd_double(),
-                    )))
-                } else {
-                    Ok(ProcessedValue::None)
+            Value::Number(n) => Ok(match read_number(n) {
+                Some(number) => {
+                    let datatype = number.datatype();
+                    ProcessedValue::Single(number.term(datatype, self.sink))
                 }
-            }
+                None => ProcessedValue::None,
+            }),
             Value::Bool(b) => Ok(ProcessedValue::Single(
                 self.sink
                     .term_literal_value(LiteralValue::Boolean(*b), Datatype::xsd_boolean()),
@@ -487,8 +627,13 @@ where
         }
     }
 
-    /// Process a @list value, in `scope`, and return the list items with indices
-    fn list(&mut self, list_val: &Value, scope: Scope) -> Result<ProcessedValue> {
+    /// Process a @list value and return the list items with indices; a node
+    /// object among them goes onto `nested`, as in [`Self::value`].
+    fn list<'v>(
+        &mut self,
+        list_val: &'v Value,
+        nested: &mut Vec<(&'v Value, TermId)>,
+    ) -> Result<ProcessedValue> {
         let items = match list_val {
             Value::Array(arr) => arr,
             _ => {
@@ -512,7 +657,7 @@ where
             // Process each list item as a single value (lists cannot be nested
             // directly). A skipped null/unsupported item takes no position:
             // positions run from 0 without gaps, and 0 begins a list.
-            if let Some(term_id) = self.list_item(item, scope)? {
+            if let Some(term_id) = self.list_item(item, nested)? {
                 indexed_items.push((indexed_items.len() as i32, term_id));
             }
         }
@@ -523,26 +668,27 @@ where
         Ok(ProcessedValue::List(indexed_items))
     }
 
-    /// Process a single list item, in `scope` (cannot return a list, only
-    /// single values)
-    fn list_item(&mut self, value: &Value, scope: Scope) -> Result<Option<TermId>> {
+    /// Process a single list item (cannot return a list, only single
+    /// values); a node object in it goes onto `nested`, as in [`Self::value`].
+    fn list_item<'v>(
+        &mut self,
+        value: &'v Value,
+        nested: &mut Vec<(&'v Value, TermId)>,
+    ) -> Result<Option<TermId>> {
         match value {
             Value::Object(obj) => {
                 // Check for @id (reference to another node)
                 if let Some(id_val) = obj.get("@id") {
                     // A member carrying more than a bare `@id` asserts its own
                     // triples, as an embedded node does outside a list.
-                    if obj.len() > 1 {
-                        return Ok(Some(self.node(value, scope, None)?));
-                    }
                     let id_str = id_val.as_str().ok_or_else(|| {
                         AdapterError::InvalidStructure("@id must be a string".to_string())
                     })?;
-                    return Ok(Some(if id_str.starts_with("_:") {
-                        self.sink.term_blank(Some(strip_blank_prefix(id_str)))
-                    } else {
-                        self.sink.term_iri(id_str)
-                    }));
+                    let subject_id = node_term(id_str, self.sink);
+                    if obj.len() > 1 {
+                        nested.push((value, subject_id));
+                    }
+                    return Ok(Some(subject_id));
                 }
 
                 // Check for @value (literal)
@@ -553,16 +699,29 @@ where
                     };
                 }
 
-                // Nested @list inside @list is an error in JSON-LD
-                if obj.contains_key("@list") {
-                    return Err(AdapterError::InvalidStructure(
-                        "Nested @list is not allowed".to_string(),
-                    ));
+                // A list in a list is the chain of fresh cells JSON-LD's RDF
+                // conversion writes for it; the empty one is `rdf:nil`.
+                if let Some(inner) = obj.get("@list") {
+                    let Value::Array(inner) = inner else {
+                        return Err(AdapterError::InvalidStructure(
+                            "@list value must be an array".to_string(),
+                        ));
+                    };
+                    let mut items = Vec::with_capacity(inner.len());
+                    for item in inner {
+                        items.extend(self.list_item(item, nested)?);
+                    }
+                    if items.is_empty() {
+                        return Ok(Some(self.sink.term_iri(rdf::NIL)));
+                    }
+                    let head = self.sink.term_blank(None);
+                    self.spines.push((head, items));
+                    return Ok(Some(head));
                 }
 
                 // Embedded node in list - allocate blank node and process
                 let subject_id = self.sink.term_blank(None);
-                self.node(value, scope, Some(subject_id))?;
+                nested.push((value, subject_id));
                 Ok(Some(subject_id))
             }
             // Direct scalar values
@@ -571,27 +730,89 @@ where
                 Datatype::xsd_string(),
                 None,
             ))),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(Some(self.sink.term_literal_value(
-                        LiteralValue::Integer(i),
-                        Datatype::xsd_integer(),
-                    )))
-                } else if let Some(f) = n.as_f64() {
-                    Ok(Some(self.sink.term_literal_value(
-                        LiteralValue::Double(f),
-                        Datatype::xsd_double(),
-                    )))
-                } else {
-                    Ok(None)
-                }
-            }
+            Value::Number(n) => Ok(read_number(n).map(|number| {
+                let datatype = number.datatype();
+                number.term(datatype, self.sink)
+            })),
             Value::Bool(b) => Ok(Some(
                 self.sink
                     .term_literal_value(LiteralValue::Boolean(*b), Datatype::xsd_boolean()),
             )),
             _ => Ok(None),
         }
+    }
+
+    /// The `@annotation` on the value of `triple`: each annotation node is a
+    /// reifier of the triple (its `@id`, or a fresh blank node), described by
+    /// the node's own properties.
+    fn annotate(
+        &mut self,
+        value: &Value,
+        triple: (TermId, TermId, TermId),
+        scope: Scope,
+    ) -> Result<()> {
+        let Some(annotations) = value.get("@annotation") else {
+            return Ok(());
+        };
+        for annotation in as_values(annotations) {
+            let reifier = self.node(annotation, scope, None)?;
+            self.emit_reification(scope, triple, reifier)?;
+        }
+        Ok(())
+    }
+
+    /// The triple a `@reifies` value names: a node with an `@id` and one
+    /// property, `{"@id": s, p: o}`, as a triple term's `@id` holds it.
+    fn triple_parts(&mut self, reified: &Value, scope: Scope) -> Result<(TermId, TermId, TermId)> {
+        let invalid = |msg: &str| AdapterError::InvalidStructure(format!("@reifies: {msg}"));
+        let reified = reified
+            .as_object()
+            .ok_or_else(|| invalid("its value is a node naming a triple"))?;
+        let parts = crate::triple_term::triple_term_parts(reified).map_err(invalid)?;
+        let subject = parts
+            .subject
+            .as_str()
+            .ok_or_else(|| invalid("@id must name the subject"))?;
+        let subject = node_term(subject, self.sink);
+        let predicate = self.sink.term_iri(parts.predicate);
+        let mut nested = Vec::new();
+        let ProcessedValue::Single(object) = self.value(parts.object, scope, &mut nested)? else {
+            return Err(invalid("its object must be a reference or a value"));
+        };
+        self.nested_nodes(nested, scope)?;
+        Ok((subject, predicate, object))
+    }
+
+    /// `{"@id": {"@id": s, p: o}}`: the triple term `<<( s p o )>>`.
+    fn triple_term(
+        &mut self,
+        term: &serde_json::Map<String, Value>,
+        scope: Scope,
+    ) -> Result<TermId> {
+        let invalid = |msg: &str| AdapterError::InvalidStructure(format!("triple term: {msg}"));
+        if !self.sink.supports_triple_terms() {
+            return Err(invalid("this destination does not hold triple-term values"));
+        }
+        let parts = crate::triple_term::triple_term_parts(term).map_err(invalid)?;
+        let subject = match parts.subject.as_str() {
+            Some(id) => node_term(id, self.sink),
+            None => return Err(invalid("@id must name the subject")),
+        };
+        let predicate = parts.predicate;
+        let mut nested = Vec::new();
+        let ProcessedValue::Single(object) = self.value(parts.object, scope, &mut nested)? else {
+            return Err(invalid("its object must be a reference or a value"));
+        };
+        self.nested_nodes(nested, scope)?;
+        let predicate = self.sink.term_iri(predicate);
+        Ok(self.sink.term_triple(subject, predicate, object)?)
+    }
+}
+
+fn as_values(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::Array(arr) => arr.iter().collect(),
+        _ => vec![value],
     }
 }
 
@@ -620,11 +841,8 @@ fn process_literal<S: GraphSink>(
     sink: &mut S,
 ) -> Result<ProcessedValue> {
     // The datatype: `@type` when given; otherwise, for a native value,
-    // `xsd:boolean` for a boolean, `xsd:integer` for a number that fits an
-    // i64, `xsd:double` for any other number, and `xsd:string` for a
-    // string. So `1.0`, `1e3` and an integer past `i64::MAX` are doubles,
-    // as the value stored for them is, and as a bare number in a list is;
-    // JSON-LD's own RDF conversion would call the first two integers.
+    // `xsd:boolean` for a boolean, the number's own (see [`JsonNumber`]) for a
+    // number, and `xsd:string` for a string.
     // (A native number used to be
     // labelled `xsd:string` here while keeping its numeric value, which a
     // sink that writes the datatype out, like the graph collector, then
@@ -633,8 +851,10 @@ fn process_literal<S: GraphSink>(
         Some(type_iri) => Datatype::from_iri(type_iri),
         None => match val {
             Value::Bool(_) => Datatype::xsd_boolean(),
-            Value::Number(n) if n.as_i64().is_some() => Datatype::xsd_integer(),
-            Value::Number(_) => Datatype::xsd_double(),
+            Value::Number(n) => match read_number(n) {
+                Some(number) => number.datatype(),
+                None => return Ok(ProcessedValue::None),
+            },
             _ => Datatype::xsd_string(),
         },
     };
@@ -676,7 +896,10 @@ fn process_literal<S: GraphSink>(
             // BigDecimal (same as a string @value). Going through f64 here
             // both corrupts the value and loses the declared datatype, since
             // term_literal_value re-infers xsd:double from the Double.
-            if datatype.as_iri() == fluree_vocab::xsd::DECIMAL {
+            // So must an integer too large for i64, which f64 would round.
+            if datatype.as_iri() == fluree_vocab::xsd::DECIMAL
+                || (datatype.as_iri() == fluree_vocab::xsd::INTEGER && !n.is_i64() && n.is_u64())
+            {
                 return Ok(ProcessedValue::Single(sink.term_literal(
                     &n.to_string(),
                     datatype,
@@ -692,25 +915,15 @@ fn process_literal<S: GraphSink>(
                 let iri = datatype.as_iri();
                 iri == fluree_vocab::xsd::DOUBLE || iri == fluree_vocab::xsd::FLOAT
             };
-            if is_float_type {
-                if let Some(f) = n.as_f64() {
-                    Ok(ProcessedValue::Single(
-                        sink.term_literal_value(LiteralValue::Double(f), datatype),
-                    ))
-                } else {
-                    Ok(ProcessedValue::None)
-                }
-            } else if let Some(i) = n.as_i64() {
-                Ok(ProcessedValue::Single(
-                    sink.term_literal_value(LiteralValue::Integer(i), datatype),
-                ))
-            } else if let Some(f) = n.as_f64() {
-                Ok(ProcessedValue::Single(
-                    sink.term_literal_value(LiteralValue::Double(f), datatype),
-                ))
+            let number = if is_float_type {
+                n.as_f64().map(|f| Number(JsonNumber::Double(f)))
             } else {
-                Ok(ProcessedValue::None)
-            }
+                read_number(n)
+            };
+            Ok(match number {
+                Some(number) => ProcessedValue::Single(number.term(datatype, sink)),
+                None => ProcessedValue::None,
+            })
         }
         Value::Bool(b) => Ok(ProcessedValue::Single(
             sink.term_literal_value(LiteralValue::Boolean(*b), datatype),
@@ -752,7 +965,7 @@ fn process_literal<S: GraphSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_graph_ir::{GraphCollectorSink, SinkResult, Term};
+    use fluree_graph_ir::{Graph, GraphCollectorSink, SinkResult, Term};
     use fluree_vocab::rdf;
     use serde_json::json;
 
@@ -1519,6 +1732,84 @@ mod tests {
         assert_eq!(sink.graph().len(), 1);
     }
 
+    /// A node with `@graph` names a graph. A sink that holds named graphs
+    /// gets the graph's contents as quads; one that does not refuses the
+    /// document rather than losing them.
+    #[test]
+    fn named_graph_is_refused_by_a_sink_without_named_graphs() {
+        let expanded = json!([{
+            "@id": "http://example.org/g",
+            "http://example.org/label": [{"@value": "G"}],
+            "@graph": [{
+                "@id": "http://example.org/x",
+                "http://example.org/p": [{"@value": "in-g"}]
+            }]
+        }]);
+
+        let mut sink = GraphCollectorSink::with_named_graphs();
+        to_graph_events(&expanded, &mut sink).unwrap();
+        let dataset = sink.into_dataset();
+        assert_eq!(dataset.default.len(), 1, "the graph's own label");
+        let g = Term::iri("http://example.org/g");
+        assert_eq!(dataset.named.get(&g).map(Graph::len), Some(1));
+
+        let err = to_graph_events(&expanded, &mut GraphCollectorSink::new()).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::Unsupported(msg) if msg.contains("@graph")),
+            "{err:?}"
+        );
+    }
+
+    /// RDF names a graph by a blank node too: the graph's name is the node
+    /// its `@id` labels, which also carries the graph's own properties.
+    #[test]
+    fn named_graph_named_by_a_blank_node() {
+        let expanded = json!([{
+            "@id": "_:g",
+            "http://example.org/label": [{"@value": "G"}],
+            "@graph": [{
+                "@id": "http://example.org/x",
+                "http://example.org/p": [{"@value": "in-g"}]
+            }]
+        }]);
+
+        let mut sink = GraphCollectorSink::with_named_graphs();
+        to_graph_events(&expanded, &mut sink).unwrap();
+        let dataset = sink.into_dataset();
+        let label = dataset
+            .default
+            .iter()
+            .next()
+            .expect("the graph's own label");
+        let (name, graph) = dataset.named.iter().next().expect("the named graph");
+        assert!(matches!(name, Term::BlankNode(_)), "{name:?}");
+        assert_eq!(
+            &label.s, name,
+            "one node names the graph and carries its label"
+        );
+        assert_eq!(graph.len(), 1);
+    }
+
+    /// `_:-b1` is a legal JSON-LD blank node, and stays apart from the
+    /// anonymous node a sink mints as `-b1`.
+    #[test]
+    fn blank_label_starting_with_dash_is_not_an_anonymous_node() {
+        let expanded = json!([{
+            "@id": "_:-b1",
+            "http://example.org/p": [{"@id": "http://example.org/x"}],
+            "http://example.org/q": [{"http://example.org/r": [{"@value": "anon"}]}]
+        }]);
+
+        let mut sink = GraphCollectorSink::new();
+        to_graph_events(&expanded, &mut sink).unwrap();
+        let graph = sink.graph();
+        let q = graph
+            .iter()
+            .find(|t| matches!(&t.p, Term::Iri(iri) if iri.as_ref() == "http://example.org/q"))
+            .unwrap();
+        assert_ne!(q.s, q.o, "the anonymous node merged with _:-b1");
+    }
+
     /// Graph scoping is refused, not folded into the default graph: a node's
     /// graph selector used to be dropped (its statements landed in the
     /// default graph) and a named graph's content was dropped entirely.
@@ -1577,6 +1868,25 @@ mod tests {
         assert!(graph
             .iter()
             .any(|t| iri(&t.s) == "http://example.org/other"));
+    }
+
+    /// A key starting with `@` inside `@reverse` is refused, as the
+    /// transaction parser refuses it; it used to be written as a predicate.
+    #[test]
+    fn an_at_key_in_reverse_is_refused() {
+        for key in ["@ignoreMe", "@foo.bar"] {
+            let expanded = json!([{
+                "@id": "http://example.org/s",
+                "@reverse": {key: [{"@id": "http://example.org/o"}]}
+            }]);
+            let err = to_graph_events(&expanded, &mut GraphCollectorSink::new())
+                .expect_err(key)
+                .to_string();
+            assert!(
+                err.contains("@reverse may hold only property IRIs"),
+                "{key}: {err}"
+            );
+        }
     }
 
     /// Records each statement as `graph s p o` (`s p o [i]` for a list
@@ -1722,33 +2032,9 @@ mod tests {
         );
     }
 
-    /// A reifier bundle written in a named graph names that graph
-    /// (`f:reifiesGraph`), as the transaction parser anchors it; in the
-    /// default graph it names none.
-    #[test]
-    fn a_reifier_in_a_named_graph_names_it() {
-        let doc = |graph: &str| {
-            json!({"@context": {"ex": "http://example.org/"},
-                "@id": "ex:r", "@graph": graph,
-                "https://ns.flur.ee/db#reifiesSubject": {"@id": "ex:a"}})
-        };
-        let graph = reifies_iris::GRAPH.to_string();
-        let subject = reifies_iris::SUBJECT.to_string();
-        assert_eq!(
-            scoped(doc("ex:g")).unwrap(),
-            [
-                format!("ex:g ex:r {graph} ex:g"),
-                format!("ex:g ex:r {subject} ex:a"),
-            ]
-        );
-        assert_eq!(
-            scoped(doc("default")).unwrap(),
-            [format!("default ex:r {subject} ex:a")]
-        );
-    }
-
     /// A graph name the resolver refuses refuses the document, and so does
-    /// a named graph without an IRI name.
+    /// a nested named graph without an `@id`. A blank-node name reaches the
+    /// resolver, which a ledger's refuses ([`crate::iri_named_graph`]).
     #[test]
     fn a_graph_that_cannot_be_named_is_refused() {
         let ctx = json!({"ex": "http://example.org/"});
@@ -1762,16 +2048,29 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "no such graph");
 
-        for doc in [
-            json!({"@context": ctx, "@graph": [{"ex:q": 1, "@graph": [{"@id": "ex:a", "ex:q": 2}]}]}),
-            json!({"@context": ctx, "@id": "_:g", "@graph": [{"@id": "ex:a", "ex:q": 2}]}),
-        ] {
-            let err = scoped(doc.clone()).unwrap_err();
-            assert!(
-                matches!(err, AdapterError::InvalidStructure(_)),
-                "{doc}: {err}"
-            );
-        }
+        let doc = json!({"@context": ctx, "@graph": [{"ex:q": 1, "@graph": [{"@id": "ex:a", "ex:q": 2}]}]});
+        let err = scoped(doc.clone()).unwrap_err();
+        assert!(
+            matches!(err, AdapterError::InvalidStructure(_)),
+            "{doc}: {err}"
+        );
+
+        let doc = json!({"@context": ctx, "@id": "_:g", "@graph": [{"@id": "ex:a", "ex:q": 2}]});
+        let kept = scoped(doc.clone()).unwrap();
+        assert!(
+            kept.len() == 1 && kept[0].starts_with("_: ex:a ex:q"),
+            "a resolver that keeps the name: {kept:?}"
+        );
+        let err = to_graph_events_scoped(&crate::expand(&doc).unwrap(), &mut sink, |name| {
+            let GraphNameRef::NamedGraph(name) = name else {
+                unreachable!("{name:?}")
+            };
+            crate::iri_named_graph(name)
+                .map(|iri| Some(iri.to_string()))
+                .map_err(AdapterError::InvalidStructure)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("named by an IRI"), "{err}");
     }
 
     /// A sink without quads refuses a named graph; the default graph needs

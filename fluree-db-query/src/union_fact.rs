@@ -53,7 +53,7 @@ const _: () = assert!(std::mem::size_of::<KeyTerm>() == 16);
 #[derive(Clone, Copy)]
 pub(crate) struct FactRef<'a> {
     pub(crate) object: Option<&'a Binding>,
-    pub(crate) list_index: Option<u32>,
+    pub(crate) list_index: Option<u64>,
 }
 
 impl<'a> From<&'a RowFact> for FactRef<'a> {
@@ -66,13 +66,13 @@ impl<'a> From<&'a RowFact> for FactRef<'a> {
 }
 
 /// A fact in the set: its index (its key starts at `index * width` in the
-/// buffer), its list position (`u32::MAX` for none) and the hash it was
-/// stored under.
+/// buffer), its packed list place ([`fluree_db_core::list_index::NONE`] for
+/// none) and the hash it was stored under.
 #[derive(Clone, Copy)]
 struct FactEntry {
     hash: u64,
     index: u32,
-    list: u32,
+    list: u64,
 }
 
 /// A set of a union's facts, each `width` bindings wide plus its fact.
@@ -113,13 +113,13 @@ impl UnionFactSet {
             self.push_term(term, start, kept_start)?;
         }
         let (object, list) = match fact {
-            None => (Ok(KeyTerm::NoFact), u32::MAX),
+            None => (Ok(KeyTerm::NoFact), fluree_db_core::list_index::NONE),
             Some(f) => (
                 match f.object {
                     None => Ok(KeyTerm::NoObject),
                     Some(o) => self.term_of(o, dicts, gv),
                 },
-                f.list_index.unwrap_or(u32::MAX),
+                f.list_index.unwrap_or(fluree_db_core::list_index::NONE),
             ),
         };
         self.push_term(object, start, kept_start)?;
@@ -216,7 +216,7 @@ impl UnionFactSet {
         })
     }
 
-    fn hash_of(&self, start: usize, list: u32) -> u64 {
+    fn hash_of(&self, start: usize, list: u64) -> u64 {
         let mut h = FxHasher::default();
         list.hash(&mut h);
         for term in &self.terms[start..] {
@@ -257,13 +257,13 @@ mod tests {
             p_id: 1,
             dt_id: 3,
             lang_id: 0,
-            i_val: i32::MIN,
+            i_val: fluree_db_core::list_index::NONE,
             t: 0,
             arena_g_id: fluree_db_core::NO_ARENA_GRAPH,
         }
     }
 
-    fn fact(list: Option<u32>) -> FactRef<'static> {
+    fn fact(list: Option<u64>) -> FactRef<'static> {
         FactRef {
             object: None,
             list_index: list,
@@ -339,7 +339,7 @@ mod tests {
             p_id: 1,
             dt_id: 0,
             lang_id: 0,
-            i_val: i32::MIN,
+            i_val: fluree_db_core::list_index::NONE,
             t: 0,
             arena_g_id: 2,
         };

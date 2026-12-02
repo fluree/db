@@ -271,6 +271,7 @@ async fn setup_extraction(
             args.cache.as_deref(),
             include,
             cache,
+            target,
             Some(dirs),
         )
         .await?;
@@ -356,7 +357,7 @@ async fn setup_extraction(
 
     let ontology = match &args.ontology {
         Some(spec) => Some(Arc::new(
-            doc_sources::load_model(&Source::parse(spec), dirs).await?,
+            doc_sources::load_model(&Source::parse(spec), target, dirs).await?,
         )),
         None => None,
     };
@@ -1682,6 +1683,7 @@ pub async fn run_read(args: DocReadArgs, dirs: Option<&FlureeDir>) -> CliResult<
         args.cache.as_deref(),
         include,
         cache.clone(),
+        None,
         dirs,
     )
     .await?;

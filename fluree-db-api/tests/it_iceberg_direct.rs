@@ -227,6 +227,7 @@ async fn direct_storage(endpoint: &str) -> fluree_db_iceberg::IcebergStorageBack
         delete: None,
         order_by: None,
         model: None,
+        model_instance: None,
         default_allow: None,
     };
     let resolved = FlureeBuilder::memory()

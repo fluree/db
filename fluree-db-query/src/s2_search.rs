@@ -259,6 +259,9 @@ impl Operator for S2SearchOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
+    }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
     }
@@ -641,7 +644,7 @@ mod tests {
             p_id: 0,
             dt_id: 0,
             lang_id: 0,
-            i_val: i32::MIN,
+            i_val: fluree_db_core::list_index::NONE,
             t: 0,
             arena_g_id: 0,
         };

@@ -59,6 +59,86 @@ pub(crate) mod sparql;
 mod sparql_xml;
 mod typed;
 
+/// A language-tagged string as a JSON-LD value object: `@language`, and
+/// `@direction` when the tag carries an RDF 1.2 base direction (`ar--rtl`).
+pub(crate) fn language_tagged(value: serde_json::Value, tag: &str) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("@value".to_string(), value);
+    insert_language(&mut obj, tag);
+    serde_json::Value::Object(obj)
+}
+
+/// `tag` into a JSON-LD value object as `@language`, and `@direction` when
+/// it carries a base direction.
+pub(crate) fn insert_language(obj: &mut serde_json::Map<String, serde_json::Value>, tag: &str) {
+    let (language, direction) = fluree_vocab::rdf::split_base_direction(tag);
+    obj.insert("@language".to_string(), language.into());
+    if let Some(direction) = direction {
+        obj.insert("@direction".to_string(), direction.into());
+    }
+}
+
+/// `tag` as the `@language` entry of a value object being written, and its
+/// `@direction` entry when it carries a base direction.
+pub(crate) fn push_language(out: &mut String, tag: &str) {
+    let (language, direction) = fluree_vocab::rdf::split_base_direction(tag);
+    out.push_str(r#","@language":"#);
+    json_write::push_json_string(out, language);
+    if let Some(direction) = direction {
+        out.push_str(r#","@direction":"#);
+        json_write::push_json_string(out, direction);
+    }
+}
+
+/// A triple term's subject, predicate and object as the bindings a formatter
+/// renders: nodes, or an object literal with its datatype or language tag (a
+/// nested term among them, which the formatter renders recursively).
+pub(crate) fn triple_term_components(
+    term: &fluree_db_core::TripleTermValue,
+) -> [fluree_db_query::binding::Binding; 3] {
+    use fluree_db_query::binding::Binding;
+    [
+        Binding::sid(term.s.clone()),
+        Binding::sid(term.p.clone()),
+        Binding::term_object(term),
+    ]
+}
+
+/// `{"@id": iri}`, moving the IRI into the value. `json!` would serialize it by
+/// reference, copying the string a second time.
+///
+/// The map is not pre-sized: a one-entry `with_capacity` map shifted glibc's
+/// allocation pattern into returning and refaulting heap pages on every row.
+pub(crate) fn id_object(iri: std::borrow::Cow<'_, str>) -> JsonValue {
+    let mut node = serde_json::Map::new();
+    node.insert("@id".to_string(), JsonValue::String(iri.into_owned()));
+    JsonValue::Object(node)
+}
+
+/// A triple term as a JSON-LD-star embedded node, `{"@id": {"@id": s, p: o}}`
+/// (JSON-LD 1.1 has no triple terms). `object` renders a literal object, or a
+/// nested term, as the calling formatter renders that value anywhere else.
+pub(crate) fn triple_term_node(
+    term: &fluree_db_core::TripleTermValue,
+    compactor: &IriCompactor,
+    object: impl FnOnce(&fluree_db_query::binding::Binding) -> Result<JsonValue>,
+) -> Result<JsonValue> {
+    let [_, _, o] = triple_term_components(term);
+    let o = match &term.o {
+        fluree_db_core::FlakeValue::Ref(sid) => {
+            id_object(compactor.compact_node(NodeRef::Sid(sid))?)
+        }
+        _ => object(&o)?,
+    };
+    let mut node = serde_json::Map::with_capacity(2);
+    node.insert(
+        "@id".to_string(),
+        JsonValue::String(compactor.compact_node(NodeRef::Sid(&term.s))?.into_owned()),
+    );
+    node.insert(compactor.compact_sid(&term.p)?, o);
+    Ok(json!({ "@id": node }))
+}
+
 // Every wildcard formatter (SPARQL JSON, SPARQL XML, JSON-LD, typed,
 // agent-JSON, delimited) routes through this predicate so the rule stays
 // consistent across output shapes.
@@ -66,7 +146,7 @@ pub(crate) use fluree_db_query::var_registry::is_internal_var_name;
 mod xml_escape;
 
 pub use config::{AgentJsonContext, FormatterConfig, OutputFormat, QueryOutput};
-pub use iri::IriCompactor;
+pub use iri::{IriCompactor, NodeRef};
 pub use service_description::sparql_service_description;
 
 use crate::QueryResult;
@@ -111,14 +191,13 @@ pub(crate) fn format_node_object_binding(
         let materialized = materialize::materialize_binding(result, binding)?;
         return format_node_object_binding(result, &materialized, compactor, config);
     }
+    // Object-position node reference → `{"@id": <compacted>}`, compacted as
+    // the subject `@id` is so the two match; native hydration does the same at
+    // the object position (`hydration.rs` ref arm).
+    if let Some(node) = NodeRef::of(binding) {
+        return Ok(id_object(compactor.compact_node(node)?));
+    }
     match binding {
-        // Object-position node reference → `{"@id": <compacted>}`. Uses the
-        // id-compactor (not the `@vocab` predicate compactor) so the string
-        // matches the subject `@id`; native hydration does the same at the
-        // object position (`hydration.rs` ref arm).
-        Binding::Iri(iri) => Ok(json!({ "@id": compactor.compact_id_iri(iri.as_ref()) })),
-        Binding::IriMatch { iri, .. } => Ok(json!({ "@id": compactor.compact_id_iri(iri) })),
-        Binding::Sid { sid, .. } => Ok(json!({ "@id": compactor.compact_id_sid(sid)? })),
         // Literal: coerce a stringly boolean to a real bool (D3), then shape per
         // the requested format (D2).
         Binding::Lit { .. } => {
@@ -200,6 +279,10 @@ pub enum FormatError {
     #[error(transparent)]
     FuelExceeded(#[from] FuelExceededError),
 
+    /// A read the ledger's index cannot answer
+    #[error(transparent)]
+    Query(#[from] fluree_db_query::QueryError),
+
     /// A residency FETCH failed while recovering a formatting-time miss
     /// (wasm32 / the `residency` feature). Distinct from
     /// [`InvalidBinding`](Self::InvalidBinding) on purpose: the bindings are
@@ -240,48 +323,6 @@ pub async fn format_cypher_typed_table(
     cypher_typed::typed_table(result, &compactor, view).await
 }
 
-/// Kill switch (default ON) for the F9 graph-source CURIE alignment. Set
-/// `FLUREE_R2RML_CURIE_ALIGN=0` to force raw graph-source IRIs (the pre-F9
-/// behavior) — used for the revert differential in the perf harness and as a
-/// production safety. Read once per process (mirrors the other engine switches).
-fn curie_align_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("FLUREE_R2RML_CURIE_ALIGN")
-            // Match the R2RML switch family's falsy set (not just "0"), so
-            // `=false`/`off`/`no` disable too (#1499 review).
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            })
-            .unwrap_or(true)
-    })
-}
-
-/// Whether the `sparql_json` formatter should CURIE-compact raw graph-source
-/// `Binding::Iri` node references for this render (F9).
-///
-/// True ONLY for a `SparqlJson` render of a result from the R2RML / graph-source
-/// execution path (`QueryResult::from_graph_source`). The format gate keeps the
-/// change scoped to `sparql_json`: every other output formatter (JSON-LD, SPARQL
-/// XML, typed, delimited) shares this compactor but receives `false` here and so
-/// keeps raw graph-source IRIs — that cross-format consistency work is register
-/// entry F16, deliberately out of scope for the corpus-gated F9 fix.
-/// Never true under [`FormatterConfig::absolute_iris`]: F9's job is to make
-/// virtual output match native, and under the W3C profile native emits the
-/// absolute IRI, which the `Binding::Iri` arm already does verbatim. So the
-/// alignment holds at the absolute end and this flag only fires on the
-/// compacting (CLI display) profile.
-fn graph_source_iri_compaction(result: &QueryResult, config: &FormatterConfig) -> bool {
-    result.from_graph_source
-        && !config.absolute_iris
-        && curie_align_enabled()
-        && matches!(config.format, OutputFormat::SparqlJson)
-}
-
 /// Format query results to JSON using the specified configuration
 ///
 /// This is the main entry point for formatting. It dispatches to the appropriate
@@ -303,6 +344,10 @@ pub fn format_results(
     snapshot: &LedgerSnapshot,
     config: &FormatterConfig,
 ) -> Result<JsonValue> {
+    let snapshot = result
+        .read_view
+        .as_ref()
+        .map_or(snapshot, |v| v.snapshot.as_ref());
     // Delimited-text formats produce bytes/String, not JsonValue. Reject early.
     if matches!(
         config.format,
@@ -317,7 +362,6 @@ pub fn format_results(
     }
 
     let compactor = IriCompactor::new(snapshot.shared_namespaces(), context)
-        .with_graph_source_iri_compaction(graph_source_iri_compaction(result, config))
         .with_absolute_iris(config.absolute_iris);
 
     // CONSTRUCT / DESCRIBE produce a graph, not a binding table, so the only
@@ -346,6 +390,7 @@ pub fn format_results(
     }
 
     // SELECT query dispatch
+    let _units = fluree_db_binary_index::UnitMemoScope::enter();
     match config.format {
         OutputFormat::JsonLd => jsonld::format(result, &compactor, config),
         OutputFormat::SparqlJson => sparql::format(result, &compactor, config),
@@ -405,6 +450,7 @@ fn stream_json(
     compactor: &IriCompactor,
     config: &FormatterConfig,
 ) -> Result<String> {
+    let _units = fluree_db_binary_index::UnitMemoScope::enter();
     match config.format {
         OutputFormat::JsonLd => jsonld::format_string(result, compactor, config),
         OutputFormat::SparqlJson => sparql::format_string(result, compactor, config),
@@ -451,7 +497,6 @@ pub fn format_results_string(
     // serde_json::Value DOM and its second serialization pass.
     if json_stream_eligible(result, config) {
         let compactor = IriCompactor::new(snapshot.shared_namespaces(), context)
-            .with_graph_source_iri_compaction(graph_source_iri_compaction(result, config))
             .with_absolute_iris(config.absolute_iris);
         return stream_json(result, &compactor, config);
     }
@@ -505,10 +550,14 @@ fn format_ask(result: &QueryResult, config: &FormatterConfig) -> Option<Result<J
 ///
 /// A `serde_json::Value` containing the formatted results
 ///
-/// # Policy Support
+/// # The state and policy a crawl renders from
 ///
-/// When `policy` is `Some`, hydration queries filter flakes according to view policies.
-/// When `policy` is `None`, no filtering is applied (zero overhead for the common case).
+/// A result a view query produced carries the state it read
+/// ([`QueryResult::read_view`]), and is formatted from that state under the
+/// policy that judged its rows, in place of `db` and `policy`: a crawl cannot
+/// show what the query's own policy hid, whichever view the caller passes.
+/// `policy` decides only for a result whose query ran under none, where
+/// `Some` filters the flakes hydration fetches and `None` filters nothing.
 pub async fn format_results_async(
     result: &QueryResult,
     context: &ParsedContext,
@@ -517,6 +566,16 @@ pub async fn format_results_async(
     policy: Option<&fluree_db_policy::PolicyContext>,
     tracker: Option<&Tracker>,
 ) -> Result<JsonValue> {
+    let db = result
+        .read_view
+        .as_ref()
+        .map_or(db, crate::view::ReadView::as_graph_db_ref);
+    let policy = result
+        .read_view
+        .as_ref()
+        .and_then(|v| v.policy())
+        .or(policy);
+
     // Residency mode (wasm32 / the `residency` feature): formatting is the
     // SECOND frame that can take a residency miss. Execution emits
     // `Binding::Encoded*` for late materialization, and those ids are only
@@ -589,7 +648,6 @@ async fn format_results_async_inner(
     }
 
     let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context)
-        .with_graph_source_iri_compaction(graph_source_iri_compaction(result, config))
         .with_absolute_iris(config.absolute_iris);
 
     // CONSTRUCT / DESCRIBE produce a graph (sync, no DB access needed); coerce
@@ -643,6 +701,7 @@ async fn format_results_async_inner(
     }
 
     // SELECT query dispatch (sync formatters)
+    let _units = fluree_db_binary_index::UnitMemoScope::enter();
     match config.format {
         OutputFormat::JsonLd => jsonld::format(result, &compactor, config),
         OutputFormat::SparqlJson => sparql::format(result, &compactor, config),
@@ -675,7 +734,8 @@ async fn format_results_async_inner(
 /// ledger's own policy (issue #1259). Non-hydration output (flat SELECT,
 /// CONSTRUCT, ASK) is dict-independent for cross-ledger IRIs — those carry
 /// `IriMatch.iri` — so it formats against the dataset's primary view exactly as
-/// before.
+/// before. A one-graph dataset formats as [`format_results_async`] does for
+/// its graph, from the state the query read.
 pub async fn format_results_async_dataset(
     result: &QueryResult,
     context: &ParsedContext,
@@ -700,6 +760,23 @@ pub async fn format_results_async_dataset(
                 "Hydration only supports JSON-LD and TypedJson output formats".to_string(),
             ));
         }
+        // A one-graph dataset's query records the state it read, with the
+        // policy that judged its rows: its crawl renders from that state, as
+        // the single-view formatter does, not from the member as stored.
+        let one_graph =
+            dataset.default.len() == 1 && dataset.named.is_empty() && !dataset.is_history_mode();
+        if let (true, Some(_), Some(primary)) = (one_graph, &result.read_view, dataset.primary()) {
+            return format_results_async(
+                result,
+                context,
+                primary.as_graph_db_ref(),
+                config,
+                primary.policy(),
+                tracker,
+            )
+            .await;
+        }
+
         // SEAM (#1775): this branch calls hydration directly and is NOT
         // wrapped in the residency drain/fetch/re-run loop that
         // `format_results_async` puts around single-ledger formatting, so on
@@ -755,10 +832,11 @@ pub async fn format_results_async_dataset(
 ///
 /// Required for hydration queries. For other queries, can use sync version.
 ///
-/// # Policy Support
+/// # The state and policy a crawl renders from
 ///
-/// When `policy` is `Some`, hydration queries filter flakes according to view policies.
-/// When `policy` is `None`, no filtering is applied (zero overhead).
+/// As [`format_results_async`]: a result that carries the state its query
+/// read is formatted from it, under the policy that judged its rows. `policy`
+/// decides only for a result whose query ran under none.
 pub async fn format_results_string_async(
     result: &QueryResult,
     context: &ParsedContext,
@@ -859,6 +937,27 @@ mod tests {
     use super::*;
     use fluree_db_query::var_registry::VarRegistry;
 
+    /// Every JSON-LD writer gives a directional tag as `@language` and
+    /// `@direction`, and any other tag as it is.
+    #[test]
+    fn language_tag_writes_direction_apart() {
+        assert_eq!(
+            language_tagged(serde_json::json!("v"), "ar--rtl"),
+            serde_json::json!({"@value": "v", "@language": "ar", "@direction": "rtl"})
+        );
+        assert_eq!(
+            language_tagged(serde_json::json!("v"), "en-GB"),
+            serde_json::json!({"@value": "v", "@language": "en-GB"})
+        );
+        let mut out = String::from(r#"{"@value":"v""#);
+        push_language(&mut out, "en--ltr");
+        out.push('}');
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"@value": "v", "@language": "en", "@direction": "ltr"})
+        );
+    }
+
     fn make_test_result() -> QueryResult {
         QueryResult {
             vars: VarRegistry::new(),
@@ -869,7 +968,8 @@ mod tests {
             output: QueryOutput::select_all(vec![]),
             batches: vec![],
             binary_graph: None,
-            from_graph_source: false,
+            reasoned_overlay: None,
+            read_view: None,
             advisories: Vec::new(),
         }
     }
@@ -1036,7 +1136,8 @@ mod tests {
             output: QueryOutput::select_all(var_ids),
             batches: vec![batch],
             binary_graph: None,
-            from_graph_source: false,
+            reasoned_overlay: None,
+            read_view: None,
             advisories: Vec::new(),
         }
     }

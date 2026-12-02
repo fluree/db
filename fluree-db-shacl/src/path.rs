@@ -17,8 +17,10 @@
 use crate::data_view::DataView;
 use crate::error::{Result, ShaclError};
 use crate::predicates;
+use fluree_db_core::list_index::{self, Item, Leaf, ListPlace};
 use fluree_db_core::{
-    id_datatype_sid, FlakeValue, GraphDbRef, IndexType, RangeMatch, RangeTest, SchemaHierarchy, Sid,
+    id_datatype_sid, FlakeMeta, FlakeValue, GraphDbRef, IndexType, RangeMatch, RangeTest,
+    SchemaHierarchy, Sid,
 };
 use fluree_vocab::namespaces::{BLANK_NODE, RDF, SHACL};
 use fluree_vocab::rdf_names;
@@ -157,35 +159,26 @@ pub fn resolve_sh_path<'a>(
     ps_subject: &'a Sid,
 ) -> PathFuture<'a, Option<PropertyPath>> {
     Box::pin(async move {
-        let (members, all_indexed) =
-            ordered_objects(db, ps_subject, &shacl(predicates::PATH)).await?;
-        match members.len() {
-            0 => Ok(None),
-            1 => match &members[0] {
-                FlakeValue::Ref(obj) => Ok(Some(resolve_path_node(db, obj).await?)),
-                // sh:path with a literal object is invalid; skip.
-                _ => Ok(None),
-            },
-            // Multiple sh:path objects are only a sequence under the JSON-LD
-            // @list encoding (every flake carries a list index). Un-indexed
-            // multiples are distinct sh:path assertions — a malformed shape.
-            _ if !all_indexed => Err(unsupported(ps_subject, "multiple sh:path values")),
+        let (members, one_list) = ordered_objects(db, ps_subject, &shacl(predicates::PATH)).await?;
+        match members.as_slice() {
+            [] => Ok(None),
+            [Item::Value(FlakeValue::Ref(obj))] => Ok(Some(resolve_path_node(db, obj).await?)),
+            // sh:path with a literal object is invalid; skip.
+            [Item::Value(_)] => Ok(None),
+            // Multiple sh:path objects are only a sequence as the members of
+            // one list. Un-indexed multiples, or two lists, are distinct
+            // sh:path values — a malformed shape.
+            _ if !one_list => Err(unsupported(ps_subject, "multiple sh:path values")),
+            // JSON-LD @list sequence: each ordered object is a path step.
+            // A literal step is invalid; reject rather than silently dropping it.
             _ => {
-                // JSON-LD @list sequence: each ordered object is a path step.
-                let mut steps = Vec::new();
-                for obj in members {
-                    match obj {
-                        FlakeValue::Ref(sid) => steps.push(resolve_path_node(db, &sid).await?),
-                        // A literal in a sequence path is invalid; reject rather
-                        // than silently dropping the step.
-                        _ => {
-                            return Err(unsupported(
-                                ps_subject,
-                                "sh:path sequence step is a literal",
-                            ))
-                        }
-                    }
-                }
+                let steps = list_steps(
+                    db,
+                    ps_subject,
+                    members,
+                    Some("sh:path sequence step is a literal".to_string()),
+                )
+                .await?;
                 Ok(Some(PropertyPath::Sequence(steps)))
             }
         }
@@ -262,16 +255,16 @@ fn resolve_members<'a>(
     predicate: &'a Sid,
 ) -> PathFuture<'a, Vec<PropertyPath>> {
     Box::pin(async move {
-        let (objects, all_indexed) = ordered_objects(db, subject, predicate).await?;
+        let (objects, one_list) = ordered_objects(db, subject, predicate).await?;
 
         // Turtle RDF-list form: a single object that is itself a list head.
-        if let [FlakeValue::Ref(head)] = objects.as_slice() {
+        if let [Item::Value(FlakeValue::Ref(head))] = objects.as_slice() {
             let rdf_first = Sid::new(RDF, rdf_names::FIRST);
             if has_object(db, head, &rdf_first).await? {
                 return resolve_rdf_list(db, head).await;
             }
         }
-        if objects.len() > 1 && !all_indexed {
+        if objects.len() > 1 && !one_list {
             return Err(unsupported(
                 subject,
                 &format!(
@@ -282,13 +275,40 @@ fn resolve_members<'a>(
         }
 
         // JSON-LD @list form (or a single direct member).
-        let mut out = Vec::new();
-        for obj in objects {
-            if let FlakeValue::Ref(sid) = obj {
-                out.push(resolve_path_node(db, &sid).await?);
+        list_steps(db, subject, objects, None).await
+    })
+}
+
+/// The sub-paths a list's `items` resolve to, in order. A list held in the
+/// list is a sequence path, as an `rdf:first` / `rdf:rest` member is read by
+/// [`resolve_path_node`], and a list of one item is that item. A literal is
+/// refused with `literal` as the reason, or skipped without one.
+fn list_steps<'a>(
+    db: GraphDbRef<'a>,
+    subject: &'a Sid,
+    items: Vec<Item<FlakeValue>>,
+    literal: Option<String>,
+) -> PathFuture<'a, Vec<PropertyPath>> {
+    Box::pin(async move {
+        let mut steps = Vec::new();
+        for item in items {
+            match item {
+                Item::Value(FlakeValue::Ref(sid)) => steps.push(resolve_path_node(db, &sid).await?),
+                Item::Value(_) => {
+                    if let Some(reason) = &literal {
+                        return Err(unsupported(subject, reason));
+                    }
+                }
+                Item::List(inner) => {
+                    let mut inner = list_steps(db, subject, inner, literal.clone()).await?;
+                    steps.push(match inner.len() {
+                        1 => inner.pop().unwrap(),
+                        _ => PropertyPath::Sequence(inner),
+                    });
+                }
             }
         }
-        Ok(out)
+        Ok(steps)
     })
 }
 
@@ -324,15 +344,16 @@ fn resolve_rdf_list<'a>(
     })
 }
 
-/// All objects of `(subject, predicate)`, ordered by the JSON-LD list index in
-/// flake metadata (falling back to scan order when unindexed). The flag
-/// reports whether every flake carried a list index — multiple objects
-/// WITHOUT indexes are separate assertions, not a list encoding.
+/// All objects of `(subject, predicate)`, ordered by their list place in flake
+/// metadata (falling back to scan order when unindexed). The flag reports
+/// whether the objects are the members of one list — multiple objects WITHOUT
+/// places are separate assertions, and two lists are two values. The members
+/// of one list are read as its items, so a list it holds is an [`Item::List`].
 async fn ordered_objects(
     db: GraphDbRef<'_>,
     subject: &Sid,
     predicate: &Sid,
-) -> Result<(Vec<FlakeValue>, bool)> {
+) -> Result<(Vec<Item<FlakeValue>>, bool)> {
     let flakes = db
         .range(
             IndexType::Spot,
@@ -340,17 +361,30 @@ async fn ordered_objects(
             RangeMatch::subject_predicate(subject.clone(), predicate.clone()),
         )
         .await?;
-    // Order by the JSON-LD list index when present; unindexed flakes keep their
+    // Order by the JSON-LD list place when present; unindexed flakes keep their
     // scan order and sort after indexed ones (never interleaved). JSON-LD `@list`
     // always stamps `m.i`, so in practice all-or-none carry an index.
-    let mut items: Vec<(Option<i32>, usize, FlakeValue)> = flakes
+    let mut items: Vec<(Option<ListPlace>, usize, FlakeValue)> = flakes
         .iter()
         .enumerate()
-        .map(|(pos, f)| (f.m.as_ref().and_then(|m| m.i), pos, f.o.clone()))
+        .map(|(pos, f)| (f.m.as_ref().and_then(FlakeMeta::place), pos, f.o.clone()))
         .collect();
-    items.sort_by_key(|(idx, pos, _)| (idx.is_none(), idx.unwrap_or(0), *pos));
-    let all_indexed = items.iter().all(|(idx, _, _)| idx.is_some());
-    Ok((items.into_iter().map(|(_, _, v)| v).collect(), all_indexed))
+    items.sort_by_key(|(idx, pos, _)| (idx.is_none(), idx.unwrap_or((0, 0)), *pos));
+    let list_of = |idx: &Option<ListPlace>| idx.map(|(list, _)| list);
+    let first = items.first().and_then(|(idx, _, _)| list_of(idx));
+    let one_list = items
+        .iter()
+        .all(|(idx, _, _)| first.is_some() && list_of(idx) == first);
+    let items = if one_list {
+        list_index::items(
+            items
+                .into_iter()
+                .filter_map(|(idx, _, v)| idx.map(|(list, i)| (v, Leaf::of(list, i)))),
+        )
+    } else {
+        items.into_iter().map(|(_, _, v)| Item::Value(v)).collect()
+    };
+    Ok((items, one_list))
 }
 
 /// The predicate plus its RDFS subproperties — the always-on entailment
@@ -530,25 +564,23 @@ fn dedup(mut values: Vec<PathValue>) -> Vec<PathValue> {
 }
 
 /// Resolve a path operator's operand: a single reference resolves as one
-/// sub-path; multiple references are a sequence only under the JSON-LD @list
-/// encoding (every flake indexed) — un-indexed multiples are a malformed path.
+/// sub-path; multiple references are a sequence only as the members of one
+/// list — un-indexed multiples, or two lists, are a malformed path.
 fn operand_path<'a>(
     db: GraphDbRef<'a>,
     subject: &'a Sid,
     predicate: &'a Sid,
 ) -> PathFuture<'a, Option<PropertyPath>> {
     Box::pin(async move {
-        let (objects, all_indexed) = ordered_objects(db, subject, predicate).await?;
-        match objects.len() {
-            0 => Ok(None),
-            1 => match &objects[0] {
-                FlakeValue::Ref(obj) => Ok(Some(resolve_path_node(db, obj).await?)),
-                _ => Err(unsupported(
-                    subject,
-                    &format!("{} operand is a literal", predicate.name),
-                )),
-            },
-            _ if !all_indexed => Err(unsupported(
+        let (objects, one_list) = ordered_objects(db, subject, predicate).await?;
+        match objects.as_slice() {
+            [] => Ok(None),
+            [Item::Value(FlakeValue::Ref(obj))] => Ok(Some(resolve_path_node(db, obj).await?)),
+            [Item::Value(_)] => Err(unsupported(
+                subject,
+                &format!("{} operand is a literal", predicate.name),
+            )),
+            _ if !one_list => Err(unsupported(
                 subject,
                 &format!(
                     "multiple values for {} in a path expression",
@@ -556,18 +588,8 @@ fn operand_path<'a>(
                 ),
             )),
             _ => {
-                let mut steps = Vec::new();
-                for obj in objects {
-                    match obj {
-                        FlakeValue::Ref(sid) => steps.push(resolve_path_node(db, &sid).await?),
-                        _ => {
-                            return Err(unsupported(
-                                subject,
-                                &format!("{} sequence step is a literal", predicate.name),
-                            ))
-                        }
-                    }
-                }
+                let literal = format!("{} sequence step is a literal", predicate.name);
+                let steps = list_steps(db, subject, objects, Some(literal)).await?;
                 Ok(Some(PropertyPath::Sequence(steps)))
             }
         }

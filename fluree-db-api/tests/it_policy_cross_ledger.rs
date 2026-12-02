@@ -28,7 +28,7 @@ async fn data_ledger_query_enforces_model_ledger_deny_policy() {
 
     // --- model ledger M: holds a deny-on-class policy in a named graph
     let model_id = "test/cross-ledger-e2e/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
 
     let policy_graph_iri = "http://example.org/m-policies";
     let m_trig = format!(
@@ -55,7 +55,7 @@ async fn data_ledger_query_enforces_model_ledger_deny_policy() {
 
     // --- data ledger D: holds user data plus a cross-ledger config
     let data_id = "test/cross-ledger-e2e/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
 
     // First write the actual user data into D's default graph.
     let r1 = fluree
@@ -161,7 +161,7 @@ async fn a_config_graph_selector_is_refused_in_any_ledgers_name() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-e2e/config-selector-model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let model_config = config_graph_iri(model_id);
     fluree
         .stage_owned(model)
@@ -188,7 +188,7 @@ async fn a_config_graph_selector_is_refused_in_any_ledgers_name() {
         .enumerate()
     {
         let data_id = format!("test/cross-ledger-e2e/config-selector-data-{n}:main");
-        let data = genesis_ledger(&fluree, &data_id);
+        let data = genesis_ledger(&fluree, &data_id).await;
         let data_config = config_graph_iri(&data_id);
         fluree
             .stage_owned(data)
@@ -259,7 +259,7 @@ async fn custom_class_policy_enforced_when_data_ledger_includes_class() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/custom-included/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/custom-policies";
 
     // Policy typed as ex:OrgPolicy (NOT f:AccessPolicy).
@@ -285,7 +285,7 @@ async fn custom_class_policy_enforced_when_data_ledger_includes_class() {
         .expect("seed M custom-typed policy");
 
     let data_id = "test/cross-ledger-filter/custom-included/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -362,7 +362,7 @@ async fn custom_class_policy_skipped_when_data_ledger_omits_class() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/custom-omitted/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/custom-policies";
 
     // Identical M setup to the previous test — custom-typed policy.
@@ -388,7 +388,7 @@ async fn custom_class_policy_skipped_when_data_ledger_omits_class() {
         .expect("seed M custom-typed policy");
 
     let data_id = "test/cross-ledger-filter/custom-omitted/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -473,7 +473,7 @@ async fn empty_cross_ledger_restrictions_fail_closed_under_default_deny() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/empty-deny/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/empty-policies";
 
     // M holds a custom-typed (ex:OrgPolicy) rule — nothing typed
@@ -500,7 +500,7 @@ async fn empty_cross_ledger_restrictions_fail_closed_under_default_deny() {
         .expect("seed M custom-typed policy");
 
     let data_id = "test/cross-ledger-filter/empty-deny/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -585,7 +585,7 @@ async fn empty_cross_ledger_restrictions_under_default_allow_are_root() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/empty-allow/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/empty-allow-policies";
 
     // Custom-typed rule only: the default {f:AccessPolicy} filter selects none.
@@ -611,7 +611,7 @@ async fn empty_cross_ledger_restrictions_under_default_allow_are_root() {
         .expect("seed M custom-typed policy");
 
     let data_id = "test/cross-ledger-filter/empty-allow/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -693,7 +693,7 @@ async fn empty_cross_ledger_restrictions_under_default_allow_keep_fast_paths() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/empty-allow-indexed/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/empty-allow-indexed-policies";
     fluree
         .stage_owned(model)
@@ -717,7 +717,7 @@ async fn empty_cross_ledger_restrictions_under_default_allow_keep_fast_paths() {
         .expect("seed M custom-typed policy");
 
     let data_id = "test/cross-ledger-filter/empty-allow-indexed/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let config_iri = config_graph_iri(data_id);
     let data = fluree
         .stage_owned(data)
@@ -836,7 +836,7 @@ async fn baseline_access_policy_class_enforced() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/baseline/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/access-policies";
 
     fluree
@@ -861,7 +861,7 @@ async fn baseline_access_policy_class_enforced() {
         .expect("seed M baseline policy");
 
     let data_id = "test/cross-ledger-filter/baseline/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -936,7 +936,7 @@ async fn omitted_policy_class_defaults_to_access_policy_only() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-filter/default-class/model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/mixed-policies";
 
     // M holds two policies: one canonical, one custom-typed. Both
@@ -971,7 +971,7 @@ async fn omitted_policy_class_defaults_to_access_policy_only() {
         .expect("seed M with mixed policy classes");
 
     let data_id = "test/cross-ledger-filter/default-class/data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -1074,7 +1074,7 @@ async fn identity_with_policy_class_engages_cross_ledger_rules() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-e2e/id-bind-model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/id-bind-policies";
     // Full IRIs inside f:query — it executes against D.
     let owner_query =
@@ -1102,7 +1102,7 @@ async fn identity_with_policy_class_engages_cross_ledger_rules() {
         .expect("seed M owner-only view rule");
 
     let data_id = "test/cross-ledger-e2e/id-bind-data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
     let r1 = fluree
         .insert(
             data,
@@ -1188,7 +1188,7 @@ async fn cross_ledger_plus_identity_mode_fails_closed() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/cross-ledger-e2e/id-model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
     let policy_graph_iri = "http://example.org/id-policies";
     fluree
         .stage_owned(model)
@@ -1208,7 +1208,7 @@ async fn cross_ledger_plus_identity_mode_fails_closed() {
         .expect("seed M");
 
     let data_id = "test/cross-ledger-e2e/id-data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
 
     let config_iri = config_graph_iri(data_id);
     fluree
@@ -1265,7 +1265,7 @@ async fn multiple_targeted_query_rules_any_allow_grants_across_materializations(
     let model_id = "test/cross-ledger-e2e/multi-query-model:main";
     let mut model = fluree
         .insert(
-            genesis_ledger(&fluree, model_id),
+            genesis_ledger(&fluree, model_id).await,
             &json!({"@context": ctx, "@graph": [
                 {"@id": "ex:one-hop", "@type": "f:AccessPolicy", "f:action": {"@id": "f:view"},
                  "f:onClass": [{"@id": "ex:Line"}],
@@ -1282,7 +1282,7 @@ async fn multiple_targeted_query_rules_any_allow_grants_across_materializations(
     let data_id = "test/cross-ledger-e2e/multi-query-data:main";
     let data = fluree
         .insert(
-            genesis_ledger(&fluree, data_id),
+            genesis_ledger(&fluree, data_id).await,
             &json!({"@context": ctx, "@graph": [
                 {"@id": "ex:acme", "@type": "ex:Supplier"},
                 {"@id": "ex:acme-rome", "@type": "ex:SupplierRecord", "ex:canonical": {"@id": "ex:acme"}},
@@ -1366,7 +1366,7 @@ const USER_POLICY_GRAPH: &str = "http://example.org/m-policies";
 /// visible only if `allow`.
 async fn seed_user_policy(fluree: &fluree_db_api::Fluree, model: &str, allow: bool) {
     fluree
-        .stage_owned(genesis_ledger(fluree, &format!("{model}:main")))
+        .stage_owned(genesis_ledger(fluree, &format!("{model}:main")).await)
         .upsert_turtle(&format!(
             r"
             @prefix f:    <https://ns.flur.ee/db#> .
@@ -1402,7 +1402,7 @@ async fn recreate_user_policy(fluree: &fluree_db_api::Fluree, model: &str, allow
 async fn seed_data_governed_by(fluree: &fluree_db_api::Fluree, data_id: &str, model: &str) {
     let data = fluree
         .insert(
-            genesis_ledger(fluree, data_id),
+            genesis_ledger(fluree, data_id).await,
             &json!({
                 "@context": {"ex": "http://example.org/ns/"},
                 "@id": "ex:alice", "@type": "ex:User", "ex:name": "Alice"
@@ -1522,7 +1522,7 @@ async fn dropped_policy_model_still_fails_writes_closed() {
     let model_id = format!("{model_name}:main");
     let policy_graph_iri = "http://example.org/governance/policy";
     fluree
-        .stage_owned(genesis_ledger(&fluree, &model_id))
+        .stage_owned(genesis_ledger(&fluree, &model_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix f:  <https://ns.flur.ee/db#> .
@@ -1541,7 +1541,7 @@ async fn dropped_policy_model_still_fails_writes_closed() {
 
     let data_id = "test/cross-ledger-e2e/dropped-policy-data:main";
     let data = fluree
-        .stage_owned(genesis_ledger(&fluree, data_id))
+        .stage_owned(genesis_ledger(&fluree, data_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix f:   <https://ns.flur.ee/db#> .
@@ -1582,5 +1582,283 @@ async fn dropped_policy_model_still_fails_writes_closed() {
     assert!(
         err.to_string().contains(model_name) || err.to_string().contains("not present"),
         "the refusal names the missing model ledger: {err}"
+    );
+}
+
+/// A write's policies and the class hierarchy they are expanded over come from
+/// one version of their model ledger, though it commits between the two reads.
+///
+/// The commit withdraws the grant to modify reports and makes secrets reports.
+/// A secret may be written at neither version, only under the old grant and
+/// the new hierarchy together. A report may be written at the first only.
+#[tokio::test]
+async fn a_write_policy_and_its_hierarchy_read_one_model_version() {
+    use crate::support::recording_ns::RecordingLookups;
+    use fluree_db_api::NameServiceMode;
+    let storage = fluree_db_core::MemoryStorage::new();
+    let names = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let writer = std::sync::Arc::new(
+        FlureeBuilder::memory()
+            .build_with(storage.clone(), NameServiceMode::ReadWrite(names.clone())),
+    );
+    let recording = std::sync::Arc::new(RecordingLookups::new(names));
+    let reader =
+        FlureeBuilder::memory().build_with(storage, NameServiceMode::ReadOnly(recording.clone()));
+
+    let model_id = "test/cross-ledger-write/one-version-model:main";
+    let grant = json!({
+        "@id": "ex:editReports", "@type": "f:AccessPolicy",
+        "f:onClass": {"@id": "ex:Report"},
+        "f:action": {"@id": "f:modify"}, "f:allow": true
+    });
+    let context = json!({
+        "ex": "http://example.org/ns/",
+        "f": "https://ns.flur.ee/db#",
+        "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+    });
+    let model = writer
+        .insert(
+            genesis_ledger(&writer, model_id).await,
+            &json!({"@context": context, "@graph": [grant]}),
+        )
+        .await
+        .expect("seed M")
+        .ledger;
+
+    let data_id = "test/cross-ledger-write/one-version-data:main";
+    let seeded = writer
+        .insert(
+            genesis_ledger(&writer, data_id).await,
+            &json!({"@context": context, "@graph": [
+                {"@id": "ex:r0", "@type": "ex:Report", "ex:title": "report"},
+                {"@id": "ex:s0", "@type": "ex:Secret", "ex:title": "secret"}
+            ]}),
+        )
+        .await
+        .expect("seed D");
+    let data = writer
+        .stage_owned(seeded.ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> a f:LedgerConfig ;
+                    f:policyDefaults <urn:cfg:policy> ;
+                    f:reasoningDefaults <urn:cfg:reasoning> .
+                <urn:cfg:policy> f:defaultAllow false ; f:policySource <urn:cfg:ref> .
+                <urn:cfg:reasoning> f:schemaSource <urn:cfg:ref> .
+                <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                <urn:cfg:src> f:ledger <{model_id}> ; f:graphSelector f:defaultGraph .
+            }}
+        ",
+            config_iri = config_graph_iri(data_id),
+        ))
+        .execute()
+        .await
+        .expect("configure D")
+        .ledger;
+
+    let policy = || async {
+        fluree_db_api::build_transact_policy_context(
+            &reader,
+            &data.snapshot,
+            data.novelty.as_ref(),
+            Some(data.novelty.as_ref()),
+            data.t(),
+            &GovernanceOptions::default(),
+        )
+        .await
+        .expect("policy")
+        .expect("a configured policy source governs writes")
+    };
+    let may_write = |policy: fluree_db_api::PolicyContext, subject: &'static str, note: i32| {
+        let writer = &writer;
+        async move {
+            let turtle =
+                format!("<http://example.org/ns/{subject}> <http://example.org/ns/note> {note} .");
+            let written = writer
+                .insert_turtle_with_opts(
+                    writer.ledger(data_id).await.expect("D"),
+                    &turtle,
+                    fluree_db_api::TxnOpts::default(),
+                    fluree_db_api::CommitOpts::default(),
+                    &fluree_db_api::IndexConfig {
+                        reindex_min_bytes: 100_000,
+                        reindex_max_bytes: 1_000_000_000,
+                    },
+                    Some(&policy),
+                )
+                .await;
+            match written {
+                Ok(_) => true,
+                Err(fluree_db_api::ApiError::Transact(
+                    fluree_db_api::TransactError::PolicyViolation(_),
+                )) => false,
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+    };
+
+    let before = policy().await;
+    let commit = {
+        let writer = std::sync::Arc::clone(&writer);
+        async move {
+            writer
+                .update(
+                    model,
+                    &json!({
+                        "@context": context,
+                        "delete": grant,
+                        "insert": {"@id": "ex:Secret", "rdfs:subClassOf": {"@id": "ex:Report"}}
+                    }),
+                )
+                .await
+                .expect("commit to M");
+        }
+    };
+    recording.after_next_live_head(model_id, commit);
+    let during = policy().await;
+    let after = policy().await;
+
+    let mut allowed = Vec::new();
+    for (note, (when, policy)) in
+        (0..).zip([("before", before), ("during", during), ("after", after)])
+    {
+        let report = may_write(policy.clone(), "r0", note).await;
+        let secret = may_write(policy, "s0", note).await;
+        allowed.push((when, report, secret));
+    }
+    assert_eq!(
+        allowed,
+        [
+            ("before", true, false),
+            ("during", true, false),
+            ("after", false, false)
+        ],
+        "(when the policy was built, a report may be written, a secret may be written)"
+    );
+}
+
+/// A write reads its uniqueness constraints from the model version its policy
+/// was read from, though the model commits in between.
+///
+/// The commit withdraws the grant to write and the rule that emails are
+/// unique. A duplicate email may be written at neither version: the first
+/// refuses it as a duplicate, the second refuses every write.
+#[tokio::test]
+async fn a_write_reads_its_constraints_at_its_policys_model_version() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-write/constraints-model:main";
+    let context = json!({"ex": "http://example.org/ns/", "f": "https://ns.flur.ee/db#"});
+    let rules = json!([
+        {"@id": "ex:writeAll", "@type": "f:AccessPolicy",
+         "f:action": {"@id": "f:modify"}, "f:allow": true},
+        {"@id": "ex:email", "f:enforceUnique": true}
+    ]);
+    let model = fluree
+        .insert(
+            genesis_ledger(&fluree, model_id).await,
+            &json!({"@context": context, "@graph": rules}),
+        )
+        .await
+        .expect("seed M")
+        .ledger;
+
+    let data_id = "test/cross-ledger-write/constraints-data:main";
+    let seeded = fluree
+        .insert(
+            genesis_ledger(&fluree, data_id).await,
+            &json!({"@context": context, "@id": "ex:a", "ex:email": "a@example.org"}),
+        )
+        .await
+        .expect("seed D");
+    fluree
+        .stage_owned(seeded.ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> a f:LedgerConfig ;
+                    f:policyDefaults <urn:cfg:policy> ;
+                    f:transactDefaults <urn:cfg:transact> .
+                <urn:cfg:policy> f:defaultAllow false ; f:policySource <urn:cfg:ref> .
+                <urn:cfg:transact> f:uniqueEnabled true ; f:constraintsSource <urn:cfg:ref> .
+                <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:src> .
+                <urn:cfg:src> f:ledger <{model_id}> ; f:graphSelector f:defaultGraph .
+            }}
+        ",
+            config_iri = config_graph_iri(data_id),
+        ))
+        .execute()
+        .await
+        .expect("configure D");
+
+    let policy = || async {
+        let data = fluree.ledger(data_id).await.expect("D");
+        fluree_db_api::build_transact_policy_context(
+            &fluree,
+            &data.snapshot,
+            data.novelty.as_ref(),
+            Some(data.novelty.as_ref()),
+            data.t(),
+            &GovernanceOptions::default(),
+        )
+        .await
+        .expect("policy")
+        .expect("a configured policy source governs writes")
+    };
+    // What refused a write of `email` to `subject`, if anything.
+    let refusal = |policy: fluree_db_api::PolicyContext,
+                   subject: &'static str,
+                   email: &'static str| {
+        let fluree = &fluree;
+        async move {
+            let turtle = format!(
+                "<http://example.org/ns/{subject}> <http://example.org/ns/email> \"{email}\" ."
+            );
+            let written = fluree
+                .insert_turtle_with_opts(
+                    fluree.ledger(data_id).await.expect("D"),
+                    &turtle,
+                    fluree_db_api::TxnOpts::default(),
+                    fluree_db_api::CommitOpts::default(),
+                    &fluree_db_api::IndexConfig {
+                        reindex_min_bytes: 100_000,
+                        reindex_max_bytes: 1_000_000_000,
+                    },
+                    Some(&policy),
+                )
+                .await;
+            match written {
+                Ok(_) => None,
+                Err(fluree_db_api::ApiError::Transact(
+                    fluree_db_api::TransactError::PolicyViolation(_),
+                )) => Some("policy"),
+                Err(e) if e.to_string().contains("Unique constraint violation") => Some("unique"),
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+    };
+
+    let before = policy().await;
+    fluree
+        .update(model, &json!({"@context": context, "delete": rules}))
+        .await
+        .expect("commit to M");
+
+    assert_eq!(
+        refusal(before.clone(), "b", "a@example.org").await,
+        Some("unique"),
+        "a duplicate under the policy read before the commit"
+    );
+    assert_eq!(
+        refusal(before, "c", "c@example.org").await,
+        None,
+        "a new email under the policy read before the commit"
+    );
+    assert_eq!(
+        refusal(policy().await, "d", "d@example.org").await,
+        Some("policy"),
+        "under the policy read after the commit"
     );
 }

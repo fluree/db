@@ -416,6 +416,10 @@ impl Operator for MinusOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
     }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -434,13 +438,16 @@ impl Operator for MinusOperator {
             // not carry any other column. No explicit seed is needed for a
             // fresh scope: it would turn the first scan into an unnecessary
             // nested-loop join and prevent ordinary star planning.
-            let mut minus_op = build_where_operators_seeded(
-                None,
-                &self.minus_patterns,
-                self.stats.clone(),
-                Some(&self.shared_vars),
-                &self.planning,
-            )?;
+            let mut minus_op = crate::analyze::adopt(
+                build_where_operators_seeded(
+                    None,
+                    &self.minus_patterns,
+                    self.stats.clone(),
+                    Some(&self.shared_vars),
+                    &self.planning,
+                )?,
+                0,
+            );
 
             minus_op.open(ctx).await?;
 

@@ -36,7 +36,7 @@ The Raft consensus crate (`fluree-db-consensus/src/raft/`) is structured as a se
 | `WaiterMap`                | `waiter.rs`                                              | Per-process registry of *local interest*. Armed by `request_cid` before proposing, bound to a `queue_id` when this node applies the enqueue. Only local proposals are tracked, so a follower's map stays empty. |
 | `StagedReceiptMap`         | `staged_receipt.rs`                                      | Per-process map carrying typed apply receipts (flake counts, tally, conflict resolution) from worker to transactor on the same node. |
 
-Three of these (`EvictionScheduler`, `LivenessMonitor`, the background indexer) are gated on leadership: the leader watcher spawns / stops them in response to `current_leader()` changes. `commit_worker::Worker` is deliberately **not**: the worker supervisor runs on every node and owns whichever branches rendezvous-hash to it, so the blob-writing half of a commit is spread across the cluster rather than serialized through the leader. The follower-forward middleware runs everywhere and simply does nothing on the leader.
+Three of these (`EvictionScheduler`, `LivenessMonitor`, the indexer's catch-up sweep) are gated on leadership: the leader watcher spawns / stops them in response to `current_leader()` changes. `commit_worker::Worker` is deliberately **not**: the worker supervisor runs on every node and owns whichever branches rendezvous-hash to it, so the blob-writing half of a commit is spread across the cluster rather than serialized through the leader. Indexing follows ownership too: the worker triggers its node's background indexer once a commit brings novelty to `reindex_min_bytes`, and that node publishes the index head through `RaftNameService`, which a follower sends to the leader over `apply_index_head`. The follower-forward middleware runs everywhere and simply does nothing on the leader.
 
 ## Submission flow in detail
 
@@ -122,7 +122,7 @@ Two consequences of that shape:
 
 Every submission writes an envelope of its own. `QueuedTransactor` stamps the request with a fresh submission id before encoding it, so `request_cid` is unique per submission even when two requests are byte-identical. `body_hash` is derived from the request with the stamp cleared, so a keyed retry still matches the original's idempotency entry.
 
-The envelope is released in one place, once the propose loop has settled what became of it:
+The envelope is released in one place, once the propose loop has settled what became of it. On a cluster that collects garbage, a release records the envelope for the cluster's collection, which alone deletes blobs there; elsewhere it deletes the envelope directly:
 
 - **Turned away** on every attempt (a state-machine rejection or idempotency answer, or a Raft error before the log) — nothing will read it, so the proposer releases it.
 - **Joined** another submission's in-flight entry under the same key (`InFlight`) — that entry reads its own envelope, so this one is released.
@@ -137,6 +137,7 @@ The envelope is released in one place, once the propose loop has settled what be
 
 - `EnqueueCommand { branch, envelope_cid, body_hash, kind, idempotency_key? }` — append a queue entry.
 - `ApplyHead { branch, queue_id, head_cid, ... }` — strict head advance, pop the queue front.
+- `CompleteNoOp { branch, queue_id, ... }` — pop the queue front of a branch with no head whose entry changed nothing, recording the no-op receipt at `t` 0; the branch keeps no head.
 - `PoisonQueueEntry { branch, queue_id, reason }` — abandon a queued entry with a typed reason (`BranchHeadReset`, `BranchDropped`, `Poisoned { ... }`).
 - `EvictIdempotency { cutoff_millis }` — age out idempotency cache entries older than the cutoff. Released CAS envelopes fan out per node.
 

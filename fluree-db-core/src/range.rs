@@ -253,6 +253,10 @@ impl<O: OverlayProvider + ?Sized> OverlayProvider for SizedOverlayRef<'_, O> {
         self.0.overlay_flake_count(g_id)
     }
 
+    fn overlay_graph_ids(&self) -> Option<Vec<GraphId>> {
+        self.0.overlay_graph_ids()
+    }
+
     fn overlay_range_flake_count(
         &self,
         g_id: GraphId,
@@ -552,6 +556,7 @@ mod tests {
         let m = i.map(|i| FlakeMeta {
             lang: None,
             i: Some(i),
+            list: 0,
         });
         Flake {
             s: Sid::new(1, s),
@@ -662,6 +667,7 @@ mod tests {
             m: Some(FlakeMeta {
                 lang: Some(lang.to_string()),
                 i: Some(0),
+                list: 0,
             }),
             g: None,
         };
@@ -732,6 +738,7 @@ mod tests {
             m: Some(FlakeMeta {
                 lang: Some(lang.to_string()),
                 i: None,
+                list: 0,
             }),
             g: None,
         };

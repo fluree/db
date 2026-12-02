@@ -7,17 +7,17 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::hll::HllSketch256;
+use fluree_db_core::integer_summary::IntegerSummary;
+use fluree_db_core::value_counts::{ValueCountsEnd, ValueState, ValueTable};
 use fluree_db_core::value_id::ValueTypeTag;
 use fluree_db_core::{GraphId, GraphPropertyStatEntry, GraphStatsEntry, PropertyStatEntry};
+use std::sync::Arc;
 
 use super::hashing::subject_hash;
 
-/// Key for graph-scoped property stats (numeric IDs only)
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct GraphPropertyKey {
-    pub g_id: GraphId,
-    pub p_id: u32,
-}
+/// Key for graph-scoped property stats (numeric IDs only): the statistics
+/// store's key, ordered by graph, then property.
+pub type GraphPropertyKey = fluree_db_binary_index::format::stats_store::StatsKey;
 
 /// Per-(graph, property) HLL state with datatype tracking.
 ///
@@ -42,6 +42,17 @@ pub struct IdPropertyHll {
     /// deliberately included: extra tags can only *decline* an optimization,
     /// never license one.
     historical_tag_bits: [u64; 4],
+    /// The exact live integer summary, moved by the same deltas as `count`;
+    /// `None` is unknown, which no delta changes.
+    integers: Option<IntegerSummary>,
+    /// Whether the store held a summary for this entry before this build,
+    /// which lowers the bar for keeping it.
+    integers_were_kept: bool,
+    /// The exact live value frequencies, moved by the same deltas as
+    /// `count`.
+    values: ValueState,
+    /// As `integers_were_kept`, for `values`.
+    values_were_kept: bool,
 }
 
 impl IdPropertyHll {
@@ -53,7 +64,64 @@ impl IdPropertyHll {
             last_modified_t: 0,
             datatypes: HashMap::new(),
             historical_tag_bits: [0; 4],
+            integers: None,
+            integers_were_kept: false,
+            values: ValueState::Unknown,
+            values_were_kept: false,
         }
+    }
+
+    /// A new entry of a hook whose population is complete from its first
+    /// record, so its integer summary starts known and empty.
+    fn new_counted_from_empty() -> Self {
+        Self {
+            integers: Some(IntegerSummary::EMPTY),
+            values: ValueState::Exact(Default::default()),
+            ..Self::new()
+        }
+    }
+
+    /// Whether the entry's integer summary is unknown.
+    pub(crate) fn integers_unknown(&self) -> bool {
+        self.integers.is_none()
+    }
+
+    /// Seed a summary just read from the base index for an entry the store
+    /// held without one: it is kept, like any new summary, from the full
+    /// threshold.
+    pub(crate) fn initialize_integers(&mut self, integers: IntegerSummary) {
+        self.integers = Some(integers);
+        self.integers_were_kept = false;
+    }
+
+    /// Seed the integer summary the store held for this entry.
+    pub(crate) fn seed_integers(&mut self, integers: Option<IntegerSummary>) {
+        self.integers = integers;
+        self.integers_were_kept = integers.is_some();
+    }
+
+    /// Whether the entry's value frequencies are unknown.
+    pub(crate) fn values_unknown(&self) -> bool {
+        self.values == ValueState::Unknown
+    }
+
+    /// Whether a build declined the entry's value frequencies.
+    pub(crate) fn values_declined(&self) -> bool {
+        self.values == ValueState::Declined
+    }
+
+    /// Seed a table just read from the base index for an entry the store
+    /// held without one, or decline it: kept, like any new table, from the
+    /// full threshold.
+    pub(crate) fn initialize_values(&mut self, values: ValueState) {
+        self.values = values;
+        self.values_were_kept = false;
+    }
+
+    /// Seed the frequency state the store held for this entry.
+    pub(crate) fn seed_values(&mut self, values: ValueState) {
+        self.values_were_kept = matches!(values, ValueState::Exact(_));
+        self.values = values;
     }
 
     /// Create from loaded sketches (for incremental refresh)
@@ -71,6 +139,10 @@ impl IdPropertyHll {
             last_modified_t,
             datatypes,
             historical_tag_bits: [0; 4],
+            integers: None,
+            integers_were_kept: false,
+            values: ValueState::Unknown,
+            values_were_kept: false,
         }
     }
 
@@ -78,6 +150,18 @@ impl IdPropertyHll {
     /// HLL: register-wise max. Counts: additive. last_modified_t: max.
     pub fn merge_from(&mut self, other: &IdPropertyHll) {
         self.count += other.count;
+        // Merged hooks see disjoint populations.
+        self.integers = self
+            .integers
+            .zip(other.integers)
+            .and_then(|(a, b)| a.combine(b));
+        self.values = match (&self.values, &other.values) {
+            (ValueState::Declined, _) | (_, ValueState::Declined) => ValueState::Declined,
+            (ValueState::Exact(a), ValueState::Exact(b)) => a
+                .combine(b, super::value_counts_cap())
+                .map_or_else(ValueState::ended, |t| ValueState::Exact(Arc::new(t))),
+            _ => ValueState::Unknown,
+        };
         self.values_hll.merge(&other.values_hll);
         self.subjects_hll.merge(&other.subjects_hll);
         self.last_modified_t = self.last_modified_t.max(other.last_modified_t);
@@ -120,6 +204,73 @@ impl IdPropertyHll {
     fn add_count(&mut self, rec: &StatsRecord, delta: i64) {
         self.count += delta;
         *self.datatypes.entry(rec.dt.as_u8()).or_insert(0) += delta;
+        self.integers = self.integers.and_then(|s| s.apply(delta, rec.integer));
+        if delta != 0 {
+            if let ValueState::Exact(table) = &mut self.values {
+                let applied = match rec.o_type {
+                    Some(o_type) => Arc::make_mut(table).apply(
+                        o_type,
+                        rec.o_key,
+                        delta,
+                        super::value_counts_cap(),
+                    ),
+                    None => Err(ValueCountsEnd::Inconsistent),
+                };
+                if let Err(end) = applied {
+                    self.values = ValueState::ended(end);
+                }
+            }
+        }
+    }
+
+    /// The table to publish, if it agrees with `count` and the entry is
+    /// large enough to keep one, as for [`Self::kept_integers`].
+    fn kept_values(&self, count: u64, min_rows: u64) -> Option<ValueTable> {
+        let ValueState::Exact(table) = &self.values else {
+            return None;
+        };
+        let rows = table.rows()?;
+        if rows != count {
+            tracing::error!(
+                rows,
+                count,
+                "value counts disagree with their entry's count; dropped"
+            );
+            return None;
+        }
+        let bar = if self.values_were_kept {
+            min_rows.div_ceil(2)
+        } else {
+            min_rows
+        };
+        (rows >= bar).then(|| ValueTable {
+            counts: table.clone(),
+            exact: true,
+        })
+    }
+
+    /// The summary to publish, if it is consistent with `count` and the entry
+    /// is large enough to keep one: at least `min_values` live values, or
+    /// half that for a summary the store already held, so an entry near the
+    /// threshold does not flap.
+    fn kept_integers(&self, count: u64, min_values: u64) -> Option<IntegerSummary> {
+        let s = self.integers?;
+        let values = s.values()?;
+        if values != count {
+            tracing::error!(
+                values,
+                count,
+                ?s,
+                "integer summary disagrees with its entry's count; dropped"
+            );
+            return None;
+        }
+        let bar = if self.integers_were_kept {
+            min_values.div_ceil(2)
+        } else {
+            min_values
+        };
+        (values >= bar).then_some(s)
     }
 
     /// Union prior historical tags into this entry (incremental seeding).
@@ -176,12 +327,21 @@ pub struct StatsRecord {
     pub op: bool,
     /// Language tag dictionary ID (0 = no language tag, >= 1 = lang_id).
     pub lang_id: u16,
+    /// The object's value when it is in the integer family (an `o_type`
+    /// decoding as i64). `None` for every other value, and for records whose
+    /// source carries no `o_type`, whose hooks do not collect integer
+    /// summaries.
+    pub integer: Option<i64>,
+    /// The object's `o_type`, for value frequencies; `None` for records
+    /// whose source carries none, which end any table they would move.
+    pub o_type: Option<u16>,
 }
 
 /// Construct a `StatsRecord` from a V2 `RunRecordV2` + op byte.
 ///
 /// Maps `OType` to the legacy fields needed by `IdStatsHook::on_record`:
-/// - `o_kind`: 0x05 (REF_ID) for `OType::IRI_REF`, 0 otherwise (only REF detection matters)
+/// - `o_kind`: 0x05 (REF_ID) for `OType::IRI_REF`, TRIPLE_TERM for a term
+///   handle, 0 otherwise
 /// - `dt`: derived from `OType` category (approximate but consistent)
 /// - `o_hash`: uses `value_hash_v2(o_type, o_key)` (V2-compatible domain separation)
 /// - `lang_id`: extracted from `OType` if langString, 0 otherwise
@@ -193,11 +353,14 @@ pub fn stats_record_from_v2(
 
     let ot = OType::from_u16(rec.o_type);
 
-    // Map OType to legacy o_kind (only REF_ID detection matters for class tracking).
+    // Map OType to legacy o_kind: only REF_ID (class tracking) and
+    // TRIPLE_TERM (link counts) are special-cased.
     let o_kind = if ot == OType::IRI_REF {
         0x05 // ObjKind::REF_ID
+    } else if ot == OType::TRIPLE_TERM {
+        fluree_db_core::value_id::ObjKind::TRIPLE_TERM.as_u8()
     } else {
-        0 // doesn't matter for stats — only REF_ID is special-cased
+        0
     };
 
     // Map OType to approximate ValueTypeTag for datatype counting.
@@ -221,7 +384,16 @@ pub fn stats_record_from_v2(
         t: rec.t as i64,
         op: op != 0,
         lang_id,
+        integer: integer_value(rec.o_type, rec.o_key),
+        o_type: Some(rec.o_type),
     }
+}
+
+/// An object's value when it is in the integer family: an `o_type` that
+/// decodes as i64, which every SUM lane reads as an `xsd:integer`.
+#[inline]
+pub fn integer_value(o_type: u16, o_key: u64) -> Option<i64> {
+    IntegerSummary::integer_of(o_type, o_key)
 }
 
 /// Map an `OType` to a `ValueTypeTag` for stats datatype counting.
@@ -233,6 +405,13 @@ fn otype_to_value_type_tag(ot: fluree_db_core::o_type::OType) -> ValueTypeTag {
 
     if ot.is_lang_string() {
         return ValueTypeTag::LANG_STRING;
+    }
+    // A typed NumBig o_type counts as its declared datatype, as the runtime
+    // stats count the same value from novelty. The by-value
+    // `NUM_BIG_OVERFLOW` of a `main` root holds integers and decimals alike,
+    // so it stays UNKNOWN.
+    if let Some(datatype) = ot.inline_twin() {
+        return otype_to_value_type_tag(datatype);
     }
 
     match ot {
@@ -253,14 +432,7 @@ fn otype_to_value_type_tag(ot: fluree_db_core::o_type::OType) -> ValueTypeTag {
         OType::XSD_DOUBLE => ValueTypeTag::DOUBLE,
         OType::XSD_FLOAT => ValueTypeTag::FLOAT,
         OType::XSD_DECIMAL => ValueTypeTag::DECIMAL,
-        // NUM_BIG_OVERFLOW is intentionally NOT mapped here: it carries both
-        // `FlakeValue::Decimal` (arbitrary-precision xsd:decimal) and
-        // `FlakeValue::BigInt` (xsd:integer overflow > i64) — they share
-        // `ObjKind::NUM_BIG`. Disambiguating requires inspecting the NumBig
-        // arena entry (`StoredBigValue::BigDec` vs `BigInt`), which is not
-        // available here. Falling through to UNKNOWN is the honest answer
-        // until the collector is plumbed with arena access or the semantic
-        // dt tag is preserved alongside the o_type byte.
+        OType::XSD_DECIMAL_INLINE => ValueTypeTag::DECIMAL,
         OType::XSD_DATE => ValueTypeTag::DATE,
         OType::XSD_TIME => ValueTypeTag::TIME,
         OType::XSD_DATE_TIME => ValueTypeTag::DATE_TIME,
@@ -293,6 +465,13 @@ pub struct IdStatsResult {
     pub graphs: Vec<GraphStatsEntry>,
     /// Total flake count across all graphs.
     pub total_flakes: u64,
+    /// Live rows whose object is a triple term, ledger-wide, as `(p_id, the
+    /// term's inner predicate, count)`; zero counts dropped, sorted.
+    pub term_rows: Vec<(u32, u32, u64)>,
+    /// The hook's per-entry state, moved out whole (not copied: an import's
+    /// map is its largest stats allocation), for the statistics store's
+    /// registers.
+    pub registers: HashMap<GraphPropertyKey, IdPropertyHll>,
 }
 
 /// ID-based stats hook for import/index paths where GlobalDicts are available.
@@ -362,6 +541,19 @@ pub struct IdStatsHook {
     /// Used at finalize-time to derive per-class language distributions by
     /// cross-referencing with subject_classes.
     subject_prop_langs: HashMap<(GraphId, u64), HashMap<u32, HashMap<u16, i64>>>,
+    /// Rows whose object is a triple term: (p_id, the term's inner predicate)
+    /// → signed delta count. The inner predicate is the handle's high half.
+    term_rows: HashMap<(u32, u32), i64>,
+    /// The base root's NDV estimates; see [`Self::set_base_ndv`].
+    base_ndv: HashMap<GraphPropertyKey, (u64, u64)>,
+    /// Whether records give each entry's exact live deltas from a known
+    /// starting population (an incremental or full build), so a new entry's
+    /// integer summary starts known. An import's hooks see raw per-chunk
+    /// records instead and take their summaries from
+    /// [`Self::set_integer_summaries`].
+    collect_integers: bool,
+    /// See [`IdPropertyHll::kept_integers`].
+    integer_min_values: u64,
 }
 
 impl IdStatsHook {
@@ -386,6 +578,8 @@ impl IdStatsHook {
         Self {
             hll_only: true,
             track_ref_targets: false,
+            collect_integers: true,
+            integer_min_values: super::integer_summary_min_values(),
             ..Self::default()
         }
     }
@@ -399,8 +593,48 @@ impl IdStatsHook {
         Self {
             properties,
             track_ref_targets: true,
+            collect_integers: true,
+            integer_min_values: super::integer_summary_min_values(),
             ..Self::default()
         }
+    }
+
+    /// Replace the integer summaries of the entries `summaries` names: those
+    /// of an import, collected from its deduplicated live facts. `None` is
+    /// unknown.
+    pub fn set_integer_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = (GraphPropertyKey, Option<IntegerSummary>)>,
+    ) {
+        self.integer_min_values = super::integer_summary_min_values();
+        for (key, integers) in summaries {
+            if let Some(hll) = self.properties.get_mut(&key) {
+                hll.integers = integers;
+            }
+        }
+    }
+
+    /// Replace the value frequencies of `g_id`'s entries `states` names:
+    /// those of an import, counted from its deduplicated live rows.
+    pub fn set_value_states(
+        &mut self,
+        g_id: GraphId,
+        states: impl IntoIterator<Item = (u32, ValueState)>,
+    ) {
+        self.integer_min_values = super::integer_summary_min_values();
+        for (p_id, state) in states {
+            if let Some(hll) = self.properties.get_mut(&GraphPropertyKey { g_id, p_id }) {
+                hll.values = state;
+            }
+        }
+    }
+
+    /// The base root's `(ndv_values, ndv_subjects)` per entry, for an
+    /// incremental build's finalize: each entry takes the larger of its new
+    /// estimates and its base ones. HLL NDV only grows, and the base estimate
+    /// survives registers a store-less base could not supply.
+    pub fn set_base_ndv(&mut self, base: HashMap<GraphPropertyKey, (u64, u64)>) {
+        self.base_ndv = base;
     }
 
     /// Set the predicate ID for rdf:type to enable class tracking.
@@ -415,6 +649,12 @@ impl IdStatsHook {
     /// Enable/disable tracking of reference target-class edges.
     pub fn set_track_ref_targets(&mut self, enabled: bool) {
         self.track_ref_targets = enabled;
+    }
+
+    /// Seed the triple-term row count for `(p_id, inner_p_id)` from a base
+    /// index, before records move it.
+    pub fn seed_term_rows(&mut self, p_id: u32, inner_p_id: u32, count: u64) {
+        *self.term_rows.entry((p_id, inner_p_id)).or_insert(0) += count as i64;
     }
 
     /// Process a single record with resolved IDs.
@@ -476,12 +716,19 @@ impl IdStatsHook {
 
     #[inline]
     fn property_mut(&mut self, rec: &StatsRecord) -> &mut IdPropertyHll {
+        let collect = self.collect_integers;
         self.properties
             .entry(GraphPropertyKey {
                 g_id: rec.g_id,
                 p_id: rec.p_id,
             })
-            .or_insert_with(IdPropertyHll::new)
+            .or_insert_with(|| {
+                if collect {
+                    IdPropertyHll::new_counted_from_empty()
+                } else {
+                    IdPropertyHll::new()
+                }
+            })
     }
 
     fn apply_record(&mut self, rec: &StatsRecord, delta: i64) {
@@ -493,6 +740,11 @@ impl IdStatsHook {
         let hll = self.property_mut(rec);
         hll.add_count(rec, delta);
         hll.observe(rec);
+
+        if rec.o_kind == fluree_db_core::value_id::ObjKind::TRIPLE_TERM.as_u8() {
+            let inner = fluree_db_core::triple_term::term_handle_p_id(rec.o_key);
+            *self.term_rows.entry((rec.p_id, inner)).or_insert(0) += delta;
+        }
 
         // Track class membership and class→property attribution (graph-scoped).
         if let Some(rdf_type_pid) = self.rdf_type_p_id {
@@ -578,8 +830,23 @@ impl IdStatsHook {
     /// hooks never track class detail (rdf:type p_id unset), so class maps
     /// need no correction; the set-view class stats come from the
     /// `SpotClassStatsCollector` on the already-deduplicated merge output.
-    pub fn discount_import_duplicates(&mut self, g_id: GraphId, p_id: u32, o_type: u16, n: u64) {
+    ///
+    /// `inner_p_id` is a triple-term row's inner predicate (ignored for other
+    /// rows).
+    pub fn discount_import_duplicates(
+        &mut self,
+        g_id: GraphId,
+        p_id: u32,
+        o_type: u16,
+        inner_p_id: u32,
+        n: u64,
+    ) {
         let delta = n as i64;
+        if fluree_db_core::o_type::OType::from_u16(o_type)
+            == fluree_db_core::o_type::OType::TRIPLE_TERM
+        {
+            *self.term_rows.entry((p_id, inner_p_id)).or_insert(0) -= delta;
+        }
         self.flake_count = self.flake_count.saturating_sub(n as usize);
         *self.graph_flakes.entry(g_id).or_insert(0) -= delta;
         let hll = self
@@ -602,10 +869,14 @@ impl IdStatsHook {
         }
 
         for (key, other_hll) in other.properties {
-            self.properties
-                .entry(key)
-                .or_insert_with(IdPropertyHll::new)
-                .merge_from(&other_hll);
+            match self.properties.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().merge_from(&other_hll);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(other_hll);
+                }
+            }
         }
 
         // Merge class counts and attribution inputs
@@ -617,6 +888,9 @@ impl IdStatsHook {
         }
         for (key, delta) in other.class_counts {
             *self.class_counts.entry(key).or_insert(0) += delta;
+        }
+        for (key, delta) in other.term_rows {
+            *self.term_rows.entry(key).or_insert(0) += delta;
         }
         if !self.hll_only {
             for (key, class_map) in other.subject_class_deltas {
@@ -743,6 +1017,12 @@ impl IdStatsHook {
     /// Includes all graphs (default, txn-meta, config, user named graphs).
     /// Clamps all signed deltas to 0.
     pub fn finalize(self) -> IdStatsResult {
+        let mut result = self.finalize_ref();
+        result.registers = self.properties;
+        result
+    }
+
+    fn finalize_ref(&self) -> IdStatsResult {
         // Group by g_id, then by p_id
         let mut graph_map: HashMap<GraphId, Vec<(&GraphPropertyKey, &IdPropertyHll)>> =
             HashMap::new();
@@ -765,14 +1045,29 @@ impl IdStatsHook {
                     .map(|(&dt, &v)| (dt, v.max(0) as u64))
                     .collect();
 
+                let (base_values, base_subjects) =
+                    self.base_ndv.get(*key).copied().unwrap_or_default();
+                let values = hll.kept_values(count, self.integer_min_values);
+                // An exact table counts the live distinct values, which can
+                // fall; the HLL estimate counts every value ever observed.
+                let ndv_values = match &values {
+                    Some(t) => t.counts.len() as u64,
+                    None => hll.values_hll.estimate().max(base_values),
+                };
+                let ndv_subjects = hll.subjects_hll.estimate().max(base_subjects);
+
                 props.push(GraphPropertyStatEntry {
                     p_id: key.p_id,
                     count,
-                    ndv_values: hll.values_hll.estimate(),
-                    ndv_subjects: hll.subjects_hll.estimate(),
+                    ndv_values,
+                    ndv_subjects,
                     last_modified_t: hll.last_modified_t,
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
+                    integers: hll
+                        .kept_integers(count, self.integer_min_values)
+                        .map(Box::new),
+                    values,
                     datatypes,
                 });
             }
@@ -787,7 +1082,7 @@ impl IdStatsHook {
                 g_id,
                 flakes: graph_flake_count,
                 size: 0, // Populated by index build, not available here
-                properties: props,
+                properties: props.into(),
                 classes: None, // Populated by caller after finalize
             });
         }
@@ -801,9 +1096,19 @@ impl IdStatsHook {
             .map(|(_, &delta)| delta.max(0) as u64)
             .sum();
 
+        let mut term_rows: Vec<(u32, u32, u64)> = self
+            .term_rows
+            .iter()
+            .filter(|(_, &n)| n > 0)
+            .map(|(&(p_id, inner), &n)| (p_id, inner, n as u64))
+            .collect();
+        term_rows.sort_unstable();
+
         IdStatsResult {
             graphs,
             total_flakes,
+            term_rows,
+            registers: HashMap::new(),
         }
     }
 
@@ -893,6 +1198,8 @@ impl IdStatsHook {
                     last_modified_t: hll.last_modified_t,
                     observed_datatypes: PropertyStatEntry::tags_of(&datatypes),
                     historical_datatypes: hll.historical_datatypes(),
+                    integers: None,
+                    values: None,
                     datatypes,
                 }
             })
@@ -983,7 +1290,40 @@ impl IdStatsHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_core::value_counts::{ValueCount, ValueCounts};
     use std::collections::HashMap;
+
+    /// An arena-stored number counts as its declared datatype, the tag the
+    /// runtime stats give the same value from novelty (#1321).
+    #[test]
+    fn num_big_o_types_count_as_their_declared_datatype() {
+        use fluree_db_core::o_type::OType;
+        assert_eq!(
+            otype_to_value_type_tag(OType::NUM_BIG_UNSIGNED_LONG),
+            ValueTypeTag::UNSIGNED_LONG
+        );
+        assert_eq!(
+            otype_to_value_type_tag(OType::NUM_BIG_INTEGER),
+            ValueTypeTag::INTEGER
+        );
+        assert_eq!(
+            otype_to_value_type_tag(OType::NUM_BIG_DECIMAL),
+            ValueTypeTag::DECIMAL
+        );
+        for ot in OType::NUM_BIG_TYPED {
+            let tag = otype_to_value_type_tag(ot);
+            assert_ne!(tag, ValueTypeTag::UNKNOWN, "{ot:?}");
+            assert_eq!(
+                tag,
+                otype_to_value_type_tag(ot.inline_twin().unwrap()),
+                "{ot:?}"
+            );
+        }
+        assert_eq!(
+            otype_to_value_type_tag(OType::NUM_BIG_OVERFLOW),
+            ValueTypeTag::UNKNOWN
+        );
+    }
 
     #[test]
     fn test_id_stats_hook_with_prior_properties() {
@@ -1002,6 +1342,68 @@ mod tests {
         let key = GraphPropertyKey { g_id: 0, p_id: 1 };
         assert_eq!(props[&key].count, 5);
         assert_eq!(props[&key].last_modified_t, 3);
+    }
+
+    /// One entry per case: a base estimate above what empty registers give
+    /// (a store-less base), below and above the new estimates, and none.
+    #[test]
+    fn finalize_floors_ndv_at_the_base_estimates() {
+        let key = |p_id| GraphPropertyKey { g_id: 0, p_id };
+        let entry = |hashes: std::ops::Range<u64>| {
+            let mut hll = IdPropertyHll::new();
+            for h in hashes {
+                hll.values_hll
+                    .insert_hash(h.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                hll.subjects_hll
+                    .insert_hash(h.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+            }
+            hll.count = 1;
+            hll
+        };
+        let estimates =
+            |hll: &IdPropertyHll| (hll.values_hll.estimate(), hll.subjects_hll.estimate());
+        let prior: HashMap<_, _> = [
+            (key(1), entry(0..0)),
+            (key(2), entry(0..50)),
+            (key(3), entry(0..50)),
+            (key(4), entry(0..50)),
+        ]
+        .into_iter()
+        .collect();
+        let fresh = estimates(&prior[&key(2)]);
+        let mut hook = IdStatsHook::with_prior_properties(prior);
+        hook.set_base_ndv(
+            [(key(1), (700, 600)), (key(2), (900, 800)), (key(3), (1, 1))]
+                .into_iter()
+                .collect(),
+        );
+
+        let result = hook.finalize();
+        let ndv: HashMap<u32, (u64, u64)> = result.graphs[0]
+            .properties
+            .iter()
+            .map(|p| (p.p_id, (p.ndv_values, p.ndv_subjects)))
+            .collect();
+        assert_eq!(ndv[&1], (700, 600), "empty registers: the base estimates");
+        assert_eq!(ndv[&2], (900, 800), "below its base: the floor");
+        assert_eq!(ndv[&3], fresh, "above its base: the new estimates");
+        assert_eq!(ndv[&4], fresh, "no base: the new estimates");
+    }
+
+    #[test]
+    fn inline_decimal_otype_classified_as_decimal() {
+        use fluree_db_core::o_type::OType;
+        // Both the lossy f64 decimal lane and the exact inline lane count as
+        // DECIMAL for datatype stats, so a reindexed (inline) ledger reports the
+        // same property datatype as before.
+        assert_eq!(
+            otype_to_value_type_tag(OType::XSD_DECIMAL),
+            ValueTypeTag::DECIMAL
+        );
+        assert_eq!(
+            otype_to_value_type_tag(OType::XSD_DECIMAL_INLINE),
+            ValueTypeTag::DECIMAL
+        );
     }
 
     /// The indexer's own guard on the sketch it persists.
@@ -1052,7 +1454,172 @@ mod tests {
             t,
             op,
             lang_id: 0,
+            integer: Some(7),
+            o_type: Some(fluree_db_core::o_type::OType::XSD_INTEGER.as_u16()),
         }
+    }
+
+    fn integers(integers: u64, others: u64) -> IdPropertyHll {
+        IdPropertyHll {
+            integers: Some(IntegerSummary {
+                integers,
+                others,
+                sum: 0,
+            }),
+            ..IdPropertyHll::new()
+        }
+    }
+
+    #[test]
+    fn a_summary_is_kept_from_the_threshold_and_held_down_to_half_of_it() {
+        let fresh = integers(9, 1);
+        assert_eq!(fresh.kept_integers(10, 10).map(|s| s.integers), Some(9));
+        assert_eq!(fresh.kept_integers(10, 11), None, "below the bar");
+
+        let mut held = integers(4, 1);
+        held.integers_were_kept = true;
+        assert!(
+            held.kept_integers(5, 10).is_some(),
+            "half the bar for a held one"
+        );
+        assert!(held.kept_integers(5, 11).is_none(), "below half");
+        assert!(integers(0, 0).kept_integers(0, 0).is_some(), "known-empty");
+    }
+
+    #[test]
+    fn a_summary_that_disagrees_with_its_count_is_dropped() {
+        assert!(integers(3, 1).kept_integers(5, 0).is_none());
+        assert!(
+            IdPropertyHll::new().kept_integers(0, 0).is_none(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn a_reassertion_or_absent_retraction_leaves_the_summary() {
+        let mut hook = IdStatsHook::new_hll_only();
+        let key = GraphPropertyKey { g_id: 0, p_id: 1 };
+        hook.count_present(&record(true, 1));
+        let mut incr = IdStatsHook::with_prior_properties(HashMap::from([(
+            key.clone(),
+            std::mem::replace(hook.properties.get_mut(&key).unwrap(), IdPropertyHll::new()),
+        )]));
+        incr.on_record_with_base_presence(&record(true, 2), true);
+        incr.on_record_with_base_presence(&record(false, 2), false);
+        assert_eq!(
+            incr.properties[&key].integers,
+            Some(IntegerSummary {
+                integers: 1,
+                others: 0,
+                sum: 7
+            })
+        );
+        incr.on_record_with_base_presence(&record(false, 3), true);
+        assert_eq!(incr.properties[&key].integers, Some(IntegerSummary::EMPTY));
+    }
+
+    fn valued(o_type: u16, o_key: u64) -> StatsRecord {
+        StatsRecord {
+            o_type: Some(o_type),
+            o_key,
+            ..record(true, 1)
+        }
+    }
+
+    fn table_of(hook: &IdStatsHook) -> Vec<(u64, u64)> {
+        match &hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values {
+            ValueState::Exact(t) => t.values().iter().map(|v| (v.o_key, v.count)).collect(),
+            other => panic!("not exact: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_build_counts_each_value_until_the_cap_declines_it() {
+        let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
+        let mut hook = IdStatsHook::new_hll_only();
+        for key in [3, 1, 3, 3] {
+            hook.count_present(&valued(int, key));
+        }
+        assert_eq!(table_of(&hook), vec![(1, 1), (3, 3)]);
+        let entry = &hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }];
+        assert_eq!(
+            entry.kept_values(4, 4).map(|t| t.counts.len()),
+            Some(2),
+            "kept from the threshold"
+        );
+        assert!(entry.kept_values(4, 5).is_none(), "below it");
+        assert!(
+            entry.kept_values(5, 0).is_none(),
+            "disagreeing with the count"
+        );
+
+        for key in 100..100 + super::super::value_counts_cap() as u64 {
+            hook.count_present(&valued(int, key));
+        }
+        assert!(hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values_declined());
+        let arena = fluree_db_core::o_type::OType::NUM_BIG_INTEGER.as_u16();
+        let mut hook = IdStatsHook::new_hll_only();
+        hook.count_present(&valued(arena, 1));
+        assert!(
+            hook.properties[&GraphPropertyKey { g_id: 0, p_id: 1 }].values_declined(),
+            "an arena handle"
+        );
+    }
+
+    #[test]
+    fn incremental_deltas_move_a_seeded_table_and_unknown_stays_unknown() {
+        let int = fluree_db_core::o_type::OType::XSD_INTEGER.as_u16();
+        let key = GraphPropertyKey { g_id: 0, p_id: 1 };
+        let mut seeded = IdPropertyHll::new();
+        seeded.count = 2;
+        seeded.seed_values(ValueState::Exact(Arc::new(
+            ValueCounts::from_values(
+                [ValueCount {
+                    o_type: int,
+                    o_key: 7,
+                    count: 2,
+                }],
+                4,
+            )
+            .unwrap(),
+        )));
+        let mut hook = IdStatsHook::with_prior_properties(HashMap::from([(key.clone(), seeded)]));
+        // A reassertion and an absent retraction move nothing.
+        hook.on_record_with_base_presence(&valued(int, 7), true);
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                op: false,
+                ..valued(int, 8)
+            },
+            false,
+        );
+        hook.on_record_with_base_presence(&valued(int, 8), false);
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                op: false,
+                ..valued(int, 7)
+            },
+            true,
+        );
+        assert_eq!(table_of(&hook), vec![(7, 1), (8, 1)]);
+        let entry = &hook.properties[&key];
+        assert!(entry.kept_values(2, 2).is_some(), "a held table");
+        // A record without an o_type ends it.
+        hook.on_record_with_base_presence(
+            &StatsRecord {
+                o_type: None,
+                ..valued(int, 9)
+            },
+            false,
+        );
+        assert!(hook.properties[&key].values_unknown());
+
+        let mut hook = seeded_hook(0);
+        hook.on_record_with_base_presence(&valued(int, 1), false);
+        assert!(
+            hook.properties[&key].values_unknown(),
+            "an unknown entry stays unknown"
+        );
     }
 
     fn seeded_hook(count: i64) -> IdStatsHook {
@@ -1119,7 +1686,7 @@ mod tests {
 
         // The merge collapsed one copy. record() uses ValueTypeTag::INTEGER,
         // which OType::XSD_INTEGER maps back to.
-        hook.discount_import_duplicates(0, 1, OType::XSD_INTEGER.as_u16(), 1);
+        hook.discount_import_duplicates(0, 1, OType::XSD_INTEGER.as_u16(), 0, 1);
 
         assert_eq!(property_count(&hook), 1);
         assert_eq!(hook.graph_flakes_mut()[&0], 1);
@@ -1140,6 +1707,63 @@ mod tests {
         hook.on_record(&record(true, 2));
         hook.on_record(&record(false, 3));
         assert_eq!(property_count(&hook), 1);
+    }
+
+    /// Link rows count per inner predicate (the handle's high half) with the
+    /// same signed deltas as property counts, through merge, the import
+    /// duplicate discount and a base seed.
+    #[test]
+    fn triple_term_rows_count_live_links_per_inner_predicate() {
+        use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
+        use fluree_db_core::o_type::OType;
+        use fluree_db_core::subject_id::SubjectId;
+        use fluree_db_core::triple_term::term_handle;
+
+        let link = |g_id: GraphId, inner: u32, seq: u32, op: u8| {
+            let rec = RunRecordV2 {
+                s_id: SubjectId(10 + u64::from(seq)),
+                o_key: term_handle(inner, seq),
+                p_id: 3,
+                t: 1,
+                o_i: fluree_db_binary_index::format::run_record::LIST_INDEX_NONE,
+                o_type: OType::TRIPLE_TERM.as_u16(),
+                g_id,
+            };
+            stats_record_from_v2(&rec, op)
+        };
+        let rows = |hook: IdStatsHook| hook.finalize().term_rows;
+
+        let mut hook = IdStatsHook::new();
+        hook.on_record(&link(0, 7, 0, 1));
+        hook.on_record(&link(2, 7, 1, 1));
+        hook.on_record(&link(0, 9, 0, 1));
+        hook.on_record(&link(0, 9, 0, 0));
+        hook.on_record(&record(true, 1));
+        let mut other = IdStatsHook::new();
+        other.on_record(&link(0, 7, 2, 1));
+        hook.merge_from(other);
+        hook.discount_import_duplicates(0, 3, OType::TRIPLE_TERM.as_u16(), 7, 1);
+        assert_eq!(rows(hook), vec![(3, 7, 2)]);
+
+        let mut seeded = IdStatsHook::new();
+        seeded.seed_term_rows(3, 9, 4);
+        seeded.on_record_with_base_presence(&link(0, 9, 0, 0), true);
+        seeded.on_record_with_base_presence(&link(0, 9, 5, 1), true);
+        assert_eq!(rows(seeded), vec![(3, 9, 3)]);
+
+        let entries = crate::stats::link_stat_entries(&[(3, 7, 2), (4, 7, 5)], Some(3), |p| {
+            (100, format!("p{p}"))
+        });
+        assert_eq!(
+            entries,
+            vec![fluree_db_core::LinkStatEntry {
+                sid: (100, "p7".to_string()),
+                count: 2
+            }]
+        );
+        assert!(
+            crate::stats::link_stat_entries(&[(3, 7, 2)], None, |_| (0, String::new())).is_empty()
+        );
     }
 
     /// A rebuild observes every record for the sketches but counts only the

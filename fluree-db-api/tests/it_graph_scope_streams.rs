@@ -21,7 +21,7 @@ async fn a_named_graph_scope_streams_its_answer() {
     }
     trig.push_str("}\n");
     let result = fluree
-        .insert_turtle(genesis_ledger_for_fluree(&fluree, id), &trig)
+        .insert_turtle(genesis_ledger_for_fluree(&fluree, id).await, &trig)
         .await
         .expect("insert the named graph");
     let db = GraphDb::from_ledger_state(&result.ledger);

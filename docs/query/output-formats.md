@@ -186,9 +186,11 @@ Fluree-Max-Bytes: 32768
 | `iso` | Always | ISO-8601 wallclock timestamp at query time |
 | `hasMore` | Always | Whether more rows exist beyond the byte budget |
 | `message` | When truncated | Human-readable truncation explanation |
-| `resume` | When truncated, single-FROM only | Ready-to-execute SPARQL with `@t:` pinning and OFFSET |
+| `resume` | When truncated, single-FROM only, no variable bindings | Ready-to-execute SPARQL with `@t:` pinning and OFFSET |
 
 **Multi-ledger queries:** The `t` field is omitted (each ledger has its own timeline). The `resume` field is also omitted; instead, the `message` instructs the caller to use `@time:` on each FROM clause for time-pinning.
+
+**Queries sent with variable bindings:** The `resume` field is omitted. It is built from the query text, which does not carry the request's [`$name` bindings](sparql.md#parameters), so running it would answer the unbound query. The `message` instead says to re-send the query with the same bindings, the `@t:` (or `@time:`) pin, and the next `OFFSET` and `LIMIT`.
 
 **Byte budget:** Set via the `Fluree-Max-Bytes` header. When the cumulative serialized size of rows exceeds this limit, the formatter stops adding rows and sets `hasMore: true`. The budget applies to row data only (schema and envelope overhead are excluded from the count).
 
@@ -339,17 +341,43 @@ All formats use the same representation:
 
 ### IRIs
 
-**JSON-LD / Typed JSON:**
+**JSON-LD / Typed JSON:** a node is compacted by the query's `@context` or `PREFIX` declarations: its terms, its prefixes and `@base`. `@vocab` shortens predicates and `@type` values, not nodes.
 
 ```json
 {"@id": "ex:alice"}
 ```
 
-**SPARQL JSON:**
+**SPARQL JSON, SPARQL XML, CSV and TSV:** a node is its absolute IRI, as the W3C result formats define. When the CLI prints SPARQL JSON, CSV or TSV for a person to read, it compacts nodes as JSON-LD does.
 
 ```json
 {"type": "uri", "value": "http://example.org/ns/alice"}
 ```
+
+### Triple Terms
+
+A triple term (a stored value, an `rdf:reifies` object, or the result of `TRIPLE(...)`) is written in SPARQL
+JSON as a `triple` term
+([SPARQL 1.2 Query Results JSON Format](https://www.w3.org/TR/sparql12-results-json/)):
+
+```json
+{"type": "triple", "value": {
+  "subject": {"type": "uri", "value": "http://example.org/ns/alice"},
+  "predicate": {"type": "uri", "value": "http://example.org/ns/knows"},
+  "object": {"type": "uri", "value": "http://example.org/ns/bob"}}}
+```
+
+SPARQL XML uses the matching `<triple>` element, with `<subject>`, `<predicate>` and `<object>`
+children. JSON-LD 1.1 has no triple terms. JSON-LD and Typed JSON write one as an embedded
+node, the form of the JSON-LD-star community group report:
+
+```json
+{"@id": {"@id": "ex:alice", "ex:knows": {"@id": "ex:bob"}}}
+```
+
+TSV and CSV write `<<( s p o )>>`. In a CONSTRUCT result, Turtle, TriG, N-Triples and N-Quads
+write `<<( s p o )>>` and JSON-LD the embedded node; RDF/XML has no syntax for a triple term and
+refuses such a result. JSON-LD writes take the same embedded node as a value (see
+[Edge annotations](../concepts/edge-annotations.md#triple-terms-as-values)).
 
 ## Rust API
 

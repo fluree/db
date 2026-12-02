@@ -63,7 +63,7 @@ async fn incremental_cycles_compact_the_forward_pack_tail() {
     local
         .run_until(async move {
             let ledger_id = "it/fwd-pack-compaction:main";
-            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id);
+            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
             let mut roots: Vec<ContentId> = Vec::new();
 
@@ -91,7 +91,7 @@ async fn incremental_cycles_compact_the_forward_pack_tail() {
                 roots.push(res.root_id.expect("root id"));
             }
 
-            let cs = fluree.content_store(ledger_id);
+            let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
             let decode = |bytes: &[u8]| {
                 fluree_db_binary_index::format::index_root::IndexRoot::decode(bytes)
                     .expect("decode root")
@@ -164,7 +164,7 @@ async fn incremental_cycles_compact_the_forward_pack_tail() {
                 std::collections::HashSet::new();
             for root_cid in &roots {
                 let root = decode(&cs.get(root_cid).await.expect("root bytes"));
-                accounted.extend(root.all_cas_ids().iter().map(ContentId::digest_hex));
+                accounted.extend(root.all_cas_ids().iter().map(ContentId::address_digest));
                 let Some(garbage_ref) = root.garbage.as_ref() else {
                     continue;
                 };
@@ -173,7 +173,7 @@ async fn incremental_cycles_compact_the_forward_pack_tail() {
                     serde_json::from_slice(&bytes).expect("parse garbage record");
                 for entry in &record.garbage {
                     if let Ok(cid) = entry.parse::<ContentId>() {
-                        accounted.insert(cid.digest_hex());
+                        accounted.insert(cid.address_digest());
                     }
                 }
             }
@@ -263,7 +263,7 @@ async fn a_namespace_that_goes_quiet_stays_bounded_and_readable() {
     local
         .run_until(async move {
             let ledger_id = "it/fwd-pack-quiet-ns:main";
-            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id);
+            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
             // Both namespaces active for the first few cycles, then `alt` goes
             // permanently quiet while `ex` keeps writing.
@@ -300,7 +300,7 @@ async fn a_namespace_that_goes_quiet_stays_bounded_and_readable() {
                     .root_id;
             }
 
-            let cs = fluree.content_store(ledger_id);
+            let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
             let root = fluree_db_binary_index::format::index_root::IndexRoot::decode(
                 &cs.get(&last_root.expect("root id"))
                     .await

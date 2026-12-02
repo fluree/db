@@ -14,7 +14,7 @@ fn context() -> JsonValue {
 
 /// Alice knows Bob and works for Acme; Bob has two names and no employer.
 async fn seed(fluree: &MemoryFluree, ledger_id: &str) -> LedgerState {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     fluree
         .insert(
             ledger,
@@ -315,7 +315,7 @@ async fn invalid_documents_come_back_in_the_graphql_envelope() {
 #[tokio::test]
 async fn a_ledger_with_no_typed_data_reports_an_empty_schema() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "gql-empty");
+    let ledger = genesis_ledger(&fluree, "gql-empty").await;
     let db = view(&ledger);
     let response = fluree
         .graphql(&db, &GraphQlRequest::new("{ __typename }"))
@@ -408,7 +408,7 @@ async fn the_default_context_is_part_of_the_cache_key() {
 #[tokio::test]
 async fn nested_field_arguments_page_each_subject_s_values() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "gql-nested-args");
+    let ledger = genesis_ledger(&fluree, "gql-nested-args").await;
     let ledger = fluree
         .insert(
             ledger,
@@ -480,4 +480,38 @@ async fn nested_field_arguments_page_each_subject_s_values() {
     )
     .await;
     assert_eq!(data["person"]["knows"], json!([{ "id": "ex:dave" }]));
+}
+
+/// GraphQL names IRIs by a default context's vocabulary as JSON-LD resolves
+/// it, so a schema derived under a relative or compact-IRI `@vocab` uses the
+/// names a JSON-LD write under that context wrote.
+#[tokio::test]
+async fn names_follow_the_vocab_a_jsonld_write_used() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let contexts = [
+        json!({"@base": "http://example.org/doc/", "@vocab": ""}),
+        json!([{ "ex": EX }, {"@vocab": "ex:v/"}]),
+    ];
+    for (i, context) in contexts.into_iter().enumerate() {
+        let ledger = genesis_ledger(&fluree, &format!("gql-vocab-{i}")).await;
+        let ledger = fluree
+            .insert(
+                ledger,
+                &json!({
+                    "@context": context,
+                    "@id": "http://example.org/ann",
+                    "@type": "Person",
+                    "name": "Ann"
+                }),
+            )
+            .await
+            .expect("insert")
+            .ledger;
+        let db = GraphDb::from_ledger_state(&ledger).with_default_context(Some(context.clone()));
+        assert_eq!(
+            run(&fluree, &db, "{ persons { name } }").await,
+            json!({"persons": [{"name": ["Ann"]}]}),
+            "under {context}"
+        );
+    }
 }

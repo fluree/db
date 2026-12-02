@@ -22,6 +22,7 @@ use crate::ir::{
 use crate::namespace::NamespaceRegistry;
 use fluree_db_binary_index::{BinaryIndexStore, HeadGraphNames};
 use fluree_db_core::graph_registry::{DEFAULT_GRAPH_ID, FIRST_USER_GRAPH_ID, TXN_META_GRAPH_ID};
+use fluree_db_core::ledger_config::ListStorage;
 use fluree_db_core::tracking::schedule::TXN_BASELINE_MICRO_FUEL;
 use fluree_db_core::OverlayProvider;
 use fluree_db_core::Tracker;
@@ -55,39 +56,24 @@ use fluree_db_shacl::{ShaclCache, ShaclEngine, ValidationReport};
 /// their slots for list positions.
 pub const DELETE_WITNESSED_SITE: &str = "delete_witnessed";
 
-/// Generate cascade `f:reifies*` retraction flakes for any base edges
-/// being retracted in `flakes`.
+/// Build a reverse lookup from graph Sid → GraphId.
 ///
-/// For each retract flake whose predicate is *not* a system-controlled
-/// `f:reifies*` predicate, build the corresponding `EdgeKey` and look up the
-/// annotations that reify it. Each one's bundle is retracted **as stored**,
-/// read by [`CurrentFacts::of_subject`] with the edge's graph stamped: the
-/// retraction names exactly the bundle facts the ledger holds, whichever
-/// builder wrote them, so a named-graph bundle is retracted in its graph with
-/// its `f:reifiesGraph` anchor, and a default-graph bundle stays in the
-/// default graph.
+/// Given `graph_sids` (ledger GraphId → Sid), returns the
+/// inverse mapping. Used by SHACL/policy to determine which graph a flake
+/// belongs to based on its `Flake.g` field.
+/// In LPG mode (`opts.lpgEdgeLifecycle`, which Cypher `DELETE` sets), deleting
+/// a relationship's edge deletes the relationship:
 ///
-/// **Read path:** the annotation candidates come from one POST point lookup
-/// per retracted edge (`range_with_overlay`, novelty + indexed base), so
-/// annotations that have rolled into base storage post-reindex are still
-/// found and cascaded; each candidate's facts then take one bounded subject
-/// read.
+/// 1. A retracted triple retracts every link naming it.
+/// 2. A reifier left with no link loses its body.
 ///
-/// **Performance:** a ledger that has never observed a `f:reifies*`
-/// flake pays zero — the dual-gate fast-path below returns immediately
-/// (see the gate on `snapshot.has_annotations` + `novelty.attachments
-/// .has_annotations()`). Once a ledger does carry annotations, each
-/// retract flake pays one POST point lookup against the binary index;
-/// the lookup returns empty quickly when nothing matches, so the
-/// per-retract cost is bounded by the binary index's empty-range cost.
+/// RDF 1.2 entails neither, so outside LPG mode a transaction retracts only
+/// what it names: a reifier and its link outlive the triple they reify, and
+/// the annotation syntax, which joins the triple, stops matching them.
 ///
-/// **Cleanup scope:** retracts the `f:reifies*` bundle only.
-/// Anonymous-annotation metadata cleanup (RDF mode default) and
-/// explicit-IRI metadata cleanup (LPG mode `opts.lpgEdgeLifecycle:
-/// true`) are separate cleanup passes — the bundle-only cascade is
-/// observably safe (anonymous SIDs become unreachable through
-/// `@reifies` once the bundle is gone, and explicit-IRI annotation
-/// metadata stays queryable as ordinary RDF).
+/// Links derived from legacy `f:reifies*` bundles read like any other link;
+/// retracting one leaves the bundle, whose derived assert the retract cancels
+/// in novelty and at the next index build alike.
 async fn cascade_attachment_retracts(
     flakes: &[Flake],
     ledger: &LedgerState,
@@ -96,33 +82,18 @@ async fn cascade_attachment_retracts(
     lpg_edge_lifecycle: bool,
     relationship_edges: &HashMap<EdgeId, Vec<String>>,
 ) -> Result<Vec<Flake>> {
-    use fluree_db_core::edge::EdgeKey;
-    use fluree_db_core::{is_reserved_reifies_predicate, FlakeValue};
-
+    use fluree_db_core::comparator::IndexType;
+    use fluree_db_core::range::{RangeMatch, RangeOptions, RangeTest};
+    use fluree_db_core::{is_annotation_predicate, is_rdf_reifies, FlakeValue, TripleTermValue};
     use std::collections::BTreeMap;
-    use tracing::Instrument;
 
     let mut cascade = Vec::new();
-
-    // Fast-path gate: if the ledger has *never* observed a
-    // `f:reifies*` flake (sticky bit on `IndexRoot`, plumbed through
-    // `LedgerSnapshot.has_annotations`) AND the in-memory novelty
-    // hasn't observed one in this run either, skip the cascade
-    // entirely. Non-annotation ledgers pay zero per-retract cost.
-    //
-    // Both gates are required because the indexed bit only updates at
-    // index-build time — a ledger that just received its first
-    // annotation in novelty (no reindex yet) has
-    // `snapshot.has_annotations == false` but
-    // `novelty.attachments.has_annotations() == true`.
-    if !ledger.snapshot.has_annotations && !ledger.novelty.attachments.has_annotations() {
+    if !lpg_edge_lifecycle
+        || (!ledger.snapshot.has_annotations && !ledger.novelty.has_annotations())
+    {
         return Ok(cascade);
     }
 
-    // Wrap the cascade work in a span — skipped for non-annotation
-    // ledgers via the gate above so we don't pay tracing cost on
-    // common-case retracts. `cascade_count` records how many
-    // f:reifies* retract flakes the cascade emitted.
     let span = tracing::debug_span!(
         "cascade_reifies_bundle",
         retract_input_count = flakes.iter().filter(|f| !f.op).count(),
@@ -130,71 +101,80 @@ async fn cascade_attachment_retracts(
         cascade_count = tracing::field::Empty,
     );
     async {
-        let current = CurrentFacts::new(ledger);
-        let is_bundle = |f: &StoredFact| is_reserved_reifies_predicate(&f.flake().p);
-        let retract_all = |facts: Vec<StoredFact>| {
-            facts
-                .into_iter()
-                .map(|f| f.retract(new_t).into_flake())
-                .collect::<Vec<_>>()
+        let to_t = ledger.t();
+        let scan = |g_id: GraphId, index: IndexType, rm: RangeMatch| {
+            fluree_db_core::range_with_overlay(
+                &ledger.snapshot,
+                g_id,
+                ledger.novelty.as_ref(),
+                index,
+                RangeTest::Eq,
+                rm,
+                RangeOptions::new().with_to_t(to_t),
+            )
         };
-        // `EdgeKey::from_reifies_facts` reads flakes.
-        let decode = |bundle: &[StoredFact]| {
-            let flakes: Vec<Flake> = bundle.iter().map(|f| f.flake().clone()).collect();
-            EdgeKey::from_reifies_facts(&flakes)
+        let reifies = fluree_db_core::rdf_reifies_sid().clone();
+        let retract = |f: &Flake, g: Option<&Sid>| {
+            let mut r = f.clone();
+            r.g = g.cloned();
+            r.t = new_t;
+            r.op = false;
+            r
         };
 
-        // Annotation subjects already cascaded in pass 1 (base-edge
-        // retract). Pass 2 (orphan-cleanup) skips these so the
-        // `f:reifies*` bundle isn't double-retracted.
-        let mut cascaded_anns: HashSet<(GraphId, Sid)> = HashSet::new();
+        // This transaction's own link ops, by (graph, reifier).
+        let mut txn_link_retracts: HashSet<(GraphId, Sid, FlakeValue)> = HashSet::new();
+        let mut txn_linked: HashSet<(GraphId, Sid)> = HashSet::new();
+        let mut explicit: BTreeMap<(GraphId, Sid), Option<Sid>> = BTreeMap::new();
+        for f in flakes.iter().filter(|f| is_rdf_reifies(&f.p)) {
+            let g_id = resolve_flake_graph_id(f, reverse_graph)?;
+            if f.op {
+                txn_linked.insert((g_id, f.s.clone()));
+            } else {
+                txn_link_retracts.insert((g_id, f.s.clone(), f.o.clone()));
+                explicit.insert((g_id, f.s.clone()), f.g.clone());
+            }
+        }
 
-        // Reifiers this transaction is *re-pointing*: it asserts at least one
-        // `f:reifies*` fact for them, so they describe some edge after this
-        // transaction and are not orphaned by the base-edge retract below.
-        //
-        // The cascade must leave their bundles alone, because the delta that
-        // reached this point is already complete and already minimal. Sync and
-        // upsert both hand the accumulator the current state as retractions
-        // and the payload as assertions, and matched pairs cancel — so a slot
-        // whose value does not change (typically `f:reifiesPredicate` and
-        // `f:reifiesGraph`) appears in neither list. Cascading the bundle here
-        // would retract exactly those unchanged slots while nothing re-asserts
-        // them, and the surviving bundle would be missing a slot: a re-point
-        // that is entirely well-formed was refused with
-        // `Missing("f:reifiesPredicate")`, and the advice in that error
-        // ("retract the prior attachment in the same transaction") described
-        // what the caller had already done.
-        let repointed: HashSet<Sid> = flakes
-            .iter()
-            .filter(|f| f.op && is_reserved_reifies_predicate(&f.p))
-            .map(|f| f.s.clone())
-            .collect();
+        // Links this cascade retracts, by (graph, reifier), with the graph
+        // they are retracted in.
+        let mut unlinked: BTreeMap<(GraphId, Sid), (Option<Sid>, Vec<FlakeValue>)> =
+            BTreeMap::new();
 
+        // 1. Retracted triples.
         for flake in flakes {
-            if flake.op {
-                continue; // assertion, not a retract — nothing to cascade
+            if flake.op || is_annotation_predicate(&flake.p) {
+                continue;
             }
-            if is_reserved_reifies_predicate(&flake.p) {
-                continue; // already a system retract (cascade or upstream); skip
+            // A list element is never reified.
+            if flake.m.as_ref().is_some_and(|m| m.i.is_some()) {
+                continue;
             }
-            let edge_key = EdgeKey::from_flake(flake);
             let g_id = resolve_flake_graph_id(flake, reverse_graph)?;
-
-            // A reifier this transaction re-points is the transaction's to
-            // rewrite, not the cascade's to retract (its bundle describes
-            // some edge afterwards). `enforce_single_target_reifiers` still
-            // checks the result, so a genuinely malformed re-point is caught.
-            let reifiers: Vec<EdgeReifier> = edge_reifiers(ledger, &current, g_id, &edge_key)
-                .await?
-                .into_iter()
-                .filter(|r| !repointed.contains(&r.ann))
-                .collect();
+            let term = FlakeValue::TripleTerm(Box::new(TripleTermValue {
+                s: flake.s.clone(),
+                p: flake.p.clone(),
+                o: flake.o.clone(),
+                dt: flake.dt.clone(),
+                lang: flake.m.as_ref().and_then(|m| m.lang.clone()),
+            }));
+            let links = scan(
+                g_id,
+                IndexType::Post,
+                RangeMatch::new()
+                    .with_predicate(reifies.clone())
+                    .with_object(term.clone()),
+            )
+            .await?;
             // A Cypher `DELETE r` means one relationship, but retracting the
             // edge takes every relationship on it: refuse an edge that
             // carries others, whatever the statement's MATCH kept.
             if let Some(rels) = relationship_edges.get(&edge_id(flake)) {
-                if reifiers.len() > 1 {
+                let on_edge = links
+                    .iter()
+                    .filter(|l| !txn_link_retracts.contains(&(g_id, l.s.clone(), term.clone())))
+                    .count();
+                if on_edge > 1 {
                     return Err(TransactError::UnsupportedFeature(format!(
                         "DELETE of relationship `{}` failed: parallel relationships share its \
                          underlying edge, so deleting one would affect the others. \
@@ -203,253 +183,46 @@ async fn cascade_attachment_retracts(
                     )));
                 }
             }
-            for EdgeReifier {
-                ann: ann_sid,
-                bundle,
-                metadata,
-            } in reifiers
-            {
-                // Retract the bundle as stored.
-                cascade.extend(retract_all(bundle));
-
-                // Annotation-body metadata cleanup. Two modes:
-                //
-                // - **RDF mode** (default, `lpg_edge_lifecycle = false`):
-                //   only anonymous (blank-node) annotation subjects
-                //   are cleaned. Explicit-IRI annotations are
-                //   user-named and remain queryable as ordinary RDF
-                //   on the named subject.
-                // - **LPG mode** (`lpg_edge_lifecycle = true`, set via
-                //   `opts.lpgEdgeLifecycle: true` on the transaction):
-                //   *every* annotation's body is cleaned, matching
-                //   Cypher's relationship lifecycle where deleting an
-                //   edge deletes its property metadata.
-                let cleanup_metadata = lpg_edge_lifecycle
-                    || ann_sid.namespace_code == fluree_vocab::namespaces::BLANK_NODE;
-                if cleanup_metadata {
-                    cascade.extend(retract_all(metadata));
+            for link in links {
+                if txn_link_retracts.contains(&(g_id, link.s.clone(), term.clone())) {
+                    continue;
                 }
-                // Track this annotation as already-cascaded so the
-                // orphan-cleanup pass below doesn't double-retract.
-                cascaded_anns.insert((g_id, ann_sid));
+                cascade.push(retract(&link, flake.g.as_ref()));
+                let entry = unlinked
+                    .entry((g_id, link.s))
+                    .or_insert_with(|| (flake.g.clone(), Vec::new()));
+                entry.1.push(term.clone());
             }
         }
 
-        // ---------------------------------------------------------------
-        // Pass 2: orphan-cleanup for annotation-metadata-only retracts.
-        //
-        // When a transaction retracts all the user-property metadata of
-        // an annotation subject WITHOUT retracting the base edge, the
-        // base-edge pass above doesn't fire — but the f:reifies* bundle
-        // is now an orphan in the durable encoding, since the
-        // annotation has no body left. An inline `@annotation` query
-        // would still surface the empty annotation subject, which is
-        // not what the user intended.
-        //
-        // Detection: for every retract flake whose subject is an
-        // annotation subject (has currently-asserted f:reifies*
-        // facts), check if the user's retract set covers ALL of that
-        // subject's currently-asserted user-property metadata. If so,
-        // also retract the bundle.
-        //
-        // Both RDF and LPG modes apply this cleanup — the user-intent
-        // signal (retract every metadata flake) is the same either way.
-        // The mode flag only controls whether explicit-IRI metadata
-        // gets retracted from a base-edge cascade.
-        // Group both retract and assert flakes by `(g_id, subject)`,
-        // skipping `f:reifies*` predicates. Pass 2 keys off the retract
-        // groups (only retracts can trigger orphan cleanup) but
-        // consults the assert groups when computing the post-transaction
-        // metadata set — otherwise an in-transaction metadata
-        // replacement (delete old role, insert new role on the same
-        // annotation subject) would cascade the bundle and orphan the
-        // freshly-asserted metadata.
-        let mut grouped_metadata_retracts: BTreeMap<(GraphId, Sid), Vec<&Flake>> = BTreeMap::new();
-        let mut grouped_metadata_asserts: BTreeMap<(GraphId, Sid), Vec<&Flake>> = BTreeMap::new();
-        for flake in flakes {
-            if is_reserved_reifies_predicate(&flake.p) {
-                continue;
-            }
-            let g_id = resolve_flake_graph_id(flake, reverse_graph)?;
-            let key = (g_id, flake.s.clone());
-            if flake.op {
-                grouped_metadata_asserts.entry(key).or_default().push(flake);
-            } else {
-                grouped_metadata_retracts
-                    .entry(key)
-                    .or_default()
-                    .push(flake);
-            }
+        // 2. Bodies of reifiers left with no link.
+        for (key, g_sid) in explicit {
+            unlinked.entry(key).or_insert((g_sid, Vec::new()));
         }
-
-        for ((g_id, ann_sid), retract_set) in grouped_metadata_retracts {
-            if cascaded_anns.contains(&(g_id, ann_sid.clone())) {
-                // Already cascaded via the base-edge pass; skip.
+        for ((g_id, ann), (g_sid, terms)) in unlinked {
+            if txn_linked.contains(&(g_id, ann.clone())) {
                 continue;
             }
-
-            // Every current fact of the subject. The group's own retracts
-            // are this transaction's flakes for this subject, so they carry
-            // the graph to stamp.
-            let (bundle, current_metadata): (Vec<StoredFact>, Vec<StoredFact>) = current
-                .of_subject(
-                    g_id,
-                    retract_set.first().and_then(|f| f.g.as_ref()),
-                    &ann_sid,
-                )
-                .await?
-                .into_iter()
-                .partition(is_bundle);
-            if bundle.is_empty() {
-                continue; // not an annotation subject
-            }
-            if decode(&bundle).is_err() {
-                continue; // malformed; skip
-            }
-
-            // Compute the post-transaction metadata set:
-            // (current metadata - retracts in this txn) ∪ asserts in this
-            // txn. Cascade only when post == ∅. This handles the
-            // metadata-replacement case (delete old fact + insert new
-            // fact on the same annotation in one transaction): the new
-            // assertion keeps the post-set non-empty, so the bundle
-            // stays asserted and the new metadata stays attached.
-            //
-            // Identity = `(s, p, o, dt, m)` — the same dimensions
-            // Fluree uses for assertion/retraction matching, so an
-            // assertion with a different object value than the
-            // retracted flake counts as a distinct fact and survives.
-            type FlakeIdentity = (Sid, Sid, FlakeValue, Sid, Option<fluree_db_core::FlakeMeta>);
-            let identity = |f: &Flake| -> FlakeIdentity {
-                (
-                    f.s.clone(),
-                    f.p.clone(),
-                    f.o.clone(),
-                    f.dt.clone(),
-                    f.m.clone(),
-                )
-            };
-            let retracted_ids: HashSet<FlakeIdentity> =
-                retract_set.iter().map(|f| identity(f)).collect();
-            let asserted_ids: HashSet<FlakeIdentity> = grouped_metadata_asserts
-                .get(&(g_id, ann_sid.clone()))
-                .map(|v| v.iter().map(|f| identity(f)).collect::<HashSet<_>>())
-                .unwrap_or_default();
-
-            // Surviving current metadata: present today AND not being
-            // retracted. Plus any new same-txn assertions (which may
-            // overlap with surviving current; HashSet handles the
-            // dedupe for free).
-            let post_metadata: HashSet<FlakeIdentity> = current_metadata
-                .iter()
-                .map(|f| identity(f.flake()))
-                .filter(|id| !retracted_ids.contains(id))
-                .chain(asserted_ids)
-                .collect();
-            if !post_metadata.is_empty() {
-                continue;
-            }
-
-            // Annotation has no surviving metadata after the txn → the
-            // user is disposing of it. Retract the bundle as stored.
-            cascade.extend(retract_all(bundle));
-        }
-
-        // ---------------------------------------------------------------
-        // Pass 3: completing a user-explicit bundle retract.
-        //
-        // The by-id retract pre-pass
-        // (`fluree_db_transact::parse::edge_annotations::lower_delete_annotation_blocks`)
-        // names the bundle's subject, predicate and object slots — not
-        // `f:reifiesGraph`, `f:reifiesLang` or the body. Retracting the
-        // required slots disposes of the attachment, so every other slot
-        // of the stored bundle is retracted with them: an `f:reifiesGraph`
-        // anchor left behind would describe nothing.
-        //
-        // The body is cleaned up in two cases:
-        //
-        // 1. **Anonymous (BLANK_NODE) annotations:** body becomes
-        //    orphaned bnode-keyed flakes that the wildcard-hide filter
-        //    no longer catches (the `f:reifiesSubject` discriminator
-        //    is gone with the bundle). Always cleanup.
-        // 2. **Explicit-IRI annotations in LPG mode**
-        //    (`opts.lpgEdgeLifecycle: true`): Cypher relationship-delete
-        //    semantics demand that retracting the relationship deletes
-        //    its property metadata too. Cleanup only when the flag is
-        //    set.
-        //
-        // Detection: group the user-input retracts by `(g, ann_sid)`,
-        // keeping only `f:reifies*` flakes. A "complete bundle retract"
-        // has at least the three required slots (subject + predicate +
-        // object) present. Partial retracts are user errors we don't
-        // try to correct.
-        let mut grouped_bundle_retracts: BTreeMap<(GraphId, Sid), Vec<&Flake>> = BTreeMap::new();
-        for flake in flakes {
-            if flake.op {
-                continue; // assertion, not a retract
-            }
-            if !is_reserved_reifies_predicate(&flake.p) {
-                continue; // not a bundle flake
-            }
-            let g_id = resolve_flake_graph_id(flake, reverse_graph)?;
-            grouped_bundle_retracts
-                .entry((g_id, flake.s.clone()))
-                .or_default()
-                .push(flake);
-        }
-
-        for ((g_id, ann_sid), bundle_retracts) in grouped_bundle_retracts {
-            if cascaded_anns.contains(&(g_id, ann_sid.clone())) {
-                // Already handled by Pass 1's base-edge cascade.
-                continue;
-            }
-
-            // Verify all three required slots are retracted at the same
-            // t; a partial user-issued retract isn't a "complete bundle
-            // retract" signal.
-            let has_required = [
-                fluree_vocab::db::REIFIES_SUBJECT,
-                fluree_vocab::db::REIFIES_PREDICATE,
-                fluree_vocab::db::REIFIES_OBJECT,
-            ]
-            .iter()
-            .all(|name| {
-                bundle_retracts.iter().any(|f| {
-                    f.p.namespace_code == fluree_vocab::namespaces::FLUREE_DB
-                        && f.p.name.as_ref() == *name
-                })
+            let current = scan(
+                g_id,
+                IndexType::Spot,
+                RangeMatch::new().with_subject(ann.clone()),
+            )
+            .await?;
+            let keeps_link = current.iter().any(|f| {
+                is_rdf_reifies(&f.p)
+                    && !terms.contains(&f.o)
+                    && !txn_link_retracts.contains(&(g_id, ann.clone(), f.o.clone()))
             });
-            if !has_required {
+            if keeps_link {
                 continue;
             }
-
-            let is_anonymous = ann_sid.namespace_code == fluree_vocab::namespaces::BLANK_NODE;
-            let cleanup_body = is_anonymous || lpg_edge_lifecycle;
-            // A re-pointed reifier keeps a bundle; the transaction writes it.
-            let complete_bundle = !repointed.contains(&ann_sid);
-            if !cleanup_body && !complete_bundle {
-                continue;
-            }
-
-            // Current facts of the annotation subject, stamped with the
-            // graph of the bundle being retracted. The slots this
-            // transaction already retracts come back too; the caller dedups
-            // cascade output against them.
-            let (bundle, body): (Vec<StoredFact>, Vec<StoredFact>) = current
-                .of_subject(
-                    g_id,
-                    bundle_retracts.first().and_then(|f| f.g.as_ref()),
-                    &ann_sid,
-                )
-                .await?
-                .into_iter()
-                .partition(is_bundle);
-            if complete_bundle {
-                cascade.extend(retract_all(bundle));
-            }
-            if cleanup_body {
-                cascade.extend(retract_all(body));
-            }
+            let body: Vec<Flake> = current
+                .iter()
+                .filter(|f| !is_annotation_predicate(&f.p))
+                .map(|f| retract(f, g_sid.as_ref()))
+                .collect();
+            cascade.extend(body);
         }
 
         tracing::Span::current().record("cascade_count", cascade.len());
@@ -469,78 +242,6 @@ fn build_reverse_graph_lookup(graph_sids: &HashMap<GraphId, Sid>) -> HashMap<Sid
         .iter()
         .map(|(&g_id, sid)| (sid.clone(), g_id))
         .collect()
-}
-
-/// One relationship on an edge: an annotation subject whose `f:reifies*`
-/// bundle names the edge, with the bundle and the rest of its facts (its
-/// properties), as the ledger holds them.
-struct EdgeReifier {
-    ann: Sid,
-    bundle: Vec<StoredFact>,
-    metadata: Vec<StoredFact>,
-}
-
-/// Every annotation subject whose `f:reifies*` bundle names `edge` (in graph
-/// `g_id`), as `current` reads it: what retracting the edge cascades away
-/// (see [`cascade_attachment_retracts`]). The candidates come from one POST
-/// point lookup (annotations whose `f:reifiesSubject` is the edge's subject),
-/// novelty and indexed base both; each candidate's facts then take one
-/// bounded subject read, stamped with the edge's graph (index rows decode
-/// without one, and `from_reifies_facts` reconciles the bundle's
-/// `f:reifiesGraph` against it).
-async fn edge_reifiers(
-    ledger: &LedgerState,
-    current: &CurrentFacts<'_>,
-    g_id: GraphId,
-    edge: &fluree_db_core::edge::EdgeKey,
-) -> Result<Vec<EdgeReifier>> {
-    use fluree_db_core::comparator::IndexType;
-    use fluree_db_core::range::{RangeMatch, RangeOptions, RangeTest};
-    use fluree_db_core::{is_reserved_reifies_predicate, FlakeValue};
-
-    let f_reifies_subject = Sid::new(
-        fluree_vocab::namespaces::FLUREE_DB,
-        fluree_vocab::db::REIFIES_SUBJECT,
-    );
-    let candidates = fluree_db_core::range_with_overlay(
-        &ledger.snapshot,
-        g_id,
-        ledger.novelty.as_ref(),
-        IndexType::Post,
-        RangeTest::Eq,
-        RangeMatch::new()
-            .with_predicate(f_reifies_subject)
-            .with_object(FlakeValue::Ref(edge.s.clone())),
-        RangeOptions::new().with_to_t(ledger.t()),
-    )
-    .await?;
-
-    let mut out = Vec::new();
-    let mut seen: HashSet<Sid> = HashSet::new();
-    for cand in &candidates {
-        let ann = cand.s.clone();
-        if !seen.insert(ann.clone()) {
-            continue;
-        }
-        let (bundle, metadata): (Vec<StoredFact>, Vec<StoredFact>) = current
-            .of_subject(g_id, edge.g.as_ref(), &ann)
-            .await?
-            .into_iter()
-            .partition(|f| is_reserved_reifies_predicate(&f.flake().p));
-        if bundle.is_empty() {
-            continue;
-        }
-        let flakes: Vec<Flake> = bundle.iter().map(|f| f.flake().clone()).collect();
-        match fluree_db_core::edge::EdgeKey::from_reifies_facts(&flakes) {
-            Ok(key) if &key == edge => out.push(EdgeReifier {
-                ann,
-                bundle,
-                metadata,
-            }),
-            _ => {}
-        }
-    }
-    Ok(out)
 }
 
 /// Resolve a flake's graph ID from its `Flake.g` field.
@@ -588,19 +289,11 @@ pub struct StageOptions<'a> {
     /// The normal `stage()` path builds this internally from `txn.write_graphs`.
     pub graph_ids: Option<&'a HashMap<Sid, GraphId>>,
 
-    /// These flakes come from a commit that was already authored and written,
-    /// not from a transaction being authored now.
-    ///
-    /// Authoring invariants become advisory: a violation is logged rather than
-    /// refused. The single-target reifier rule is one. It reached
-    /// `stage_flakes` with this work, which put it on the push path — and
-    /// `insert_turtle` and the permissive bulk-import sink did not enforce it
-    /// before, so a commit written by an older build can hold a reifier on two
-    /// edges. Refusing that on push would strand the ledger permanently, with
-    /// no way forward short of rewriting history, to prevent data that is
-    /// already written. Authoring still refuses it, which is where refusing
-    /// can still change the outcome.
-    pub replaying_commit: bool,
+    /// How the ledger stores lists, read from its config before the
+    /// transaction. Under [`ListStorage::Rdf`] a list is written as the
+    /// `rdf:first`/`rdf:rest` cells it denotes, a chain written out is stored
+    /// as written, and a `DELETE WHERE` collection matches stored cells.
+    pub list_storage: ListStorage,
 }
 
 impl<'a> StageOptions<'a> {
@@ -633,10 +326,9 @@ impl<'a> StageOptions<'a> {
         self
     }
 
-    /// Mark these flakes as the replay of an already-authored commit, making
-    /// authoring invariants advisory. See [`StageOptions::replaying_commit`].
-    pub fn replaying_commit(mut self) -> Self {
-        self.replaying_commit = true;
+    /// Set how the ledger stores lists
+    pub fn with_list_storage(mut self, list_storage: ListStorage) -> Self {
+        self.list_storage = list_storage;
         self
     }
 }
@@ -711,7 +403,7 @@ pub async fn stage_with_graph_delta(
 ) -> Result<(
     StagedLedger,
     NamespaceRegistry,
-    rustc_hash::FxHashMap<u16, String>,
+    rustc_hash::FxHashMap<fluree_db_core::GraphId, String>,
 )> {
     // Staging reads the ledger's index (WHERE, upsert, graph management), so
     // refuse before the first read if this process has not loaded it.
@@ -779,9 +471,22 @@ pub async fn stage_with_graph_delta(
             .unwrap_or_else(generate_txn_id);
 
         // A write can state a list as a chain of the blank nodes it mints,
-        // which is stored as the list it spells (`crate::list_edits`).
-        let mut list_edits = crate::list_edits::ListEdits::writes_chain(&txn.insert_templates)
-            .then(|| crate::list_edits::ListEdits::new(&txn_id));
+        // which a ledger of compact lists stores as the list it spells
+        // (`crate::list_edits`); one of RDF lists stores it as written.
+        let compact_lists = options.list_storage == ListStorage::Compact;
+        // A `@list` in a delete names a compact list by its members; RDF
+        // lists are deleted by their cells, which it does not name.
+        if !compact_lists && txn.delete_templates.iter().any(|t| t.list_index.is_some()) {
+            return Err(TransactError::Parse(
+                "a @list in a delete names a list as a ledger of compact lists stores it; this \
+                 ledger stores RDF lists, so delete a list's cells: match them in a where, or \
+                 use a SPARQL DELETE WHERE collection"
+                    .to_string(),
+            ));
+        }
+        let mut list_edits = (compact_lists
+            && crate::list_edits::ListEdits::writes_chain(&txn.insert_templates))
+        .then(|| crate::list_edits::ListEdits::new(&txn_id));
         let pure_retract = pure_delete && list_edits.is_none();
 
         // Every graph the update writes, fixed or bound per solution, resolves
@@ -891,7 +596,7 @@ pub async fn stage_with_graph_delta(
             retraction_count = tracing::field::Empty,
             assertion_count = tracing::field::Empty,
         );
-        let stream_stats = async {
+        let mut stream_stats = async {
             let stats = stream_where_into_accumulator(
                 &ledger,
                 &mut txn,
@@ -903,6 +608,7 @@ pub async fn stage_with_graph_delta(
                 &mut acc,
                 options.policy_ctx,
                 list_edits.as_mut(),
+                compact_lists,
             )
             .await?;
             let span = tracing::Span::current();
@@ -954,12 +660,29 @@ pub async fn stage_with_graph_delta(
         // release the table's borrow of the ledger.
         let mut lists = generator.take_lists();
         drop(generator);
+        // A ledger of RDF lists stores each list as the cells it denotes.
+        if !compact_lists {
+            acc.push_assertions(
+                std::mem::take(&mut lists)
+                    .into_iter()
+                    .flat_map(crate::lists::PendingList::into_chain),
+            );
+        }
 
         if let Some(edits) = list_edits.take() {
             let routing = &reverse_graph;
-            let stored = edits.store(&ledger, |f| resolve_flake_graph_id(f, routing), new_t)?;
+            let stored = edits.store(
+                &ledger,
+                |f| resolve_flake_graph_id(f, routing),
+                new_t,
+                lists,
+            )?;
             acc.push_assertions(stored.assertions);
-            lists.extend(stored.lists);
+            lists = stored.lists;
+        }
+
+        if let Some(lists) = stream_stats.matched_lists.take() {
+            acc.push_retractions(lists.resolve(new_t));
         }
 
         // Graph-sync wave: retract every current fact of the target graph
@@ -1056,22 +779,8 @@ pub async fn stage_with_graph_delta(
             f
         };
 
-        // Cascade-retract `f:reifies*` bundles for any base edge that
-        // is being retracted in this transaction. Without this, a
-        // DELETE of the base edge would leave the attachment pointers
-        // orphaned in the durable encoding, and `@reifies` queries
-        // would still surface annotations for retracted edges.
-        //
-        // **M2 scan-based path:** the cascade looks up annotations
-        // via `range_with_overlay` over the merged snapshot+novelty
-        // view. This catches annotations whether they're still in
-        // the novelty overlay or have rolled into indexed base
-        // storage post-reindex.
-        //
-        // M1b minimum: retracts the `f:reifies*` bundle only. The
-        // anonymous-annotation metadata cascade (RDF default) and the
-        // explicit-IRI metadata cascade (LPG mode opt-in) are tracked
-        // as follow-ups in the plan.
+        // LPG relationship lifecycle: deleting an edge deletes its
+        // relationships (see `cascade_attachment_retracts`).
         let lpg_edge_lifecycle = txn.opts.lpg_edge_lifecycle.unwrap_or(false);
         let cascade = cascade_attachment_retracts(
             &flakes,
@@ -1150,15 +859,31 @@ pub async fn stage_with_graph_delta(
             }
         }
 
-        // Stage-time attachment-bundle invariant (shared with `stage_flakes`).
-        enforce_single_target_reifiers(&ledger, &flakes, &reverse_graph).await?;
+        // Over an earlier release's index this commit is staged by value: its
+        // retraction of a big integer stands for every subtype of the value
+        // at that slot. That index holds a value's subtypes as one fact, but
+        // novelty keeps a value the index doesn't hold under each subtype, so
+        // the others' retractions are staged here, as that release staged
+        // them, for policy and the staged view to see.
+        if crate::current_facts::num_big_typing(&ledger) == fluree_db_core::NumBigTyping::ByValue {
+            let extras =
+                crate::current_facts::by_value_retractions(&ledger, &flakes, new_t).await?;
+            flakes.extend(extras);
+        }
+
+        // A nested list a delete takes values from keeps its other lists: the
+        // leaf after each run of deleted leaves is restated in its new shape.
+        // The repair changes no value, only the shape of a leaf the delete
+        // moved, so modify policy does not judge it: whether a permitted
+        // delete commits must not depend on a value the identity can't see.
+        let repairs = crate::lists::repair_trees(&ledger, &flakes, new_t).await?;
 
         // Charge 1 micro-fuel per staged flake. Matches query-side scan fuel,
         // which also charges per flake without filtering schema flakes.
         // Fuel exhaustion returns an error so transactions exceeding fuel
         // limits fail before policy enforcement runs.
         if let Some(tracker) = options.tracker {
-            tracker.consume_fuel(flakes.len() as u64)?;
+            tracker.consume_fuel((flakes.len() + repairs.len()) as u64)?;
         }
 
         // Enforce modify policies (if policy context provided and not root).
@@ -1193,6 +918,7 @@ pub async fn stage_with_graph_delta(
                 .await?;
             }
         }
+        flakes.extend(repairs);
 
         let total_flakes = flakes.len();
         let assertions = flakes.iter().filter(|f| f.op).count();
@@ -1425,7 +1151,7 @@ fn resolve_write_graphs(
 fn ledger_graph_delta<'a>(
     ledger: &LedgerState,
     iris: impl IntoIterator<Item = &'a String>,
-) -> rustc_hash::FxHashMap<u16, String> {
+) -> rustc_hash::FxHashMap<fluree_db_core::GraphId, String> {
     let iris: Vec<String> = iris.into_iter().cloned().collect();
     let ids = ledger.snapshot.graph_registry.provisional_ids(&iris);
     iris.into_iter()
@@ -1546,9 +1272,12 @@ async fn whole_graph_facts(
     g_sid: Option<&Sid>,
     tracker: Option<&Tracker>,
 ) -> Result<Vec<StoredFact>> {
-    CurrentFacts::new(ledger)
+    let mut facts = CurrentFacts::new(ledger)
         .whole_graph(g_id, g_sid, whole_graph_scan_limit(), tracker)
-        .await
+        .await?;
+    // A legacy attachment bundle is inert: its link reads and moves as a link.
+    facts.retain(|f| !fluree_db_core::is_reserved_reifies_predicate(&f.flake().p));
+    Ok(facts)
 }
 
 /// Resolve the ledger `GraphId` and graph `Sid` for a named graph IRI, if it
@@ -1565,6 +1294,53 @@ fn resolve_named_graph(
         .assigned_graph_id(iri)
         .filter(|g_id| !registry.is_dropped(*g_id))
         .map(|g_id| (g_id, ns_registry.sid_for_iri(iri)))
+}
+
+/// The graphs `op` drops on `ledger` (DROP's targets, MOVE's source),
+/// resolved as staging resolves them, for a caller that reads their class
+/// tables before taking the write lock
+/// ([`fluree_db_core::LedgerSnapshot::read_class_tables`]). Staging resolves
+/// them again and decides; a graph it refuses to drop is only read early.
+pub fn graphs_dropped_by(ledger: &LedgerState, op: &GraphMgmtOp) -> Vec<GraphId> {
+    let binary_store = ledger_binary_store(ledger);
+    let graph_names = HeadGraphNames::new(&ledger.snapshot.graph_registry, binary_store.as_deref());
+    let this_ledger = TargetLedger::new(&ledger.snapshot.ledger_id, &graph_names);
+    let registry = &ledger.snapshot.graph_registry;
+    let named = |iri: &str| {
+        let iri = this_ledger
+            .graph_management_iri(iri)
+            .unwrap_or_else(|| iri.to_string());
+        registry
+            .assigned_graph_id(&iri)
+            .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id))
+    };
+    match op {
+        GraphMgmtOp::Drop { target, .. } => match target {
+            GraphTarget::Default => vec![0],
+            GraphTarget::Graph(iri) => named(iri).into_iter().collect(),
+            GraphTarget::Named | GraphTarget::All => {
+                let user = registry
+                    .iter_entries()
+                    .map(|(g_id, _)| g_id)
+                    .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id));
+                matches!(target, GraphTarget::All)
+                    .then_some(0)
+                    .into_iter()
+                    .chain(user)
+                    .collect()
+            }
+        },
+        GraphMgmtOp::Transfer {
+            from,
+            to,
+            drop_src: true,
+            ..
+        } if from != to => match from {
+            GraphSel::Default => vec![0],
+            GraphSel::Graph(iri) => named(iri).into_iter().collect(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The refusal a policed (non-root) identity gets for an operation that
@@ -1598,7 +1374,7 @@ async fn stage_graph_mgmt(
 ) -> Result<(
     StagedLedger,
     NamespaceRegistry,
-    rustc_hash::FxHashMap<u16, String>,
+    rustc_hash::FxHashMap<fluree_db_core::GraphId, String>,
 )> {
     // A graph named through this ledger's address reads as it does in every
     // other update position (`TargetLedger::graph_management_iri`): `L#<g>`
@@ -1780,14 +1556,9 @@ async fn stage_graph_mgmt(
                             drops.push(0);
                         }
                         let registry = &ledger.snapshot.graph_registry;
-                        drops.extend(
-                            registry
-                                .iter_entries()
-                                .map(|(g_id, _)| g_id)
-                                .filter(|g_id| {
-                                    *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id)
-                                }),
-                        );
+                        drops.extend(registry.iter_entries().map(|(g_id, _)| g_id).filter(
+                            |g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id),
+                        ));
                     }
                 }
             }
@@ -1943,150 +1714,44 @@ async fn stage_graph_mgmt(
                     let dest_held: HashMap<FlakeContent, Flake> = if policed {
                         dest_facts
                             .iter()
-                            .map(|f| (flake_content(f.flake()), f.clone().retract(new_t).into_flake()))
+                            .map(|f| {
+                                (
+                                    flake_content(f.flake()),
+                                    f.clone().retract(new_t).into_flake(),
+                                )
+                            })
                             .collect()
                     } else {
                         HashMap::new()
                     };
 
-                    // O5: re-homing rewrites the `f:reifiesGraph` anchor per src/
-                    // dest graph (see the assert loop below), so an
-                    // annotation-bearing graph now transfers cleanly instead of
-                    // orphaning the anchor. One case is not repairable by
-                    // rewriting, though: ADD (`clear_dest == false`) merges the
-                    // source bundle into the destination without retracting dest's
-                    // existing bundles. If the SAME explicit reifier `@id` reifies
-                    // a DIFFERENT edge in the source and the destination, the merged
-                    // bundle carries two `f:reifiesSubject` flakes on one subject;
-                    // `EdgeKey::from_reifies_facts` rejects that as `Duplicate`, so
-                    // both readers (JSON-LD hydration + attachment indexer) silently
-                    // drop BOTH annotations — including dest's previously-valid one.
-                    // COPY/MOVE are immune (`clear_dest` retracts the colliding dest
-                    // bundle before the source bundle is asserted). Blank-minted
-                    // reifiers never collide, so this only trips when a user reuses
-                    // an explicit reifier `@id` across the two graphs. Fail loud.
-                    if !*clear_dest {
-                        // The edge a reifier subject denotes, keyed by subject Sid:
-                        // the set of its `f:reifies*` flake contents EXCLUDING
-                        // `f:reifiesGraph` (the only graph-dependent flake). Same
-                        // subject + different signature == a merge that would
-                        // produce a `Duplicate`; same signature (same edge) dedups
-                        // cleanly against `dest_contents` and is fine.
-                        let edge_signatures =
-                            |bundle: &mut dyn Iterator<Item = &Flake>| -> HashMap<Sid, HashSet<FlakeContent>> {
-                                let mut sigs: HashMap<Sid, HashSet<FlakeContent>> = HashMap::new();
-                                for f in bundle {
-                                    if fluree_db_core::is_reserved_reifies_predicate(&f.p)
-                                        && !fluree_db_core::is_reifies_graph(&f.p)
-                                    {
-                                        sigs.entry(f.s.clone())
-                                            .or_default()
-                                            .insert(flake_content(f));
-                                    }
-                                }
-                                sigs
-                            };
-                        let dest_sigs =
-                            edge_signatures(&mut dest_facts.iter().map(StoredFact::flake));
-                        if !dest_sigs.is_empty() {
-                            let src_sigs = edge_signatures(&mut src_flakes.iter().copied());
-                            for (subject, src_sig) in &src_sigs {
-                                if let Some(dest_sig) = dest_sigs.get(subject) {
-                                    if src_sig != dest_sig {
-                                        let iri = ns_registry
-                                            .get_prefix(subject.namespace_code)
-                                            .map(|prefix| format!("{}{}", prefix, subject.name))
-                                            .unwrap_or_else(|| subject.to_string());
-                                        return Err(TransactError::UnsupportedFeature(format!(
-                                            "ADD would merge edge annotations that share \
-                                             reifier <{iri}> but reify different edges in the \
-                                             source and destination graphs, which silently \
-                                             drops both annotations. Use COPY/MOVE, or give the \
-                                             annotations distinct reifier @ids."
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     // Build the source assertions, re-homed into the destination
-                    // graph. Every flake's `g` becomes `dest_sid`; the
-                    // `f:reifiesGraph` anchor additionally encodes the edge's graph
-                    // in its OBJECT, so it needs a reification-aware rewrite rather
-                    // than the generic `g`-only one:
-                    //   - named→named  : rewrite the anchor OBJECT to the dest graph
-                    //     too, so the decoded `g` == flake-level `g` == dest.
-                    //   - named→default: DROP the anchor (the default graph carries
-                    //     none; the decoder wants `g == None`).
-                    //   - default→named: the source carried no anchor, so SYNTHESIZE
-                    //     one per reifier subject (keyed off the exactly-one
-                    //     `f:reifiesSubject` flake per bundle).
-                    let src_is_default = matches!(from, GraphSel::Default);
-                    // default→named synthesizes ONE anchor per reifier subject
-                    // (below), so size for them exactly; other directions add
-                    // nothing beyond the re-homed source flakes.
-                    let synthesized = if src_is_default {
-                        src_flakes
-                            .iter()
-                            .filter(|f| fluree_db_core::is_reifies_subject(&f.p))
-                            .count()
-                    } else {
-                        0
-                    };
-                    let mut rehomed: Vec<Flake> =
-                        Vec::with_capacity(src_flakes.len() + synthesized);
-                    for &f in &src_flakes {
-                        if fluree_db_core::is_reifies_graph(&f.p) {
-                            if let Some(dest) = &dest_sid {
-                                let mut a = f.clone();
-                                a.op = true;
-                                a.t = new_t;
-                                a.g = Some(dest.clone());
-                                a.o = FlakeValue::Ref(dest.clone());
-                                rehomed.push(a);
-                            }
-                            // dest default: drop the anchor (emit nothing).
-                            continue;
-                        }
-                        let mut a = f.clone();
-                        a.op = true;
-                        a.t = new_t;
-                        a.g = dest_sid.clone();
-                        rehomed.push(a);
-                    }
-                    if src_is_default {
-                        if let Some(dest) = &dest_sid {
-                            for &f in &src_flakes {
-                                if fluree_db_core::is_reifies_subject(&f.p) {
-                                    rehomed.push(Flake::new_in_graph(
-                                        dest.clone(),
-                                        f.s.clone(),
-                                        fluree_db_core::namespaces::reifies_graph_sid().clone(),
-                                        FlakeValue::Ref(dest.clone()),
-                                        fluree_db_core::id_datatype_sid(),
-                                        new_t,
-                                        true,
-                                        None,
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    // graph.
+                    let mut rehomed: Vec<Flake> = src_flakes
+                        .iter()
+                        .map(|&f| {
+                            let mut a = f.clone();
+                            a.op = true;
+                            a.t = new_t;
+                            a.g = dest_sid.clone();
+                            a
+                        })
+                        .collect();
 
                     // The source keeps its lists as they are. COPY and MOVE
                     // replace the destination, so each list lands there
-                    // compact; ADD keeps it, so a list lands as an ordinary
-                    // write's does, compact unless the destination already
-                    // holds another list on the same subject and property.
+                    // compact, in its own list; ADD keeps it, so each list
+                    // lands as an ordinary write's does, under the next list
+                    // id the destination's subject and property have free.
                     let is_member = |f: &Flake| f.m.as_ref().is_some_and(|m| m.i.is_some());
                     if !*clear_dest && rehomed.iter().any(is_member) {
                         let (members, mut kept): (Vec<Flake>, Vec<Flake>) =
                             rehomed.into_iter().partition(|f| is_member(f));
-                        let mut owners: Vec<(Sid, Sid)> = Vec::new();
-                        let mut by_owner: HashMap<(Sid, Sid), Vec<Flake>> = HashMap::new();
+                        let mut owners: Vec<(Sid, Sid, u32)> = Vec::new();
+                        let mut by_owner: HashMap<(Sid, Sid, u32), Vec<Flake>> = HashMap::new();
                         for f in members {
-                            let owner = (f.s.clone(), f.p.clone());
+                            let list = f.m.as_ref().map_or(0, |m| m.list);
+                            let owner = (f.s.clone(), f.p.clone(), list);
                             if !by_owner.contains_key(&owner) {
                                 owners.push(owner.clone());
                             }
@@ -2183,14 +1848,8 @@ async fn stage_graph_mgmt(
                     all.extend(hidden);
                     std::borrow::Cow::Owned(all)
                 };
-                enforce_modify_policies(
-                    &all,
-                    policy,
-                    &ledger,
-                    options.tracker,
-                    &reverse_graph,
-                )
-                .await?;
+                enforce_modify_policies(&all, policy, &ledger, options.tracker, &reverse_graph)
+                    .await?;
             }
         }
 
@@ -2213,7 +1872,7 @@ async fn stage_graph_mgmt(
         // graphs held.
         let mut ledger = ledger;
         if !drops.is_empty() {
-            ledger.apply_graph_drops(&drops, new_t);
+            ledger.apply_graph_drops(&drops, new_t).await;
             crate::staged_dicts::hide_dropped_graphs(&mut ledger);
         }
         Ok((
@@ -2224,95 +1883,6 @@ async fn stage_graph_mgmt(
     }
     .instrument(span)
     .await
-}
-
-/// Which of `candidates` could already have rows in `ledger`.
-///
-/// A subject absent from both the persisted subject dictionary and its
-/// graph's novelty provably has no prior facts, so a scan for it can only
-/// come back empty. Skipping that scan matters because it is not cheap when
-/// it misses: a `Sid` neither dictionary can resolve falls through
-/// `binary_range` into `overlay_only_flakes`, which walks the graph's
-/// **entire** novelty. Freshly minted reifiers — every anonymous `{| … |}`
-/// and `<< … >>` — are exactly that shape, so a bulk Turtle-star insert
-/// otherwise pays one whole-novelty walk per annotation in the file.
-///
-/// `None` means absence cannot be decided here (no binary store on an
-/// already-indexed ledger); callers must then treat every candidate as
-/// possibly present and run their scan, so a real load failure surfaces
-/// rather than silently skipping work.
-///
-/// The novelty walk runs at most once per graph and answers for every
-/// candidate in that graph at once. `generate_upsert_deletions` skips absent
-/// subjects the same way and for the same reason, and #1657 fixed the same
-/// shape in `binary_scan`.
-fn subjects_with_prior_rows(
-    ledger: &LedgerState,
-    candidates: &[(GraphId, Sid)],
-) -> Option<HashSet<(GraphId, Sid)>> {
-    use fluree_db_query::BinaryRangeProvider;
-
-    let binary_store = ledger
-        .snapshot
-        .range_provider
-        .as_ref()
-        .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-        .map(|brp| Arc::clone(brp.store()));
-
-    // Genesis with nothing indexed: novelty is the only place a subject can
-    // be, so it decides on its own. An indexed ledger whose store failed to
-    // load must stay undecidable — see `generate_upsert_deletions`.
-    let base_index_absent = ledger.snapshot.range_provider.is_none() && ledger.snapshot.t == 0;
-    if binary_store.is_none() && !base_index_absent {
-        return None;
-    }
-
-    let mut present: HashSet<(GraphId, Sid)> = HashSet::new();
-    let mut want_novelty: HashMap<GraphId, HashSet<&Sid>> = HashMap::new();
-
-    for (g_id, sid) in candidates {
-        let in_base = match binary_store.as_deref() {
-            None => false,
-            Some(store) => {
-                if matches!(
-                    store.find_subject_id_by_parts(sid.namespace_code, &sid.name),
-                    Ok(Some(_))
-                ) {
-                    true
-                } else {
-                    // A namespace code the pre-transaction snapshot cannot
-                    // decode was minted by this transaction, so it names no
-                    // base row. Same reasoning as the upsert skip.
-                    match ledger.snapshot.decode_sid(sid) {
-                        Some(iri) => !matches!(store.find_subject_id(&iri), Ok(None)),
-                        None => false,
-                    }
-                }
-            }
-        };
-        if in_base {
-            present.insert((*g_id, sid.clone()));
-        } else {
-            want_novelty.entry(*g_id).or_default().insert(sid);
-        }
-    }
-
-    for (g_id, subjects) in want_novelty {
-        for sid in subjects {
-            if novelty_holds_subject(ledger, g_id, sid) {
-                present.insert((g_id, sid.clone()));
-            }
-        }
-    }
-
-    Some(present)
-}
-
-/// Whether graph `g_id`'s novelty holds a flake with subject `subject`: no
-/// when [`dictionary_rules_out`] says so, and otherwise by
-/// [`novelty_seek_finds_subject`].
-fn novelty_holds_subject(ledger: &LedgerState, g_id: GraphId, subject: &Sid) -> bool {
-    !dictionary_rules_out(ledger, subject) && novelty_seek_finds_subject(ledger, g_id, subject)
 }
 
 /// Whether the dictionary novelty settles that no novelty flake has subject
@@ -2351,187 +1921,6 @@ fn novelty_seek_finds_subject(ledger: &LedgerState, g_id: GraphId, subject: &Sid
         &mut |_| found = true,
     );
     found
-}
-
-/// Re-attach the graph to flakes read back through a scan.
-///
-/// Index-decoded flakes carry `g: None` — the graph is the index they came
-/// from, not a field on the flake — while a named-graph transaction's own
-/// flakes carry `g: Some(sid)`. Any comparison or decode that reads `g` has to
-/// put it back first, or an indexed named-graph bundle silently fails to line
-/// up with the transaction that is editing it. [`CurrentFacts`] stamps every
-/// fact it reads ([`whole_graph_facts`] included); a scan of a reifier's own
-/// facts outside it needs the same.
-fn stamp_graph(flakes: &mut [Flake], g_sid: Option<&Sid>) {
-    for f in flakes {
-        f.g = g_sid.cloned();
-    }
-}
-
-/// Stage-time attachment-bundle invariant: an annotation SID may
-/// reify exactly one edge. Counting this txn's asserted
-/// `f:reifiesSubject` flakes is insufficient — it misses
-/// (a) re-pointing an `@id` already attached to a *different*
-/// edge in a prior transaction (no retract in this txn), and
-/// (b) same-subject / different-slot multiplicity within one txn
-/// (the subject slot dedupes while the predicate/object slots
-/// diverge). Validate the *net* asserted bundle per touched
-/// annotation SID — current snapshot/novelty state, minus this
-/// txn's retracts, plus its asserts — by decoding it the way the
-/// arena / hydration paths will. A malformed (multi-target) net
-/// bundle is rejected here rather than corrupting downstream
-/// `EdgeKey::from_reifies_facts`.
-///
-/// Runs on every staging entry point — `stage` (JSON-LD / SPARQL) and
-/// `stage_flakes` (the Turtle sink and push/import paths) — so a reifier
-/// reused on two edges is refused no matter which surface wrote it.
-async fn enforce_single_target_reifiers(
-    ledger: &LedgerState,
-    flakes: &[Flake],
-    reverse_graph: &HashMap<Sid, GraphId>,
-) -> Result<()> {
-    use fluree_db_core::comparator::IndexType;
-    use fluree_db_core::edge::EdgeKey;
-    use fluree_db_core::is_reserved_reifies_predicate;
-    use fluree_db_core::range::{RangeMatch, RangeOptions, RangeTest};
-
-    // One pass over `flakes`, grouping every reserved-predicate flake under
-    // its annotation subject. The per-reifier work below then reads only its
-    // own group: re-scanning `flakes` per reifier made the check
-    // O(reifiers x flakes), and since each annotation contributes ~5 flakes
-    // the flake count grows with the reifier count — quadratic on exactly the
-    // shape this check exists for. `stage_flakes` puts it on the bulk Turtle
-    // insert and commit-apply paths, where one transaction can carry every
-    // reifier in a file.
-    //
-    // `touched` keeps the "gate on asserts" property: a reifier is only work
-    // when the txn ASSERTS one of its facts, so pure retracts (which can only
-    // shrink a bundle) and non-annotation transactions stay at zero scan cost.
-    //
-    // The key is `(graph, reifier)`, not the reifier alone. A bundle names its
-    // own graph in `f:reifiesGraph`, and `EdgeKey::from_reifies_facts` checks
-    // that a bundle is graph-uniform before it checks anything else, so
-    // folding one reifier's flakes from two graphs into one bundle reports
-    // `MixedFlakeGraphs` — surfaced here as "multi-target", which it is not.
-    // The same reifier in two graphs is a state graph management produces on
-    // purpose: `COPY <g1> TO <g2>` duplicates annotated edges, reifier IRIs
-    // included, and `add_same_edge_same_reifier_succeeds` pins that it must
-    // work. Keying by subject alone refused within one transaction exactly
-    // what two transactions were free to do.
-    let mut by_reifier: HashMap<(GraphId, &Sid), Vec<&Flake>> = HashMap::new();
-    let mut touched: Vec<(GraphId, &Sid)> = Vec::new();
-    for f in flakes {
-        if !is_reserved_reifies_predicate(&f.p) {
-            continue;
-        }
-        let key = (resolve_flake_graph_id(f, reverse_graph)?, &f.s);
-        let group = by_reifier.entry(key).or_default();
-        if f.op && !group.iter().any(|g| g.op) {
-            touched.push(key);
-        }
-        group.push(f);
-    }
-
-    if !touched.is_empty() {
-        let to_t = ledger.t();
-        // Set key for a `f:reifies*` fact: graph + subject +
-        // predicate + object + datatype. Keying as a set gives
-        // RDF set-semantics, so an idempotent re-assert of an
-        // existing attachment collapses instead of looking like
-        // a duplicate slot, while genuinely divergent slots
-        // (two different edges) remain distinct and trip
-        // `EdgeKey::from_reifies_facts`'s `Duplicate` check.
-        type ReifiesKey = (Option<Sid>, Sid, Sid, FlakeValue, Sid);
-        let reifies_key = |f: &Flake| -> ReifiesKey {
-            (
-                f.g.clone(),
-                f.s.clone(),
-                f.p.clone(),
-                f.o.clone(),
-                f.dt.clone(),
-            )
-        };
-
-        // Resolve each reifier's graph once, then decide in a single pass
-        // which of them can have a prior bundle at all. Without this the scan
-        // below ran per reifier, and a reifier this transaction just minted
-        // resolves in neither dictionary, so each one walked the graph's whole
-        // novelty: O(new reifiers x novelty) on exactly the bulk Turtle-star
-        // insert this check exists to guard.
-        let mut anchors: Vec<((GraphId, &Sid), Option<Sid>)> = Vec::with_capacity(touched.len());
-        for key in &touched {
-            let anchor = by_reifier[key]
-                .iter()
-                .find(|f| f.op)
-                .expect("touched implies an assert");
-            anchors.push((*key, anchor.g.clone()));
-        }
-        let candidates: Vec<(GraphId, Sid)> = anchors
-            .iter()
-            .map(|((g_id, sid), _)| (*g_id, (*sid).clone()))
-            .collect();
-        let may_have_prior = subjects_with_prior_rows(ledger, &candidates);
-
-        for ((g_id, ann_sid), g_sid) in anchors {
-            let mine = &by_reifier[&(g_id, ann_sid)];
-
-            // Current asserted `f:reifies*` bundle for this SID
-            // (pre-txn snapshot + novelty), as a deduped set. A reifier with
-            // no prior rows contributes nothing, so the net bundle is exactly
-            // what this transaction asserts.
-            let mut current = match &may_have_prior {
-                Some(present) if !present.contains(&(g_id, ann_sid.clone())) => Vec::new(),
-                _ => {
-                    fluree_db_core::range_with_overlay(
-                        &ledger.snapshot,
-                        g_id,
-                        ledger.novelty.as_ref(),
-                        IndexType::Spot,
-                        RangeTest::Eq,
-                        RangeMatch::new().with_subject((*ann_sid).clone()),
-                        RangeOptions::new().with_to_t(to_t),
-                    )
-                    .await?
-                }
-            };
-            // Index-decoded flakes carry `g: None` — the graph is the index
-            // they came from, not a field — while this txn's named-graph
-            // flakes carry `g: Some(sid)`. `reifies_key` includes `g`, so
-            // without this stamp an indexed named-graph bundle never matches
-            // the txn's keys: a re-assert would not collapse, and the net
-            // bundle would mix `None` and `Some` and decode as
-            // `MixedFlakeGraphs`. `CurrentFacts` stamps for the same reason.
-            stamp_graph(&mut current, g_sid.as_ref());
-            let mut net: HashMap<ReifiesKey, Flake> = HashMap::new();
-            for f in current {
-                if is_reserved_reifies_predicate(&f.p) {
-                    net.insert(reifies_key(&f), f);
-                }
-            }
-
-            // Fold this txn's effects for the SID: retracts drop
-            // the matching fact; asserts add it.
-            for f in mine {
-                let key = reifies_key(f);
-                if f.op {
-                    net.insert(key, (*f).clone());
-                } else {
-                    net.remove(&key);
-                }
-            }
-
-            let net_bundle: Vec<Flake> = net.into_values().collect();
-            if let Err(e) = EdgeKey::from_reifies_facts(&net_bundle) {
-                return Err(TransactError::InvariantViolation(format!(
-                    "annotation subject `{ann_sid}` would reify a malformed or \
-                     multi-target edge after this transaction ({e:?}); an annotation \
-                     may reify exactly one edge. Retract the prior attachment in the \
-                     same transaction if you intended to re-point it.",
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Stage pre-built flakes against a ledger (bypass WHERE/template pipeline).
@@ -2594,24 +1983,6 @@ pub async fn stage_flakes(
                 HashMap::new()
             }
         };
-
-        // 3. Stage-time attachment-bundle invariant: one reifier, one edge.
-        //    Advisory when replaying a commit that was authored elsewhere —
-        //    see `StageOptions::replaying_commit` for why refusing there would
-        //    strand a ledger rather than prevent anything.
-        match enforce_single_target_reifiers(&ledger, &flakes, &reverse_graph).await {
-            Ok(()) => {}
-            Err(e) if options.replaying_commit => {
-                tracing::warn!(
-                    error = %e,
-                    "replayed commit violates the single-target reifier invariant; \
-                     applying it anyway because the commit is already authored. \
-                     Its attachment bundles will not decode, so the annotations \
-                     involved will not be queryable"
-                );
-            }
-            Err(e) => return Err(e),
-        }
 
         // 4. Charge 1 micro-fuel per staged flake.
         if let Some(tracker) = options.tracker {
@@ -2712,6 +2083,21 @@ async fn hidden_restatements(
         }
     }
     Ok(hidden)
+}
+
+/// Enforce `policy`'s modify rules on `flakes` against `ledger`, as staging
+/// does for a transaction's own flakes. A root policy allows everything.
+pub async fn enforce_modify_policy(
+    flakes: &[Flake],
+    policy: &PolicyContext,
+    ledger: &LedgerState,
+    tracker: Option<&Tracker>,
+) -> Result<()> {
+    if policy.wrapper().is_root() {
+        return Ok(());
+    }
+    let reverse_graph = ledger.snapshot.build_reverse_graph()?;
+    enforce_modify_policies(flakes, policy, ledger, tracker, &reverse_graph).await
 }
 
 /// A list's cells hold its owner's members, so a change to a stored cell's
@@ -2929,6 +2315,8 @@ async fn classify_subject_lifecycle(
     delta: &SubjectDelta,
     pre_classes: &[Sid],
 ) -> Result<WriteVerb> {
+    // A legacy attachment bundle is never retracted by a transaction, so it
+    // would make every full delete of a reifier look partial.
     let scan_pre_state = || async move {
         let rm = fluree_db_core::RangeMatch::new().with_subject(subject.clone());
         let opts = fluree_db_core::RangeOptions::new().with_to_t(ledger.t());
@@ -2942,6 +2330,10 @@ async fn classify_subject_lifecycle(
             opts,
         )
         .await
+        .map(|mut flakes| {
+            flakes.retain(|f| !fluree_db_core::is_reserved_reifies_predicate(&f.p));
+            flakes
+        })
     };
 
     if delta.has_assert {
@@ -3082,11 +2474,13 @@ fn collect_template_vars(template_groups: &[&[TripleTemplate]]) -> Vec<VarId> {
     for group in template_groups {
         for tmpl in *group {
             for term in [&tmpl.subject, &tmpl.predicate, &tmpl.object] {
-                if let TemplateTerm::Var(v) = term {
-                    if seen.insert(*v) {
-                        out.push(*v);
+                term.for_each_leaf(&mut |leaf| {
+                    if let TemplateTerm::Var(v) = leaf {
+                        if seen.insert(*v) {
+                            out.push(*v);
+                        }
                     }
-                }
+                });
             }
             if let TemplateGraph::Var(v) = tmpl.graph {
                 if seen.insert(v) {
@@ -3111,6 +2505,8 @@ struct WhereStreamStats {
     /// DELETE intents that named no stored fact, as instantiated. Collected
     /// only under a non-root policy, for the modify-policy check.
     unmatched_intents: Vec<Flake>,
+    /// The lists a DELETE WHERE's collections matched.
+    matched_lists: Option<crate::matched_lists::MatchedLists>,
     /// The edges only a Cypher relationship's DELETE retracts, by edge, with
     /// the relationship variables that named it (see
     /// [`RelationshipEdges`]). Empty unless the transaction carries
@@ -3222,6 +2618,7 @@ async fn stream_where_into_accumulator(
     acc: &mut FlakeAccumulator<'_>,
     view_policy: Option<&PolicyContext>,
     mut list_edits: Option<&mut crate::list_edits::ListEdits>,
+    compact_lists: bool,
 ) -> Result<WhereStreamStats> {
     // Lower transaction WHERE clause to query patterns.
     //
@@ -3564,6 +2961,24 @@ async fn stream_where_into_accumulator(
             }
         });
     }
+    // A DELETE WHERE's collections alone read compact lists as RDF, and the
+    // lists they match are deleted whole (`crate::matched_lists::MatchedLists`).
+    // A ledger of RDF lists stores the cells they match.
+    let mut matched_lists = None;
+    if compact_lists && !txn.collection_cells.is_empty() {
+        if let Some(view) =
+            fluree_db_query::list_view::view_for(base_db.snapshot, base_db.overlay, None)?
+        {
+            query_patterns = fluree_db_query::list_view::rewrite_cells(
+                query_patterns,
+                &txn.collection_cells,
+                &view,
+                &|iri| ledger.snapshot.encode_iri(iri),
+            );
+            matched_lists = Some(crate::matched_lists::MatchedLists::new(view));
+        }
+    }
+
     // Which DELETE templates a WHERE triple witnesses, and whether the
     // ledger can hold a list position at all: together they decide which
     // retractions need no read (see `DeleteResolver`).
@@ -3672,7 +3087,10 @@ async fn stream_where_into_accumulator(
                 fixed_graph_iris,
                 reverse_graph,
             )?;
-            intents
+            match matched_lists.as_mut() {
+                Some(lists) => lists.take_deletes(intents),
+                None => intents,
+            }
         };
         // Resolve BEFORE push (see the doc comment above).
         let routing: &HashMap<Sid, GraphId> = reverse_graph;
@@ -3699,15 +3117,15 @@ async fn stream_where_into_accumulator(
             let assertions = {
                 let _g = insert_span.enter();
                 let mut a = generator.generate_assertions(&txn.insert_templates, &batch)?;
-                if let Some(edits) = list_edits.as_deref_mut() {
-                    a = edits.divert_assertions(a);
-                }
                 route_var_graphs(
                     ledger,
                     generator.written_graphs(),
                     fixed_graph_iris,
                     reverse_graph,
                 )?;
+                if let Some(edits) = list_edits.as_deref_mut() {
+                    a = edits.divert_assertions(a);
+                }
                 insert_span.record("assertion_count", a.len() as u64);
                 a
             };
@@ -3734,6 +3152,7 @@ async fn stream_where_into_accumulator(
         retraction_count,
         assertion_count,
         unmatched_intents,
+        matched_lists,
         relationship_edges: relationship_edges
             .map(RelationshipEdges::finish)
             .unwrap_or_default(),
@@ -3967,6 +3386,9 @@ fn template_term_to_binding(term: &TemplateTerm) -> Result<Binding> {
         TemplateTerm::BlankNode(_) => Err(TransactError::InvalidTerm(
             "Blank nodes not allowed in VALUES data rows".to_string(),
         )),
+        TemplateTerm::TripleTerm(_) => Err(TransactError::InvalidTerm(
+            "Triple terms not allowed in VALUES data rows".to_string(),
+        )),
     }
 }
 
@@ -4081,23 +3503,24 @@ async fn generate_upsert_deletions(
     // Ledger graph id per graph IRI. None in the value position means the
     // graph is not yet in the ledger registry (new graph in this txn), so
     // there cannot be existing values.
-    let ledger_g_for_txn_g: HashMap<Option<Arc<str>>, Option<u16>> = subject_groups
-        .keys()
-        .map(|(_, graph)| graph.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .map(|graph| {
-            let ledger_g = match &graph {
-                None => Some(0),
-                Some(iri) => ledger.snapshot.graph_registry.assigned_graph_id(iri),
-            };
-            (graph, ledger_g)
-        })
-        .collect();
+    let ledger_g_for_txn_g: HashMap<Option<Arc<str>>, Option<fluree_db_core::GraphId>> =
+        subject_groups
+            .keys()
+            .map(|(_, graph)| graph.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|graph| {
+                let ledger_g = match &graph {
+                    None => Some(0),
+                    Some(iri) => ledger.snapshot.graph_registry.assigned_graph_id(iri),
+                };
+                (graph, ledger_g)
+            })
+            .collect();
 
     // Novelty presence is decided per subject, and only for a subject that
     // misses the base dictionary (see the skip below): see
-    // [`novelty_holds_subject`].
+    // [`dictionary_rules_out`] and [`novelty_seek_finds_subject`].
     //
     // Genesis, or nothing indexed yet: novelty is the only place a subject
     // can exist, so the presence check below is authoritative on its own.
@@ -4125,9 +3548,9 @@ async fn generate_upsert_deletions(
             // rows in one. Novelty presence decides.
             return false;
         };
-        if matches!(
+        if !matches!(
             store.find_subject_id_by_parts(subject.namespace_code, &subject.name),
-            Ok(Some(_))
+            Ok(None)
         ) {
             return true;
         }
@@ -4149,7 +3572,10 @@ async fn generate_upsert_deletions(
         // the caller, so a subject that exists only in unindexed commits is
         // never wrongly skipped.
         match ledger.snapshot.decode_sid(subject) {
-            Some(iri) => !matches!(store.find_subject_id(&iri), Ok(None)),
+            Some(iri) => !matches!(
+                store.find_subject_id_after_parts_miss(subject.namespace_code, &subject.name, &iri),
+                Ok(None)
+            ),
             None => false,
         }
     };
@@ -4161,7 +3587,8 @@ async fn generate_upsert_deletions(
     let mut ruled_out_by_dictionary = 0usize;
 
     for ((subject, graph_id), predicates) in &subject_groups {
-        let ledger_g_id: Option<u16> = ledger_g_for_txn_g.get(graph_id).copied().flatten();
+        let ledger_g_id: Option<fluree_db_core::GraphId> =
+            ledger_g_for_txn_g.get(graph_id).copied().flatten();
 
         // Retraction flakes carry the graph Sid (flake.g). Resolved before any
         // skip so broken graph wiring still surfaces as an error.
@@ -4699,11 +4126,16 @@ mod tests {
         let ledger = LedgerState::new(db, novelty);
 
         let nameservice = MemoryNameService::new();
+
+        let ledger = crate::test_support::created(&nameservice, ledger).await;
         let config = IndexConfig {
             reindex_min_bytes: 100_000,
             reindex_max_bytes: 1_000_000_000,
         };
-        let cs = content_store_for(storage.clone(), "test:main");
+        let cs = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+        );
 
         // First: insert ex:alice with name="Alice"
         let txn1 = Txn::insert().with_insert(TripleTemplate::new(
@@ -4799,11 +4231,16 @@ mod tests {
         let ledger = LedgerState::new(db, novelty);
 
         let nameservice = MemoryNameService::new();
+
+        let ledger = crate::test_support::created(&nameservice, ledger).await;
         let config = IndexConfig {
             reindex_min_bytes: 100_000,
             reindex_max_bytes: 1_000_000_000,
         };
-        let cs = content_store_for(storage.clone(), "test:main");
+        let cs = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+        );
 
         // Commit 1: Insert schema:alice with schema:name="Alice"
         // Do NOT rely on pre-registered SCHEMA_ORG codes — this build intentionally keeps
@@ -4906,11 +4343,16 @@ mod tests {
         let ledger = LedgerState::new(db, novelty);
 
         let nameservice = MemoryNameService::new();
+
+        let ledger = crate::test_support::created(&nameservice, ledger).await;
         let config = IndexConfig {
             reindex_min_bytes: 100_000,
             reindex_max_bytes: 1_000_000_000,
         };
-        let cs = content_store_for(storage.clone(), "test:main");
+        let cs = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+        );
 
         // Commit 1: Insert schema:alice with name="Alice" and age=30
         let mut ns_registry = NamespaceRegistry::from_db(&ledger.snapshot);
@@ -5126,11 +4568,16 @@ mod tests {
         let ledger = LedgerState::new(db, novelty);
 
         let nameservice = MemoryNameService::new();
+
+        let ledger = crate::test_support::created(&nameservice, ledger).await;
         let config = IndexConfig {
             reindex_min_bytes: 100_000,
             reindex_max_bytes: 1_000_000_000,
         };
-        let cs = content_store_for(storage.clone(), "test:main");
+        let cs = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+        );
 
         // Insert data: alice has age 30, bob has age 25
         let mut ns_registry = NamespaceRegistry::from_db(&ledger.snapshot);

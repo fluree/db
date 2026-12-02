@@ -147,7 +147,7 @@ fn parse_values_cell(cell: &JsonValue, ctx: &JsonLdParseCtx) -> Result<Unresolve
             dtc: None,
         }),
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if let Some(i) = fluree_graph_ir::json_integer(n) {
                 Ok(UnresolvedValue::Literal {
                     value: LiteralValue::Long(i),
                     dtc: None,
@@ -178,11 +178,15 @@ fn parse_values_cell(cell: &JsonValue, ctx: &JsonLdParseCtx) -> Result<Unresolve
 ///
 /// Supports:
 /// - `{"@id": "..."}` - IRI binding
+/// - `{"@id": {"@id": s, p: o}}` - Triple term
 /// - `{"@value": ..., "@type": ..., "@language": ...}` - Typed literal
 fn parse_jsonld_object(
     map: &serde_json::Map<String, JsonValue>,
     ctx: &JsonLdParseCtx,
 ) -> Result<UnresolvedValue> {
+    if let Some(JsonValue::Object(term)) = map.get("@id") {
+        return parse_triple_term(term, ctx);
+    }
     // Handle @id shorthand
     if let Some(id_val) = map.get("@id") {
         return parse_iri_binding(id_val, ctx);
@@ -192,12 +196,36 @@ fn parse_jsonld_object(
     parse_typed_literal(map, ctx)
 }
 
+/// Parse the `{"@id": s, p: o}` inside a triple-term cell: one predicate with
+/// one object, which may itself be a triple term.
+fn parse_triple_term(
+    term: &serde_json::Map<String, JsonValue>,
+    ctx: &JsonLdParseCtx,
+) -> Result<UnresolvedValue> {
+    let invalid = |msg: &str| ParseError::InvalidWhere(format!("triple term in values: {msg}"));
+    let parts = fluree_graph_json_ld::triple_term::triple_term_parts(term).map_err(invalid)?;
+    let subject = parts
+        .subject
+        .as_str()
+        .ok_or_else(|| invalid("its subject must be an IRI"))?;
+    let predicate = parts.predicate;
+    let object = parse_values_cell(parts.object, ctx)?;
+    if matches!(object, UnresolvedValue::Unbound) {
+        return Err(invalid("its object must be a constant"));
+    }
+    Ok(UnresolvedValue::TripleTerm {
+        subject: Arc::from(ctx.expand_id(subject)?.0),
+        predicate: Arc::from(ctx.expand_vocab(predicate)?.0),
+        object: Box::new(object),
+    })
+}
+
 /// Parse IRI binding from `{"@id": "..."}`
 fn parse_iri_binding(id_val: &JsonValue, ctx: &JsonLdParseCtx) -> Result<UnresolvedValue> {
     let id_str = id_val
         .as_str()
         .ok_or_else(|| ParseError::InvalidWhere("@id in values must be a string".to_string()))?;
-    let (expanded, _) = ctx.expand_vocab(id_str)?;
+    let (expanded, _) = ctx.expand_id(id_str)?;
     Ok(UnresolvedValue::Iri(Arc::from(expanded)))
 }
 
@@ -214,10 +242,7 @@ fn parse_typed_literal(
 
     let dt_iri = match map.get("@type").and_then(|v| v.as_str()) {
         Some("@id") => Some(Arc::from("@id")),
-        Some(t) => {
-            let (expanded, _) = ctx.expand_vocab(t)?;
-            Some(Arc::from(expanded))
-        }
+        Some(t) => Some(Arc::from(ctx.expand_type(t)?)),
         None => None,
     };
 
@@ -239,7 +264,7 @@ fn parse_iri_from_value(value_val: &JsonValue, ctx: &JsonLdParseCtx) -> Result<U
     let s = value_val.as_str().ok_or_else(|| {
         ParseError::InvalidWhere("@value must be a string when @type is @id".to_string())
     })?;
-    let (expanded, _) = ctx.expand_vocab(s)?;
+    let (expanded, _) = ctx.expand_id(s)?;
     Ok(UnresolvedValue::Iri(Arc::from(expanded)))
 }
 
@@ -249,7 +274,7 @@ fn parse_literal_value(value_val: &JsonValue, dt_iri: Option<&str>) -> Result<Li
         JsonValue::String(s) => Ok(LiteralValue::String(Arc::from(s.as_str()))),
         JsonValue::Bool(b) => Ok(LiteralValue::Boolean(*b)),
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if let Some(i) = fluree_graph_ir::json_integer(n) {
                 Ok(LiteralValue::Long(i))
             } else if let Some(f) = n.as_f64() {
                 Ok(LiteralValue::Double(f))

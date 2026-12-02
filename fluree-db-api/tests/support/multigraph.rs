@@ -219,9 +219,10 @@ impl Fixture {
 async fn seed(fluree: &Fluree, ledger: &str, trig: &str) {
     fluree.create_ledger(ledger).await.expect("create ledger");
     let handle = fluree.ledger_cached(ledger).await.expect("cache");
+    let pin = crate::placement::dedicated_named_graphs_trig(ledger);
     fluree
         .stage(&handle)
-        .upsert_turtle(trig)
+        .upsert_turtle(&format!("{trig}\n{pin}"))
         .execute()
         .await
         .expect("seed");
@@ -241,13 +242,13 @@ async fn assert_no_default_graph_leaf(fluree: &Fluree, ledger: &str) {
     for &order in RunSortOrder::all_build_orders() {
         assert!(
             store
-                .branch_for_order(0, order)
+                .dedicated_branch(0, order)
                 .is_none_or(|branch| branch.leaves.is_empty()),
             "{ledger}: no {order:?} leaf for the default graph"
         );
         assert!(
             store
-                .branch_for_order(g1, order)
+                .dedicated_branch(g1, order)
                 .is_some_and(|branch| !branch.leaves.is_empty()),
             "{ledger}: {order:?} leaves for g1"
         );

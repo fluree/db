@@ -391,7 +391,7 @@ impl PredicateDict {
     pub fn graph_dict_id(&self, iri: &str) -> Option<u32> {
         self.inner.find(iri).or_else(|| {
             fluree_db_core::graph_registry::names_config_graph(iri)
-                .then_some(u32::from(fluree_db_core::graph_registry::CONFIG_GRAPH_ID) - 1)
+                .then_some(fluree_db_core::graph_registry::CONFIG_GRAPH_ID - 1)
         })
     }
 
@@ -1116,7 +1116,7 @@ pub struct GlobalDicts {
     /// `LIST_INDEX_NONE` in run records).
     #[allow(clippy::type_complexity)]
     pub vector_fact_handles:
-        FxHashMap<GraphId, FxHashMap<(u16, std::sync::Arc<str>, u32, u32, Vec<u32>), u32>>,
+        FxHashMap<GraphId, FxHashMap<(u16, std::sync::Arc<str>, u32, u64, Vec<u32>), u32>>,
 }
 
 impl GlobalDicts {

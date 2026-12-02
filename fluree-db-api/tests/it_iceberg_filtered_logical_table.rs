@@ -657,7 +657,8 @@ fn local_tables() -> std::collections::HashMap<String, String> {
 async fn publish_unchecked(fluree: &Fluree, name: &str, location: &str, ttl: &str) {
     let id = format!("{name}:main");
     let cid = fluree
-        .content_store(&id)
+        .graph_source_store(&id)
+        .expect("graph source store")
         .put(
             fluree_db_core::ContentKind::GraphSourceMapping,
             ttl.as_bytes(),

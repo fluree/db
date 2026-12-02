@@ -27,7 +27,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use fluree_db_api::{Fluree, NotifyResult};
 use fluree_db_nameservice_sync::{
-    BoxChunkStream, HeadSink, RemoteEvent, Sleeper, SseChunkSource, SseConnectError,
+    BoxChunkStream, HeadSink, RemoteEvent, Sleeper, SnapshotTracker, SseChunkSource,
+    SseConnectError,
 };
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -190,20 +191,47 @@ impl Sleeper for DriverSleeper {
 /// The browser peer's [`HeadSink`]: ledger updates refresh the cached
 /// ledger through `LedgerManager::follow` (between queries — a query in
 /// flight keeps its frozen view) and fan out to registered callbacks;
-/// retractions evict the cached ledger.
+/// retractions evict the cached ledger, as does a snapshot that does not
+/// name a cached ledger the subscription covers; a refresh evicts it too,
+/// and a snapshot after a missed one evicts every cached ledger.
 pub(crate) struct PeerHeadSink {
     pub(crate) fluree: Fluree,
+    /// The blocks this peer holds, which a refresh drops: they are cached
+    /// under CIDs a change in place leaves as they were.
+    pub(crate) cas: crate::cas::BrowserCasStorage,
     pub(crate) registry: std::sync::Arc<HeadRegistry>,
+    /// The ledgers subscribed to; none subscribes to all.
+    pub(crate) ledgers: Vec<fluree_db_api::LedgerId>,
+    pub(crate) snapshot: SnapshotTracker,
 }
 
 #[async_trait]
 impl HeadSink for PeerHeadSink {
     async fn on_event(&self, event: RemoteEvent) {
+        let named = self.snapshot.observe(&event);
         match event {
             RemoteEvent::Connected => {
                 tracing::info!("head tracking connected");
             }
+            RemoteEvent::SnapshotComplete { .. } => {
+                let (Some(named), Some(mgr)) = (named, self.fluree.ledger_manager()) else {
+                    return;
+                };
+                if named.missed_refresh {
+                    tracing::info!("erasures changed on the remote while disconnected; refreshing");
+                    self.cas.invalidate().await;
+                    self.fluree.refresh_ledgers().await;
+                }
+                for id in mgr.cached_aliases().await {
+                    let covered = self.ledgers.is_empty() || self.ledgers.contains(&id);
+                    if covered && !named.ledgers.contains(&id) {
+                        tracing::info!(ledger_id = %id, "ledger retracted on the remote while disconnected");
+                        self.fluree.disconnect_ledger(&id).await;
+                    }
+                }
+            }
             RemoteEvent::LedgerUpdated(record) => {
+                self.fluree.observe_nameservice_record(&record);
                 let change = HeadChange {
                     ledger_id: record.ledger_id.to_string(),
                     commit_t: record.commit_t,
@@ -223,9 +251,14 @@ impl HeadSink for PeerHeadSink {
                 }
                 self.registry.notify(&change);
             }
-            RemoteEvent::LedgerRetracted { ledger_id } => {
+            RemoteEvent::LedgerRetracted { ledger_id, .. } => {
                 tracing::info!(ledger_id = %ledger_id, "ledger retracted on the remote");
                 self.fluree.disconnect_ledger(&ledger_id).await;
+            }
+            RemoteEvent::LedgerRefresh { ledger_id, .. } => {
+                tracing::info!(ledger_id = %ledger_id, "ledger history changed on the remote");
+                self.cas.invalidate().await;
+                self.fluree.refresh_ledger(&ledger_id).await;
             }
             RemoteEvent::GraphSourceUpdated(record) => {
                 tracing::debug!(graph_source_id = %record.graph_source_id, "graph-source head event ignored (unsupported in the browser peer)");
@@ -386,13 +419,22 @@ mod tests {
         assert_eq!(record.commit_t, before_t, "the rebase keeps the branch's t");
         assert_ne!(record.commit_head_id, before_head, "on another line");
 
+        // A ledger update reads nothing through the browser's block cache.
+        let mock = Arc::new(Mutex::new(crate::cas::tests::MockState::default()));
+        let (cas, io, driver) =
+            crate::cas::tests::storage_with(&mock, &crate::BrowserIoConfig::default());
         let sink = PeerHeadSink {
             fluree: peer.clone(),
+            cas,
             registry: Arc::new(HeadRegistry::default()),
+            ledgers: Vec::new(),
+            snapshot: SnapshotTracker::new(),
         };
         sink.on_event(RemoteEvent::LedgerUpdated(record.clone()))
             .await;
         assert_eq!(cached_head().await.1, record.commit_head_id);
+        io.shutdown();
+        driver.await.unwrap();
     }
 
     #[test]

@@ -28,14 +28,18 @@
 //! - [`build::commit_chain`]: Commit chain walking
 
 mod build;
+pub use build::rebuild::clear_rebuild_residue;
 pub mod config;
 pub mod drop;
 pub mod error;
+pub mod fence;
 pub mod fuel;
 pub mod fulltext_hook;
 pub mod gc;
+pub mod handoff;
 /// The per-(graph, property) cardinality sketch: the stats kernel's
-/// 256-register HyperLogLog. Persisted by [`stats::sketch_cas`].
+/// 256-register HyperLogLog. Persisted in the statistics store
+/// (`fluree_db_binary_index::format::stats_store`).
 pub mod hll {
     pub use fluree_db_stats::Hll256 as HllSketch256;
 }
@@ -47,23 +51,29 @@ pub mod stats;
 
 // Re-export main types
 pub use config::{
-    AttachmentEventCoverage, AttachmentEventsProvider, ConfiguredFulltextProperty,
-    ConfiguredFulltextScope, FulltextConfigProvider, IndexerConfig, WarmCacheSource,
+    ConfiguredFulltextProperty, ConfiguredFulltextScope, IndexerConfig, LedgerConfigProvider,
+    LedgerIndexingConfig, StatsCompactionPolicy, SuppressedHistory, WarmCacheSource,
     DEFAULT_CATCHUP_INTERVAL_SECS,
 };
 pub use drop::collect_ledger_cids;
 pub use error::{IndexerError, Result};
-pub use gc::{
-    clean_garbage, current_sibling_heads, execute_sweep, nested_ledgers, nested_prefixes,
-    plan_garbage, plan_sweep, release_garbage_plan, shared_blob_policy_for,
-    shared_refs_of_branches, siblings_of, write_garbage_record, BranchIndexHead,
-    CleanGarbageConfig, CleanGarbageResult, GarbagePlan, GarbageRecord, SharedBlobPolicy,
-    SweepPlan, SweepResult, DEFAULT_HARD_MAX_OLD_INDEXES, DEFAULT_MAX_OLD_INDEXES,
-    DEFAULT_MIN_TIME_GARBAGE_MINS,
+pub use fence::{
+    FenceArbiter, FenceError, HeldWindow, IndexFence, LocalIndexFence, PublishPermit, WindowKind,
+    WindowLease,
 };
+pub use gc::{
+    clean_garbage, current_sibling_heads, execute_sweep, execute_sweep_while, nested_namespaces,
+    nested_prefixes, plan_garbage, plan_sweep, plan_sweep_with, release_garbage_plan,
+    shared_blob_policy_for, shared_refs_of_branches, siblings_of, write_garbage_record,
+    BranchIndexHead, CleanGarbageConfig, CleanGarbageResult, ExtraSweepFiles, GarbagePlan,
+    GarbageRecord, SharedBlobPolicy, SweepPlan, SweepResult, DEFAULT_HARD_MAX_OLD_INDEXES,
+    DEFAULT_MAX_OLD_INDEXES, DEFAULT_MIN_TIME_GARBAGE_MINS,
+};
+pub use handoff::IndexHandoff;
 pub use orchestrator::{
     current_index_request_correlation, with_index_request_correlation, BackgroundIndexerWorker,
-    GcGuard, IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation,
+    BuildDirectives, BuildObserver, BuildTicket, ExternalBuild, GcGuard, Housekeeping,
+    Housekeepings, IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation,
     IndexStatusSnapshot, IndexerHandle, IndexerOrchestrator, MaintenanceGuard, ReleaseWindow,
 };
 #[cfg(feature = "embedded-orchestrator")]
@@ -73,13 +83,18 @@ pub use orchestrator::{
 pub use stats::{IndexStatsHook, NoOpStatsHook, StatsArtifacts, StatsSummary};
 
 // Re-export build pipeline types
+pub use build::incremental::{
+    erase_index_events, incremental_index_erasing, ErasedEvent, IndexErasure,
+};
 pub use build::types::{UploadedDicts, UploadedIndexes};
 
 // Re-export build pipeline types
 pub use run_index::build::build_from_commits::{
-    build_indexes_from_commits, build_indexes_from_remapped_commits, BuildConfig, BuildResult,
-    CommitInput, BUILD_STAGE_LINK_RUNS, BUILD_STAGE_MERGE, BUILD_STAGE_REMAP,
+    build_indexes_from_commits, build_indexes_from_remapped_commits, intern_term_tables_over,
+    BuildConfig, BuildResult, CommitInput, BUILD_STAGE_LINK_RUNS, BUILD_STAGE_MERGE,
+    BUILD_STAGE_REMAP,
 };
+pub use run_index::build::incremental_resolve::pending_covers_range;
 
 use fluree_db_core::ContentStore;
 use fluree_db_nameservice::{IndexPublisher, NameServiceLookup};
@@ -101,6 +116,18 @@ pub struct IndexResult {
     /// `None` when the build went through the plain non-tracking API. An
     /// already-current build reports `Some(0.0)` if tracking was enabled.
     pub fuel: Option<f64>,
+    /// What the publication of this root presents, from the branch record
+    /// the build started from: a branch dropped or replaced during the
+    /// build, or reached by an erasure, refuses it.
+    pub basis: fluree_db_nameservice::WriteBasis,
+    /// The earliest `t` among the commits this build read whose txn-meta
+    /// carries retention input. Whoever publishes the root registers the
+    /// branch for retention from this `t` first: once published, the index
+    /// covers those commits, and no later build reads them again.
+    pub retention_input_from_t: Option<i64>,
+    /// The root this build wrote, for a query server in the same process to
+    /// install without reading it back. `None` for a build that wrote none.
+    pub handoff: Option<std::sync::Arc<IndexHandoff>>,
 }
 
 /// Statistics from index building
@@ -150,18 +177,27 @@ pub async fn build_index_for_record_with_tracker(
     record: &fluree_db_nameservice::NsRecord,
     mut config: IndexerConfig,
 ) -> Result<IndexResult> {
-    let content_store: std::sync::Arc<dyn ContentStore> = std::sync::Arc::new(
-        crate::fuel::MeteredContentStore::new(content_store, tracker.clone()),
-    );
+    // A query server in this process installs the root next: keep what its
+    // install reads.
+    let metered = std::sync::Arc::new(if config.warm_cache_source.is_some() {
+        crate::fuel::MeteredContentStore::recording(content_store, tracker.clone())
+    } else {
+        crate::fuel::MeteredContentStore::new(content_store, tracker.clone())
+    });
+    let content_store: std::sync::Arc<dyn ContentStore> = metered.clone();
     let ledger_id = record.ledger_id.as_str();
 
-    // If a config provider is attached, let it refresh the per-run
-    // `fulltext_configured_properties` from the live ledger state. This is
-    // the hook that keeps background / incremental indexing in sync with
-    // `f:fullTextDefaults` changes committed after process start.
-    if let Some(provider) = config.fulltext_config_provider.clone() {
-        config.fulltext_configured_properties =
-            provider.fulltext_configured_properties(ledger_id).await;
+    // If a config provider is attached, let it refresh the per-run indexing
+    // config from the live ledger state. This is the hook that keeps
+    // background / incremental indexing in sync with `f:fullTextDefaults` and
+    // `f:graphPlacement` changes committed after process start.
+    if let Some(provider) = config.ledger_config_provider.clone() {
+        let LedgerIndexingConfig {
+            fulltext_properties,
+            graph_placement,
+        } = provider.indexing_config(ledger_id).await;
+        config.fulltext_configured_properties = fulltext_properties;
+        config.graph_placement = graph_placement;
     }
     let correlation = crate::orchestrator::current_index_request_correlation();
     let span = tracing::debug_span!(
@@ -193,7 +229,8 @@ pub async fn build_index_for_record_with_tracker(
         // when tracking is enabled (no CAS work was done) so callers can
         // distinguish "no work" from "not tracked".
         if let Some(ref root_id) = record.index_head_id {
-            if record.index_t >= record.commit_t {
+            // Derived facts are folded in even when no commit is new.
+            if record.index_t >= record.commit_t && config.derived_facts.is_none() {
                 tracing::info!(
                     ledger_id = ledger_id,
                     index_t = record.index_t,
@@ -207,13 +244,28 @@ pub async fn build_index_for_record_with_tracker(
                     ledger_id: fluree_db_core::IntoLedgerId::into_ledger_id(ledger_id),
                     stats: IndexStats::default(),
                     fuel,
+                    basis: fluree_db_nameservice::WriteBasis::default(),
+                    retention_input_from_t: None,
+                    handoff: None,
                 });
             }
         }
 
-        // Try incremental indexing if conditions are met.
+        // Try incremental indexing if conditions are met. A published index
+        // of an earlier format is rebuilt in full, so no root mixes artifacts
+        // of two formats.
+        let current_format = match &record.index_head_id {
+            Some(root_id) => published_root_is_current(content_store.as_ref(), root_id).await?,
+            None => false,
+        };
+        if !current_format && record.index_head_id.is_some() {
+            tracing::info!(
+                ledger_id = ledger_id,
+                "published index is of an earlier format; using full rebuild"
+            );
+        }
         let can_incremental = config.incremental_enabled
-            && record.index_head_id.is_some()
+            && current_format
             && record.index_t > 0
             && commit_gap <= config.incremental_max_commits as i64;
 
@@ -247,8 +299,7 @@ pub async fn build_index_for_record_with_tracker(
                     );
                 }
             }
-        } else if config.incremental_enabled && record.index_head_id.is_some() && record.index_t > 0
-        {
+        } else if config.incremental_enabled && current_format && record.index_t > 0 {
             tracing::info!(
                 commit_gap = commit_gap,
                 max = config.incremental_max_commits,
@@ -276,11 +327,52 @@ pub async fn build_index_for_record_with_tracker(
     }
     .instrument(span)
     .await
+    .map(|mut result| {
+        if let (Some(handoff), Some(written)) = (result.handoff.as_mut(), metered.take_written()) {
+            std::sync::Arc::make_mut(handoff).written = written;
+        }
+        IndexResult {
+            basis: record.write_basis(),
+            ..result
+        }
+    })
 }
 
 /// Snapshot the tracker's current decimal fuel total, or `None` when fuel
 /// tracking was not enabled at this tracker (so callers can distinguish
 /// "no work" from "not tracked").
+/// Fold the commits after `record.index_t`, then `config.derived_facts`, into
+/// the root at `record.index_head_id`, incrementally only.
+///
+/// Unlike [`build_index_for_record`], a window the incremental path cannot
+/// apply is an error rather than a full rebuild: a reasoning index's fold
+/// carries only the derived facts that changed, which a rebuild from commits
+/// would not see.
+pub async fn fold_index_for_record(
+    content_store: std::sync::Arc<dyn ContentStore>,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+) -> Result<IndexResult> {
+    let tracker = fluree_db_core::tracking::Tracker::disabled();
+    let content_store: std::sync::Arc<dyn ContentStore> = std::sync::Arc::new(
+        crate::fuel::MeteredContentStore::new(content_store, tracker.clone()),
+    );
+    let root_id = record.index_head_id.as_ref().ok_or(IndexerError::NoIndex)?;
+    if !published_root_is_current(content_store.as_ref(), root_id).await? {
+        return Err(IndexerError::IncrementalAbort(
+            "the root to fold into is of an earlier format".to_string(),
+        ));
+    }
+    incremental_index(
+        content_store,
+        tracker,
+        record.ledger_id.as_str(),
+        record,
+        config,
+    )
+    .await
+}
+
 fn tally_fuel(tracker: &fluree_db_core::tracking::Tracker) -> Option<f64> {
     tracker.tally().and_then(|t| t.fuel)
 }
@@ -409,6 +501,19 @@ where
     .await
 }
 
+/// Whether the root `root_id` names is of the index format this build writes
+/// (see [`fluree_db_binary_index::format::index_root::is_current_format`]).
+async fn published_root_is_current(
+    content_store: &dyn fluree_db_core::ContentStore,
+    root_id: &fluree_db_core::ContentId,
+) -> Result<bool> {
+    let bytes = content_store
+        .get(root_id)
+        .await
+        .map_err(|e| IndexerError::StorageRead(format!("index root: {e}")))?;
+    Ok(fluree_db_binary_index::format::index_root::is_current_format(&bytes))
+}
+
 /// Build `record`'s index incrementally over its published index, as
 /// [`build_index_for_record`] tries first, but with no fallback to a full
 /// rebuild: an incremental failure is returned. For tests that must know the
@@ -420,6 +525,24 @@ pub async fn build_incremental_index_for_record(
     config: IndexerConfig,
 ) -> Result<IndexResult> {
     incremental_index(
+        content_store,
+        fluree_db_core::tracking::Tracker::disabled(),
+        record.ledger_id.as_str(),
+        record,
+        config,
+    )
+    .await
+}
+
+/// Fold a ledger's pooled delta runs into their bases at its current index
+/// `t`, with no new commits; `None` when its index holds no delta. The
+/// result publishes at an unchanged `t`, which needs an equal-`t` publish.
+pub async fn compact_pool_deltas_for_record(
+    content_store: std::sync::Arc<dyn ContentStore>,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+) -> Result<Option<IndexResult>> {
+    build::incremental::compact_pool_deltas(
         content_store,
         fluree_db_core::tracking::Tracker::disabled(),
         record.ledger_id.as_str(),
@@ -466,6 +589,7 @@ pub async fn index_novelty(
         novelty,
         config,
         replaced_cids,
+        Default::default(),
     )
     .await
 }
@@ -499,6 +623,7 @@ pub async fn upload_dicts_from_disk(
         run_dir,
         namespace_codes,
         trust_sorted_order_invariants,
+        fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES,
     )
     .await
 }
@@ -558,7 +683,12 @@ pub async fn publish_index_result(
         )))
     })?;
     publisher
-        .publish_index(&result.ledger_id, result.index_t, &result.root_id)
+        .publish_index_fenced(
+            &result.ledger_id,
+            result.basis.clone(),
+            result.index_t,
+            &result.root_id,
+        )
         .await
         .map_err(|e| IndexerError::NameService(e.to_string()))
 }
@@ -594,9 +724,10 @@ mod publish_barrier_tests {
 
     #[async_trait::async_trait]
     impl IndexPublisher for FlushesAtPublish {
-        async fn publish_index(
+        async fn publish_index_fenced(
             &self,
             _ledger_id: &str,
+            _basis: fluree_db_nameservice::WriteBasis,
             _index_t: i64,
             _index_id: &ContentId,
         ) -> fluree_db_nameservice::Result<()> {
@@ -613,7 +744,11 @@ mod publish_barrier_tests {
     async fn the_pointer_is_published_only_after_its_artifacts_are_flushed() {
         let dir = tempfile::tempdir().unwrap();
         let storage = FileStorage::new(dir.path());
-        let store = StorageContentStore::new(storage.clone(), "l:main".to_string(), "file");
+        let store = StorageContentStore::new(
+            storage.clone(),
+            fluree_db_core::StorageNamespace::parse_legacy("l:main").unwrap(),
+            "file",
+        );
         let root_id = store.put(ContentKind::IndexRoot, b"root").await.unwrap();
         store.put(ContentKind::IndexLeaf, b"leaf").await.unwrap();
         assert_eq!(storage.fsyncs_issued(), 0, "derived writes do not flush");
@@ -628,6 +763,9 @@ mod publish_barrier_tests {
             ledger_id: fluree_db_core::LedgerId::parse("l:main").unwrap(),
             stats: IndexStats::default(),
             fuel: None,
+            retention_input_from_t: None,
+            basis: fluree_db_nameservice::WriteBasis::default(),
+            handoff: None,
         };
         publish_index_result(&store, &publisher, &result)
             .await

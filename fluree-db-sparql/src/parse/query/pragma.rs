@@ -19,6 +19,7 @@ const NAMES: &[(&str, Form)] = &[
     ("reasoning-max-seconds", Form::Query),
     ("reasoning-max-memory-mb", Form::Query),
     ("reasoning-time", Form::Query),
+    ("reasoning-freshness", Form::Query),
     ("include-system-facts", Form::Query),
     ("union-default-graph", Form::Query),
     ("min-t", Form::Query),
@@ -105,6 +106,14 @@ impl Request<'_> {
             });
         };
         match (form, self.is_update) {
+            // A write evaluates no reasoning: say so, since an update whose
+            // WHERE names a derived fact otherwise just matches nothing.
+            (Form::Query, true) if name.starts_with("reasoning") => {
+                return Err(format!(
+                    "pragma `{name}` applies to queries, not updates: a write does not \
+                     evaluate reasoning, so an update's WHERE matches stored facts only"
+                ))
+            }
             (Form::Query, true) => {
                 return Err(format!("pragma `{name}` applies to queries, not updates"))
             }
@@ -124,6 +133,7 @@ impl Request<'_> {
             "reasoning-max-seconds" => pragmas.reasoning_max_seconds = Some(value.to_string()),
             "reasoning-max-memory-mb" => pragmas.reasoning_max_memory_mb = Some(value.to_string()),
             "reasoning-time" => pragmas.reasoning_time = Some(value.to_string()),
+            "reasoning-freshness" => pragmas.reasoning_freshness = Some(value.to_string()),
             "include-system-facts" => pragmas.include_system_facts = Some(boolean(name, value)?),
             "union-default-graph" => pragmas.union_default_graph = Some(boolean(name, value)?),
             "min-t" => {

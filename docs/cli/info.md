@@ -29,6 +29,7 @@ For ledgers, displays:
 - Ledger ID, branch, and type
 - Current transaction number (t)
 - Commit and index details
+- A warning when the ledger holds edge annotations and its index was built by a release before RDF 1.2 triple-term links: those annotations cannot be read until [`fluree reindex`](reindex.md). The `ledger-info` JSON carries `"needs-link-reindex": true` in its `ledger` block for the same case.
 
 For graph sources (Iceberg, R2RML, BM25, etc.), displays:
 - Name, branch, and type
@@ -78,6 +79,14 @@ Commit t:       5
 Commit ID:      bafybeig...
 Index t:        5
 Index ID:       bafybeig...
+```
+
+A branch with [permanent erasures](../transactions/permanent-erasure.md) adds how many it has and
+how many have had their files deleted from this storage, then each of the others with its state:
+
+```
+Erasures:       2 (1 with their files deleted)
+  removal-67f8aa8c03c6a21c28966570: files not yet deleted
 ```
 
 When the ledger config is in a state that does not do what it appears to, the

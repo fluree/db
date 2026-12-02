@@ -11,30 +11,34 @@
 //! Only INSERT/DELETE templates are parsed here, which generate flakes rather
 //! than match patterns.
 
+use super::edge_annotations::{lower_expanded, Clause, Lowering};
 use super::txn_meta::extract_txn_meta;
 use crate::error::{Result, TransactError};
 use crate::ir::{
     AddressName, GraphName, GraphScope, GraphSel, InlineValues, TemplateGraph, TemplateTerm,
-    TripleTemplate, Txn, TxnOpts, TxnType, WriteGraphs,
+    TemplateTripleTerm, TripleTemplate, Txn, TxnOpts, TxnType, WriteGraphs,
 };
 use crate::namespace::NamespaceRegistry;
 use fluree_db_core::dataset_ref::GraphIri;
+use fluree_db_core::list_index;
 use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::FlakeValue;
+use fluree_db_query::parse::options::REASONING_KEYS;
 use fluree_db_query::parse::{
     parse_where_with_counters, JsonLdParseCtx, JsonLdParsePolicy, PathAliasMap, UnresolvedQuery,
 };
 use fluree_db_query::VarRegistry;
 use fluree_graph_json_ld::{
-    classify_graph_value, expand_with_context_policy, is_keyword_form, node_graph, parse_context,
-    GraphValue, NodeGraph, ParsedContext,
+    classify_graph_value, expand_with_context_policy, expand_with_root_context, iri_named_graph,
+    is_keyword_form, node_graph, parse_context, GraphValue, NodeGraph, ParsedContext,
 };
 use fluree_vocab::{
     rdf::{self, TYPE},
     rdf_names,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Parse a JSON-LD transaction into the Transaction IR
@@ -126,104 +130,92 @@ fn parse_rooted(
     // and leaves the caller believing its data was checked. Whether they
     // apply is decided at staging (override control, policy scope).
     read_body_constraints(json, &mut opts)?;
-    refuse_query_only_opts(json)?;
+    refuse_query_only_opts(json, txn_type)?;
 
-    // M1: lower `@annotation` / `@edge` / `@reifies` into the seven-fact
-    // `f:reifies*` system encoding before JSON-LD expansion, refusing every
-    // deferred shape (literal-valued annotations, multi-triple reifiers,
-    // annotation-of-annotation). Only the lowering needs the payload clone,
-    // and only when an `@annotation` / `@edge` / `@reifies` block is
-    // present: a large non-annotated transaction skips the clone and both
-    // rewrite walks entirely.
-    //
-    // Reserved predicates are refused in what the user wrote, by the IRIs the
-    // parser resolves: an ordinary document on the expansion the parser makes
-    // anyway, an annotated one as written, not as the lowering rewrites it,
-    // since the lowering adds statements of its own.
+    // The document's top-level context, read once: every stage below
+    // resolves against it, and the expander does not apply it again.
+    let root = top_context(json)
+        .map_err(|e| TransactError::Parse(format!("failed to parse @context: {e}")))?;
+
+    // Each clause is expanded once. Reserved predicates are refused in that
+    // expansion, which is the document as written, by the IRIs the parser
+    // writes; then the annotations in it are lowered, from the same IRIs. An
+    // update's `where` and `values` get the check a query's clauses get.
     let annotated = super::edge_annotations::document_has_annotation_keys(json);
-    // An update's `where` and `values` go to the query parser, not the
-    // expander: they get the check a query's clauses get.
     if matches!(txn_type, TxnType::Update) {
-        let context = extract_context(json)?;
         for clause in ["where", "values"] {
             if let Some(value) = json.get(clause) {
-                fluree_db_query::parse::reject_reserved_iris_in_clause(value, &context)
+                fluree_db_query::parse::reject_reserved_iris_in_clause(value, &root)
                     .map_err(|e| TransactError::UnsupportedFeature(e.to_string()))?;
             }
         }
     }
+    let pass = ExpandedPass::for_document(annotated, lpg_mode);
 
-    // Two-pass lowering for UPDATE transactions:
-    //
-    // 1. The delete-clause pre-pass rewrites `@annotation` blocks inside
-    //    `delete:` into explicit `f:reifies*` retract templates so the
-    //    assertion-shaped lowering below doesn't synthesize spurious
-    //    sibling nodes. Insert / Upsert paths skip it — their docs carry no
-    //    `delete` key, so it would be a structural no-op anyway.
-    // 2. The standard assertion-shaped lowering rewrites the rest. Both
-    //    passes synthesize `f:reifies*` IRIs internally, which is why the
-    //    reserved-predicate check reads the document as written, not the
-    //    lowered copy.
-    let lowered = if annotated {
-        let top_ctx = super::edge_annotations::top_level_context(json)?;
-        let mut lowered = json.clone();
-        let update = matches!(txn_type, TxnType::Update);
-        if update {
-            super::edge_annotations::lower_delete_annotation_blocks(&mut lowered)?;
-        }
-        super::edge_annotations::lower_edge_annotations_unchecked(
-            &mut lowered,
-            &top_ctx,
-            lpg_mode,
-        )?;
-        // After the lowering, which refuses some documents for a reason of
-        // its own; the check reads the document as written, by the context
-        // the parser reads it with.
-        let context = extract_context(json)?;
-        let data = if update {
-            std::borrow::Cow::Borrowed(json)
-        } else {
-            strip_opts_for_expansion(json, &context)?
-        };
-        super::edge_annotations::refuse_reserved_iris_in_document(&data, &context, update)?;
-        std::borrow::Cow::Owned(lowered)
-    } else {
-        std::borrow::Cow::Borrowed(json)
-    };
-
-    let txn = match txn_type {
+    let mut txn = match txn_type {
         TxnType::Insert | TxnType::Upsert => parse_data(
-            &lowered,
-            !annotated,
+            json,
+            &root,
+            pass,
             txn_type,
             opts,
             ns_registry,
             ledger_id,
             request_graph,
         )?,
-        TxnType::Update => parse_update(&lowered, !annotated, opts, ns_registry, ledger_id)?,
+        TxnType::Update => parse_update(json, &root, pass, opts, ns_registry, ledger_id)?,
     };
     if annotated {
         refuse_annotations_under_a_variable_graph(&txn.insert_templates)?;
         refuse_annotations_under_a_variable_graph(&txn.delete_templates)?;
+        super::edge_annotations::fold_slots_into_links(&mut txn.insert_templates)?;
+        super::edge_annotations::fold_slots_into_links(&mut txn.delete_templates)?;
     }
     Ok(txn)
 }
 
-/// Refuse a query option in a transaction's `opts`: `unionDefaultGraph`
-/// widens a query's default graph, and an update's `where` reads the default
-/// graph alone, so the option is refused rather than ignored, as a SPARQL
-/// update refuses the `union-default-graph` pragma.
-fn refuse_query_only_opts(json: &Value) -> Result<()> {
-    let union = json
-        .as_object()
-        .and_then(|m| m.get("opts"))
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("unionDefaultGraph"));
-    if union.is_some() {
+/// Refuse a query option in a transaction rather than ignore it, as a SPARQL
+/// update refuses the matching pragma.
+///
+/// - `opts.unionDefaultGraph` widens a query's default graph, and an update's
+///   `where` reads the default graph alone.
+/// - The reasoning keys a query reads ([`REASONING_KEYS`]: `reasoning`,
+///   `rules`, `ontology`, `reasoningBudget`, `reasoningTime`,
+///   `reasoningFreshness`) choose what a
+///   query derives, and a write evaluates no reasoning: an update's `where`
+///   matches stored facts only. Ignored, such a key made an update whose
+///   `where` names a derived fact match nothing and commit nothing, which
+///   reads exactly like "the rules derived nothing". The keys are refused in
+///   `opts` on every write, and at the top level of an update, whose
+///   top-level keys are the request's own; an insert's or upsert's top-level
+///   keys are its data. Any value is refused, `"reasoning": "none"`
+///   included, as the SPARQL pragma is and `opts.unionDefaultGraph` is even
+///   as `false`: should writes ever evaluate reasoning, accepting `none` then
+///   breaks no one, where refusing it later would.
+fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
+    let Some(body) = json.as_object() else {
+        return Ok(());
+    };
+    let opts = body.get("opts").and_then(Value::as_object);
+    if opts.is_some_and(|o| o.contains_key("unionDefaultGraph")) {
         return Err(TransactError::Parse(
             "opts.unionDefaultGraph applies to queries, not updates".to_string(),
         ));
+    }
+    let top_level = matches!(txn_type, TxnType::Update).then_some(body);
+    for (prefix, keys) in [("", top_level), ("opts.", opts)] {
+        let Some(keys) = keys else {
+            continue;
+        };
+        for &key in REASONING_KEYS {
+            if !keys.contains_key(key) {
+                continue;
+            }
+            return Err(TransactError::Parse(format!(
+                "`{prefix}{key}` applies to queries, not updates: a write does not \
+                 evaluate reasoning, so an update's where clause matches stored facts only"
+            )));
+        }
     }
     Ok(())
 }
@@ -343,6 +335,9 @@ pub fn parse_graph_insert(
     ledger_id: &str,
 ) -> Result<Txn> {
     if is_empty_document(json) {
+        // Nothing to parse, but the request's options still count: a query
+        // option here is refused, as it is on a document with nodes.
+        refuse_query_only_opts(json, TxnType::Insert)?;
         let mut txn = Txn::insert().with_opts(opts);
         if let GraphName::Iri(iri) = request_graph_name(graph)? {
             txn.write_graphs.insert(iri.as_str().to_string());
@@ -421,25 +416,28 @@ fn names_a_node(expanded: &Value) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn parse_data(
     json: &Value,
-    refuse_reserved: bool,
+    context: &ParsedContext,
+    pass: ExpandedPass,
     txn_type: TxnType,
     opts: TxnOpts,
     ns_registry: &mut NamespaceRegistry,
     ledger_id: &str,
     request_graph: Option<&GraphSel>,
 ) -> Result<Txn> {
-    let context = extract_context(json)?;
     let strict = strict_compact_iri(&opts, json);
 
     // Extract transaction metadata (only from envelope-form documents with @graph)
-    let txn_meta = extract_txn_meta(json, &context, ns_registry, strict)?;
+    let txn_meta = extract_txn_meta(json, context, ns_registry, strict)?;
 
     // Strip top-level `opts` so it is not expanded as data (single-object form)
-    let json_for_expand = strip_opts_for_expansion(json, &context)?;
-    let expanded = expand_with_context_policy(&json_for_expand, &context, strict)?;
-    if refuse_reserved {
-        super::edge_annotations::refuse_reserved_iris(&expanded)?;
-    }
+    let json_for_expand = strip_opts_for_expansion(json, context)?;
+    let mut expanded = expand_with_root_context(&json_for_expand, context, strict)?;
+    let mut lowering = pass.lowering(0);
+    check_and_lower(
+        &mut expanded,
+        lowering.as_mut().map(|l| (Clause::Assert, l)),
+        None,
+    )?;
 
     let no_aliases = HashMap::new();
     let mut blanks = BlankIssuer::default();
@@ -451,7 +449,7 @@ fn parse_data(
             None => GraphScope::default_graph(),
         };
         let mut ctx = TemplateParseCtx::new(
-            &context,
+            context,
             &mut vars,
             ns_registry,
             false,
@@ -508,7 +506,8 @@ fn parse_data(
 /// the ledger's database for IRI encoding.
 fn parse_update(
     json: &Value,
-    refuse_reserved: bool,
+    context: &ParsedContext,
+    pass: ExpandedPass,
     opts: TxnOpts,
     ns_registry: &mut NamespaceRegistry,
     ledger_id: &str,
@@ -527,13 +526,10 @@ fn parse_update(
         ));
     }
 
-    // Parse context from the outer document
-    let context = extract_context(json)?;
-
     let strict = strict_compact_iri(&opts, json);
 
     // Extract transaction metadata (only from envelope-form documents with @graph)
-    let txn_meta = extract_txn_meta(json, &context, ns_registry, strict)?;
+    let txn_meta = extract_txn_meta(json, context, ns_registry, strict)?;
 
     // Optional WHERE dataset scoping using query-style dataset keys.
     // - `from.graph` (or `"from": "<graph IRI>"`, or `"from": ["<g1>", "<g2>"]`) scopes WHERE
@@ -541,7 +537,7 @@ fn parse_update(
     // - `fromNamed` (or legacy `from-named`) restricts visible named graphs for WHERE (USING NAMED equivalent)
     let where_named_graphs = parse_update_where_named_graphs(
         obj.get("fromNamed").or_else(|| obj.get("from-named")),
-        &context,
+        context,
     )?;
     refuse_from_named_name_collisions(where_named_graphs.as_deref().unwrap_or_default())?;
     let from_named_aliases: HashMap<String, String> = where_named_graphs
@@ -553,22 +549,28 @@ fn parse_update(
         })
         .unwrap_or_default();
 
-    let has_where = obj.get("where").is_some();
-    let has_values = obj.get("values").is_some();
-    let allow_object_vars = has_where || has_values;
-    let object_var_parsing = allow_object_vars && opts.object_var_parsing.unwrap_or(true);
+    // A `?` string in a template's value position is a variable when the
+    // `where` or `values` mentions its name, and otherwise the string itself.
+    let object_var_parsing = opts.object_var_parsing.unwrap_or(true);
+    let mut mentioned = HashSet::new();
+    for binder in [obj.get("where"), obj.get("values")].into_iter().flatten() {
+        collect_var_mentions(binder, &mut mentioned);
+    }
 
     // The template clauses and VALUES share one blank-node issuer; they are
     // parsed a second time only when a user `_:bN` label collided with an
     // anonymous node's (see `BlankIssuer`).
     let mut blanks = BlankIssuer::default();
-    let clauses = loop {
+    let mut clauses = loop {
         let clauses = parse_update_clauses(
             obj,
-            &context,
+            context,
             strict,
-            refuse_reserved,
-            object_var_parsing,
+            pass,
+            ValueVars {
+                enabled: object_var_parsing,
+                mentioned: Some(&mentioned),
+            },
             &from_named_aliases,
             ns_registry,
             ledger_id,
@@ -578,9 +580,13 @@ fn parse_update(
             break clauses;
         }
     };
+    let where_val = with_patterns(
+        obj.get("where"),
+        std::mem::take(&mut clauses.where_patterns),
+    );
 
     let where_default_graph_iris =
-        parse_update_where_default_graph_iris(obj.get("from"), &context, &from_named_aliases)?
+        parse_update_where_default_graph_iris(obj.get("from"), context, &from_named_aliases)?
             .unwrap_or_else(|| clauses.template_root_iri.iter().cloned().collect());
     // A where node's `"@graph": "default"` names the ledger's default graph,
     // as a template's does. When the WHERE reads another default graph, the
@@ -591,39 +597,41 @@ fn parse_update(
     // This reuses full pattern support (OPTIONAL, UNION, FILTER, etc.)
     // Variables remain as strings in UnresolvedPattern; they'll be assigned VarIds
     // during lowering in stage.rs using the same VarRegistry as INSERT/DELETE.
-    let (where_patterns, reads_ledger_default_by_name) = if let Some(where_val) = obj.get("where") {
-        let mut query = UnresolvedQuery::new(context.clone());
-        let mut subject_counter: u32 = 0;
-        let mut nested_counter: u32 = 0;
-        let parse_policy = JsonLdParsePolicy {
-            strict_compact_iri: strict,
-        };
-        // Graph names in the WHERE resolve as in the templates: this ledger's
-        // keywords, the same `fromNamed` aliases, and `default` for the
-        // ledger's default graph. A `["graph", …]` name the update's
-        // `fromNamed` spells is that alias, even where it reads as a compact
-        // IRI; any other compact IRI expands.
-        let ctx = JsonLdParseCtx::new(context.clone(), PathAliasMap::new(), parse_policy)
-            .with_graph_names(fluree_db_query::parse::GraphNameEnv {
-                ledger_id: Some(ledger_id.to_string()),
-                aliases: from_named_aliases.clone(),
-                default_by_name,
-            })
-            .with_dataset_names(from_named_aliases.keys().cloned().collect());
-        parse_where_with_counters(
-            where_val,
-            &ctx,
-            &mut query,
-            &mut subject_counter,
-            &mut nested_counter,
-            object_var_parsing,
-        )
-        .map_err(|e| TransactError::Parse(format!("WHERE clause: {e}")))?;
+    let (where_patterns, reads_ledger_default_by_name) =
+        if let Some(where_val) = where_val.as_deref() {
+            let mut query = UnresolvedQuery::new(context.clone());
+            let mut subject_counter: u32 = 0;
+            let mut nested_counter: u32 = 0;
+            let parse_policy = JsonLdParsePolicy {
+                strict_compact_iri: strict,
+            };
+            // Graph names in the WHERE resolve as in the templates: this ledger's
+            // keywords, the same `fromNamed` aliases, and `default` for the
+            // ledger's default graph. A `["graph", …]` name the update's
+            // `fromNamed` spells is that alias, even where it reads as a compact
+            // IRI; any other compact IRI expands.
+            let ctx = JsonLdParseCtx::new(context.clone(), PathAliasMap::new(), parse_policy)
+                .with_graph_names(fluree_db_query::parse::GraphNameEnv {
+                    ledger_id: Some(ledger_id.to_string()),
+                    aliases: from_named_aliases.clone(),
+                    default_by_name,
+                })
+                .with_dataset_names(from_named_aliases.keys().cloned().collect());
+            parse_where_with_counters(
+                where_val,
+                &ctx,
+                &mut query,
+                &mut subject_counter,
+                &mut nested_counter,
+                object_var_parsing,
+            )
+            .map_err(|e| TransactError::Parse(format!("WHERE clause: {e}")))?;
 
-        (query.patterns, ctx.reads_ledger_default())
-    } else {
-        (Vec::new(), false)
-    };
+            (query.patterns, ctx.reads_ledger_default())
+        } else {
+            (Vec::new(), false)
+        };
+    refuse_unbound_template_vars(&clauses, [where_val.as_deref(), obj.get("values")])?;
 
     let mut txn = Txn::update()
         .with_wheres(where_patterns)
@@ -640,6 +648,95 @@ fn parse_update(
         txn = txn.with_values(values);
     }
     Ok(txn)
+}
+
+/// Refuse a variable in an update's templates that its `where` and `values`
+/// (`binders`) never mention. A value is such a variable only when they
+/// mention it ([`ValueVars`]), so what is left is a node, a property, a type
+/// or a graph: an IRI, which cannot start with `?`, that nothing can bind,
+/// whose statements would silently never be written. A mention anywhere
+/// counts, a filter or bind expression's included, so a variable the `where`
+/// may bind is never refused; one it leaves unbound in a solution drops its
+/// statements there, as in SPARQL.
+fn refuse_unbound_template_vars(
+    clauses: &UpdateClauses,
+    binders: [Option<&Value>; 2],
+) -> Result<()> {
+    let mut mentioned = HashSet::new();
+    for value in binders.into_iter().flatten() {
+        collect_var_mentions(value, &mut mentioned);
+    }
+    for (clause, templates) in [("delete", &clauses.delete), ("insert", &clauses.insert)] {
+        for template in templates {
+            let mut unbound: Option<&str> = None;
+            let mut check = |v: fluree_db_query::VarId| {
+                let name = clauses.vars.name(v);
+                if unbound.is_none() && !mentioned.contains(name) {
+                    unbound = Some(name);
+                }
+            };
+            for term in [&template.subject, &template.predicate, &template.object] {
+                term.for_each_leaf(&mut |leaf| {
+                    if let TemplateTerm::Var(v) = leaf {
+                        check(*v);
+                    }
+                });
+            }
+            if let TemplateGraph::Var(v) = &template.graph {
+                check(*v);
+            }
+            if let Some(name) = unbound {
+                return Err(TransactError::Parse(format!(
+                    "{name} in the update's {clause} is not in its where or values, so nothing \
+                     binds it; an IRI cannot start with \"?\""
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every `?name` token in `value`'s strings and keys, and each whole string
+/// that starts with `?`.
+fn collect_var_mentions(value: &Value, out: &mut std::collections::HashSet<String>) {
+    fn mentions(text: &str, out: &mut std::collections::HashSet<String>) {
+        if text.starts_with('?') {
+            out.insert(text.to_string());
+        }
+        let delimiter = |c: char| c.is_whitespace() || "()[]{},;\"'".contains(c);
+        for token in text.split(delimiter).filter(|t| t.starts_with('?')) {
+            out.insert(token.to_string());
+        }
+    }
+    match value {
+        Value::String(text) => mentions(text, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_var_mentions(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                mentions(key, out);
+                collect_var_mentions(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An update's `where` with `patterns` (a retraction's, by selector) after
+/// its own.
+fn with_patterns(where_val: Option<&Value>, patterns: Vec<Value>) -> Option<Cow<'_, Value>> {
+    if patterns.is_empty() {
+        return where_val.map(Cow::Borrowed);
+    }
+    let items = match where_val {
+        None => patterns,
+        Some(Value::Array(items)) => items.iter().cloned().chain(patterns).collect(),
+        Some(other) => std::iter::once(other.clone()).chain(patterns).collect(),
+    };
+    Some(Cow::Owned(Value::Array(items)))
 }
 
 /// Whether an update's WHERE, reading `iris` as its default graph (empty:
@@ -671,6 +768,8 @@ struct UpdateClauses {
     delete: Vec<TripleTemplate>,
     insert: Vec<TripleTemplate>,
     values: Option<InlineValues>,
+    /// The `where` patterns the delete's retractions by selector bind with.
+    where_patterns: Vec<Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,8 +777,8 @@ fn parse_update_clauses(
     obj: &serde_json::Map<String, Value>,
     context: &ParsedContext,
     strict: bool,
-    refuse_reserved: bool,
-    object_var_parsing: bool,
+    pass: ExpandedPass,
+    value_vars: ValueVars<'_>,
     from_named_aliases: &HashMap<String, String>,
     ns_registry: &mut NamespaceRegistry,
     ledger_id: &str,
@@ -687,6 +786,7 @@ fn parse_update_clauses(
 ) -> Result<UpdateClauses> {
     let mut vars = VarRegistry::new();
     let mut write_graphs = WriteGraphs::new();
+    let mut lowering = pass.lowering(super::edge_annotations::next_synth_var_index(obj));
 
     // Optional transaction-level default graph (SPARQL `WITH`): the root scope
     // of both template clauses, and the WHERE's default graph unless `from`
@@ -736,7 +836,7 @@ fn parse_update_clauses(
             context,
             &mut vars,
             ns_registry,
-            object_var_parsing,
+            value_vars.enabled,
             strict,
             &mut write_graphs,
             from_named_aliases,
@@ -744,7 +844,8 @@ fn parse_update_clauses(
             GraphRole::UpdateTemplate,
             blanks,
         );
-        ctx.refuse_reserved = refuse_reserved;
+        ctx.value_vars = value_vars;
+        ctx.lowering = lowering.as_mut().map(|l| (Clause::Retract, l));
         let templates = parse_update_templates_with_ctx(delete_val, &template_root, &mut ctx)?;
         // Blank nodes are not allowed in delete templates (mirrors SPARQL 1.1
         // Update §19.8 note 8 on the JSON-LD surface): a blank node denotes a
@@ -776,6 +877,26 @@ fn parse_update_clauses(
         Vec::new()
     };
 
+    // The delete's retractions by selector bind in `where` patterns of their
+    // own, which the insert may read too.
+    let with_retractions = lowering
+        .as_ref()
+        .filter(|l| !l.where_patterns().is_empty())
+        .map(|l| {
+            let mut mentioned = value_vars.mentioned.cloned().unwrap_or_default();
+            for pattern in l.where_patterns() {
+                collect_var_mentions(pattern, &mut mentioned);
+            }
+            mentioned
+        });
+    let insert_vars = match &with_retractions {
+        Some(mentioned) => ValueVars {
+            mentioned: Some(mentioned),
+            ..value_vars
+        },
+        None => value_vars,
+    };
+
     // Parse INSERT clause
     let insert = if let Some(insert_val) = obj.get("insert") {
         validate_type_fields(insert_val)?;
@@ -783,7 +904,7 @@ fn parse_update_clauses(
             context,
             &mut vars,
             ns_registry,
-            object_var_parsing,
+            insert_vars.enabled,
             strict,
             &mut write_graphs,
             from_named_aliases,
@@ -791,7 +912,8 @@ fn parse_update_clauses(
             GraphRole::UpdateTemplate,
             blanks,
         );
-        ctx.refuse_reserved = refuse_reserved;
+        ctx.value_vars = insert_vars;
+        ctx.lowering = lowering.as_mut().map(|l| (Clause::Assert, l));
         let templates = parse_update_templates_with_ctx(insert_val, &template_root, &mut ctx)?;
         if templates.is_empty() {
             // As with delete: `"insert": []` is a no-op, an empty node is not.
@@ -828,6 +950,9 @@ fn parse_update_clauses(
         delete,
         insert,
         values,
+        where_patterns: lowering
+            .map(Lowering::into_where_patterns)
+            .unwrap_or_default(),
     })
 }
 
@@ -1141,11 +1266,78 @@ pub(crate) enum GraphRole {
     UpdateDefault,
 }
 
+/// What a clause's expansion goes through before its statements are built:
+/// reserved predicates are refused in what the user wrote, and then, in a
+/// document with annotations, the annotations are lowered.
+#[derive(Clone, Copy, Debug)]
+enum ExpandedPass {
+    Check,
+    /// [`Self::Check`], then the lowering (`lpg_mode`: `opts.lpgEdgeLifecycle`).
+    CheckAndLower {
+        lpg_mode: bool,
+    },
+}
+
+impl ExpandedPass {
+    fn for_document(annotated: bool, lpg_mode: bool) -> Self {
+        if annotated {
+            Self::CheckAndLower { lpg_mode }
+        } else {
+            Self::Check
+        }
+    }
+
+    /// The lowering this pass runs, its retractions' variables numbered from
+    /// `first_var`.
+    fn lowering(self, first_var: u32) -> Option<Lowering> {
+        match self {
+            Self::Check => None,
+            Self::CheckAndLower { lpg_mode } => Some(Lowering::new(lpg_mode, first_var)),
+        }
+    }
+}
+
+/// Refuse reserved predicates in `expanded`, a clause as written, then lower
+/// its annotations as the clause `lowering` names, when there is one. `graph`
+/// is the graph the clause is written in.
+fn check_and_lower(
+    expanded: &mut Value,
+    lowering: Option<(Clause, &mut Lowering)>,
+    graph: Option<&str>,
+) -> Result<()> {
+    super::edge_annotations::refuse_reserved_iris(expanded)?;
+    match lowering {
+        Some((clause, lowering)) => lower_expanded(expanded, clause, graph, lowering),
+        None => Ok(()),
+    }
+}
+
+/// Which `?` strings in a template's value positions are variables.
+#[derive(Clone, Copy, Debug)]
+struct ValueVars<'a> {
+    /// Off for data (an insert, an upsert) and under
+    /// `opts.objectVarParsing: false`: every value is the string written.
+    enabled: bool,
+    /// In an update, the names its `where` and `values` mention
+    /// ([`collect_var_mentions`]): only one of them is a variable, so a value
+    /// that merely starts with `?` is the string. `None` reads every `?`
+    /// name as a variable.
+    mentioned: Option<&'a HashSet<String>>,
+}
+
+impl ValueVars<'_> {
+    fn is_var(self, value: &str) -> bool {
+        self.enabled
+            && value.starts_with('?')
+            && self.mentioned.is_none_or(|names| names.contains(value))
+    }
+}
+
 struct TemplateParseCtx<'a> {
     context: &'a ParsedContext,
     vars: &'a mut VarRegistry,
     ns_registry: &'a mut NamespaceRegistry,
-    object_var_parsing: bool,
+    value_vars: ValueVars<'a>,
     strict_compact_iri: bool,
     write_graphs: &'a mut WriteGraphs,
     from_named_aliases: &'a HashMap<String, String>,
@@ -1158,8 +1350,9 @@ struct TemplateParseCtx<'a> {
     fixed_root: Option<GraphScope>,
     /// The document's anonymous-node labels.
     blanks: &'a mut BlankIssuer,
-    /// Refuse reserved predicates in what this clause expands to.
-    refuse_reserved: bool,
+    /// The lowering this clause's annotations go through, as the clause
+    /// they are in.
+    lowering: Option<(Clause, &'a mut Lowering)>,
 }
 
 impl<'a> TemplateParseCtx<'a> {
@@ -1180,7 +1373,10 @@ impl<'a> TemplateParseCtx<'a> {
             context,
             vars,
             ns_registry,
-            object_var_parsing,
+            value_vars: ValueVars {
+                enabled: object_var_parsing,
+                mentioned: None,
+            },
             strict_compact_iri,
             write_graphs,
             from_named_aliases,
@@ -1188,16 +1384,17 @@ impl<'a> TemplateParseCtx<'a> {
             role,
             fixed_root: None,
             blanks,
-            refuse_reserved: false,
+            lowering: None,
         }
     }
 
-    /// Expand a JSON-LD document, respecting strict policy.
-    fn expand_document(&self, json: &Value) -> std::result::Result<Value, TransactError> {
-        let expanded = expand_with_context_policy(json, self.context, self.strict_compact_iri)?;
-        if self.refuse_reserved {
-            super::edge_annotations::refuse_reserved_iris(&expanded)?;
-        }
+    /// Expand a clause, respecting strict policy, then check it and lower its
+    /// annotations ([`check_and_lower`]). `graph` is the graph it is written
+    /// in.
+    fn expand_document(&mut self, json: &Value, graph: Option<&str>) -> Result<Value> {
+        let mut expanded = expand_with_context_policy(json, self.context, self.strict_compact_iri)?;
+        let lowering = self.lowering.as_mut().map(|(c, l)| (*c, &mut **l));
+        check_and_lower(&mut expanded, lowering, graph)?;
         Ok(expanded)
     }
 
@@ -1216,10 +1413,11 @@ impl<'a> TemplateParseCtx<'a> {
     }
 
     /// The scope of a JSON-LD named graph's content: the graph `name`, the
-    /// owning node's (expanded) `@id` ([`node_graph`] has checked it is not
-    /// a blank node or a variable), names. It must be an absolute IRI or an
-    /// address of this ledger. The name is checked even for empty content;
-    /// `None` then, so an empty graph is not registered as a write target.
+    /// owning node's (expanded) `@id` ([`node_graph`] and [`iri_named_graph`]
+    /// have checked it is not a variable or a blank node), names. It must be
+    /// an absolute IRI or an address of this ledger. The name is checked even
+    /// for empty content; `None` then, so an empty graph is not registered as
+    /// a write target.
     fn named_graph_scope(&mut self, name: &str, empty: bool) -> Result<Option<GraphScope>> {
         if self.fixed_root.is_some() {
             return Err(TransactError::Parse(
@@ -1340,14 +1538,17 @@ pub(crate) fn named_graph(raw: &str, iri: &str, ledger_id: &str) -> Result<Graph
 /// stored data). Stable `_:fdb-` ids never appear here — the term parsers
 /// resolve them to constant `TemplateTerm::Sid`s.
 fn first_blank_node_in_templates(templates: &[TripleTemplate]) -> Option<&str> {
-    templates.iter().find_map(|t| {
-        [&t.subject, &t.predicate, &t.object]
-            .into_iter()
-            .find_map(|term| match term {
-                TemplateTerm::BlankNode(label) => Some(label.as_str()),
-                _ => None,
-            })
-    })
+    let mut found = None;
+    for t in templates {
+        for term in [&t.subject, &t.predicate, &t.object] {
+            term.for_each_leaf(&mut |leaf| {
+                if let (None, TemplateTerm::BlankNode(label)) = (found, leaf) {
+                    found = Some(label.as_str());
+                }
+            });
+        }
+    }
+    found
 }
 
 /// The `["graph", <name>, <pattern>]` template item, as `(name, pattern)`.
@@ -1381,30 +1582,33 @@ fn parse_update_templates_with_ctx(
                     ));
                 };
                 let scope = ctx.selector_scope(raw)?;
-                let expanded = ctx.expand_document(pattern)?;
+                let expanded = ctx.expand_document(pattern, Some(raw))?;
                 parse_expanded_nodes(&expanded, &scope, ctx, &mut out)?;
                 continue;
             }
             plain_items.push(item.clone());
         }
         if !plain_items.is_empty() {
-            let expanded = ctx.expand_document(&Value::Array(plain_items))?;
+            let expanded = ctx.expand_document(&Value::Array(plain_items), None)?;
             parse_expanded_nodes(&expanded, root, ctx, &mut out)?;
         }
         return Ok(out);
     }
 
-    let expanded = ctx.expand_document(val)?;
+    let expanded = ctx.expand_document(val, None)?;
     parse_expanded_nodes(&expanded, root, ctx, &mut out)?;
     Ok(out)
 }
 
-/// Extract and parse the @context from a JSON-LD document
-fn extract_context(json: &Value) -> Result<ParsedContext> {
-    if let Some(ctx_val) = json.get("@context") {
-        Ok(parse_context(&normalize_context_value(ctx_val))?)
-    } else {
-        Ok(ParsedContext::new())
+/// The document's top-level `@context`, as every stage of the parser reads
+/// it.
+fn top_context(json: &Value) -> fluree_graph_json_ld::Result<ParsedContext> {
+    match json.get("@context") {
+        Some(ctx_val) => {
+            fluree_graph_json_ld::note_lone_base(ctx_val);
+            parse_context(ctx_val)
+        }
+        None => Ok(ParsedContext::new()),
     }
 }
 
@@ -1513,19 +1717,6 @@ fn expand_datatype_iri_with_policy(
 
 fn expand_builtin_xsd_datatype(local: &str) -> Option<&'static str> {
     fluree_vocab::datatype::KnownDatatype::from_xsd_local(local).map(|dt| dt.canonical_form())
-}
-
-fn normalize_context_value(context_val: &Value) -> Value {
-    if let Value::Object(map) = context_val {
-        if let Some(base) = map.get("@base") {
-            if !map.contains_key("@vocab") {
-                let mut out = map.clone();
-                out.insert("@vocab".to_string(), base.clone());
-                return Value::Object(out);
-            }
-        }
-    }
-    context_val.clone()
 }
 
 /// Validate that any `@type` fields are strings (IRI) or arrays of strings.
@@ -1663,10 +1854,8 @@ fn parse_values_cell(
         )),
         Value::Bool(b) => Ok(TemplateTerm::Value(FlakeValue::Boolean(*b))),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(TemplateTerm::Value(FlakeValue::Long(i)))
-            } else if let Some(f) = n.as_f64() {
-                Ok(TemplateTerm::Value(FlakeValue::Double(f)))
+            if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                Ok(TemplateTerm::Value(value))
             } else {
                 Err(TransactError::Parse(format!(
                     "Unsupported number type in values: {n}"
@@ -1690,7 +1879,6 @@ fn parse_values_cell(
                     blanks.note_user_label(&expanded);
                     return Ok(TemplateTerm::BlankNode(expanded.to_string()));
                 }
-                super::edge_annotations::refuse_reserved_predicate(&expanded)?;
                 return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
             }
 
@@ -1707,7 +1895,6 @@ fn parse_values_cell(
                     })?;
                     let (expanded, _) =
                         fluree_graph_json_ld::details_with_policy(id_str, context, strict)?;
-                    super::edge_annotations::refuse_reserved_predicate(&expanded)?;
                     return Ok(TemplateTerm::Sid(ns_registry.sid_for_iri(&expanded)));
                 }
 
@@ -1719,10 +1906,8 @@ fn parse_values_cell(
             match value_val {
                 Value::String(s) => Ok(TemplateTerm::Value(FlakeValue::String(s.clone()))),
                 Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        Ok(TemplateTerm::Value(FlakeValue::Long(i)))
-                    } else if let Some(f) = n.as_f64() {
-                        Ok(TemplateTerm::Value(FlakeValue::Double(f)))
+                    if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                        Ok(TemplateTerm::Value(value))
                     } else {
                         Err(TransactError::Parse(format!(
                             "Unsupported number type in values: {n}"
@@ -1810,6 +1995,7 @@ fn parse_expanded_object_with_ctx(
             &own_scope
         }
         NodeGraph::NamedGraph { name, content } => {
+            let name = iri_named_graph(name).map_err(TransactError::Parse)?;
             named_graph_content = Some((name, content));
             scope
         }
@@ -1875,6 +2061,7 @@ fn parse_expanded_object_with_ctx(
                         None,
                         None,
                         None,
+                        false,
                     );
                 } else {
                     return Err(TransactError::Parse(format!(
@@ -1911,6 +2098,7 @@ fn parse_expanded_object_with_ctx(
                 parsed_value.dtc,
                 parsed_value.list_index,
                 parsed_value.list_id,
+                parsed_value.list_nested,
             );
         }
     }
@@ -2009,6 +2197,7 @@ fn parse_reverse_properties(
                     None,
                     None,
                     None,
+                    false,
                 );
             }
         }
@@ -2083,6 +2272,8 @@ struct ParsedValue {
     list_index: Option<i32>,
     /// The `@list` this value is a member of (see [`TripleTemplate::list_id`]).
     list_id: Option<u32>,
+    /// Whether that list holds lists (see [`TripleTemplate::list_nested`]).
+    list_nested: bool,
 }
 
 impl ParsedValue {
@@ -2092,6 +2283,7 @@ impl ParsedValue {
             dtc: None,
             list_index: None,
             list_id: None,
+            list_nested: false,
         }
     }
 
@@ -2158,6 +2350,15 @@ fn parse_expanded_value_with_ctx(
 ) -> Result<ParsedValue> {
     match value {
         Value::Object(obj) => {
+            if let Some(Value::Object(term)) = obj.get("@id") {
+                if obj.len() > 1 {
+                    return Err(TransactError::Parse(
+                        "a triple term ({\"@id\": {...}}) is a value and cannot carry properties"
+                            .to_string(),
+                    ));
+                }
+                return parse_expanded_triple_term_with_ctx(term, scope, ctx);
+            }
             // Check for @id (reference)
             if let Some(id) = obj.get("@id") {
                 // If the object has additional keys, materialize it as a nested node.
@@ -2178,7 +2379,7 @@ fn parse_expanded_value_with_ctx(
                     ctx.context,
                     ctx.vars,
                     ctx.ns_registry,
-                    ctx.object_var_parsing,
+                    ctx.value_vars,
                     ctx.strict_compact_iri,
                 );
             }
@@ -2233,7 +2434,7 @@ fn parse_expanded_value_with_ctx(
         // String values are literals — only `{"@id": "..."}` or a context-declared
         // `@type: "@id"` (which expansion rewrites to `{"@id": ...}`) produces an IRI reference.
         Value::String(s) => {
-            if s.starts_with('?') && ctx.object_var_parsing {
+            if ctx.value_vars.is_var(s) {
                 let var_id = ctx.vars.get_or_insert(s);
                 Ok(ParsedValue::new(TemplateTerm::Var(var_id)))
             } else {
@@ -2243,10 +2444,8 @@ fn parse_expanded_value_with_ctx(
             }
         }
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Long(i))))
-            } else if let Some(f) = n.as_f64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Double(f))))
+            if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                Ok(ParsedValue::new(TemplateTerm::Value(value)))
             } else {
                 Err(TransactError::Parse(format!(
                     "Unsupported number format: {n}"
@@ -2260,6 +2459,40 @@ fn parse_expanded_value_with_ctx(
             "Unsupported value: {value:?}"
         ))),
     }
+}
+
+/// `{"@id": {"@id": s, p: o}}`: the triple term `<<( s p o )>>`.
+fn parse_expanded_triple_term_with_ctx(
+    term: &serde_json::Map<String, Value>,
+    scope: &GraphScope,
+    ctx: &mut TemplateParseCtx<'_>,
+) -> Result<ParsedValue> {
+    let invalid = |msg: &str| TransactError::Parse(format!("triple term: {msg}"));
+    let parts = fluree_graph_json_ld::triple_term::triple_term_parts(term).map_err(invalid)?;
+    let s = parse_expanded_id_with_ctx(parts.subject, ctx)?;
+    let key = parts.predicate;
+    let values = parts.object;
+    let p = if key.starts_with('?') {
+        TemplateTerm::Var(ctx.vars.get_or_insert(key))
+    } else {
+        TemplateTerm::Sid(ctx.ns_registry.sid_for_iri(key))
+    };
+    // A node with properties would assert them; a list or another term is
+    // not one object.
+    let mut asserted = Vec::new();
+    let mut objects = parse_expanded_objects_with_ctx(values, scope, ctx, &mut asserted)?;
+    let o = match objects.pop() {
+        Some(o) if objects.is_empty() && asserted.is_empty() && o.list_index.is_none() => o,
+        _ => return Err(invalid("it must describe exactly one triple")),
+    };
+    Ok(ParsedValue::new(TemplateTerm::TripleTerm(Box::new(
+        TemplateTripleTerm {
+            s,
+            p,
+            o: o.term,
+            dtc: o.dtc,
+        },
+    ))))
 }
 
 // Compatibility wrapper used by unit tests.
@@ -2313,7 +2546,7 @@ fn parse_literal_value_with_meta(
     context: &ParsedContext,
     vars: &mut VarRegistry,
     ns_registry: &mut NamespaceRegistry,
-    object_var_parsing: bool,
+    value_vars: ValueVars<'_>,
     strict: bool,
 ) -> Result<ParsedValue> {
     // Check for @type first - always route through typed coercion when present
@@ -2325,12 +2558,12 @@ fn parse_literal_value_with_meta(
             if type_iri == "@json" || expanded_type == rdf::JSON {
                 // A template variable, written bare or as the JSON string a
                 // `@json`-typed term serializes it to.
-                if let (true, Value::String(s)) = (object_var_parsing, val) {
+                if let Value::String(s) = val {
                     let name = s
                         .strip_prefix('"')
                         .and_then(|rest| rest.strip_suffix('"'))
                         .unwrap_or(s);
-                    if name.starts_with('?') && !name.contains(['"', '\\']) {
+                    if value_vars.is_var(name) && !name.contains(['"', '\\']) {
                         let var_id = vars.get_or_insert(name);
                         return Ok(ParsedValue::new(TemplateTerm::Var(var_id)));
                     }
@@ -2368,7 +2601,7 @@ fn parse_literal_value_with_meta(
     match val {
         Value::String(s) => {
             // Check if it's a variable - allow in @value for transaction WHERE patterns
-            if s.starts_with('?') && object_var_parsing {
+            if value_vars.is_var(s) {
                 let var_id = vars.get_or_insert(s);
                 return Ok(ParsedValue::new(TemplateTerm::Var(var_id)));
             }
@@ -2393,10 +2626,8 @@ fn parse_literal_value_with_meta(
         }
         Value::Number(n) => {
             // No explicit type - infer from JSON number
-            if let Some(i) = n.as_i64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Long(i))))
-            } else if let Some(f) = n.as_f64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Double(f))))
+            if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                Ok(ParsedValue::new(TemplateTerm::Value(value)))
             } else {
                 Err(TransactError::Parse(format!(
                     "Unsupported number in @value: {n}"
@@ -2540,17 +2771,71 @@ fn parse_list_values_with_ctx(
         ))]);
     }
 
-    // Parse each item with its index
+    // Parse each item with its index; a list holding lists is a tree, each
+    // value a leaf carrying its shape (`fluree_db_core::list_index`).
     let list = ctx.blanks.issue_list();
-    let mut results = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let mut parsed = parse_single_list_item_with_ctx(item, scope, ctx, out)?;
-        parsed.list_index = Some(index as i32);
-        parsed.list_id = Some(list);
-        results.push(parsed);
+    let tree = parse_list_items_with_ctx(items, scope, ctx, out)?;
+    if !list_index::holds_list(&tree) {
+        let mut results = Vec::with_capacity(tree.len());
+        for (index, item) in tree.into_iter().enumerate() {
+            let list_index::Item::Value(mut parsed) = item else {
+                unreachable!("a list holding no list holds values")
+            };
+            parsed.list_index = Some(index as i32);
+            parsed.list_id = Some(list);
+            results.push(parsed);
+        }
+        return Ok(results);
     }
+    let nil = ctx.ns_registry.sid_for_iri(rdf::NIL);
+    let leaves = list_index::leaves(tree, || ParsedValue::new(TemplateTerm::Sid(nil.clone())))
+        .map_err(|limit| {
+            TransactError::Parse(match limit {
+                list_index::TreeLimit::Depth => format!(
+                    "a @list nests lists more than {} deep",
+                    list_index::MAX_DEPTH
+                ),
+                list_index::TreeLimit::Leaves => format!(
+                    "a @list holding lists holds more than {} values",
+                    list_index::MAX_LEAVES
+                ),
+            })
+        })?;
+    Ok(leaves
+        .into_iter()
+        .map(|(mut parsed, leaf)| {
+            parsed.list_index = Some(leaf.nested_position());
+            parsed.list_id = Some(list);
+            parsed.list_nested = true;
+            parsed
+        })
+        .collect())
+}
 
-    Ok(results)
+/// The items of a `@list` array, each `@list` among them a list of its own.
+fn parse_list_items_with_ctx(
+    items: &[Value],
+    scope: &GraphScope,
+    ctx: &mut TemplateParseCtx<'_>,
+    out: &mut Vec<TripleTemplate>,
+) -> Result<Vec<list_index::Item<ParsedValue>>> {
+    let mut tree = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_object().and_then(|o| o.get("@list")) {
+            Some(Value::Array(inner)) => tree.push(list_index::Item::List(
+                parse_list_items_with_ctx(inner, scope, ctx, out)?,
+            )),
+            Some(_) => {
+                return Err(TransactError::Parse(
+                    "@list must contain an array".to_string(),
+                ))
+            }
+            None => tree.push(list_index::Item::Value(parse_single_list_item_with_ctx(
+                item, scope, ctx, out,
+            )?)),
+        }
+    }
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -2616,10 +2901,8 @@ fn parse_single_list_item_with_ctx(
             }
         }
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Long(i))))
-            } else if let Some(f) = n.as_f64() {
-                Ok(ParsedValue::new(TemplateTerm::Value(FlakeValue::Double(f))))
+            if let Some(value) = fluree_db_core::coerce::json_number_value(n) {
+                Ok(ParsedValue::new(TemplateTerm::Value(value)))
             } else {
                 Err(TransactError::Parse(format!(
                     "Unsupported number in list: {n}"
@@ -2893,7 +3176,8 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            true,
+            &top_context(&json).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -2918,7 +3202,8 @@ mod tests {
         });
         let err = parse_update(
             &cypher_envelope,
-            true,
+            &top_context(&cypher_envelope).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -2936,7 +3221,8 @@ mod tests {
         });
         let err = parse_update(
             &where_only,
-            true,
+            &top_context(&where_only).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -2954,7 +3240,8 @@ mod tests {
         });
         let txn = parse_update(
             &explicit_empty_delete,
-            true,
+            &top_context(&explicit_empty_delete).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -2982,7 +3269,8 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            true,
+            &top_context(&json).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -3013,7 +3301,8 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            true,
+            &top_context(&json).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -3044,7 +3333,8 @@ mod tests {
 
         let txn = parse_update(
             &json,
-            true,
+            &top_context(&json).unwrap(),
+            ExpandedPass::Check,
             TxnOpts::default(),
             &mut ns_registry,
             TEST_LEDGER,
@@ -4625,6 +4915,184 @@ mod tests {
         }
     }
 
+    /// A sample value for each reasoning key a query reads. Listing every key
+    /// of [`REASONING_KEYS`] is checked, so a key the query parser gains is
+    /// refused on a write and tested here before it ships.
+    fn reasoning_samples() -> Vec<(&'static str, Value)> {
+        let samples = vec![
+            ("reasoning", json!("datalog")),
+            (
+                "rules",
+                json!([{
+                    "@context": {"ex": "http://example.org/"},
+                    "where": {"@id": "?a", "@type": "ex:Account"},
+                    "insert": {"@id": "?a", "@type": "ex:Candidate"}
+                }]),
+            ),
+            ("ontology", json!({"@graph": []})),
+            ("reasoningBudget", json!({"maxFacts": 10})),
+            ("reasoningTime", json!("2026-01-01T00:00:00Z")),
+            ("reasoningFreshness", json!("exact")),
+        ];
+        let mut listed: Vec<&str> = samples.iter().map(|(key, _)| *key).collect();
+        let mut keys = REASONING_KEYS.to_vec();
+        listed.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(listed, keys, "list a sample for every reasoning key");
+        samples
+    }
+
+    /// The update the issue reports: its where names a fact only a rule
+    /// derives, so without reasoning it matches nothing.
+    fn derived_fact_update(extra: Value) -> Value {
+        let mut doc = json!({
+            "@context": {"ex": "http://example.org/"},
+            "where": {"@id": "?a", "@type": "ex:Candidate"},
+            "insert": {"@id": "?a", "ex:flagged": true}
+        });
+        doc.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        doc
+    }
+
+    fn assert_refused_as_reasoning(result: Result<Txn>, shown: &str, what: &str) {
+        let err = match result {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("{what}: a reasoning key on a write must be refused"),
+        };
+        assert!(
+            err.starts_with("Parse error: ")
+                && err.contains(&format!("`{shown}` applies to queries, not updates"))
+                && err.contains("does not evaluate reasoning"),
+            "{what}: {err}"
+        );
+    }
+
+    /// A write evaluates no reasoning, so every reasoning key a query reads is
+    /// refused on one rather than ignored: at the top level of an update and
+    /// in `opts` on an update, an insert and an upsert.
+    #[test]
+    fn writes_refuse_reasoning_keys() {
+        for (key, value) in reasoning_samples() {
+            let top = derived_fact_update(json!({ key: value.clone() }));
+            assert_refused_as_reasoning(parse_doc(&top, TxnType::Update), key, "update, top level");
+
+            let in_opts = derived_fact_update(json!({"opts": { key: value.clone() }}));
+            let shown = format!("opts.{key}");
+            assert_refused_as_reasoning(
+                parse_doc(&in_opts, TxnType::Update),
+                &shown,
+                "update, opts",
+            );
+
+            for txn_type in [TxnType::Insert, TxnType::Upsert] {
+                let data = json!({
+                    "@context": {"ex": "http://example.org/"},
+                    "opts": { key: value.clone() },
+                    "@id": "ex:a",
+                    "ex:p": 1
+                });
+                assert_refused_as_reasoning(
+                    parse_doc(&data, txn_type),
+                    &shown,
+                    &format!("{txn_type:?}, opts"),
+                );
+                let envelope = json!({
+                    "@context": {"ex": "http://example.org/"},
+                    "opts": { key: value.clone() },
+                    "@graph": [{"@id": "ex:a", "ex:p": 1}]
+                });
+                assert_refused_as_reasoning(
+                    parse_doc(&envelope, txn_type),
+                    &shown,
+                    &format!("{txn_type:?} envelope, opts"),
+                );
+            }
+
+            // Graph insert and graph sync parse through the same funnel, and
+            // check an empty document's options before skipping its parse.
+            let data = json!({
+                "@context": {"ex": "http://example.org/"},
+                "opts": { key: value.clone() },
+                "@id": "ex:a",
+                "ex:p": 1
+            });
+            let empty = json!({"opts": { key: value.clone() }, "@graph": []});
+            let target = GraphSel::Graph(G.to_string());
+            let mut ns = test_registry();
+            for (doc, what) in [(&data, "a node"), (&empty, "an empty @graph")] {
+                assert_refused_as_reasoning(
+                    parse_graph_insert(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph insert of {what}, opts"),
+                );
+                assert_refused_as_reasoning(
+                    parse_sync_transaction(doc, &target, TxnOpts::default(), &mut ns, TEST_LEDGER),
+                    &shown,
+                    &format!("graph sync of {what}, opts"),
+                );
+            }
+        }
+    }
+
+    /// A reasoning key is refused whatever its value: `"none"`, which asks for
+    /// what a write does anyway, and values a query reads as no request at all
+    /// (`null`) or as no mode (`["none"]`), as well as real modes. This
+    /// matches the SPARQL pragma, refused on an update whatever its value.
+    #[test]
+    fn writes_refuse_reasoning_whatever_its_value() {
+        for value in [
+            json!("none"),
+            json!("NONE"),
+            json!(null),
+            json!(["none"]),
+            json!("rdfs"),
+            json!(["rdfs", "owl2ql"]),
+            json!("not-a-mode"),
+            json!(true),
+        ] {
+            let top = derived_fact_update(json!({"reasoning": value.clone()}));
+            assert_refused_as_reasoning(
+                parse_doc(&top, TxnType::Update),
+                "reasoning",
+                &format!("update, top level, {value}"),
+            );
+            let in_opts = derived_fact_update(json!({"opts": {"reasoning": value.clone()}}));
+            assert_refused_as_reasoning(
+                parse_doc(&in_opts, TxnType::Update),
+                "opts.reasoning",
+                &format!("update, opts, {value}"),
+            );
+            let insert = json!({
+                "@context": {"ex": "http://example.org/"},
+                "opts": {"reasoning": value.clone()},
+                "@id": "ex:a",
+                "ex:p": 1
+            });
+            assert_refused_as_reasoning(
+                parse_doc(&insert, TxnType::Insert),
+                "opts.reasoning",
+                &format!("insert, opts, {value}"),
+            );
+        }
+    }
+
+    /// An insert's top-level keys are its data: a node's `reasoning` property
+    /// is a triple like any other, not a request for reasoning.
+    #[test]
+    fn an_insert_property_named_reasoning_is_data() {
+        for txn_type in [TxnType::Insert, TxnType::Upsert] {
+            let doc = json!({
+                "@context": {"reasoning": "http://example.org/reasoning"},
+                "@id": "http://example.org/a",
+                "reasoning": "datalog"
+            });
+            let txn = parse_doc(&doc, txn_type).expect("a property named reasoning");
+            assert_eq!(txn.insert_templates.len(), 1, "{txn_type:?}");
+        }
+    }
+
     /// L-B14/L-B16: every refusal this change introduces renders with a
     /// "Parse error: " or "JSON-LD error: " prefix, the classes clients map
     /// to a 400.
@@ -4731,30 +5199,30 @@ mod tests {
         matches!(&t.predicate, TemplateTerm::Sid(s) if &*s.name == local)
     }
 
-    /// The graphs of the edge `ex:worksFor`, of every `f:reifies*` statement,
-    /// and the `f:reifiesGraph` objects, from one parsed document.
-    fn annotation_graphs(txn: &Txn) -> (Vec<TemplateGraph>, Vec<TemplateGraph>, Vec<String>) {
-        let edge: Vec<TemplateGraph> = txn
-            .insert_templates
-            .iter()
-            .filter(|t| is_pred(t, "worksFor"))
-            .map(|t| t.graph.clone())
-            .collect();
-        let bundle: Vec<TemplateGraph> = txn
-            .insert_templates
-            .iter()
-            .filter(
-                |t| matches!(&t.predicate, TemplateTerm::Sid(s) if s.name.starts_with("reifies")),
+    /// The graphs of the edge `ex:worksFor`, of the `rdf:reifies` links
+    /// naming it, and of the annotation's own `ex:role`, from one parsed
+    /// document.
+    fn annotation_graphs(
+        txn: &Txn,
+    ) -> (Vec<TemplateGraph>, Vec<TemplateGraph>, Vec<TemplateGraph>) {
+        let graphs = |keep: &dyn Fn(&TripleTemplate) -> bool| -> Vec<TemplateGraph> {
+            txn.insert_templates
+                .iter()
+                .filter(|t| keep(t))
+                .map(|t| t.graph.clone())
+                .collect()
+        };
+        let edge = graphs(&|t| is_pred(t, "worksFor"));
+        let links = graphs(&|t| {
+            matches!(
+                (&t.predicate, &t.object),
+                (TemplateTerm::Sid(p), TemplateTerm::TripleTerm(term))
+                    if fluree_db_core::is_rdf_reifies(p)
+                        && matches!(&term.p, TemplateTerm::Sid(tp) if &*tp.name == "worksFor")
             )
-            .map(|t| t.graph.clone())
-            .collect();
-        let anchors: Vec<String> = txn
-            .insert_templates
-            .iter()
-            .filter(|t| is_pred(t, "reifiesGraph"))
-            .map(|t| sid_local(&t.object))
-            .collect();
-        (edge, bundle, anchors)
+        });
+        let role = graphs(&|t| is_pred(t, "role"));
+        (edge, links, role)
     }
 
     fn annotated_edge() -> Value {
@@ -4762,11 +5230,11 @@ mod tests {
     }
 
     /// A1, A2, A3, a node selector, and named-graph content: the edge, its
-    /// bundle, and the bundle's `f:reifiesGraph` all name the same graph. A1
-    /// used to be refused (the bundle carried no anchor); A2 and A3 wrote the
-    /// bundle to the default graph without one.
+    /// annotation's `rdf:reifies` link, and the annotation's own statements
+    /// all land in the same graph. A1 used to be refused; A2 and A3 wrote the
+    /// annotation to the default graph.
     #[test]
-    fn annotation_bundle_lands_in_and_names_the_edge_graph() {
+    fn annotation_link_lands_in_the_edge_graph() {
         let ctx = json!({"ex": "http://example.org/"});
         let cases: Vec<(&str, TxnType, Value)> = vec![
             (
@@ -4805,24 +5273,17 @@ mod tests {
         ];
         for (what, txn_type, doc) in cases {
             let txn = parse_doc(&doc, txn_type).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let (edge, bundle, anchors) = annotation_graphs(&txn);
+            let (edge, links, role) = annotation_graphs(&txn);
             assert_eq!(edge, [in_graph(G)], "{what}: the edge");
-            assert!(
-                !bundle.is_empty() && bundle.iter().all(|g| *g == in_graph(G)),
-                "{what}: the bundle {bundle:?}"
-            );
-            assert_eq!(
-                anchors,
-                ["g"],
-                "{what}: exactly one anchor, naming the graph"
-            );
+            assert_eq!(links, [in_graph(G)], "{what}: exactly one link, beside it");
+            assert_eq!(role, [in_graph(G)], "{what}: the annotation");
         }
     }
 
     /// At an insert document's root a bare `graph` key is the transaction's
     /// routing key, which the parser strips, not a graph selector: the
-    /// annotation lowering must not scope the edge's bundle by it either, or
-    /// the bundle would land in a graph its edge is not in.
+    /// annotation lowering must not scope the edge's annotation by it either,
+    /// or the annotation would land in a graph its edge is not in.
     #[test]
     fn root_graph_routing_key_does_not_scope_annotations() {
         let doc = json!({
@@ -4832,27 +5293,24 @@ mod tests {
             "ex:worksFor": annotated_edge()
         });
         let txn = parse_doc(&doc, TxnType::Insert).expect("parse");
-        let (edge, bundle, anchors) = annotation_graphs(&txn);
+        let (edge, links, role) = annotation_graphs(&txn);
         assert_eq!(edge, [TemplateGraph::Default], "the edge");
-        assert!(
-            !bundle.is_empty() && bundle.iter().all(|g| *g == TemplateGraph::Default),
-            "the bundle {bundle:?}"
-        );
-        assert!(anchors.is_empty(), "no anchor: {anchors:?}");
+        assert_eq!(links, [TemplateGraph::Default], "the link");
+        assert_eq!(role, [TemplateGraph::Default], "the annotation");
     }
 
-    /// A default-graph edge's bundle has no anchor (absence means default).
+    /// A default-graph edge's annotation is in the default graph.
     #[test]
-    fn default_graph_annotation_has_no_anchor() {
+    fn default_graph_annotation_stays_in_the_default_graph() {
         let doc = json!({
             "@context": {"ex": "http://example.org/"},
             "@id": "ex:alice",
             "ex:worksFor": annotated_edge()
         });
-        let (edge, bundle, anchors) = annotation_graphs(&parse_doc(&doc, TxnType::Insert).unwrap());
+        let (edge, links, role) = annotation_graphs(&parse_doc(&doc, TxnType::Insert).unwrap());
         assert_eq!(edge, [TemplateGraph::Default]);
-        assert!(bundle.iter().all(|g| *g == TemplateGraph::Default));
-        assert!(anchors.is_empty());
+        assert_eq!(links, [TemplateGraph::Default]);
+        assert_eq!(role, [TemplateGraph::Default]);
     }
 
     /// W8: an annotation on a named graph's own property stays with the
@@ -4866,18 +5324,15 @@ mod tests {
             "ex:worksFor": annotated_edge(),
             "@graph": [{"@id": "ex:a", "ex:p": 1}]
         });
-        let (edge, bundle, anchors) = annotation_graphs(&parse_doc(&doc, TxnType::Insert).unwrap());
+        let (edge, links, role) = annotation_graphs(&parse_doc(&doc, TxnType::Insert).unwrap());
         assert_eq!(edge, [TemplateGraph::Default]);
-        assert!(
-            bundle.iter().all(|g| *g == TemplateGraph::Default),
-            "{bundle:?}"
-        );
-        assert!(anchors.is_empty());
+        assert_eq!(links, [TemplateGraph::Default]);
+        assert_eq!(role, [TemplateGraph::Default]);
     }
 
-    /// Graph insert: the bundle lands in the request graph and names it.
+    /// Graph insert: the annotation and its link land in the request graph.
     #[test]
-    fn graph_insert_anchors_bundles_to_the_request_graph() {
+    fn graph_insert_puts_annotation_links_in_the_request_graph() {
         let mut ns = test_registry();
         let doc = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:alice", "ex:worksFor": annotated_edge()});
         let txn = parse_graph_insert(
@@ -4888,10 +5343,10 @@ mod tests {
             TEST_LEDGER,
         )
         .unwrap();
-        let (edge, bundle, anchors) = annotation_graphs(&txn);
+        let (edge, links, role) = annotation_graphs(&txn);
         assert_eq!(edge, [in_graph(G)]);
-        assert!(bundle.iter().all(|g| *g == in_graph(G)));
-        assert_eq!(anchors, ["g"]);
+        assert_eq!(links, [in_graph(G)]);
+        assert_eq!(role, [in_graph(G)]);
     }
 
     /// An edge annotation under a variable graph is refused while parsing,
@@ -4922,12 +5377,11 @@ mod tests {
     /// (`@included`), so the parser writes both in one scope. For every
     /// document shape that scopes an edge (a node selector, a named-graph
     /// object, an envelope, a `["graph", …]` item, an update's `graph` key,
-    /// a nested node with its own selector, a reverse term), every reifier's
-    /// `(f:reifiesSubject, f:reifiesPredicate)` is an asserted edge in the
-    /// reifier's own graph.
+    /// a nested node with its own selector, a reverse term), every
+    /// `rdf:reifies` link names an edge asserted in the link's own graph.
     #[test]
-    fn annotation_bundles_land_beside_their_edges() {
-        use rustc_hash::{FxHashMap, FxHashSet};
+    fn annotation_links_land_beside_their_edges() {
+        use rustc_hash::FxHashSet;
         let ctx = json!({"ex": "http://example.org/", "childOf": {"@reverse": "ex:child"}});
         let ann = json!({"ex:since": 2020});
         let edge = |extra: Value| {
@@ -4997,112 +5451,474 @@ mod tests {
             let templates = &txn.insert_templates;
             // Terms and graphs by their debug form: test-only keys.
             let key = |v: &dyn std::fmt::Debug| format!("{v:?}");
-            let mut subjects: FxHashMap<(String, String), String> = FxHashMap::default();
-            let mut predicates: FxHashMap<(String, String), String> = FxHashMap::default();
+            let mut links: Vec<(String, String, String)> = Vec::new();
             let mut edges: FxHashSet<(String, String, String)> = FxHashSet::default();
             for t in templates {
-                let (s, g) = (key(&t.subject), key(&t.graph));
-                match &t.predicate {
-                    TemplateTerm::Sid(p) if crate::ir::is_reifies_subject(p) => {
-                        subjects.insert((s, g), key(&t.object));
+                let g = key(&t.graph);
+                match (&t.predicate, &t.object) {
+                    (TemplateTerm::Sid(p), TemplateTerm::TripleTerm(term))
+                        if fluree_db_core::is_rdf_reifies(p) =>
+                    {
+                        links.push((key(&term.s), key(&term.p), g));
                     }
-                    TemplateTerm::Sid(p) if &*p.name == fluree_vocab::db::REIFIES_PREDICATE => {
-                        predicates.insert((s, g), key(&t.object));
-                    }
-                    p => {
-                        edges.insert((s, key(p), g));
+                    (p, _) => {
+                        edges.insert((key(&t.subject), key(p), g));
                     }
                 }
             }
-            assert!(!subjects.is_empty(), "{what}: a reifier was written");
-            for ((reifier, graph), s) in &subjects {
-                let p = &predicates[&(reifier.clone(), graph.clone())];
+            assert!(!links.is_empty(), "{what}: a link was written");
+            for (s, p, graph) in &links {
                 assert!(
                     edges.contains(&(s.clone(), p.clone(), graph.clone())),
-                    "{what}: the reifier in {graph} has no edge {s} {p} there"
+                    "{what}: the link in {graph} names {s} {p}, not asserted there"
                 );
             }
         }
     }
 
-    /// The checks a transaction gets before it is parsed read each key as the
-    /// expander resolves it, whatever context rule names it: the document's
-    /// `@base` read as its `@vocab`, a node's `context`, a property's or a
-    /// type's scoped context, in data, in an update's clauses and in an
-    /// annotation's body. An IRI an update's `values` binds is read the same
-    /// way.
+    /// A lone `@base` resolves references only, for the parser's checks and
+    /// the parser alike: a key under it is a plain name, whatever the base.
     #[test]
-    fn checks_read_keys_as_the_expander_resolves_them() {
-        let ns = fluree_vocab::fluree::DB;
-        let local = fluree_vocab::db::REIFIES_SUBJECT;
-        let reserved = fluree_vocab::reifies_iris::SUBJECT;
-        let ex = "http://example.org/";
-        let b = json!({"@id": "http://example.org/b"});
-        let scoped = json!({"ex": ex, "q": {"@id": "ex:q", "@context": {"x": reserved}}});
-        let typed = json!({"ex": ex, "T": {"@id": "ex:T", "@context": {"x": reserved}}});
+    fn a_lone_base_leaves_keys_plain_names() {
+        let f = fluree_vocab::fluree::DB;
+        let p = fluree_vocab::db::REIFIES_SUBJECT;
+        let edge = |key: &str| json!({"@id": "http://example.org/alice", key: {"@id": "http://example.org/bob"}});
+        let based = |base: &str, key: &str| {
+            let mut doc = edge(key);
+            doc["@context"] = json!({"@base": base});
+            doc
+        };
         let cases = [
+            (TxnType::Insert, based(f, p)),
+            (TxnType::Upsert, based(f, p)),
             (
                 TxnType::Insert,
-                json!({"@context": {"@base": ns}, "@id": "http://example.org/a", local: b}),
-            ),
-            (
-                TxnType::Insert,
-                json!({"@context": {"ex": ex}, "@id": "ex:a",
-                       "ex:q": {"@id": "ex:c", "context": {"x": reserved}, "x": b}}),
-            ),
-            (
-                TxnType::Insert,
-                json!({"@context": scoped, "@id": "ex:a", "q": {"@id": "ex:c", "x": b}}),
-            ),
-            (
-                TxnType::Upsert,
-                json!({"@context": typed, "@id": "ex:a", "@type": "T", "x": b}),
+                json!({"@context": {"@base": f}, "@graph": [edge(p)]}),
             ),
             (
                 TxnType::Update,
-                json!({"@context": scoped, "insert": {"@id": "ex:a", "q": {"@id": "ex:c", "x": b}}}),
-            ),
-            (
-                TxnType::Insert,
-                json!({"@context": {"@base": ns}, "@id": "http://example.org/a",
-                       "http://example.org/p": {"@id": "http://example.org/c", "@annotation": {local: b}}}),
-            ),
-            (
-                TxnType::Insert,
-                json!({"@context": {"@base": ns}, "@id": "http://example.org/a",
-                       "http://example.org/p": {"@value": "v", "@annotation": {local: b}}}),
-            ),
-            (
-                TxnType::Update,
-                json!({"@context": {"ex": ex},
-                       "where": {"@id": "?r", reserved: {"@id": "?s"}},
-                       "insert": {"@id": "ex:x", "ex:saw": {"@id": "?s"}}}),
-            ),
-            (
-                TxnType::Update,
-                json!({"@context": {"x": reserved},
-                       "where": {"@id": "?s", "x": "?o"},
-                       "insert": {"@id": "http://example.org/a", "http://example.org/saw": "?o"}}),
-            ),
-            (
-                TxnType::Update,
-                json!({"values": ["?p", [{"@id": reserved}]],
-                       "insert": {"@id": "http://example.org/a", "?p": b}}),
-            ),
-            (
-                TxnType::Update,
-                json!({"values": ["?p", [{"@value": reserved, "@type": "@id"}]],
-                       "insert": {"@id": "http://example.org/a", "?p": b}}),
+                json!({"@context": {"@base": f}, "insert": edge(p)}),
             ),
         ];
-        let accepted: Vec<String> = cases
-            .into_iter()
-            .filter_map(|(txn_type, doc)| match parse_doc(&doc, txn_type) {
-                Err(e) if e.to_string().contains(local) => None,
-                Err(e) => Some(format!("{doc}: refused for another reason: {e}")),
-                Ok(_) => Some(format!("{doc}: accepted")),
+        for (txn_type, doc) in cases {
+            let mut ns = test_registry();
+            let txn = parse_transaction(&doc, txn_type, TxnOpts::default(), &mut ns, TEST_LEDGER)
+                .unwrap_or_else(|e| panic!("{doc}: {e}"));
+            let plain = ns.sid_for_iri(p);
+            assert!(
+                txn.insert_templates
+                    .iter()
+                    .all(|t| matches!(&t.predicate, TemplateTerm::Sid(s) if *s == plain)),
+                "{doc}: {:?}",
+                txn.insert_templates
+            );
+        }
+
+        let doc = based("http://example.org/", "knows");
+        let mut ns = test_registry();
+        let txn = parse_transaction(
+            &doc,
+            TxnType::Insert,
+            TxnOpts::default(),
+            &mut ns,
+            TEST_LEDGER,
+        )
+        .unwrap();
+        let plain = ns.sid_for_iri("knows");
+        assert!(matches!(
+            txn.insert_templates.as_slice(),
+            [t] if matches!(&t.predicate, TemplateTerm::Sid(s) if *s == plain)
+        ));
+    }
+
+    /// Only `@context` is a context. A `context` key is data, so a prefix it
+    /// defines resolves nothing.
+    #[test]
+    fn a_context_key_is_not_a_context() {
+        let doc = json!({
+            "context": {"ex": "http://example.org/"},
+            "@id": "http://example.org/alice",
+            "ex:knows": {"@id": "http://example.org/bob"}
+        });
+        let err = parse_doc(&doc, TxnType::Insert).expect_err("`ex` is undefined");
+        assert!(err.to_string().contains("'ex:knows'"), "{err}");
+
+        let doc = json!({"@id": "http://example.org/n1", "context": "meeting notes"});
+        let txn = parse_doc(&doc, TxnType::Insert).expect("a plain property");
+        assert!(
+            matches!(
+                txn.insert_templates.as_slice(),
+                [t] if matches!(&t.predicate, TemplateTerm::Sid(p) if &*p.name == "context")
+            ),
+            "{:?}",
+            txn.insert_templates
+        );
+    }
+
+    /// The parser's checks read the IRIs the expander resolves, scoped
+    /// contexts included, in every clause a transaction writes or reads.
+    #[test]
+    fn checks_read_terms_from_scoped_contexts() {
+        let p = format!(
+            "{}{}",
+            fluree_vocab::fluree::DB,
+            fluree_vocab::db::REIFIES_SUBJECT
+        );
+        let ex = "http://example.org/";
+        let scoped = |iri: &str| json!({"x": {"@id": iri}});
+        let property_scoped = |iri: &str| {
+            json!({"@context": {"ex": ex, "q": {"@id": "ex:q", "@context": scoped(iri)}},
+                   "@id": "ex:a", "q": {"@id": "ex:b", "x": {"@id": "ex:c"}}})
+        };
+        let type_scoped = |iri: &str| {
+            json!({"@context": {"ex": ex, "T": {"@id": "ex:T", "@context": scoped(iri)}},
+                   "@id": "ex:a", "@type": "T", "x": {"@id": "ex:c"}})
+        };
+        let cases = [
+            (TxnType::Insert, property_scoped(&p)),
+            (TxnType::Upsert, type_scoped(&p)),
+            (
+                TxnType::Insert,
+                json!({"@context": {"ex": ex, "x": {"@id": p}}, "@id": "ex:a",
+                       "ex:age": {"@value": 5, "@edge": {"x": {"@id": "ex:c"}}}}),
+            ),
+            (
+                TxnType::Update,
+                json!({"@context": {"ex": ex, "T": {"@id": "ex:T", "@context": scoped(&p)}},
+                       "insert": {"@id": "ex:a", "@type": "T", "x": {"@id": "ex:c"}}}),
+            ),
+            (
+                TxnType::Update,
+                json!({"@context": {"ex": ex, "x": {"@id": p}},
+                       "where": {"@id": "?s", "x": "?o"},
+                       "delete": {"@id": "?s", "ex:p": "?o"}}),
+            ),
+        ];
+        for (txn_type, doc) in cases {
+            let msg = match parse_doc(&doc, txn_type) {
+                Ok(_) => panic!("{doc}: accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                msg.contains(fluree_vocab::db::REIFIES_SUBJECT),
+                "{doc}: {msg}"
+            );
+        }
+
+        // A scoped term naming an ordinary IRI is written.
+        for doc in [
+            property_scoped("http://example.org/x"),
+            type_scoped("http://example.org/x"),
+        ] {
+            parse_doc(&doc, TxnType::Insert).unwrap_or_else(|e| panic!("{doc}: {e}"));
+        }
+    }
+
+    /// An annotation's link names the predicate the edge is written under: a
+    /// bare key resolves against `@vocab` for the link as for the edge, and
+    /// under a lone `@base` is a plain name in both.
+    #[test]
+    fn an_annotation_links_the_predicate_its_edge_is_written_under() {
+        let alice = "http://example.org/alice";
+        let acme = json!({"@id": "http://example.org/acme", "@annotation": {"http://example.org/role": "E"}});
+        let link_p = |txn: &Txn, deletes: bool| {
+            let templates = if deletes {
+                &txn.delete_templates
+            } else {
+                &txn.insert_templates
+            };
+            templates
+                .iter()
+                .find_map(|t| match &t.object {
+                    TemplateTerm::TripleTerm(term) => match &term.p {
+                        TemplateTerm::Sid(p) => Some(p.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("a link")
+        };
+        for (ctx, iri) in [
+            (
+                json!({"@vocab": "http://v.example/"}),
+                "http://v.example/worksFor",
+            ),
+            (json!({"@base": "http://example.org/doc"}), "worksFor"),
+        ] {
+            let mut ns = test_registry();
+            let expected = ns.sid_for_iri(iri);
+
+            let insert = json!({"@context": ctx, "@id": alice, "worksFor": acme});
+            let txn = parse_transaction(
+                &insert,
+                TxnType::Insert,
+                TxnOpts::default(),
+                &mut ns,
+                TEST_LEDGER,
+            )
+            .unwrap();
+            assert_eq!(link_p(&txn, false), expected, "{insert}");
+            assert!(
+                txn.insert_templates
+                    .iter()
+                    .any(|t| matches!(&t.predicate, TemplateTerm::Sid(p) if *p == expected)),
+                "{insert}"
+            );
+
+            let reifies = json!({"@context": ctx, "@id": "http://example.org/r",
+                                 "@reifies": {"@id": alice, "worksFor": {"@id": "http://example.org/acme"}}});
+            let txn = parse_transaction(
+                &reifies,
+                TxnType::Insert,
+                TxnOpts::default(),
+                &mut ns,
+                TEST_LEDGER,
+            )
+            .unwrap();
+            assert_eq!(link_p(&txn, false), expected, "{reifies}");
+
+            let delete = json!({"@context": ctx, "delete": {"@id": alice, "worksFor": acme}});
+            let txn = parse_transaction(
+                &delete,
+                TxnType::Update,
+                TxnOpts::default(),
+                &mut ns,
+                TEST_LEDGER,
+            )
+            .unwrap();
+            assert_eq!(link_p(&txn, true), expected, "{delete}");
+        }
+    }
+
+    /// An insert's keys are data, whatever they are named: one keyed
+    /// `insert`, `delete` and `upsert` is a node, not an update's clauses,
+    /// and the checks read it as one. An update keeps its own reading: a
+    /// context term named like a dataset key is not refused there.
+    #[test]
+    fn checks_read_the_transaction_as_its_type_says() {
+        let term = |name: &str| format!("{}{name}", fluree_vocab::fluree::DB);
+        let annotated = json!({"@id": "http://example.org/s", "http://example.org/p": {
+            "@id": "http://example.org/o", "@annotation": {"http://example.org/label": "a"}}});
+        let insert = json!({
+            "@context": {
+                "insert": term(fluree_vocab::db::REIFIES_SUBJECT),
+                "delete": term(fluree_vocab::db::REIFIES_PREDICATE),
+                "upsert": term(fluree_vocab::db::REIFIES_OBJECT)
+            },
+            "insert": annotated,
+            "delete": {"@id": "http://example.org/q"},
+            "upsert": {"@id": "http://example.org/o"}
+        });
+        let err =
+            parse_doc(&insert, TxnType::Insert).expect_err("keys that name reserved predicates");
+        assert!(err.to_string().contains(fluree_vocab::fluree::DB), "{err}");
+
+        let update = json!({
+            "@context": {"from": "http://example.org/from"},
+            "from": "http://example.org/g",
+            "insert": annotated
+        });
+        parse_doc(&update, TxnType::Update).expect("an annotated update with a dataset key");
+    }
+
+    /// An update reads a `@type` in `where` as it writes one in `insert`:
+    /// against `@vocab`, else against `@base`. With no `@vocab` (here set to
+    /// `null`, or a context array, which the lone-`@base` rule does not
+    /// read), both resolve against the base.
+    #[test]
+    fn where_and_insert_resolve_a_type_alike() {
+        use fluree_db_query::parse::{UnresolvedPattern, UnresolvedTerm};
+        for ctx in [
+            json!({"@base": "http://example.org/doc", "@vocab": null}),
+            json!([{"@base": "http://example.org/doc"}]),
+        ] {
+            let doc = json!({
+                "@context": ctx,
+                "where": {"@id": "?s", "@type": "#Person"},
+                "insert": {"@id": "?s", "@type": "#Person"}
+            });
+            let mut ns = test_registry();
+            let txn = parse_transaction(
+                &doc,
+                TxnType::Update,
+                TxnOpts::default(),
+                &mut ns,
+                TEST_LEDGER,
+            )
+            .unwrap();
+            let read = txn
+                .where_patterns
+                .iter()
+                .find_map(|p| match p {
+                    UnresolvedPattern::Triple(t) => match &t.o {
+                        UnresolvedTerm::Iri(iri) => Some(iri.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("a type pattern");
+            let written = txn
+                .insert_templates
+                .iter()
+                .find_map(|t| match &t.object {
+                    TemplateTerm::Sid(s) => Some(format!(
+                        "{}{}",
+                        ns.get_prefix(s.namespace_code).unwrap_or(""),
+                        s.name
+                    )),
+                    _ => None,
+                })
+                .expect("a type");
+            assert_eq!(read, "http://example.org/doc#Person", "{doc}");
+            assert_eq!(written, read, "{doc}");
+        }
+    }
+
+    /// A key a scoped context defines names the edge's predicate in its
+    /// annotation's link as it does in the edge: the link takes the IRI the
+    /// expander resolved the key to, by a property-scoped context or by the
+    /// subject's type-scoped one (which the nodes the subject holds, the
+    /// annotation among them, do not see), in an insert and in a delete.
+    #[test]
+    fn an_annotation_links_a_scoped_term_as_its_edge_names_it() {
+        let annotated = |ann: Value| json!({"@id": "http://example.org/o", "@annotation": ann});
+        let label = json!({"http://example.org/label": "a"});
+        let property_scoped = json!({
+            "@context": {
+                "@vocab": "http://outer.example/",
+                "child": {"@id": "http://example.org/child", "@context": {"p": "http://inner.example/p"}}
+            },
+            "@id": "http://example.org/parent",
+            "child": {"@id": "http://example.org/s", "p": annotated(label.clone())}
+        });
+        let type_scoped = |ann: Value| {
+            json!({
+                "@id": "http://example.org/s",
+                "@type": "Emp",
+                "p": annotated(ann)
             })
-            .collect();
-        assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+        };
+        let context = json!({
+            "@vocab": "http://outer.example/",
+            "Emp": {"@id": "http://example.org/Emp", "@context": {"p": "http://inner.example/p"}}
+        });
+        let mut type_scoped_insert = type_scoped(label);
+        type_scoped_insert["@context"] = context.clone();
+        let type_scoped_delete = json!({
+            "@context": context,
+            "delete": type_scoped(json!({"@id": "http://example.org/ann"}))
+        });
+        for (doc, txn_type) in [
+            (property_scoped, TxnType::Insert),
+            (type_scoped_insert, TxnType::Insert),
+            (type_scoped_delete, TxnType::Update),
+        ] {
+            let mut ns = test_registry();
+            let txn = parse_transaction(&doc, txn_type, TxnOpts::default(), &mut ns, TEST_LEDGER)
+                .unwrap_or_else(|e| panic!("{doc}: {e}"));
+            let expected = ns.sid_for_iri("http://inner.example/p");
+            let templates = match txn_type {
+                TxnType::Update => &txn.delete_templates,
+                _ => &txn.insert_templates,
+            };
+            let link = templates
+                .iter()
+                .find_map(|t| match &t.object {
+                    TemplateTerm::TripleTerm(term) => match &term.p {
+                        TemplateTerm::Sid(p) => Some(p.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("a link: {doc}"));
+            assert_eq!(link, expected, "{doc}");
+            if txn_type == TxnType::Insert {
+                assert!(
+                    templates
+                        .iter()
+                        .any(|t| matches!(&t.predicate, TemplateTerm::Sid(p) if *p == expected)),
+                    "{doc}"
+                );
+            }
+        }
+    }
+    /// In an update's templates a value that starts with `?` is a variable
+    /// only when the `where` or `values` mentions it, in any form (a bind
+    /// expression, the `where` a retraction by selector adds); otherwise it
+    /// is the string. A node, property, type or graph is an IRI, which cannot
+    /// start with `?`, so one nothing mentions is refused.
+    #[test]
+    fn an_update_reads_a_value_as_a_variable_only_where_something_binds_it() {
+        let ctx = json!({"ex": "http://example.org/"});
+        let where_ = json!({"@id": "?s", "ex:p": "?o"});
+        let parse = |doc: &Value| {
+            let mut ns = test_registry();
+            parse_transaction(
+                doc,
+                TxnType::Update,
+                TxnOpts::default(),
+                &mut ns,
+                TEST_LEDGER,
+            )
+            .map(|txn| (txn, ns))
+            .map_err(|e| e.to_string())
+        };
+        // The object the insert writes under `ex:q`.
+        let written = |doc: Value| {
+            let (txn, mut ns) = parse(&doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+            let q = ns.sid_for_iri("http://example.org/q");
+            let object = txn
+                .insert_templates
+                .iter()
+                .find(|t| matches!(&t.predicate, TemplateTerm::Sid(p) if *p == q))
+                .map(|t| t.object.clone())
+                .unwrap_or_else(|| panic!("ex:q in {doc}"));
+            (doc, object)
+        };
+        for doc in [
+            json!({"@context": ctx, "where": where_, "insert": {"@id": "ex:c", "ex:q": "?hello"}}),
+            json!({"@context": ctx, "where": where_, "insert": {"@id": "ex:c", "ex:q": {"@value": "?hello"}}}),
+            json!({"@context": ctx, "insert": {"@id": "ex:c", "ex:q": "?hello"}}),
+        ] {
+            let (doc, object) = written(doc);
+            assert!(
+                matches!(&object, TemplateTerm::Value(FlakeValue::String(v)) if v == "?hello"),
+                "{doc}: {object:?}"
+            );
+        }
+        for doc in [
+            json!({"@context": ctx, "where": where_, "insert": {"@id": "?s", "ex:q": "?o"}}),
+            json!({"@context": ctx, "where": [where_, ["bind", "?label", "(str ?o)"]],
+                   "insert": {"@id": "?s", "ex:q": "?label"}}),
+            json!({"@context": ctx, "values": ["?v", ["a", "b"]],
+                   "insert": {"@id": "ex:c", "ex:q": "?v"}}),
+            json!({"@context": ctx,
+                   "delete": {"@id": "ex:alice", "ex:knows": {"@id": "ex:bob", "@annotation": {"ex:role": "?r"}}},
+                   "insert": {"@id": "ex:alice", "ex:q": "?r"}}),
+        ] {
+            let (doc, object) = written(doc);
+            assert!(matches!(object, TemplateTerm::Var(_)), "{doc}: {object:?}");
+        }
+        parse(&json!({"@context": ctx, "where": [["graph", "?g", where_]],
+                      "insert": [["graph", "?g", {"@id": "?s", "ex:q": "?o"}]]}))
+        .unwrap();
+
+        for (doc, refusal) in [
+            (
+                json!({"@context": ctx, "where": where_, "delete": {"@id": "?x", "ex:p": "v"}}),
+                "?x in the update's delete",
+            ),
+            (
+                json!({"@context": ctx, "insert": {"@id": "?s", "ex:p": "v"}}),
+                "?s in the update's insert",
+            ),
+            (
+                json!({"@context": ctx, "where": where_, "insert": {"@id": "ex:c", "ex:r": {"@id": "?other"}}}),
+                "?other in the update's insert",
+            ),
+        ] {
+            let err = parse(&doc).map(|_| ()).expect_err(&doc.to_string());
+            assert!(err.contains(refusal), "{doc}: {err}");
+        }
     }
 }

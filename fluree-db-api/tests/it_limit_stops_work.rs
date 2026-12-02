@@ -19,7 +19,7 @@ const PEOPLE: usize = 12_000;
 async fn distinct_limit_stops_a_chain_after_one_small_probe() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/chain-stream-limit:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let graph: Vec<JsonValue> = (0..PEOPLE)
         .map(|i| {
             json!({
@@ -179,7 +179,7 @@ fn person(i: usize) -> JsonValue {
 /// People interleaved with untyped subjects that share their predicates, so
 /// the typed subjects' ids are not contiguous.
 async fn seed_people(fluree: &fluree_db_api::Fluree, ledger_id: &str) -> LedgerState {
-    let mut ledger = genesis_ledger_for_fluree(fluree, ledger_id);
+    let mut ledger = genesis_ledger_for_fluree(fluree, ledger_id).await;
     for start in (0..PEOPLE).step_by(4000) {
         let graph: Vec<JsonValue> = (start..start + 4000)
             .flat_map(|i| {
@@ -375,7 +375,7 @@ async fn driver_revisiting_a_subject_joins_it_once() {
     const TAGGED: usize = 3000;
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/pj-stream-revisit:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let graph: Vec<JsonValue> = (0..TAGGED)
         .map(|i| {
             json!({
@@ -611,7 +611,7 @@ fn object_probe_windows(spans: &span_capture::SpanStore) -> Vec<usize> {
 async fn limit_sizes_the_bound_object_lanes_first_window() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/object-lane-limit:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let graph: Vec<JsonValue> = (0..PEOPLE)
         .map(|i| {
             json!({
@@ -696,7 +696,7 @@ const HUB_POINTER_EVERY: usize = 2100;
 /// at nothing and members of nothing pointed at. Sized so both the `LIMIT`
 /// and the full drain take the nested-loop join.
 async fn seed_hubs(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
-    let ledger = genesis_ledger_for_fluree(fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(fluree, ledger_id).await;
     let pointers: Vec<JsonValue> = (0..POINTERS)
         .map(|i| {
             let target = if i.is_multiple_of(HUB_POINTER_EVERY) {
@@ -940,7 +940,7 @@ fn labelled(prefix: &str, ids: std::ops::Range<usize>, label: &str) -> Vec<JsonV
 async fn reindex_in_small_leaves(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
     let config = IndexerConfig::default()
         .with_leaflet_rows(STRING_HUB_LEAFLET_ROWS)
-        .with_leaflets_per_leaf(2);
+        .with_leaf_rows(2 * STRING_HUB_LEAFLET_ROWS);
     fluree
         .reindex(
             ledger_id,
@@ -1129,7 +1129,7 @@ async fn check_string_hub(
 async fn a_common_string_object_streams_from_the_per_row_scan() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/object-lane-string-hub:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let mut graph = vec![
         json!({"@id": "ex:seed1", "ex:tag": ["aaa-small", "common", "zzz-small"]}),
         json!({"@id": "ex:seed2", "ex:tag": "common"}),

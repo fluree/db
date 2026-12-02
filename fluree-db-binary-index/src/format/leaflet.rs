@@ -10,13 +10,13 @@
 //! |-------|-----------|-------------|----------|
 //! | POST  | `p_const` | `o_key, s_id, t` | `o_type` (when mixed), `o_i` |
 //! | PSOT  | `p_const` | `s_id, o_key, t` | `o_type` (when mixed), `o_i` |
-//! | SPOT  | (none)    | `s_id, p_id, o_key, t` | `o_type` (when mixed), `o_i` |
+//! | SPOT  | (none)    | `s_id, p_id, o_type, o_key, t` | `o_i` |
 //! | OPST  | `o_type_const` | `o_key, p_id, s_id, t` | `o_i` |
 //!
-//! When a leaflet has a single `o_type` value for all rows (common for
-//! predicate-homogeneous POST/PSOT leaflets), the `o_type` column is omitted
+//! When a POST or PSOT leaflet has a single `o_type` value for all rows
+//! (common for a single-datatype predicate), the `o_type` column is omitted
 //! and `o_type_const` is set in the directory entry. Readers use the constant
-//! instead of decoding a column block.
+//! instead of decoding a column block. OPST always hoists it; SPOT never does.
 
 use super::column_block::{
     encode_column_u16, encode_column_u32, encode_column_u64, ColumnBlockRef, ColumnId,
@@ -33,6 +33,61 @@ pub mod flags {
     pub const HAS_O_TYPE_COL: u32 = 1 << 1;
 }
 
+/// Longest [`LiveGroup`] of any order: POST's `p_id`, `o_type` and `o_key`.
+pub const LIVE_GROUP_MAX_LEN: usize = 14;
+
+/// Length of the group [`compute_lead_group_count`] counts, as a prefix of
+/// `order`'s ordered key: the subject in SPOT, predicate and subject in PSOT,
+/// predicate and object in POST, the object in OPST, and graph and subject in
+/// GSPO. A pooled order's trailing graph is not part of it.
+#[inline]
+pub fn live_group_len(order: RunSortOrder) -> usize {
+    match order {
+        RunSortOrder::Gspo => 12,
+        o => match o.base() {
+            RunSortOrder::Spot => 8,
+            RunSortOrder::Psot => 12,
+            RunSortOrder::Post => 14,
+            _ => 10,
+        },
+    }
+}
+
+/// The group of a leaflet's first or last live row: the leading
+/// [`live_group_len`] bytes of that row's ordered key.
+///
+/// A leaflet's routing keys can reach past its rows over the history it holds,
+/// so they name a group only as a bound. These name the rows themselves.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LiveGroup {
+    len: u8,
+    bytes: [u8; LIVE_GROUP_MAX_LEN],
+}
+
+impl LiveGroup {
+    /// The group of the row whose ordered key of `order` is `key`.
+    #[inline]
+    pub fn of_key(order: RunSortOrder, key: &[u8]) -> Self {
+        Self::from_bytes(&key[..live_group_len(order)])
+    }
+
+    /// A group stored as `bytes`, at most [`LIVE_GROUP_MAX_LEN`] long.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut out = [0u8; LIVE_GROUP_MAX_LEN];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            len: bytes.len() as u8,
+            bytes: out,
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
 /// Result of encoding a single leaflet's column blocks.
 pub struct EncodedLeaflet {
     /// Number of rows in this leaflet.
@@ -43,11 +98,16 @@ pub struct EncodedLeaflet {
     pub first_key: [u8; ORDERED_KEY_V2_SIZE],
     /// Routing key for the last row (order-specific, 26 bytes).
     pub last_key: [u8; ORDERED_KEY_V2_SIZE],
+    /// Groups of the first and last row, `None` for a leaflet with no rows.
+    /// Unlike the routing keys, nothing widens these over history.
+    pub live_edges: Option<(LiveGroup, LiveGroup)>,
     /// Constant `p_id` for POST/PSOT leaflets (always `Some` for those orders).
     pub p_const: Option<u32>,
     /// Constant `o_type` when all rows share the same type. Set for:
     /// - OPST (always, by segmentation design)
-    /// - POST/PSOT/SPOT (when single-type predicate or leaflet — optimization)
+    /// - POST/PSOT when the leaflet is single-typed
+    ///
+    /// Never set for SPOT.
     pub o_type_const: Option<u16>,
     /// Bitflags (HAS_O_I, HAS_O_TYPE_COL, etc.).
     pub flags: u32,
@@ -75,7 +135,7 @@ pub fn encode_leaflet(
 
     // Validate segmentation invariants.
     let first = &records[0];
-    match order {
+    match order.base() {
         RunSortOrder::Post | RunSortOrder::Psot => {
             debug_assert!(
                 records.iter().all(|r| r.p_id == first.p_id),
@@ -88,7 +148,7 @@ pub fn encode_leaflet(
                 "OPST leaflet must be type-homogeneous (got mixed o_type)"
             );
         }
-        RunSortOrder::Spot => {}
+        _ => {}
     }
 
     let row_count = records.len() as u32;
@@ -98,9 +158,13 @@ pub fn encode_leaflet(
     let mut last_key = [0u8; ORDERED_KEY_V2_SIZE];
     write_ordered_key_v2(order, first, &mut first_key);
     write_ordered_key_v2(order, records.last().unwrap(), &mut last_key);
+    let live_edges = Some((
+        LiveGroup::of_key(order, &first_key),
+        LiveGroup::of_key(order, &last_key),
+    ));
 
     // Determine constants and flags.
-    let p_const = match order {
+    let p_const = match order.base() {
         RunSortOrder::Post | RunSortOrder::Psot => Some(first.p_id),
         _ => None,
     };
@@ -109,7 +173,7 @@ pub fn encode_leaflet(
     // For POST/PSOT: set when the predicate has a single datatype (common case).
     // For SPOT: never set — SPOT leaflets are almost always mixed-type and
     // the check would be wasted work.
-    let o_type_const = match order {
+    let o_type_const = match order.base() {
         RunSortOrder::Opst => Some(first.o_type),
         RunSortOrder::Post | RunSortOrder::Psot => {
             let first_o_type = first.o_type;
@@ -119,7 +183,7 @@ pub fn encode_leaflet(
                 None
             }
         }
-        RunSortOrder::Spot => None,
+        _ => None,
     };
 
     // Check if any row has a list index.
@@ -149,7 +213,7 @@ pub fn encode_leaflet(
     // ColumnBlockRef offsets), but putting hot columns first may improve
     // prefetch locality for sequential reads.
 
-    match order {
+    match order.base() {
         RunSortOrder::Post => {
             // p_const: p_id omitted. Hot path: o_key for aggregates.
             // o_type column only if mixed types.
@@ -261,8 +325,8 @@ pub fn encode_leaflet(
                 zstd_level,
             )?;
         }
-        RunSortOrder::Opst => {
-            // o_type_const always set (type-homogeneous by segmentation).
+        _ => {
+            // OPST: o_type_const always set (type-homogeneous by segmentation).
             // p_id and s_id are columns.
             append_column_u64(
                 &mut payload,
@@ -296,10 +360,35 @@ pub fn encode_leaflet(
         }
     }
 
+    // Pooled trees carry each row's graph, two bytes wide unless this
+    // leaflet holds a graph id past u16.
+    if order.is_pooled() {
+        let narrow: Option<Vec<u16>> = records.iter().map(|r| u16::try_from(r.g_id).ok()).collect();
+        match narrow {
+            Some(g_ids) => append_column_u16(
+                &mut payload,
+                &mut column_refs,
+                ColumnId::GId,
+                &g_ids,
+                zstd_level,
+            )?,
+            None => {
+                let g_ids: Vec<u32> = records.iter().map(|r| r.g_id).collect();
+                append_column_u32(
+                    &mut payload,
+                    &mut column_refs,
+                    ColumnId::GId,
+                    &g_ids,
+                    zstd_level,
+                )?;
+            }
+        }
+    }
+
     // Optional o_i column (only if any row has a list index).
     if has_o_i {
-        let o_i_vals: Vec<u32> = records.iter().map(|r| r.o_i).collect();
-        append_column_u32(
+        let o_i_vals: Vec<u64> = records.iter().map(|r| r.o_i).collect();
+        append_column_u64(
             &mut payload,
             &mut column_refs,
             ColumnId::OI,
@@ -313,6 +402,7 @@ pub fn encode_leaflet(
         lead_group_count,
         first_key,
         last_key,
+        live_edges,
         p_const,
         o_type_const,
         flags: fl,
@@ -334,7 +424,17 @@ fn compute_lead_group_count(records: &[RunRecordV2], order: RunSortOrder) -> u32
         return 0;
     }
 
-    match order {
+    if order == RunSortOrder::Gspo {
+        // Count distinct (g_id, s_id).
+        let mut count = 1u32;
+        for i in 1..records.len() {
+            if records[i].g_id != records[i - 1].g_id || records[i].s_id != records[i - 1].s_id {
+                count += 1;
+            }
+        }
+        return count;
+    }
+    match order.base() {
         RunSortOrder::Post | RunSortOrder::Opst => {
             // Count distinct (o_type, o_key).
             let mut count = 1u32;
@@ -347,8 +447,8 @@ fn compute_lead_group_count(records: &[RunRecordV2], order: RunSortOrder) -> u32
             }
             count
         }
-        RunSortOrder::Psot | RunSortOrder::Spot => {
-            // Count distinct s_id.
+        _ => {
+            // PSOT / SPOT: count distinct s_id.
             let mut count = 1u32;
             for i in 1..records.len() {
                 if records[i].s_id != records[i - 1].s_id {
@@ -412,7 +512,7 @@ mod tests {
     use fluree_db_core::o_type::OType;
     use fluree_db_core::subject_id::SubjectId;
 
-    fn make_rec(s_id: u64, p_id: u32, o_type: u16, o_key: u64, o_i: u32, t: u32) -> RunRecordV2 {
+    fn make_rec(s_id: u64, p_id: u32, o_type: u16, o_key: u64, o_i: u64, t: u32) -> RunRecordV2 {
         RunRecordV2 {
             s_id: SubjectId(s_id),
             o_key,

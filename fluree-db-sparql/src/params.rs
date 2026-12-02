@@ -21,11 +21,13 @@
 //! as an IRI); `{"@value": s, "@language": tag}`. IRIs are full IRIs: no
 //! prefix or `@context` applies. A blank node is a stored node's `_:fdb-…`
 //! id; any other label would lower to a variable and match every node. An
-//! `f:embeddingVector` takes its numbers as a JSON array.
+//! `f:embeddingVector` takes its numbers as a JSON array. A triple term is
+//! `{"@id": {"@id": s, p: o}}`, its object any of these forms.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use fluree_graph_ir::JsonNumber;
 use serde_json::Value as JsonValue;
 
 use crate::ast::annotation::{Annotation, AnnotationVerb, ReifierId, TripleTerm};
@@ -72,6 +74,107 @@ impl std::fmt::Display for ParamError {
 impl std::error::Error for ParamError {}
 
 type Result<T> = std::result::Result<T, ParamError>;
+
+/// One parameter value written as an RDF term, as a `$name` request
+/// parameter carries it over HTTP: `<iri>`, `"text"`, `"text"@lang`,
+/// `"lexical"^^<datatype>`, Turtle's `5`, `-5`, `5.5`, `5e0`, `true`, or a
+/// stored node's `_:fdb-…` id. Returns the JSON-LD form [`substitute_params`]
+/// reads, so a value substitutes the same however it arrives; a number keeps
+/// its datatype and lexical form. IRIs are full IRIs: no prefix applies.
+pub fn param_from_term(name: &str, term: &str) -> Result<JsonValue> {
+    use crate::lex::{tokenize, Token, TokenKind as T};
+    use fluree_vocab::xsd;
+
+    let text = term.trim();
+    let tokens = tokenize(text);
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .take_while(|token| !matches!(token.kind, T::Eof))
+        .collect();
+    let number_type = |kind: &T| match kind {
+        T::Integer(_) | T::BigInteger(_) => Some(xsd::INTEGER),
+        T::Decimal(_) => Some(xsd::DECIMAL),
+        T::Double(_) => Some(xsd::DOUBLE),
+        _ => None,
+    };
+    let number = |lexical: &str, datatype: &str, kind: &T| match kind {
+        T::Integer(_) => serde_json::from_str(lexical).map_err(|_| not_a_term(name)),
+        _ => Ok(serde_json::json!({ "@value": lexical, "@type": datatype })),
+    };
+    match tokens.as_slice() {
+        [token] => match &token.kind {
+            T::Iri(iri) => Ok(serde_json::json!({ "@id": iri.as_ref() })),
+            T::BlankNodeLabel(label) => Ok(serde_json::json!({ "@id": format!("_:{label}") })),
+            T::String(value) => Ok(JsonValue::String(value.to_string())),
+            T::KwTrue => Ok(JsonValue::Bool(true)),
+            T::KwFalse => Ok(JsonValue::Bool(false)),
+            T::PrefixedName { .. } | T::PrefixedNameNs(_) => Err(prefixed_name(name)),
+            T::Var(_) => Err(ParamError::new(name, "is a variable, not a value")),
+            kind => match number_type(kind) {
+                Some(datatype) => number(text, datatype, kind),
+                None => Err(not_a_term(name)),
+            },
+        },
+        [sign, digits]
+            if matches!(sign.kind, T::Plus | T::Minus) && sign.span.end == digits.span.start =>
+        {
+            match number_type(&digits.kind) {
+                Some(datatype) => number(text, datatype, &digits.kind),
+                None => Err(not_a_term(name)),
+            }
+        }
+        [value, lang] => match (&value.kind, &lang.kind) {
+            (T::String(value), T::LangTag(lang)) => Ok(serde_json::json!({
+                "@value": value.as_ref(),
+                "@language": lang.as_ref(),
+            })),
+            _ => Err(not_a_term(name)),
+        },
+        [value, caret, datatype] => match (&value.kind, &caret.kind, &datatype.kind) {
+            (T::String(value), T::DoubleCaret, T::Iri(datatype)) => {
+                typed_term(name, value, datatype)
+            }
+            (T::String(_), T::DoubleCaret, T::PrefixedName { .. } | T::PrefixedNameNs(_)) => {
+                Err(prefixed_name(name))
+            }
+            _ => Err(not_a_term(name)),
+        },
+        _ => Err(not_a_term(name)),
+    }
+}
+
+/// `"lexical"^^<datatype>`. An `f:embeddingVector` is written as its JSON
+/// list, which the JSON-LD form carries as a list.
+fn typed_term(name: &str, lexical: &str, datatype: &str) -> Result<JsonValue> {
+    if datatype == fluree_vocab::fluree::EMBEDDING_VECTOR {
+        return match serde_json::from_str::<JsonValue>(lexical) {
+            Ok(list @ JsonValue::Array(_)) => {
+                Ok(serde_json::json!({ "@value": list, "@type": datatype }))
+            }
+            _ => Err(ParamError::new(
+                name,
+                "is an `f:embeddingVector` whose value is not a list of numbers",
+            )),
+        };
+    }
+    Ok(serde_json::json!({ "@value": lexical, "@type": datatype }))
+}
+
+fn not_a_term(name: &str) -> ParamError {
+    ParamError::new(
+        name,
+        "is not one RDF term: write an IRI in angle brackets, a quoted literal \
+         (optionally with @language or ^^<datatype>), a number or a boolean",
+    )
+}
+
+fn prefixed_name(name: &str) -> ParamError {
+    ParamError::new(
+        name,
+        "uses a prefixed name; no prefix applies to a parameter, so write the full \
+         IRI in angle brackets",
+    )
+}
 
 /// Replace every variable named in `params` with its value.
 pub fn substitute_params(ast: &mut SparqlAst, params: &ParamMap) -> Result<()> {
@@ -154,6 +257,7 @@ enum Value {
     Iri(Arc<str>),
     Blank(Arc<str>),
     Literal(LiteralValue),
+    Triple(Box<TripleTerm>),
 }
 
 impl Value {
@@ -163,10 +267,11 @@ impl Value {
                 return Err(ParamError::new(name, "is null, which is not an RDF term"));
             }
             JsonValue::Bool(b) => LiteralValue::Boolean(*b),
-            JsonValue::Number(n) => match n.as_i64() {
-                Some(i) => LiteralValue::Integer(i),
-                None if n.is_u64() => LiteralValue::BigInteger(Arc::from(n.to_string())),
-                None => LiteralValue::Double(n.as_f64().unwrap_or(f64::NAN)),
+            JsonValue::Number(n) => match JsonNumber::read(n) {
+                Some(JsonNumber::Integer(i)) => LiteralValue::Integer(i),
+                Some(JsonNumber::BigInteger(digits)) => LiteralValue::BigInteger(Arc::from(digits)),
+                Some(JsonNumber::Double(f)) => LiteralValue::Double(f),
+                None => LiteralValue::Double(f64::NAN),
             },
             JsonValue::String(s) => LiteralValue::Simple(Arc::from(s.as_str())),
             JsonValue::Array(_) => {
@@ -191,10 +296,14 @@ impl Value {
             if let Some(err) = unexpected(&["@id"]) {
                 return Err(err);
             }
-            let Some(id) = id.as_str() else {
-                return Err(ParamError::new(name, "has an `@id` that is not a string"));
+            return match id {
+                JsonValue::String(id) => Self::node(name, id),
+                JsonValue::Object(term) => Self::triple(name, term),
+                _ => Err(ParamError::new(
+                    name,
+                    "has an `@id` that is neither a string nor a triple term",
+                )),
             };
-            return Self::node(name, id);
         }
         let Some(value) = object.get("@value") else {
             return Err(ParamError::new(
@@ -290,11 +399,39 @@ impl Value {
         }
     }
 
+    /// The triple term `{"@id": {"@id": s, p: o}}`: its subject an IRI or a
+    /// stored node, its predicate an IRI.
+    fn triple(name: &str, term: &serde_json::Map<String, JsonValue>) -> Result<Self> {
+        let parts = fluree_graph_json_ld::triple_term::triple_term_parts(term)
+            .map_err(|reason| ParamError::new(name, format!("is a triple term, but {reason}")))?;
+        let span = SourceSpan::new(0, 0);
+        let subject = match parts.subject.as_str().map(|id| Self::node(name, id)) {
+            Some(Ok(Value::Iri(iri))) => SubjectTerm::Iri(Iri::full(iri, span)),
+            Some(Ok(Value::Blank(label))) => {
+                SubjectTerm::BlankNode(BlankNode::labeled(label, span))
+            }
+            Some(Err(err)) => return Err(err),
+            _ => {
+                return Err(ParamError::new(
+                    name,
+                    "is a triple term whose subject is not an IRI or a blank node",
+                ))
+            }
+        };
+        Ok(Value::Triple(Box::new(TripleTerm {
+            subject,
+            predicate: PredicateTerm::Iri(Iri::full(parts.predicate, span)),
+            object: Self::parse(name, parts.object)?.term(span),
+            span,
+        })))
+    }
+
     fn term(self, span: SourceSpan) -> Term {
         match self {
             Value::Iri(iri) => Term::Iri(Iri::full(iri, span)),
             Value::Blank(label) => Term::BlankNode(BlankNode::labeled(label, span)),
             Value::Literal(value) => Term::Literal(Literal { value, span }),
+            Value::Triple(triple) => Term::TripleTerm(Box::new(TripleTerm { span, ..*triple })),
         }
     }
 }
@@ -389,7 +526,7 @@ impl<'p> Substitution<'p> {
                 Some(Value::Blank(label)) => {
                     *subject = SubjectTerm::BlankNode(BlankNode::labeled(label, v.span));
                 }
-                Some(Value::Literal(_)) => {
+                Some(Value::Literal(_) | Value::Triple(_)) => {
                     return Err(ParamError::new(
                         &v.name,
                         "is a subject, so it must be an IRI or a blank node",
@@ -443,7 +580,7 @@ impl<'p> Substitution<'p> {
                 Some(Value::Blank(label)) => {
                     *reifier = ReifierId::BlankNode(BlankNode::labeled(label, v.span));
                 }
-                Some(Value::Literal(_)) => {
+                Some(Value::Literal(_) | Value::Triple(_)) => {
                     return Err(ParamError::new(
                         &v.name,
                         "is a reifier, so it must be an IRI or a blank node",
@@ -687,14 +824,21 @@ impl<'p> Substitution<'p> {
         Ok(())
     }
 
+    /// The parameter's value as an expression. A blank node in it is a
+    /// stored node ([`Value::node`]), named by its `_:fdb-…` id, which lowers
+    /// to that node as the label does in a pattern. The grammar refuses a
+    /// blank node in an expression because one written in the query text is
+    /// a fresh node; a parameter never holds one.
     fn constant(&self, var: &Var, value: Value) -> Result<Expression> {
         match value.term(var.span) {
             Term::Iri(iri) => Ok(Expression::Iri(iri)),
             Term::Literal(literal) => Ok(Expression::Literal(literal)),
-            _ => Err(ParamError::new(
-                &var.name,
-                "is a blank node, which can't be used in an expression",
-            )),
+            Term::TripleTerm(triple) => {
+                crate::parse::expr::triple_term_to_expr(stored_nodes_named(*triple))
+                    .map_err(|reason| ParamError::new(&var.name, reason))
+            }
+            Term::BlankNode(node) => Ok(Expression::Iri(stored_node_iri(&node))),
+            _ => Err(ParamError::new(&var.name, "can't be used in an expression")),
         }
     }
 
@@ -746,6 +890,25 @@ impl<'p> Substitution<'p> {
     }
 }
 
+/// A stored node's `_:fdb-…` id as an IRI term.
+fn stored_node_iri(node: &BlankNode) -> Iri {
+    Iri::full(format!("_:{}", node.label), node.span)
+}
+
+/// `triple` with each stored node in it, nested triple terms included, named
+/// by its `_:fdb-…` id.
+fn stored_nodes_named(mut triple: TripleTerm) -> TripleTerm {
+    if let SubjectTerm::BlankNode(node) = &triple.subject {
+        triple.subject = SubjectTerm::Iri(stored_node_iri(node));
+    }
+    triple.object = match triple.object {
+        Term::BlankNode(node) => Term::Iri(stored_node_iri(&node)),
+        Term::TripleTerm(inner) => Term::TripleTerm(Box::new(stored_nodes_named(*inner))),
+        other => other,
+    };
+    triple
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +941,70 @@ mod tests {
             GraphPattern::Group { patterns, .. } => first_triple(&patterns[0]),
             other => panic!("no triple in {other:?}"),
         }
+    }
+
+    /// A `$name` request parameter's RDF term reads as the JSON-LD form the
+    /// embedded API takes, so both spellings substitute the same value.
+    #[test]
+    fn a_term_reads_as_its_json_ld_form() {
+        let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");
+        let vector = fluree_vocab::fluree::EMBEDDING_VECTOR;
+        for (term, expected) in [
+            ("<http://ex.org/a>", json!({"@id": "http://ex.org/a"})),
+            ("  <http://ex.org/a>\n", json!({"@id": "http://ex.org/a"})),
+            ("_:fdb-7", json!({"@id": "_:fdb-7"})),
+            (r#""Alice""#, json!("Alice")),
+            (r#""say \"hi\"""#, json!("say \"hi\"")),
+            (r#""chat"@fr"#, json!({"@value": "chat", "@language": "fr"})),
+            (
+                r#""5"^^<http://www.w3.org/2001/XMLSchema#int>"#,
+                json!({"@value": "5", "@type": xsd("int")}),
+            ),
+            ("30", json!(30)),
+            ("-30", json!(-30)),
+            ("5.50", json!({"@value": "5.50", "@type": xsd("decimal")})),
+            (
+                "-1.5e3",
+                json!({"@value": "-1.5e3", "@type": xsd("double")}),
+            ),
+            ("true", json!(true)),
+            ("false", json!(false)),
+            (
+                &format!(r#""[0.5, 1]"^^<{vector}>"#),
+                json!({"@value": [0.5, 1], "@type": vector}),
+            ),
+        ] {
+            assert_eq!(param_from_term("v", term).unwrap(), expected, "{term}");
+        }
+    }
+
+    #[test]
+    fn anything_but_one_full_term_is_refused() {
+        for term in [
+            "",
+            "Alice",
+            "?x",
+            "- 5",
+            "<http://ex.org/a> <http://ex.org/b>",
+            r#""a" "b""#,
+            "<http://ex.org/a> } ; DELETE WHERE { ?s ?p ?o",
+        ] {
+            assert!(param_from_term("v", term).is_err(), "{term:?}");
+        }
+        for term in ["ex:a", r#""5"^^xsd:int"#] {
+            let err = param_from_term("v", term).unwrap_err();
+            assert!(err.reason.contains("prefixed name"), "{term}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_term_substitutes_through_its_json_ld_form() {
+        let value = param_from_term("o", "<http://ex.org/a>").unwrap();
+        let ast = substituted("SELECT ?s WHERE { ?s <p> ?o }", json!({"o": value})).unwrap();
+        let triple = first_triple(&select(&ast).where_clause.pattern);
+        assert!(
+            matches!(&triple.object, Term::Iri(iri) if format!("{iri:?}").contains("http://ex.org/a"))
+        );
     }
 
     #[test]
@@ -862,6 +1089,30 @@ mod tests {
     }
 
     #[test]
+    fn a_number_is_typed_by_its_value_as_in_a_json_ld_insert() {
+        let params: serde_json::Value =
+            serde_json::from_str(r#"{"a": 1.0, "b": 1e3, "c": 18446744073709551615, "d": 2.5}"#)
+                .unwrap();
+        let ast = substituted("SELECT * WHERE { ?s <p> $a, $b, $c, $d }", params).unwrap();
+        let GraphPattern::Bgp { patterns, .. } = &select(&ast).where_clause.pattern else {
+            panic!("expected a BGP")
+        };
+        let values: Vec<&LiteralValue> = patterns
+            .iter()
+            .map(|t| match &t.object {
+                Term::Literal(Literal { value, .. }) => value,
+                other => panic!("expected a literal, got {other:?}"),
+            })
+            .collect();
+        assert!(matches!(values[0], LiteralValue::Integer(1)));
+        assert!(matches!(values[1], LiteralValue::Integer(1000)));
+        assert!(
+            matches!(values[2], LiteralValue::BigInteger(d) if d.as_ref() == "18446744073709551615")
+        );
+        assert!(matches!(values[3], LiteralValue::Double(d) if *d == 2.5));
+    }
+
+    #[test]
     fn values_that_are_not_one_term_are_rejected() {
         for (value, reason) in [
             (json!(null), "null"),
@@ -888,6 +1139,19 @@ mod tests {
                 "both",
             ),
             (json!({"@value": 1, "@language": "en"}), "must be strings"),
+            (json!({"@id": 5}), "neither a string nor a triple term"),
+            (
+                json!({"@id": {"@id": "http://example.org/a"}}),
+                "exactly one triple",
+            ),
+            (
+                json!({"@id": {"@id": 5, "http://example.org/p": 1}}),
+                "subject is not an IRI or a blank node",
+            ),
+            (
+                json!({"@id": {"@id": "_:x", "http://example.org/p": 1}}),
+                "blank node label",
+            ),
         ] {
             let err =
                 substituted("SELECT ?s WHERE { ?s <p> $v }", json!({ "v": value })).unwrap_err();
@@ -908,6 +1172,64 @@ mod tests {
                 assert!(err.reason.contains("blank node label"), "{sparql}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn a_triple_term_is_a_value() {
+        let ast = substituted(
+            "SELECT ?r WHERE { ?r <p> $t }",
+            json!({"t": {"@id": {
+                "@id": "http://example.org/a",
+                "http://example.org/says": {"@id": {
+                    "@id": "_:fdb-1",
+                    "http://example.org/age": 30,
+                }},
+            }}}),
+        )
+        .unwrap();
+        let triple = first_triple(&select(&ast).where_clause.pattern);
+        let Term::TripleTerm(outer) = &triple.object else {
+            panic!("expected a triple term, got {:?}", triple.object)
+        };
+        assert!(
+            matches!(&outer.subject, SubjectTerm::Iri(Iri { value: IriValue::Full(i), .. }) if i.as_ref() == "http://example.org/a")
+        );
+        assert!(
+            matches!(&outer.predicate, PredicateTerm::Iri(Iri { value: IriValue::Full(i), .. }) if i.as_ref() == "http://example.org/says")
+        );
+        let Term::TripleTerm(inner) = &outer.object else {
+            panic!("expected a nested triple term, got {:?}", outer.object)
+        };
+        assert!(
+            matches!(&inner.subject, SubjectTerm::BlankNode(BlankNode { label: l, .. }) if l.as_ref() == "fdb-1")
+        );
+        assert!(matches!(
+            &inner.object,
+            Term::Literal(Literal {
+                value: LiteralValue::Integer(30),
+                ..
+            })
+        ));
+        assert!(!mentions_var(&ast, "t"));
+    }
+
+    #[test]
+    fn a_triple_term_is_not_a_subject_and_is_a_constructor_in_an_expression() {
+        let term = json!({"@id": {"@id": "http://example.org/a", "http://example.org/b": "c"}});
+        let err = substituted(
+            "SELECT ?o WHERE { $t <p> ?o }",
+            json!({ "t": term.clone() }),
+        )
+        .unwrap_err();
+        assert!(err.reason.contains("is a subject"), "{err}");
+
+        let ast = substituted(
+            "SELECT ?r WHERE { ?r <p> ?o FILTER(?o = $t) }",
+            json!({ "t": term }),
+        )
+        .unwrap();
+        assert!(format!("{ast:?}").contains("FunctionCall { name: Triple"));
+        assert!(!mentions_var(&ast, "t"));
     }
 
     #[test]
@@ -988,12 +1310,13 @@ mod tests {
             let err = substituted(sparql, json!({"v": "literal"})).unwrap_err();
             assert!(err.reason.contains(reason), "{sparql}: {err}");
         }
-        let err = substituted(
+        // A stored node is that node in an expression too.
+        let ast = substituted(
             "SELECT * WHERE { ?s <p> ?o FILTER(?o = $v) }",
             json!({"v": {"@id": "_:fdb-b"}}),
         )
-        .unwrap_err();
-        assert!(err.reason.contains("blank node"), "{err}");
+        .unwrap();
+        assert!(!mentions_var(&ast, "v"));
     }
 
     #[test]

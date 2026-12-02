@@ -417,7 +417,7 @@ async fn validate_view_inner(
     let to_t = view.t;
 
     let data_g_id = match options.graph.as_deref() {
-        None => 0u16,
+        None => 0,
         Some(iri) => resolve_graph_iri(snapshot, iri, to_t)?,
     };
 
@@ -463,7 +463,7 @@ async fn validate_view_inner(
             ));
             shape_dbs.push(GraphDbRef::new(
                 snapshot,
-                0u16,
+                0,
                 cross_overlay.as_ref().expect("just set above"),
                 to_t,
             ));
@@ -520,14 +520,19 @@ async fn validate_view_inner(
             // `include_attached` is set, the attached shape dbs pushed above
             // contribute the union — never a double scan of graph 0.
             static NO_OVERLAY: NoOverlay = NoOverlay;
-            inline_snapshot = Some(LedgerSnapshot::genesis(&view.snapshot.ledger_id));
+            // The ledger's split mode, not `genesis()`'s (a new ledger's): the
+            // stand-in must encode an IRI as the ledger does.
+            inline_snapshot = Some(LedgerSnapshot::genesis_with_split_mode(
+                &view.snapshot.ledger_id,
+                view.snapshot.ns_split_mode(),
+            ));
             inline_overlay = Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
                 &NO_OVERLAY,
                 bundle,
             ));
             let bundle_db = GraphDbRef::new(
                 inline_snapshot.as_ref().expect("just set above"),
-                0u16,
+                0,
                 inline_overlay.as_ref().expect("just set above"),
                 to_t,
             );
@@ -755,7 +760,7 @@ fn value_json(
         return json!({"@id": resolve(sid)});
     }
     if let Some(lang) = lang {
-        return json!({"@value": lexical_form(value), "@language": lang});
+        return crate::format::language_tagged(json!(lexical_form(value)), lang);
     }
     if let Some(dt) = datatype {
         let dt_iri = resolve(dt);

@@ -17,7 +17,7 @@ use crate::ir::{
     Expression, Function, GraphName, Grouping, Pattern, Query, Ref, Term, TriplePattern,
 };
 use crate::parse::IriEncoder;
-use fluree_db_core::{is_rdf_type, is_reserved_reifies_predicate, Sid};
+use fluree_db_core::{is_rdf_reifies, is_rdf_type, is_reserved_reifies_predicate, Sid};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -51,7 +51,8 @@ pub enum PredicateFootprint {
     Exact(Sid),
     /// `rdf:type` facts naming this class.
     Class(Sid),
-    /// The reserved `f:reifies*` predicates an edge annotation is stored as.
+    /// An edge annotation's `rdf:reifies` link, or the retired `f:reifies*`
+    /// attachments a build synthesizes it from.
     Reifier,
     /// Any fact: a variable predicate, a wildcard path, or a construct the
     /// analysis does not model.
@@ -65,7 +66,9 @@ impl PredicateFootprint {
             (Any, _) | (_, Any) => true,
             (Exact(a), Exact(b)) | (Class(a), Class(b)) => a == b,
             (Exact(p), Class(_)) | (Class(_), Exact(p)) => is_rdf_type(p),
-            (Exact(p), Reifier) | (Reifier, Exact(p)) => is_reserved_reifies_predicate(p),
+            (Exact(p), Reifier) | (Reifier, Exact(p)) => {
+                is_rdf_reifies(p) || is_reserved_reifies_predicate(p)
+            }
             (Reifier, Reifier) => true,
             (Class(_), Reifier) | (Reifier, Class(_)) => false,
         }
@@ -77,7 +80,7 @@ impl fmt::Display for PredicateFootprint {
         match self {
             PredicateFootprint::Exact(p) => write!(f, "{p}"),
             PredicateFootprint::Class(c) => write!(f, "rdf:type {c}"),
-            PredicateFootprint::Reifier => f.write_str("f:reifies*"),
+            PredicateFootprint::Reifier => f.write_str("rdf:reifies"),
             PredicateFootprint::Any => f.write_str("*"),
         }
     }
@@ -145,6 +148,13 @@ pub struct RuleFootprint {
     /// in `reads`, and none may observe its own group's writes: a count over
     /// facts still being derived would change as they arrive.
     pub aggregated_reads: Vec<Access>,
+    /// Every graph the body names with a constant `GRAPH <iri>`, at any depth
+    /// (under a negation, in a `UNION` branch or a subquery, inside a
+    /// `FILTER EXISTS`), in the order first met, whether or not anything
+    /// inside it reads a fact: a `GRAPH` over a graph that is not there yields
+    /// no rows either way. The rules refuse a name that reads no graph of the
+    /// ledger they run against before they run.
+    pub read_graphs: Vec<Arc<str>>,
 }
 
 impl RuleFootprint {
@@ -325,13 +335,17 @@ impl<'e, E: IriEncoder + ?Sized> FootprintWalker<'e, E> {
                 }
                 Pattern::Graph { name, patterns } => {
                     let scope = match name {
-                        GraphName::Iri(iri) => GraphScope::Named(iri.clone()),
+                        GraphName::Iri(iri) => {
+                            if !self.footprint.read_graphs.contains(iri) {
+                                self.footprint.read_graphs.push(iri.clone());
+                            }
+                            GraphScope::Named(iri.clone())
+                        }
                         GraphName::Var(_) => GraphScope::AnyNamed,
                     };
                     self.read_patterns(patterns, &scope);
                 }
-                Pattern::EdgeAnnotation { edge, body, .. }
-                | Pattern::AnnotationTarget { edge, body, .. } => {
+                Pattern::EdgeAnnotation { edge, body, .. } => {
                     self.read_triple(edge, graph);
                     self.read(graph, PredicateFootprint::Reifier);
                     self.read_patterns(body, graph);
@@ -374,6 +388,9 @@ impl<'e, E: IriEncoder + ?Sized> FootprintWalker<'e, E> {
                     }
                 }
                 Pattern::Values { .. } => {}
+                // The `rdf:reifies` link beside it reads the facts; this only
+                // splits the term.
+                Pattern::TermComponents(_) => {}
                 // Rejected in rule bodies; read as everything if one ever
                 // gets through.
                 Pattern::IndexSearch(_)
@@ -817,8 +834,10 @@ mod tests {
     }
 
     #[test]
-    fn reifier_reads_observe_only_reserved_predicates() {
+    fn reifier_reads_observe_only_annotation_predicates() {
         let reifier = default(PredicateFootprint::Reifier);
+        let link = PredicateFootprint::Exact(fluree_db_core::rdf_reifies_sid().clone());
+        assert!(reifier.may_observe(&default(link)));
         let reifies_subject = PredicateFootprint::Exact(Sid::new(FLUREE_DB, "reifiesSubject"));
         assert!(reifier.may_observe(&default(reifies_subject)));
         assert!(!reifier.may_observe(&default(exact("p"))));

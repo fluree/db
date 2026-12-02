@@ -29,11 +29,16 @@
 //! peer side: bootstrap, then the existing leader's operator hits
 //! `POST /cluster/add-learner` referencing this node.
 
+use crate::raft::erasure::ErasureNode;
 use crate::raft::{
     admin as raft_admin,
     forward::LeaderForwarder,
+    index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
-    nameservice::{apply_queue_poison_router, apply_staged_commit_router, RaftNameService},
+    nameservice::{
+        apply_index_head_router, apply_queue_no_op_router, apply_queue_poison_router,
+        apply_staged_commit_router, RaftNameService,
+    },
     network::{self as raft_network, HttpRaftNetworkFactory, NetworkConfig},
     runtime,
     staged_receipt::StagedReceiptMap,
@@ -109,6 +114,12 @@ pub struct RaftIntegration {
     /// through `Fluree`, the worker supervisor, and the inbound
     /// `apply_staged_commit` HTTP route on `raft_rpc_router`.
     nameservice: Arc<RaftNameService>,
+    /// What this node has installed of the erasure activations; see
+    /// [`crate::raft::erasure`].
+    pub erasure: Arc<ErasureNode>,
+    /// The fence this member's indexer workers build and release through;
+    /// it arbitrates while this member leads.
+    index_fence: Arc<RaftIndexFence>,
     /// One-shot slot holding the [`ReleaseReceiver`] half of the
     /// adapter's CAS release channel. Server startup
     /// [`take_release_receiver`](Self::take_release_receiver)s the
@@ -177,6 +188,7 @@ impl RaftIntegration {
         channels: AdapterChannels,
         transport: HttpTransport,
         release_rx: ReleaseReceiver,
+        erasure: Arc<ErasureNode>,
     ) -> Self {
         let AdapterChannels {
             event_bus,
@@ -192,11 +204,20 @@ impl RaftIntegration {
             LeaderForwarder::new(Arc::clone(&raft), id, http_client.clone())
                 .with_max_body_bytes(network_config.transport.forward_max_body_bytes),
         );
+        let fence_arbiter = Arc::new(fluree_db_indexer::fence::FenceArbiter::default());
         let nameservice = Arc::new(
             RaftNameService::new(shared_state.clone(), Arc::clone(&raft))
                 .with_staged_receipts(Arc::clone(&staged_receipts))
-                .with_forwarding(id, http_client, network_config.cross_node_propose_timeout),
+                .with_forwarding(id, http_client, network_config.cross_node_propose_timeout)
+                .with_erasure_node(Arc::clone(&erasure))
+                .with_fence_arbiter(Arc::clone(&fence_arbiter)),
         );
+        let index_fence = Arc::new(RaftIndexFence::new(
+            Arc::clone(&raft),
+            id,
+            fence_arbiter,
+            Arc::clone(&nameservice),
+        ));
         Self {
             raft,
             id,
@@ -207,6 +228,8 @@ impl RaftIntegration {
             staged_receipts,
             network_config,
             nameservice,
+            erasure,
+            index_fence,
             release_rx: Arc::new(Mutex::new(Some(release_rx))),
             ledger_manager,
             adoption: None,
@@ -251,7 +274,9 @@ impl RaftIntegration {
                 registry_root: root.clone(),
                 marker: config.storage_path.join("file-registry-adopted"),
             });
+        let storage_root = config.storage_path.clone();
         let storage = Arc::new(FsRaftStorage::open(config.storage_path).await?);
+        let erasure = Arc::new(ErasureNode::open(config.node_id, &storage_root)?);
 
         let event_bus = Arc::new(LedgerEventBus::new(config.event_bus_capacity));
         let waiter_map = Arc::new(WaiterMap::new());
@@ -267,7 +292,8 @@ impl RaftIntegration {
             .with_event_bus(Arc::clone(&event_bus))
             .with_waiter_map(Arc::clone(&waiter_map))
             .with_staged_receipts(Arc::clone(&staged_receipts))
-            .with_release_sender(release_tx);
+            .with_release_sender(release_tx)
+            .with_erasure_node(Arc::clone(&erasure));
         // Taken before the observer is handed off; server assembly
         // fills it once `Fluree` exists.
         let ledger_manager = observer.ledger_manager_cell();
@@ -307,6 +333,7 @@ impl RaftIntegration {
                 config: network_config,
             },
             release_rx,
+            erasure,
         );
         integration.adoption = adoption;
         Ok(integration)
@@ -321,8 +348,8 @@ impl RaftIntegration {
     ///
     /// Includes both the openraft RPCs (append-entries, vote,
     /// install-snapshot) and the cross-node `apply_staged_commit`
-    /// and `apply_queue_poison` endpoints follower-owned workers
-    /// POST to.
+    /// `apply_queue_poison` and `apply_queue_no_op` endpoints
+    /// follower-owned workers POST to.
     pub fn raft_rpc_router(&self) -> Router {
         raft_network::router(Arc::clone(&self.raft), &self.network_config.transport)
             .merge(apply_staged_commit_router(
@@ -333,6 +360,34 @@ impl RaftIntegration {
                 Arc::clone(&self.nameservice),
                 &self.network_config,
             ))
+            .merge(apply_queue_no_op_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(crate::raft::nameservice::erasure_report_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(crate::raft::nameservice::collect_spare_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(crate::raft::nameservice::read_index::read_index_router(
+                Arc::clone(&self.nameservice),
+            ))
+            .merge(apply_index_head_router(Arc::clone(&self.nameservice)))
+            .merge(crate::raft::nameservice::apply_config_push_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(index_fence_router(Arc::clone(&self.index_fence)))
+    }
+
+    /// The fence every indexer worker in this member must be built with,
+    /// so builds and releases across the cluster exclude each other: see
+    /// [`crate::raft::index_fence`].
+    pub fn index_fence(&self) -> Arc<dyn fluree_db_indexer::fence::IndexFence> {
+        Arc::clone(&self.index_fence) as _
     }
 
     /// Borrow the shared [`RaftNameService`] handle. The integration
@@ -383,9 +438,8 @@ impl RaftIntegration {
     /// Returns how many ledger records were carried.
     pub async fn adopt_file_registry(&self) -> Result<usize, FileRegistryAdoptionError> {
         use fluree_db_nameservice::{
-            CasResult, ConfigCasResult, ConfigLookup, ConfigPublisher, LedgerLifecycle,
-            NameServiceError, NameServiceLookup, RefKind, RefLookup, RefPublisher, RefValue,
-            StatusCasResult, StatusLookup, StatusPublisher,
+            BranchRecordStore, ConfigCasResult, ConfigLookup, ConfigPublisher, LedgerRegistry,
+            RegistryCas, StatusCasResult, StatusLookup, StatusPublisher,
         };
 
         let Some(adoption) = &self.adoption else {
@@ -394,7 +448,6 @@ impl RaftIntegration {
         if adoption.marker.is_file() {
             return Ok(0);
         }
-        let registry = adoption.registry_root.join("ns@v2");
         let finish = |adopted: usize| -> Result<usize, FileRegistryAdoptionError> {
             std::fs::write(
                 &adoption.marker,
@@ -408,97 +461,116 @@ impl RaftIntegration {
         // before the corrected config ever got a turn, exactly like
         // the unconfigured case above, which also answers zero
         // without writing one.
-        if !registry.is_dir() {
+        if !adoption.registry_root.join("ns@v2").is_dir()
+            && !adoption.registry_root.join("ns@v3").is_dir()
+        {
             return Ok(0);
         }
         let file_ns = fluree_db_nameservice::file::FileNameService::new(&adoption.registry_root);
-        let records = file_ns
-            .all_records()
+        // A registry from before name bindings is bound first, so every
+        // ledger carries over with a binding, and a soft-dropped one as a
+        // dropped ledger.
+        file_ns
+            .migrate()
             .await
             .map_err(FileRegistryAdoptionError::Registry)?;
-
         let publisher = self.nameservice();
+
+        // Bindings and the dropped-ledger registry carry over as they are, so
+        // every ledger keeps its instance, storage root and fences.
+        let bindings: std::collections::HashMap<_, _> = file_ns
+            .list_bindings()
+            .await
+            .map_err(FileRegistryAdoptionError::Registry)?
+            .into_iter()
+            .collect();
+        for (name, binding) in &bindings {
+            match publisher
+                .cas_binding(name, None, Some(&binding.value))
+                .await
+            {
+                Ok(RegistryCas::Updated { .. }) => {}
+                // A retried replay finds its own prior write.
+                Ok(RegistryCas::Conflict {
+                    actual: Some(actual),
+                }) if actual.value == binding.value => {}
+                Ok(RegistryCas::Conflict { actual }) => {
+                    return Err(FileRegistryAdoptionError::Diverged {
+                        ledger_id: name.clone(),
+                        kind: "name binding",
+                        detail: format!("machine holds {actual:?}"),
+                    });
+                }
+                Err(e) => return Err(FileRegistryAdoptionError::replay(name, "name binding", e)),
+            }
+        }
+        for entry in file_ns
+            .list_dropped()
+            .await
+            .map_err(FileRegistryAdoptionError::Registry)?
+        {
+            let entry = entry.value;
+            match publisher
+                .cas_dropped(&entry.instance, None, Some(&entry))
+                .await
+            {
+                Ok(RegistryCas::Updated { .. } | RegistryCas::Conflict { actual: Some(_) }) => {}
+                Ok(RegistryCas::Conflict { actual: None }) => {
+                    return Err(FileRegistryAdoptionError::Diverged {
+                        ledger_id: entry.name.clone(),
+                        kind: "dropped ledger",
+                        detail: format!("{} was deleted mid-adoption", entry.instance),
+                    });
+                }
+                Err(e) => {
+                    return Err(FileRegistryAdoptionError::replay(
+                        &entry.name,
+                        "dropped ledger",
+                        e,
+                    ))
+                }
+            }
+        }
+
+        let records = file_ns
+            .all_raw_records()
+            .await
+            .map_err(FileRegistryAdoptionError::Registry)?;
         let mut adopted = 0usize;
         for record in records {
-            if record.retracted {
+            // Only a record its binding lists is live; any other is garbage.
+            let Some(listing) = bindings
+                .get(&record.name)
+                .and_then(|b| b.value.listing(&record.branch))
+                .filter(|l| record.fence == Some(l.fence))
+            else {
+                continue;
+            };
+            let ledger_id = &record.ledger_id;
+            // The record carries its heads and fence.
+            match publisher.insert_record(&record).await {
+                Ok(None) => {}
+                Ok(Some(existing)) if existing.fence == record.fence => {}
+                Ok(Some(existing)) => {
+                    return Err(FileRegistryAdoptionError::Diverged {
+                        ledger_id: ledger_id.to_string(),
+                        kind: "branch record",
+                        detail: format!("machine holds fence {:?}", existing.fence),
+                    });
+                }
+                Err(e) => {
+                    return Err(FileRegistryAdoptionError::replay(
+                        ledger_id,
+                        "branch record",
+                        e,
+                    ))
+                }
+            }
+            if listing.dropped {
                 continue;
             }
-            let ledger_id = &record.ledger_id;
-            match publisher.init(ledger_id).await {
-                Ok(()) | Err(NameServiceError::LedgerAlreadyExists(_)) => {}
-                Err(e) => return Err(FileRegistryAdoptionError::replay(ledger_id, "init", e)),
-            }
-            if record.commit_head_id.is_some() {
-                let head = RefValue {
-                    id: record.commit_head_id.clone(),
-                    t: record.commit_t,
-                };
-                match publisher.fast_forward_commit(ledger_id, &head, 3).await {
-                    Ok(CasResult::Updated) => {}
-                    // A retried replay finds its own prior write; a
-                    // machine already AHEAD of the file registry means
-                    // raft writes happened, which the marker should
-                    // have prevented — still nothing to carry.
-                    Ok(CasResult::Conflict { actual })
-                        if actual.as_ref().is_some_and(|a| a.t >= record.commit_t) => {}
-                    Ok(CasResult::Conflict { actual }) => {
-                        return Err(FileRegistryAdoptionError::Diverged {
-                            ledger_id: ledger_id.clone().to_string(),
-                            kind: "commit head",
-                            detail: format!(
-                                "machine holds {actual:?}, registry carries t={}",
-                                record.commit_t
-                            ),
-                        });
-                    }
-                    Err(e) => {
-                        return Err(FileRegistryAdoptionError::replay(
-                            ledger_id,
-                            "commit head",
-                            e,
-                        ))
-                    }
-                }
-            }
-            if record.index_head_id.is_some() {
-                let idx = RefValue {
-                    id: record.index_head_id.clone(),
-                    t: record.index_t,
-                };
-                // Read-then-CAS: a freshly initialized ledger may hold
-                // an implicit empty index ref, and a retried replay
-                // holds the previous attempt's value — start from
-                // whatever is actually there.
-                let current = publisher
-                    .get_ref(ledger_id, RefKind::IndexHead)
-                    .await
-                    .map_err(|e| FileRegistryAdoptionError::replay(ledger_id, "index head", e))?;
-                if !current.as_ref().is_some_and(|c| c.t >= record.index_t) {
-                    match publisher
-                        .compare_and_set_ref(ledger_id, RefKind::IndexHead, current.as_ref(), &idx)
-                        .await
-                    {
-                        Ok(CasResult::Updated) => {}
-                        Ok(CasResult::Conflict { actual }) => {
-                            return Err(FileRegistryAdoptionError::Diverged {
-                                ledger_id: ledger_id.clone().to_string(),
-                                kind: "index head",
-                                detail: format!(
-                                    "machine holds {actual:?}, registry carries t={}",
-                                    record.index_t
-                                ),
-                            });
-                        }
-                        Err(e) => {
-                            return Err(FileRegistryAdoptionError::replay(
-                                ledger_id,
-                                "index head",
-                                e,
-                            ))
-                        }
-                    }
-                }
-            }
+            // The fence the carried config and status present.
+            let fence = record.fence;
             // Config and status replay read-then-CAS, exactly like the
             // index head above, for two reasons. An unreadable record
             // must refuse loudly rather than carry the ledger in with
@@ -523,7 +595,7 @@ impl RaftIntegration {
                 // config never moved off `unborn`. Nothing to carry.
                 if !current.as_ref().is_some_and(|c| c.v >= config.v) {
                     match publisher
-                        .push_config(ledger_id, current.as_ref(), &config)
+                        .push_config_fenced(ledger_id, fence, current.as_ref(), &config)
                         .await
                     {
                         Ok(ConfigCasResult::Updated) => {}
@@ -554,7 +626,7 @@ impl RaftIntegration {
                     .map_err(|e| FileRegistryAdoptionError::replay(ledger_id, "status", e))?;
                 if !current.as_ref().is_some_and(|c| c.v >= status.v) {
                     match publisher
-                        .push_status(ledger_id, current.as_ref(), &status)
+                        .push_status_fenced(ledger_id, fence, current.as_ref(), &status)
                         .await
                     {
                         Ok(StatusCasResult::Updated) => {}
@@ -695,6 +767,10 @@ pub enum RaftBootstrapError {
     /// surfaced during initial state load.
     #[error("raft startup: {0}")]
     RaftStart(#[from] RaftFatal<NodeId>),
+    /// Reading or creating the node's erasure storage incarnation in the
+    /// raft storage root failed.
+    #[error("erasure storage incarnation: {0}")]
+    ErasureIncarnation(#[from] std::io::Error),
 }
 
 /// Failures out of [`RaftIntegration::adopt_file_registry`].

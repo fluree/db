@@ -8,32 +8,37 @@
 //!
 //! # File Layout
 //!
-//! Uses the ns@v2 format compatible with legacy implementations:
-//! - `{prefix}/ns@v2/{ledger-name}/{branch}.json` - Main record (commit info)
-//! - `{prefix}/ns@v2/{ledger-name}/{branch}.index.json` - Index record (separate for indexer)
+//! Uses the ns@v3 format compatible with legacy implementations:
+//! - `{prefix}/ns@v3/{ledger-name}/{branch}.json` - Main record (commit info)
+//! - `{prefix}/ns@v3/{ledger-name}/{branch}.index.json` - Index record (separate for indexer)
 //!
 //! # Concurrency
 //!
 //! Uses ETag-based compare-and-swap (CAS) operations for atomic updates.
 //! Under contention, operations will retry with exponential backoff.
 
-use crate::ns_format::{
-    merge_heads, ns_context, parse_record, BranchPointRef, IndexRef, LedgerRef, NsFileV2,
-    NsIndexFileV2, NS_VERSION,
+use crate::binding::{
+    BranchRecordStore, DroppedLedger, Fence, FenceOutcome, LedgerRegistry, NameBinding,
+    RegistryCas, Versioned,
 };
+use crate::ns_cas::{self, index_admits, main_admits, FenceRefused, RecordKeys};
+use crate::ns_format::{
+    merge_heads, next_index_seq, ns_context, parse_record, publish_moves_head, same_index,
+    IndexRef, NsFileV2, NsIndexFileV2, NS_VERSION,
+};
+use crate::WriteBasis;
 use crate::{
-    deserialize_json, parse_default_context_value, serialize_json, AdminPublisher, BranchLifecycle,
-    CasResult, CommitPublisher, ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue,
-    GraphSourceLookup, GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher,
-    LedgerHeads, LedgerLifecycle, NameServiceError, NameServiceLookup, NsLookupResult, NsRecord,
-    RefKind, RefLookup, RefPublisher, RefValue, Result, StatusCasResult, StatusLookup,
-    StatusPublisher, StatusValue,
+    deserialize_json, serialize_json, AdminPublisher, BranchLifecycle, CasResult, CommitPublisher,
+    ConfigCasResult, ConfigLookup, ConfigPublisher, ConfigValue, GraphSourceLookup,
+    GraphSourcePublisher, GraphSourceRecord, GraphSourceType, IndexPublisher, LedgerHeads,
+    LiveHead, NameServiceError, NameServiceLookup, NsLookupResult, NsRecord, RefKind, RefLookup,
+    RefPublisher, RefValue, Result, StatusCasResult, StatusLookup, StatusPublisher, StatusValue,
 };
 use async_trait::async_trait;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id, split_persisted_ledger_id};
 use fluree_db_core::{
-    CasAction, CasOutcome, ContentId, Error as CoreError, LedgerId, StorageCas, StorageList,
-    StorageRead, StorageWrite,
+    CasAction, CasOutcome, ContentId, Error as CoreError, InstanceId, LedgerId, StorageCas,
+    StorageList, StorageRead, StorageWrite,
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -71,7 +76,7 @@ impl<S: Debug> Debug for StorageNameService<S> {
 }
 
 // =============================================================================
-// Graph Source File Structures (ns@v2 format)
+// Graph Source File Structures (ns@v3 format)
 // =============================================================================
 
 /// JSON structure for graph source main config file
@@ -135,39 +140,29 @@ struct GraphSourceIndexRef {
 
 // Methods that do not depend on storage trait bounds.
 impl<S> StorageNameService<S> {
-    /// Create a new `NsFileV2` for initial creation.
-    ///
-    /// This is pure data construction and is intentionally available without
-    /// requiring `S` to implement any storage traits (useful for unit tests).
-    fn new_main_file(
-        ledger_name: &str,
-        branch: &str,
-        commit_cid: Option<&str>,
-        commit_t: i64,
-    ) -> NsFileV2 {
-        NsFileV2 {
-            context: ns_context(),
-            id: format_ledger_id(ledger_name, branch),
-            record_type: vec!["f:LedgerSource".to_string()],
-            ledger: LedgerRef {
-                id: ledger_name.to_string(),
-            },
-            branch: branch.to_string(),
-            commit_cid: commit_cid.map(std::string::ToString::to_string),
-            config_cid: None,
-            t: commit_t,
-            index: None,
-            status: "ready".to_string(),
-            default_context_cid: None,
-            // v2 extension fields
-            status_v: Some(1),
-            status_meta: None,
-            config_v: Some(0),
-            config_meta: None,
-            source_branch: None,
-            branch_point: None,
-            branches: 0,
+    /// The key of `relative` under the versioned nameservice root.
+    fn ns_root_key(&self, relative: &str) -> String {
+        if self.prefix.is_empty() {
+            format!("{NS_VERSION}/{relative}")
+        } else {
+            format!("{}/{NS_VERSION}/{relative}", self.prefix)
         }
+    }
+
+    fn binding_key(&self, name: &str) -> String {
+        self.ns_root_key(&format!("{name}/@binding.json"))
+    }
+
+    fn dropped_key(&self, instance: &InstanceId) -> String {
+        self.ns_root_key(&format!("@dropped/{instance}.json"))
+    }
+
+    /// Whether `key` is a binding or registry file rather than a record.
+    /// `@` is reserved in names and branches, so no record path has a
+    /// segment starting with it.
+    fn is_registry_key(&self, key: &str) -> bool {
+        key.strip_prefix(&self.ns_root_key(""))
+            .is_some_and(|rest| rest.split('/').any(|segment| segment.starts_with('@')))
     }
 }
 
@@ -323,6 +318,21 @@ where
         Ok(Some(record))
     }
 
+    /// The index head the main file of `ledger_name:branch` holds, which a
+    /// publish compares with until the index file holds the head.
+    async fn inline_index(&self, ledger_name: &str, branch: &str) -> Result<Option<IndexRef>> {
+        let key = self.ns_key(ledger_name, branch);
+        match self.storage.read_bytes(&key).await {
+            Ok(bytes) if crate::ns_format::is_ledger_main_record(&bytes) => {
+                Ok(parse_record::<NsFileV2>(&bytes, &key)?.index)
+            }
+            Ok(_) | Err(CoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(NameServiceError::storage(format!(
+                "Failed to read {key}: {e}"
+            ))),
+        }
+    }
+
     /// Read and parse a JSON file from storage
     async fn read_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
         match self.storage.read_bytes(key).await {
@@ -351,6 +361,9 @@ where
             return Ok(None);
         }
         let main: NsFileV2 = parse_record(&main_bytes, &main_key)?;
+        if main.is_deleted() {
+            return Ok(None);
+        }
         let index_file: Option<NsIndexFileV2> =
             self.read_json(&self.index_key(ledger_name, branch)).await?;
         Ok(Some(merge_heads(&main, index_file.as_ref())))
@@ -393,7 +406,19 @@ where
             .ok_or_else(|| {
                 NameServiceError::storage(format!("not an ns record key: {main_key}"))
             })?;
+        let Some((ledger_id, main)) = self.read_main_at(main_key).await? else {
+            return Ok(None);
+        };
 
+        // Read index file (if exists)
+        let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
+
+        main.into_record(ledger_id, index_file)
+    }
+
+    /// The main file at `main_key`, without its index file, and the ledger it
+    /// names. `None` when there is none, or it is not a ledger's main file.
+    async fn read_main_at(&self, main_key: &str) -> Result<Option<(LedgerId, NsFileV2)>> {
         // Read the main record bytes once.
         let main_bytes = match self.storage.read_bytes(main_key).await {
             Ok(bytes) => bytes,
@@ -405,7 +430,7 @@ where
             }
         };
 
-        // A graph-source record shares the `ns@v2/{name}/{branch}.json` key space
+        // A graph-source record shares the `ns@v3/{name}/{branch}.json` key space
         // with ledger records but uses a different schema (no `f:ledger`). Report
         // it as "not a ledger" (Ok(None)) so single-alias resolution yields a
         // clean not-found and callers fall back to graph-source resolution —
@@ -431,53 +456,21 @@ where
             return Ok(None);
         };
 
-        // Read index file (if exists)
-        let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
+        Ok(Some((ledger_id, main)))
+    }
 
-        // Convert to NsRecord, parsing persisted CID strings
-        let mut record = NsRecord {
-            ledger_id,
-            name: main.ledger.id.clone(),
-            branch: main.branch,
-            commit_head_id: main
-                .commit_cid
-                .as_deref()
-                .and_then(|s| s.parse::<ContentId>().ok()),
-            config_id: main
-                .config_cid
-                .as_deref()
-                .and_then(|s| s.parse::<ContentId>().ok()),
-            commit_t: main.t,
-            index_head_id: main
-                .index
-                .as_ref()
-                .and_then(|i| i.cid.as_deref())
-                .and_then(|s| s.parse::<ContentId>().ok()),
-            index_t: main.index.as_ref().map(|i| i.t).unwrap_or(0),
-            default_context: main
-                .default_context_cid
-                .as_deref()
-                .and_then(parse_default_context_value),
-            retracted: main.status == "retracted",
-            source_branch: main
-                .source_branch
-                .or_else(|| main.branch_point.map(|bp| bp.source)),
-            branches: main.branches,
+    /// The record of `ledger_name:branch` from its main file alone. Its index
+    /// head is the one the main file holds, which may be behind the index
+    /// file's.
+    async fn load_main_record(&self, ledger_name: &str, branch: &str) -> Result<Option<NsRecord>> {
+        let Some((ledger_id, main)) = self.read_main_at(&self.ns_key(ledger_name, branch)).await?
+        else {
+            return Ok(None);
         };
-
-        // Merge index file if it has equal or higher t (READ-TIME merge rule)
-        if let Some(index_data) = index_file {
-            if index_data.index.t >= record.index_t {
-                record.index_head_id = index_data
-                    .index
-                    .cid
-                    .as_deref()
-                    .and_then(|s| s.parse::<ContentId>().ok());
-                record.index_t = index_data.index.t;
-            }
-        }
-
-        Ok(Some(record))
+        // As in `load_record`: the file is authoritative for identity.
+        Ok(main
+            .into_record(ledger_id, None)?
+            .filter(|r| r.name == ledger_name && r.branch == branch))
     }
 
     /// Perform an atomic read-modify-write on a JSON value.
@@ -510,31 +503,67 @@ where
             CasOutcome::Written | CasOutcome::Aborted(()) => Ok(()),
         }
     }
+}
 
-    /// Atomic read-modify-write that returns an outcome decided by the closure.
-    ///
-    /// Unlike `cas_update`, this lets the closure signal "I decided not to update" as
-    /// a non-error condition, carrying an application-level result out.
-    async fn cas_update_with_outcome<T, F>(
+impl<S> StorageNameService<S>
+where
+    S: StorageCas + Debug + Send + Sync,
+{
+    /// [`cas_update`](Self::cas_update) for a write presenting a fence:
+    /// refused with [`NameServiceError::Fenced`] unless `admits` passes the
+    /// current value.
+    async fn cas_update_fenced<T, A, F>(
         &self,
+        ledger_id: &str,
         key: &str,
+        admits: A,
+        update_fn: F,
+    ) -> Result<()>
+    where
+        T: Serialize + for<'de> Deserialize<'de> + 'static,
+        A: Fn(Option<&T>) -> bool + Send + Sync + 'static,
+        F: Fn(Option<T>) -> Option<T> + Send + Sync + 'static,
+    {
+        self.cas_update_with_outcome_fenced(
+            ledger_id,
+            key,
+            admits,
+            move |current| match update_fn(current) {
+                Some(value) => CasUpdateDecision::Apply(value),
+                None => CasUpdateDecision::Skip(CasResult::Updated),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Atomic read-modify-write for a write presenting a fence, returning an
+    /// outcome the closure decides; see
+    /// [`cas_update_fenced`](Self::cas_update_fenced).
+    async fn cas_update_with_outcome_fenced<T, A, F>(
+        &self,
+        ledger_id: &str,
+        key: &str,
+        admits: A,
         update_fn: F,
     ) -> Result<CasUpdateOutcome>
     where
         T: Serialize + for<'de> Deserialize<'de> + 'static,
+        A: Fn(Option<&T>) -> bool + Send + Sync + 'static,
         F: Fn(Option<T>) -> CasUpdateDecision<T> + Send + Sync + 'static,
     {
         let outcome = self
             .storage
             .compare_and_swap(key, move |current_bytes| {
                 let current: Option<T> = current_bytes.map(deserialize_json).transpose()?;
-
+                if !admits(current.as_ref()) {
+                    return Ok(CasAction::Abort(Err(FenceRefused)));
+                }
                 match update_fn(current) {
                     CasUpdateDecision::Apply(value) => {
-                        let bytes = serialize_json(&value)?;
-                        Ok(CasAction::Write(bytes))
+                        Ok(CasAction::Write(serialize_json(&value)?))
                     }
-                    CasUpdateDecision::Skip(result) => Ok(CasAction::Abort(result)),
+                    CasUpdateDecision::Skip(result) => Ok(CasAction::Abort(Ok(result))),
                 }
             })
             .await
@@ -542,7 +571,8 @@ where
 
         match outcome {
             CasOutcome::Written => Ok(CasUpdateOutcome::Updated),
-            CasOutcome::Aborted(result) => Ok(CasUpdateOutcome::Skipped(result)),
+            CasOutcome::Aborted(Ok(result)) => Ok(CasUpdateOutcome::Skipped(result)),
+            CasOutcome::Aborted(Err(FenceRefused)) => Err(NameServiceError::fenced(ledger_id)),
         }
     }
 }
@@ -573,12 +603,21 @@ where
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         // A graph-source record is not a ledger (#1369). `load_record` reports it
         // as Ok(None) so the caller can fall back to the graph-source path.
-        self.load_record(&ledger_name, &branch).await
+        crate::lookup_resolved(self, &ledger_name, self.load_record(&ledger_name, &branch)).await
     }
 
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         self.load_heads(&ledger_name, &branch).await
+    }
+
+    /// The main file and the binding, read together: the main file holds the
+    /// commit head, and the binding says whether the record is live.
+    async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let record =
+            crate::lookup_resolved(self, &name, self.load_main_record(&name, &branch)).await?;
+        Ok(record.filter(|r| !r.retracted).map(LiveHead::from))
     }
 
     /// One LIST under the ledger's prefix and a bounded number of record
@@ -588,25 +627,212 @@ where
     async fn branch_records(&self, ledger_name: &str) -> Result<Vec<NsRecord>> {
         let keys = self.ledger_record_keys(ledger_name).await?;
         let records: Vec<Option<NsRecord>> = stream::iter(keys)
+            .filter(|key| std::future::ready(!self.is_registry_key(key)))
             .map(|key| async move { self.read_record_at(&key).await })
             .buffered(BRANCH_RECORD_READS_IN_FLIGHT)
             .try_collect()
             .await?;
-        Ok(records
+        let records = records
             .into_iter()
             .flatten()
             .filter(|r| r.name == ledger_name)
-            .collect())
+            .collect();
+        crate::read_all_resolved(self, records).await
     }
 
     async fn all_records(&self) -> Result<Vec<NsRecord>> {
+        let records = BranchRecordStore::all_raw_records(self).await?;
+        crate::read_all_resolved(self, records).await
+    }
+}
+
+impl<S> StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    /// Bring a store written before name bindings to the current format,
+    /// once: see [`crate::migration`]. Returns what it bound, or `None` when
+    /// the store was already current. Safe to repeat, to resume, and to run
+    /// from several processes at once.
+    pub async fn migrate(&self) -> Result<Option<crate::lifecycle::MigrationReport>> {
+        use crate::migration::{
+            FormatMarker, LegacyFiles, ProgressMarker, FORMAT_MARKER, LEGACY_NS_VERSION,
+            PROGRESS_MARKER, RETIRED_FILE,
+        };
+
+        let marker_key = self.ns_root_key(FORMAT_MARKER);
+        match self.storage.read_bytes(&marker_key).await {
+            Ok(bytes) => {
+                let marker = FormatMarker::parse(&bytes)?;
+                if let Some((then, now)) = self.legacy_changes(&marker).await? {
+                    tracing::warn!(
+                        then,
+                        now,
+                        "the nameservice files under {LEGACY_NS_VERSION}/ changed after the \
+                         migration to {NS_VERSION}/ ({then} then, {now} now): an older Fluree \
+                         binary is still using this store, most likely creating a ledger \
+                         there, which this binary does not see"
+                    );
+                }
+                return Ok(None);
+            }
+            Err(CoreError::NotFound(_)) => {}
+            Err(e) => {
+                return Err(NameServiceError::storage(format!(
+                    "reading the format marker: {e}"
+                )))
+            }
+        }
+
+        let (legacy_root, relatives) = self.legacy_files().await?;
+        let (mut files, mut retired) = (Vec::with_capacity(relatives.len()), Vec::new());
+        for relative in &relatives {
+            let key = format!("{legacy_root}{relative}");
+            let bytes = match self.storage.read_bytes(&key).await {
+                Ok(bytes) => bytes,
+                Err(CoreError::NotFound(_)) => continue,
+                Err(e) => {
+                    return Err(NameServiceError::storage(format!("reading {key}: {e}")));
+                }
+            };
+            // Retired by an interrupted attempt, which copied it first.
+            if bytes == RETIRED_FILE {
+                retired.push(relative.clone());
+            } else {
+                files.push((relative.clone(), bytes));
+            }
+        }
+        let refused = crate::migration::unmigratable_files(&files);
+        if !refused.is_empty() {
+            return Err(crate::migration::unmigratable_store(&refused));
+        }
+        let progress_key = self.ns_root_key(PROGRESS_MARKER);
+        let progress = serde_json::to_vec(&ProgressMarker::of(&files))?;
+        if !self
+            .storage
+            .insert(&progress_key, &progress)
+            .await
+            .map_err(|e| NameServiceError::storage(format!("writing the progress marker: {e}")))?
+        {
+            let bytes = self.storage.read_bytes(&progress_key).await.map_err(|e| {
+                NameServiceError::storage(format!("reading the progress marker: {e}"))
+            })?;
+            let earlier: ProgressMarker = serde_json::from_slice(&bytes)?;
+            if !earlier.still_current(&files, &retired) {
+                return Err(crate::migration::stale_migration());
+            }
+        }
+        for (relative, bytes) in &files {
+            self.storage
+                .insert(&self.ns_root_key(relative), bytes)
+                .await
+                .map_err(|e| {
+                    NameServiceError::storage(format!("copying {legacy_root}{relative}: {e}"))
+                })?;
+        }
+
+        let report = crate::lifecycle::migrate_legacy(self).await?;
+        self.retire_legacy(&legacy_root, &relatives).await?;
+        let marker =
+            serde_json::to_vec_pretty(&FormatMarker::current(Some(LegacyFiles::of(&relatives))))?;
+        self.storage
+            .insert(&marker_key, &marker)
+            .await
+            .map_err(|e| NameServiceError::storage(format!("writing the format marker: {e}")))?;
+        if !report.is_empty() {
+            tracing::info!(
+                bound = report.bound.len(),
+                dropped = report.dropped.len(),
+                "nameservice migrated from {LEGACY_NS_VERSION} to {NS_VERSION}"
+            );
+        }
+        Ok(Some(report))
+    }
+
+    /// The directory `dir` under this nameservice's prefix, with a trailing
+    /// `/`.
+    fn prefixed_dir(&self, dir: &str) -> String {
+        if self.prefix.is_empty() {
+            format!("{dir}/")
+        } else {
+            format!("{}/{dir}/", self.prefix)
+        }
+    }
+
+    /// Keep each file under `legacy_root` in the backup directory, then
+    /// replace it with [`RETIRED_FILE`](crate::migration::RETIRED_FILE); see
+    /// [`crate::migration`]. Every file is kept before any is replaced, and a
+    /// kept file is never overwritten, so an interrupted attempt resumes
+    /// without losing an original.
+    async fn retire_legacy(&self, legacy_root: &str, relatives: &[String]) -> Result<()> {
+        use crate::migration::{LEGACY_BACKUP, RETIRED_FILE};
+        let backup_root = self.prefixed_dir(LEGACY_BACKUP);
+        for relative in relatives {
+            let key = format!("{legacy_root}{relative}");
+            let bytes = match self.storage.read_bytes(&key).await {
+                Ok(bytes) => bytes,
+                Err(CoreError::NotFound(_)) => continue,
+                Err(e) => return Err(NameServiceError::storage(format!("reading {key}: {e}"))),
+            };
+            if bytes == RETIRED_FILE {
+                continue;
+            }
+            self.storage
+                .insert(&format!("{backup_root}{relative}"), &bytes)
+                .await
+                .map_err(|e| NameServiceError::storage(format!("keeping {key}: {e}")))?;
+        }
+        for relative in relatives {
+            let key = format!("{legacy_root}{relative}");
+            self.storage
+                .write_bytes(&key, RETIRED_FILE)
+                .await
+                .map_err(|e| NameServiceError::storage(format!("retiring {key}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// The root of the address version from before name bindings, and the
+    /// files under it, relative to it, except lock and staging files.
+    async fn legacy_files(&self) -> Result<(String, Vec<String>)> {
+        use crate::migration::LEGACY_NS_VERSION;
+        let legacy_root = self.prefixed_dir(LEGACY_NS_VERSION);
+        let keys = StorageList::list_prefix(&self.storage, &legacy_root)
+            .await
+            .map_err(|e| NameServiceError::storage(format!("listing {legacy_root}: {e}")))?;
+        let relatives = keys
+            .iter()
+            .filter_map(|key| key.strip_prefix(&legacy_root))
+            .filter(|relative| !relative.ends_with(".lock") && !relative.ends_with(".tmp"))
+            .map(str::to_string)
+            .collect();
+        Ok((legacy_root, relatives))
+    }
+
+    /// How many legacy files there were at the migration and are now, when
+    /// a binary from before name bindings has since added or removed one.
+    /// A rewrite of an existing file goes unnoticed: listing reports no
+    /// modification time. `None` for a marker that recorded no files.
+    async fn legacy_changes(
+        &self,
+        marker: &crate::migration::FormatMarker,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(then) = &marker.legacy else {
+            return Ok(None);
+        };
+        let (_, relatives) = self.legacy_files().await?;
+        let now = crate::migration::LegacyFiles::of(&relatives);
+        Ok((now != *then).then_some((then.count, now.count)))
+    }
+
+    async fn list_raw_records(&self) -> Result<Vec<NsRecord>> {
         let prefix = if self.prefix.is_empty() {
             NS_VERSION.to_string()
         } else {
             format!("{}/{}", self.prefix, NS_VERSION)
         };
 
-        // List all files under ns@v2
+        // List all files under ns@v3
         let keys = StorageList::list_prefix(&self.storage, &prefix)
             .await
             .map_err(|e| NameServiceError::storage(format!("Failed to list records: {e}")))?;
@@ -614,7 +840,7 @@ where
         let mut records = Vec::new();
 
         for key in keys {
-            if !key.ends_with(".json") {
+            if !key.ends_with(".json") || self.is_registry_key(&key) {
                 continue;
             }
 
@@ -627,8 +853,172 @@ where
                 records.push(record);
             }
         }
-
         Ok(records)
+    }
+}
+
+#[async_trait]
+impl<S> LedgerRegistry for StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    async fn get_binding(&self, name: &str) -> Result<Option<Versioned<NameBinding>>> {
+        ns_cas::read_versioned(&self.storage, &self.binding_key(name)).await
+    }
+
+    async fn cas_binding(
+        &self,
+        name: &str,
+        expected: Option<u64>,
+        new: Option<&NameBinding>,
+    ) -> Result<RegistryCas<NameBinding>> {
+        ns_cas::cas_versioned(&self.storage, &self.binding_key(name), expected, new).await
+    }
+
+    async fn list_bindings(&self) -> Result<Vec<(String, Versioned<NameBinding>)>> {
+        let root = self.ns_root_key("");
+        let keys = StorageList::list_prefix(&self.storage, &root)
+            .await
+            .map_err(|e| NameServiceError::storage(format!("Failed to list bindings: {e}")))?;
+        let mut found = Vec::new();
+        for key in keys {
+            let Some(name) = key
+                .strip_prefix(&root)
+                .and_then(|rest| rest.strip_suffix("/@binding.json"))
+            else {
+                continue;
+            };
+            if let Some(binding) = self.get_binding(name).await? {
+                found.push((name.to_string(), binding));
+            }
+        }
+        Ok(found)
+    }
+
+    async fn get_dropped(&self, instance: &InstanceId) -> Result<Option<Versioned<DroppedLedger>>> {
+        ns_cas::read_versioned(&self.storage, &self.dropped_key(instance)).await
+    }
+
+    async fn cas_dropped(
+        &self,
+        instance: &InstanceId,
+        expected: Option<u64>,
+        new: Option<&DroppedLedger>,
+    ) -> Result<RegistryCas<DroppedLedger>> {
+        ns_cas::cas_versioned(&self.storage, &self.dropped_key(instance), expected, new).await
+    }
+
+    async fn list_dropped(&self) -> Result<Vec<Versioned<DroppedLedger>>> {
+        let dir = self.ns_root_key("@dropped/");
+        let keys = StorageList::list_prefix(&self.storage, &dir)
+            .await
+            .map_err(|e| {
+                NameServiceError::storage(format!("Failed to list dropped ledgers: {e}"))
+            })?;
+        let mut found = Vec::new();
+        for key in keys {
+            let Some(instance) = key
+                .strip_prefix(&dir)
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .and_then(|stem| InstanceId::parse(stem).ok())
+            else {
+                continue;
+            };
+            if let Some(dropped) = self.get_dropped(&instance).await? {
+                found.push(dropped);
+            }
+        }
+        Ok(found)
+    }
+
+    fn max_dropped_entry_bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[async_trait]
+impl<S> BranchRecordStore for StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    async fn all_raw_records(&self) -> Result<Vec<NsRecord>> {
+        self.list_raw_records().await
+    }
+
+    async fn raw_record(&self, ledger_id: &str) -> Result<Option<NsRecord>> {
+        let (name, branch) = split_persisted_ledger_id(ledger_id)?;
+        let (main, index) = (self.ns_key(&name, &branch), self.index_key(&name, &branch));
+        ns_cas::raw_record(
+            &self.storage,
+            RecordKeys {
+                main: &main,
+                index: &index,
+            },
+        )
+        .await
+    }
+
+    async fn insert_record(&self, record: &NsRecord) -> Result<Option<NsRecord>> {
+        let (main, index) = (
+            self.ns_key(&record.name, &record.branch),
+            self.index_key(&record.name, &record.branch),
+        );
+        ns_cas::insert_record(
+            &self.storage,
+            RecordKeys {
+                main: &main,
+                index: &index,
+            },
+            record,
+        )
+        .await
+    }
+
+    async fn adopt_record(&self, ledger_id: &str, fence: Fence) -> Result<FenceOutcome> {
+        let (name, branch) = split_persisted_ledger_id(ledger_id)?;
+        let (main, index) = (self.ns_key(&name, &branch), self.index_key(&name, &branch));
+        ns_cas::adopt_record(
+            &self.storage,
+            RecordKeys {
+                main: &main,
+                index: &index,
+            },
+            fence,
+        )
+        .await
+    }
+
+    async fn freeze_record(&self, ledger_id: &str, fence: Fence) -> Result<FenceOutcome> {
+        let (name, branch) = split_persisted_ledger_id(ledger_id)?;
+        let (main, index) = (self.ns_key(&name, &branch), self.index_key(&name, &branch));
+        ns_cas::freeze_record(
+            &self.storage,
+            RecordKeys {
+                main: &main,
+                index: &index,
+            },
+            fence,
+        )
+        .await
+    }
+
+    async fn thaw_record(&self, ledger_id: &str, fence: Fence) -> Result<FenceOutcome> {
+        let (name, branch) = split_ledger_id(ledger_id)?;
+        let (main, index) = (self.ns_key(&name, &branch), self.index_key(&name, &branch));
+        ns_cas::thaw_record(
+            &self.storage,
+            RecordKeys {
+                main: &main,
+                index: &index,
+            },
+            fence,
+        )
+        .await
+    }
+
+    async fn delete_record(&self, ledger_id: &str, fence: Fence) -> Result<FenceOutcome> {
+        let (name, branch) = split_persisted_ledger_id(ledger_id)?;
+        ns_cas::delete_record(&self.storage, &self.ns_key(&name, &branch), fence).await
     }
 }
 
@@ -637,240 +1027,50 @@ impl<S> BranchLifecycle for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn create_branch(
+    async fn reset_head_fenced(
         &self,
-        ledger_name: &str,
-        new_branch: &str,
-        source_branch: &str,
-        at_commit: Option<(ContentId, i64)>,
+        ledger_id: &str,
+        basis: WriteBasis,
+        snapshot: crate::NsRecordSnapshot,
     ) -> Result<()> {
-        let key = self.ns_key(ledger_name, new_branch);
-        let normalized_id = format_ledger_id(ledger_name, new_branch);
-
-        // Read the source branch to validate it exists (and to get commit info
-        // when `at_commit` is None).
-        let source_record = self
-            .load_record(ledger_name, source_branch)
-            .await?
-            .ok_or_else(|| {
-                NameServiceError::not_found(format!("source branch {ledger_name}:{source_branch}"))
-            })?;
-
-        let (commit_head_id, commit_t) = match at_commit {
-            Some((id, t)) => (Some(id), t),
-            None => (source_record.commit_head_id.clone(), source_record.commit_t),
-        };
-
-        let file = NsFileV2 {
-            context: ns_context(),
-            id: normalized_id.clone(),
-            record_type: vec!["f:LedgerSource".to_string()],
-            ledger: LedgerRef {
-                id: ledger_name.to_string(),
-            },
-            branch: new_branch.to_string(),
-            commit_cid: commit_head_id
-                .as_ref()
-                .map(std::string::ToString::to_string),
-            config_cid: None,
-            t: commit_t,
-            index: None,
-            status: "ready".to_string(),
-            default_context_cid: None,
-            status_v: Some(1),
-            status_meta: None,
-            config_v: Some(0),
-            config_meta: None,
-            source_branch: Some(source_branch.to_string()),
-            branch_point: Some(BranchPointRef {
-                source: source_branch.to_string(),
-                commit_cid: None,
-                t: 0,
-            }),
-            branches: 0,
-        };
-        let bytes = serde_json::to_vec_pretty(&file)
-            .map_err(|e| NameServiceError::storage(e.to_string()))?;
-
-        let created = self.storage.insert(&key, &bytes).await?;
-        if !created {
-            return Err(NameServiceError::ledger_already_exists(&normalized_id));
-        }
-
-        // Increment source branch's child count
-        let source_key = self.ns_key(ledger_name, source_branch);
-        self.cas_update::<NsFileV2, _>(&source_key, |existing| {
-            let mut file = existing?;
-            file.branches += 1;
-            Some(file)
-        })
-        .await?;
-
-        Ok(())
-    }
-
-    async fn drop_branch(&self, ledger_id: &str) -> Result<Option<u32>> {
-        let (ledger_name, branch) = split_persisted_ledger_id(ledger_id)?;
-
-        // Read the record to find the parent before purging
-        let record = self
-            .load_record(&ledger_name, &branch)
-            .await?
-            .ok_or_else(|| NameServiceError::not_found(ledger_id))?;
-
-        // Refuse a branch that still has children — the same lineage
-        // guard the raft state machine enforces. The authoritative
-        // drop policy in the api layer defers (retracts) a branch
-        // with children rather than reaching this primitive, so this
-        // only fires on a direct out-of-order call, failing loud
-        // instead of stranding a child with a dangling `source_branch`.
-        if record.branches > 0 {
-            return Err(NameServiceError::storage(format!(
-                "drop_branch refused: {ledger_id} still has {} child branch(es)",
-                record.branches
-            )));
-        }
-
-        let parent_source = record.source_branch.clone();
-
-        // Remove the NS files
-        let main_key = self.ns_key(&ledger_name, &branch);
-        let index_key = self.index_key(&ledger_name, &branch);
-        let _ = self.storage.delete(&main_key).await;
-        let _ = self.storage.delete(&index_key).await;
-
-        // Decrement parent's child count if this branch had a parent
-        match parent_source {
-            Some(source) => {
-                let parent_key = self.ns_key(&ledger_name, &source);
-                self.cas_update::<NsFileV2, _>(&parent_key, move |existing| {
-                    let mut file = existing?;
-                    file.branches = file.branches.saturating_sub(1);
-                    Some(file)
-                })
-                .await?;
-                // Re-read the parent to get the updated count
-                let parent_record = self.load_record(&ledger_name, &source).await?;
-                Ok(parent_record.map(|r| r.branches))
-            }
-            None => Ok(None),
-        }
-    }
-
-    async fn reset_head(&self, ledger_id: &str, snapshot: crate::NsRecordSnapshot) -> Result<()> {
+        let fence = basis.fence;
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         let key = self.ns_key(&ledger_name, &branch);
         let index_key = self.index_key(&ledger_name, &branch);
-        let index = crate::ns_format::snapshot_index_file(&snapshot);
+        let index = crate::ns_format::snapshot_index(&snapshot);
 
         let outcome = self
             .storage
             .compare_and_swap(&key, move |bytes| {
-                let Some(data) = bytes else {
-                    return Ok(CasAction::Abort(()));
+                let current: Option<NsFileV2> = bytes.map(deserialize_json).transpose()?;
+                let Some(mut file) = current.filter(|f| !f.is_deleted()) else {
+                    return Ok(CasAction::Abort(fence.is_some()));
                 };
-                let mut file: NsFileV2 = deserialize_json(data)?;
+                if !file.admits(fence) {
+                    return Ok(CasAction::Abort(true));
+                }
                 file.apply_snapshot(&snapshot);
                 let new_bytes = serialize_json(&file)?;
                 Ok(CasAction::Write(new_bytes))
             })
             .await?;
 
-        if matches!(outcome, CasOutcome::Aborted(())) {
-            return Err(NameServiceError::not_found(ledger_id));
+        match outcome {
+            CasOutcome::Written => {}
+            CasOutcome::Aborted(true) => return Err(NameServiceError::fenced(ledger_id)),
+            CasOutcome::Aborted(false) => return Err(NameServiceError::not_found(ledger_id)),
         }
 
         // A separate index file wins at an equal or higher `t`, so it is
         // reset too, or the index could not move back.
         self.cas_update::<NsIndexFileV2, _>(&index_key, move |existing| {
-            existing.map(|_| index.clone())
-        })
-        .await
-    }
-}
-
-#[async_trait]
-impl<S> LedgerLifecycle for StorageNameService<S>
-where
-    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
-{
-    async fn init(&self, ledger_id: &str) -> Result<()> {
-        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
-        let key = self.ns_key(&ledger_name, &branch);
-        let normalized_address = format_ledger_id(&ledger_name, &branch);
-
-        // Create minimal record with no commits
-        let file = NsFileV2 {
-            context: ns_context(),
-            id: normalized_address.clone(),
-            record_type: vec!["f:LedgerSource".to_string()],
-            ledger: LedgerRef {
-                id: ledger_name.clone(),
-            },
-            branch: branch.clone(),
-            commit_cid: None,
-            config_cid: None,
-            t: 0,
-            index: None,
-            status: "ready".to_string(),
-            default_context_cid: None,
-            // v2 extension fields
-            status_v: Some(1),
-            status_meta: None,
-            config_v: Some(0),
-            config_meta: None,
-            source_branch: None,
-            branch_point: None,
-            branches: 0,
-        };
-
-        let bytes = serde_json::to_vec_pretty(&file)?;
-
-        // Use insert for atomic create-if-not-exists
-        match self.storage.insert(&key, &bytes).await {
-            Ok(true) => Ok(()), // Successfully created
-            Ok(false) => {
-                // Record exists — check if it's retracted (dropped) and allow re-creation
-                match self.storage.read_bytes(&key).await {
-                    Ok(existing_bytes) => {
-                        let existing: NsFileV2 = parse_record(&existing_bytes, &key)?;
-                        if existing.status == "retracted" {
-                            // Overwrite the retracted record with a fresh one
-                            self.storage.write_bytes(&key, &bytes).await.map_err(|e| {
-                                NameServiceError::storage(format!(
-                                    "Failed to re-create ledger {normalized_address}: {e}"
-                                ))
-                            })?;
-                            // Clean up stale index sidecar
-                            let idx_key = self.index_key(&ledger_name, &branch);
-                            let _ = self.storage.delete(&idx_key).await;
-                            return Ok(());
-                        }
-                        Err(NameServiceError::ledger_already_exists(normalized_address))
-                    }
-                    Err(_) => Err(NameServiceError::ledger_already_exists(normalized_address)),
+            existing.map(|mut file| {
+                if !same_index(Some(&file.index), Some(&index)) {
+                    file.index_seq += 1;
                 }
-            }
-            Err(e) => Err(NameServiceError::storage(format!(
-                "Failed to create ledger {normalized_address}: {e}"
-            ))),
-        }
-    }
-
-    async fn retract(&self, ledger_id: &str) -> Result<()> {
-        let (ledger_name, branch) = split_persisted_ledger_id(ledger_id)?;
-        let key = self.ns_key(&ledger_name, &branch);
-
-        self.cas_update::<NsFileV2, _>(&key, |existing| {
-            let mut file = existing?;
-            if file.status == "retracted" {
-                return None; // Already retracted
-            }
-            file.status = "retracted".to_string();
-            // Advance status_v when retracting
-            let current_v = file.status_v.unwrap_or(1);
-            file.status_v = Some(current_v + 1);
-            Some(file)
+                file.index = index.clone();
+                file
+            })
         })
         .await
     }
@@ -881,42 +1081,33 @@ impl<S> CommitPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn publish_commit(
+    async fn publish_commit_fenced(
         &self,
         ledger_id: &str,
+        basis: WriteBasis,
         commit_t: i64,
         commit_id: &ContentId,
     ) -> Result<()> {
+        let fence = basis.fence;
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
         let key = self.ns_key(&ledger_name, &branch);
 
-        let ledger_name_clone = ledger_name.clone();
-        let branch_clone = branch.clone();
         let cid_str = commit_id.to_string();
 
-        self.cas_update::<NsFileV2, _>(&key, move |existing| {
-            match existing {
-                Some(mut file) => {
-                    // Only update if strictly newer
-                    if commit_t > file.t {
-                        file.commit_cid = Some(cid_str.clone());
-                        file.t = commit_t;
-                        Some(file)
-                    } else {
-                        None // No update needed
-                    }
-                }
-                None => {
-                    // Create new record
-                    Some(Self::new_main_file(
-                        &ledger_name_clone,
-                        &branch_clone,
-                        Some(&cid_str),
-                        commit_t,
-                    ))
-                }
-            }
-        })
+        // Admitted means a live record: publication never creates one.
+        self.cas_update_fenced::<NsFileV2, _, _>(
+            ledger_id,
+            &key,
+            move |current| main_admits(current, fence),
+            move |existing| {
+                // Only update if strictly newer
+                existing.filter(|f| commit_t > f.t).map(|mut file| {
+                    file.commit_cid = Some(cid_str.clone());
+                    file.t = commit_t;
+                    file
+                })
+            },
+        )
         .await
     }
 
@@ -926,37 +1117,89 @@ where
     }
 }
 
+impl<S> StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    /// Run `write`, an index-file write presenting `fence`, once more when
+    /// its refusal was a stale caller's index file, which
+    /// [`ns_cas::repair_index_file`] replaces.
+    async fn with_index_repair<T, Fut>(
+        &self,
+        ledger_id: &str,
+        fence: Option<Fence>,
+        write: impl Fn() -> Fut,
+    ) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let outcome = write().await;
+        if matches!(outcome, Err(NameServiceError::Fenced(_))) {
+            let (name, branch) = split_ledger_id(ledger_id)?;
+            let (main, index) = (self.ns_key(&name, &branch), self.index_key(&name, &branch));
+            let keys = RecordKeys {
+                main: &main,
+                index: &index,
+            };
+            if ns_cas::repair_index_file(&self.storage, keys, fence).await? {
+                return write().await;
+            }
+        }
+        outcome
+    }
+}
+
 #[async_trait]
 impl<S> IndexPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn publish_index(
+    async fn publish_index_fenced(
         &self,
         ledger_id: &str,
+        basis: WriteBasis,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
-        let key = self.index_key(&ledger_name, &branch);
+        let fence = basis.fence;
+        self.with_index_repair(ledger_id, fence, || async move {
+            let (ledger_name, branch) = split_ledger_id(ledger_id)?;
+            let key = self.index_key(&ledger_name, &branch);
 
-        let cid_str = index_id.to_string();
+            let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
-        self.cas_update::<NsIndexFileV2, _>(&key, move |existing| {
-            // Only update if strictly newer
-            if let Some(ref file) = existing {
-                if index_t <= file.index.t {
-                    return None;
-                }
-            }
+            self.cas_update_fenced::<NsIndexFileV2, _, _>(
+                ledger_id,
+                &key,
+                move |current| index_admits(current, fence),
+                move |existing| {
+                    // Only update if strictly newer than the head the record reads.
+                    if !publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        false,
+                    ) {
+                        return None;
+                    }
 
-            Some(NsIndexFileV2 {
-                context: ns_context(),
-                index: IndexRef {
-                    cid: Some(cid_str.clone()),
-                    t: index_t,
+                    Some(NsIndexFileV2 {
+                        context: ns_context(),
+                        index: IndexRef {
+                            cid: Some(cid_str.clone()),
+                            t: index_t,
+                        },
+                        index_seq: next_index_seq(existing.as_ref(), fence),
+                        fence,
+                        frozen: false,
+                        extra: Default::default(),
+                    })
                 },
-            })
+            )
+            .await
         })
         .await
     }
@@ -967,39 +1210,59 @@ impl<S> AdminPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn publish_index_allow_equal(
+    async fn publish_index_allow_equal_fenced(
         &self,
         ledger_id: &str,
+        basis: WriteBasis,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<()> {
-        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
-        let index_key = self.index_key(&ledger_name, &branch);
-        let cid_str = index_id.to_string();
+        let fence = basis.fence;
+        self.with_index_repair(ledger_id, fence, || async move {
+            let (ledger_name, branch) = split_ledger_id(ledger_id)?;
+            let index_key = self.index_key(&ledger_name, &branch);
+            let cid_str = index_id.to_string();
+            let inline = self.inline_index(&ledger_name, &branch).await?;
 
-        self.cas_update::<NsIndexFileV2, _>(&index_key, move |existing| {
-            let should_update = match &existing {
-                Some(file) => index_t >= file.index.t, // Allow equal
-                None => true,
-            };
+            self.cas_update_fenced::<NsIndexFileV2, _, _>(
+                ledger_id,
+                &index_key,
+                move |current| index_admits(current, fence),
+                move |existing| {
+                    // Allow equal; the same root again changes nothing.
+                    let should_update = publish_moves_head(
+                        existing.as_ref(),
+                        fence,
+                        inline.as_ref(),
+                        index_t,
+                        &cid_str,
+                        true,
+                    );
 
-            if should_update {
-                Some(NsIndexFileV2 {
-                    context: ns_context(),
-                    index: IndexRef {
-                        cid: Some(cid_str.clone()),
-                        t: index_t,
-                    },
-                })
-            } else {
-                None
-            }
+                    if should_update {
+                        Some(NsIndexFileV2 {
+                            context: ns_context(),
+                            index: IndexRef {
+                                cid: Some(cid_str.clone()),
+                                t: index_t,
+                            },
+                            index_seq: next_index_seq(existing.as_ref(), fence),
+                            fence,
+                            frozen: false,
+                            extra: Default::default(),
+                        })
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await
+
+            // Note: StorageNameService has no event_tx (no Publication support),
+            // so we don't emit NameServiceEvent here. This mirrors existing
+            // publish_index() behavior for StorageNameService.
         })
         .await
-
-        // Note: StorageNameService has no event_tx (no Publication support),
-        // so we don't emit NameServiceEvent here. This mirrors existing
-        // publish_index() behavior for StorageNameService.
     }
 }
 
@@ -1015,7 +1278,7 @@ where
             RefKind::CommitHead => {
                 let key = self.ns_key(&ledger_name, &branch);
                 let file: Option<NsFileV2> = self.read_json(&key).await?;
-                Ok(file.map(|f| RefValue {
+                Ok(file.filter(|f| !f.is_deleted()).map(|f| RefValue {
                     id: f
                         .commit_cid
                         .as_deref()
@@ -1023,50 +1286,10 @@ where
                     t: f.t,
                 }))
             }
-            RefKind::IndexHead => {
-                // Read both main and index files, take the one with higher t
-                // (same merge rule as load_record)
-                let main_key = self.ns_key(&ledger_name, &branch);
-                let index_key = self.index_key(&ledger_name, &branch);
-
-                let main_file: Option<NsFileV2> = self.read_json(&main_key).await?;
-                let index_file: Option<NsIndexFileV2> = self.read_json(&index_key).await?;
-
-                let main_index = main_file.as_ref().and_then(|f| {
-                    f.index.as_ref().map(|i| RefValue {
-                        id: i.cid.as_deref().and_then(|s| s.parse::<ContentId>().ok()),
-                        t: i.t,
-                    })
-                });
-
-                let separate_index = index_file.map(|f| RefValue {
-                    id: f
-                        .index
-                        .cid
-                        .as_deref()
-                        .and_then(|s| s.parse::<ContentId>().ok()),
-                    t: f.index.t,
-                });
-
-                // If main file doesn't exist at all, the ref is unknown
-                if main_file.is_none() {
-                    return Ok(None);
-                }
-
-                // Merge: take whichever has higher t, preferring separate index file
-                match (main_index, separate_index) {
-                    (None, None) => Ok(Some(RefValue { id: None, t: 0 })),
-                    (Some(m), None) => Ok(Some(m)),
-                    (None, Some(s)) => Ok(Some(s)),
-                    (Some(m), Some(s)) => {
-                        if s.t >= m.t {
-                            Ok(Some(s))
-                        } else {
-                            Ok(Some(m))
-                        }
-                    }
-                }
-            }
+            RefKind::IndexHead => Ok(self
+                .load_heads(&ledger_name, &branch)
+                .await?
+                .map(|heads| heads.index)),
         }
     }
 }
@@ -1076,84 +1299,62 @@ impl<S> RefPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn compare_and_set_ref(
+    async fn compare_and_set_ref_fenced(
         &self,
         ledger_id: &str,
+        basis: WriteBasis,
         kind: RefKind,
         expected: Option<&RefValue>,
         new: &RefValue,
     ) -> Result<CasResult> {
+        let fence = basis.fence;
         let (ledger_name, branch) = split_ledger_id(ledger_id)?;
 
         match kind {
             RefKind::CommitHead => {
                 let key = self.ns_key(&ledger_name, &branch);
                 let new_cid = new.id.clone();
-                let new_cid_str = new.id.as_ref().map(std::string::ToString::to_string);
                 let new_t = new.t;
                 let expected_id = expected.and_then(|e| e.id.clone());
                 let expect_exists = expected.is_some();
 
                 let outcome = self
-                    .cas_update_with_outcome::<NsFileV2, _>(&key, move |existing| {
-                        let current_ref = existing.as_ref().map(|f| RefValue {
-                            id: f
-                                .commit_cid
-                                .as_deref()
-                                .and_then(|s| s.parse::<ContentId>().ok()),
-                            t: f.t,
-                        });
-
-                        // Compare expected with current
-                        match (expect_exists, &current_ref) {
-                            (false, None) => {
-                                // Create new record
-                                return CasUpdateDecision::Apply(
-                                    StorageNameService::<S>::new_main_file(
-                                        &ledger_name,
-                                        &branch,
-                                        new_cid_str.as_deref(),
-                                        new_t,
-                                    ),
-                                );
-                            }
-                            (false, Some(actual)) => {
-                                return CasUpdateDecision::Skip(CasResult::Conflict {
-                                    actual: Some(actual.clone()),
-                                });
-                            }
-                            (true, None) => {
+                    .cas_update_with_outcome_fenced::<NsFileV2, _, _>(
+                        ledger_id,
+                        &key,
+                        move |current| main_admits(current, fence),
+                        move |existing| {
+                            // Admitted means a live record: publication
+                            // never creates one.
+                            let Some(mut file) = existing else {
                                 return CasUpdateDecision::Skip(CasResult::Conflict {
                                     actual: None,
                                 });
+                            };
+                            let actual = RefValue {
+                                id: file
+                                    .commit_cid
+                                    .as_deref()
+                                    .and_then(|s| s.parse::<ContentId>().ok()),
+                                t: file.t,
+                            };
+                            let identity_matches = match (&expected_id, &actual.id) {
+                                (Some(a), Some(b)) => a == b,
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            // Strict monotonic guard for CommitHead.
+                            if !expect_exists || !identity_matches || new_t <= actual.t {
+                                return CasUpdateDecision::Skip(CasResult::Conflict {
+                                    actual: Some(actual),
+                                });
                             }
-                            (true, Some(actual)) => {
-                                // Compare by content id
-                                let identity_matches = match (&expected_id, &actual.id) {
-                                    (Some(a), Some(b)) => a == b,
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                if !identity_matches {
-                                    return CasUpdateDecision::Skip(CasResult::Conflict {
-                                        actual: Some(actual.clone()),
-                                    });
-                                }
-                                // Identity matches — check monotonic guard (strict for CommitHead)
-                                if new_t <= actual.t {
-                                    return CasUpdateDecision::Skip(CasResult::Conflict {
-                                        actual: Some(actual.clone()),
-                                    });
-                                }
-                            }
-                        }
-
-                        // Apply the update
-                        let mut file = existing.unwrap();
-                        file.commit_cid = new_cid.as_ref().map(std::string::ToString::to_string);
-                        file.t = new_t;
-                        CasUpdateDecision::Apply(file)
-                    })
+                            file.commit_cid =
+                                new_cid.as_ref().map(std::string::ToString::to_string);
+                            file.t = new_t;
+                            CasUpdateDecision::Apply(file)
+                        },
+                    )
                     .await?;
 
                 match outcome {
@@ -1162,94 +1363,18 @@ where
                 }
             }
             RefKind::IndexHead => {
-                let key = self.index_key(&ledger_name, &branch);
-                let new_cid = new.id.clone();
-                let new_t = new.t;
-                let expected_id = expected.and_then(|e| e.id.clone());
-                let expect_exists = expected.is_some();
-
-                let outcome = self
-                    .cas_update_with_outcome::<NsIndexFileV2, _>(&key, move |existing| {
-                        let current_ref = existing.as_ref().map(|f| RefValue {
-                            id: f
-                                .index
-                                .cid
-                                .as_deref()
-                                .and_then(|s| s.parse::<ContentId>().ok()),
-                            t: f.index.t,
-                        });
-
-                        match (expect_exists, &current_ref) {
-                            (false, None) => {
-                                // Create new index record
-                                return CasUpdateDecision::Apply(NsIndexFileV2 {
-                                    context: ns_context(),
-                                    index: IndexRef {
-                                        cid: new_cid.as_ref().map(std::string::ToString::to_string),
-                                        t: new_t,
-                                    },
-                                });
-                            }
-                            (false, Some(actual)) => {
-                                return CasUpdateDecision::Skip(CasResult::Conflict {
-                                    actual: Some(actual.clone()),
-                                });
-                            }
-                            (true, None) => {
-                                // The separate index file doesn't exist yet.
-                                // get_ref returns Some(RefValue { id: None, t: 0 })
-                                // for a freshly created ledger (from the main file
-                                // fallback). Allow if the caller expected that empty
-                                // state; otherwise conflict.
-                                let expected_is_empty = expected_id.is_none();
-                                if !expected_is_empty {
-                                    return CasUpdateDecision::Skip(CasResult::Conflict {
-                                        actual: None,
-                                    });
-                                }
-                                // Treat as create — fall through to apply
-                                return CasUpdateDecision::Apply(NsIndexFileV2 {
-                                    context: ns_context(),
-                                    index: IndexRef {
-                                        cid: new_cid.as_ref().map(std::string::ToString::to_string),
-                                        t: new_t,
-                                    },
-                                });
-                            }
-                            (true, Some(actual)) => {
-                                // Compare by content id
-                                let identity_matches = match (&expected_id, &actual.id) {
-                                    (Some(a), Some(b)) => a == b,
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                if !identity_matches {
-                                    return CasUpdateDecision::Skip(CasResult::Conflict {
-                                        actual: Some(actual.clone()),
-                                    });
-                                }
-                                // Non-strict for IndexHead: new.t >= current.t
-                                if new_t < actual.t {
-                                    return CasUpdateDecision::Skip(CasResult::Conflict {
-                                        actual: Some(actual.clone()),
-                                    });
-                                }
-                            }
-                        }
-
-                        let mut file = existing.unwrap();
-                        file.index = IndexRef {
-                            cid: new_cid.as_ref().map(std::string::ToString::to_string),
-                            t: new_t,
-                        };
-                        CasUpdateDecision::Apply(file)
-                    })
-                    .await?;
-
-                match outcome {
-                    CasUpdateOutcome::Updated => Ok(CasResult::Updated),
-                    CasUpdateOutcome::Skipped(cas) => Ok(cas),
-                }
+                let (main, index) = (
+                    self.ns_key(&ledger_name, &branch),
+                    self.index_key(&ledger_name, &branch),
+                );
+                let keys = RecordKeys {
+                    main: &main,
+                    index: &index,
+                };
+                self.with_index_repair(ledger_id, fence, || {
+                    ns_cas::cas_index_head(&self.storage, keys, ledger_id, fence, expected, new)
+                })
+                .await
             }
         }
     }
@@ -1320,6 +1445,7 @@ where
         branch: &str,
         index_id: &ContentId,
         index_t: i64,
+        _sources: &[(String, u64)],
     ) -> Result<()> {
         let key = self.index_key(name, branch);
 
@@ -1366,6 +1492,14 @@ where
         })
         .await
     }
+
+    async fn reset_graph_source_index(&self, name: &str, branch: &str) -> Result<()> {
+        let main: Option<GraphSourceNsFileV2> = self.read_json(&self.ns_key(name, branch)).await?;
+        if main.is_some_and(|m| m.status == "retracted") {
+            StorageWrite::delete(&self.storage, &self.index_key(name, branch)).await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1409,7 +1543,8 @@ where
             }
         } else {
             // It's a ledger record
-            match self.load_record(&name, &branch).await? {
+            let record = self.load_record(&name, &branch).await?;
+            match crate::read_resolved(self, record).await? {
                 Some(record) => Ok(NsLookupResult::Ledger(record)),
                 None => Ok(NsLookupResult::NotFound),
             }
@@ -1423,7 +1558,7 @@ where
             format!("{}/{}", self.prefix, NS_VERSION)
         };
 
-        // List all files under ns@v2
+        // List all files under ns@v3
         let keys = StorageList::list_prefix(&self.storage, &prefix)
             .await
             .map_err(|e| NameServiceError::storage(format!("Failed to list records: {e}")))?;
@@ -1441,7 +1576,7 @@ where
             }
 
             // Parse name and branch from key
-            // Key format: {prefix}/ns@v2/{name}/{branch}.json
+            // Key format: {prefix}/ns@v3/{name}/{branch}.json
             let path_part = if self.prefix.is_empty() {
                 key.strip_prefix(&format!("{NS_VERSION}/"))
             } else {
@@ -1524,6 +1659,9 @@ where
         };
 
         let file: NsFileV2 = parse_record(&data, &key)?;
+        if file.is_deleted() {
+            return Ok(None);
+        }
 
         Ok(Some(file.to_status_value()))
     }
@@ -1534,9 +1672,10 @@ impl<S> StatusPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn push_status(
+    async fn push_status_fenced(
         &self,
         ledger_id: &str,
+        fence: Option<Fence>,
         expected: Option<&StatusValue>,
         new: &StatusValue,
     ) -> Result<StatusCasResult> {
@@ -1549,35 +1688,40 @@ where
         let outcome = self
             .storage
             .compare_and_swap(&key, move |current_bytes| {
-                let Some(bytes) = current_bytes else {
-                    return Ok(CasAction::Abort(StatusCasResult::Conflict { actual: None }));
+                let current_file: Option<NsFileV2> =
+                    current_bytes.map(deserialize_json).transpose()?;
+                if !main_admits(current_file.as_ref(), fence) {
+                    return Ok(CasAction::Abort(Err(FenceRefused)));
+                }
+                let Some(mut file) = current_file else {
+                    return Ok(CasAction::Abort(Ok(StatusCasResult::Conflict {
+                        actual: None,
+                    })));
                 };
-
-                let mut file: NsFileV2 = deserialize_json(bytes)?;
 
                 let current = file.to_status_value();
 
                 // Compare expected with current
                 match &expected {
                     None => {
-                        return Ok(CasAction::Abort(StatusCasResult::Conflict {
+                        return Ok(CasAction::Abort(Ok(StatusCasResult::Conflict {
                             actual: Some(current),
-                        }));
+                        })));
                     }
                     Some(exp) => {
                         if exp.v != current.v || exp.payload != current.payload {
-                            return Ok(CasAction::Abort(StatusCasResult::Conflict {
+                            return Ok(CasAction::Abort(Ok(StatusCasResult::Conflict {
                                 actual: Some(current),
-                            }));
+                            })));
                         }
                     }
                 }
 
                 // Monotonic guard: new.v > current.v
                 if new.v <= current.v {
-                    return Ok(CasAction::Abort(StatusCasResult::Conflict {
+                    return Ok(CasAction::Abort(Ok(StatusCasResult::Conflict {
                         actual: Some(current),
-                    }));
+                    })));
                 }
 
                 // Apply update
@@ -1597,8 +1741,54 @@ where
 
         match outcome {
             CasOutcome::Written => Ok(StatusCasResult::Updated),
-            CasOutcome::Aborted(result) => Ok(result),
+            CasOutcome::Aborted(Ok(result)) => Ok(result),
+            CasOutcome::Aborted(Err(FenceRefused)) => Err(NameServiceError::fenced(ledger_id)),
         }
+    }
+}
+
+#[async_trait]
+impl<S> crate::ReasoningIndexesLookup for StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    async fn get_reasoning_indexes(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Option<crate::ReasoningIndexes>> {
+        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
+        let key = self.ns_key(&ledger_name, &branch);
+        crate::ns_cas::read_reasoning_indexes(&self.storage, &key).await
+    }
+}
+
+#[async_trait]
+impl<S> crate::ReasoningIndexesPublisher for StorageNameService<S>
+where
+    S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
+{
+    async fn push_reasoning_indexes_fenced(
+        &self,
+        ledger_id: &str,
+        fence: Option<Fence>,
+        expected_v: i64,
+        new: &crate::ReasoningIndexes,
+    ) -> Result<crate::ReasoningIndexesCasResult> {
+        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
+        let key = self.ns_key(&ledger_name, &branch);
+        crate::ns_cas::push_reasoning_indexes(
+            &self.storage,
+            &key,
+            ledger_id,
+            fence,
+            expected_v,
+            new,
+        )
+        .await
+    }
+
+    fn max_reasoning_indexes_bytes(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -1622,6 +1812,9 @@ where
         };
 
         let file: NsFileV2 = parse_record(&data, &key)?;
+        if file.is_deleted() {
+            return Ok(None);
+        }
 
         Ok(Some(file.to_config_value()))
     }
@@ -1632,9 +1825,10 @@ impl<S> ConfigPublisher for StorageNameService<S>
 where
     S: StorageRead + StorageWrite + StorageList + StorageCas + Debug + Send + Sync,
 {
-    async fn push_config(
+    async fn push_config_fenced(
         &self,
         ledger_id: &str,
+        fence: Option<Fence>,
         expected: Option<&ConfigValue>,
         new: &ConfigValue,
     ) -> Result<ConfigCasResult> {
@@ -1647,35 +1841,40 @@ where
         let outcome = self
             .storage
             .compare_and_swap(&key, move |current_bytes| {
-                let Some(bytes) = current_bytes else {
-                    return Ok(CasAction::Abort(ConfigCasResult::Conflict { actual: None }));
+                let current_file: Option<NsFileV2> =
+                    current_bytes.map(deserialize_json).transpose()?;
+                if !main_admits(current_file.as_ref(), fence) {
+                    return Ok(CasAction::Abort(Err(FenceRefused)));
+                }
+                let Some(mut file) = current_file else {
+                    return Ok(CasAction::Abort(Ok(ConfigCasResult::Conflict {
+                        actual: None,
+                    })));
                 };
-
-                let mut file: NsFileV2 = deserialize_json(bytes)?;
 
                 let current = file.to_config_value();
 
                 // Compare expected with current
                 match &expected {
                     None => {
-                        return Ok(CasAction::Abort(ConfigCasResult::Conflict {
+                        return Ok(CasAction::Abort(Ok(ConfigCasResult::Conflict {
                             actual: Some(current),
-                        }));
+                        })));
                     }
                     Some(exp) => {
                         if exp.v != current.v || exp.payload != current.payload {
-                            return Ok(CasAction::Abort(ConfigCasResult::Conflict {
+                            return Ok(CasAction::Abort(Ok(ConfigCasResult::Conflict {
                                 actual: Some(current),
-                            }));
+                            })));
                         }
                     }
                 }
 
                 // Monotonic guard: new.v > current.v
                 if new.v <= current.v {
-                    return Ok(CasAction::Abort(ConfigCasResult::Conflict {
+                    return Ok(CasAction::Abort(Ok(ConfigCasResult::Conflict {
                         actual: Some(current),
-                    }));
+                    })));
                 }
 
                 // Apply update
@@ -1709,18 +1908,32 @@ where
 
         match outcome {
             CasOutcome::Written => Ok(ConfigCasResult::Updated),
-            CasOutcome::Aborted(result) => Ok(result),
+            CasOutcome::Aborted(Ok(result)) => Ok(result),
+            CasOutcome::Aborted(Err(FenceRefused)) => Err(NameServiceError::fenced(ledger_id)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod lifecycle_conformance {
+        crate::lifecycle_conformance_tests!((
+            super::StorageNameService::new(super::MemoryCasStorage::new(), "test"),
+            ()
+        ));
+    }
+
     use super::*;
+    use crate::testing::CurrentFence;
     use crate::{CasResult, ConfigPayload, RefPublisher, RefValue, StatusPayload};
     use fluree_db_core::StorageExtError;
 
-    async fn publish_commit(ns: &impl RefPublisher, ledger_id: &str, t: i64, cid: &ContentId) {
+    async fn publish_commit(
+        ns: &(impl RefPublisher + NameServiceLookup),
+        ledger_id: &str,
+        t: i64,
+        cid: &ContentId,
+    ) {
         let new = RefValue {
             id: Some(cid.clone()),
             t,
@@ -1741,7 +1954,7 @@ mod tests {
         // Create a mock storage for testing key generation
         // We can't easily test the full StorageNameService without a real storage impl
         let prefix = "ledgers";
-        let expected = format!("{prefix}/ns@v2/mydb/main.json");
+        let expected = format!("{prefix}/ns@v3/mydb/main.json");
         assert_eq!(
             expected,
             format!("{}/{}/{}/{}.json", prefix, NS_VERSION, "mydb", "main")
@@ -1751,22 +1964,13 @@ mod tests {
     #[test]
     fn test_ns_key_without_prefix() {
         let expected = format!("{}/{}/{}.json", NS_VERSION, "mydb", "main");
-        assert_eq!(expected, "ns@v2/mydb/main.json");
+        assert_eq!(expected, "ns@v3/mydb/main.json");
     }
 
     #[test]
     fn test_index_key() {
         let expected = format!("{}/{}/{}.index.json", NS_VERSION, "mydb", "main");
-        assert_eq!(expected, "ns@v2/mydb/main.index.json");
-    }
-
-    #[test]
-    fn test_new_main_file() {
-        let file = StorageNameService::<()>::new_main_file("mydb", "main", Some("cid-1"), 10);
-        assert_eq!(file.id, "mydb:main");
-        assert_eq!(file.t, 10);
-        assert_eq!(file.status, "ready");
-        assert_eq!(file.commit_cid, Some("cid-1".to_string()));
+        assert_eq!(expected, "ns@v3/mydb/main.index.json");
     }
 
     // =========================================================================
@@ -1781,12 +1985,14 @@ mod tests {
     #[derive(Debug)]
     struct MemoryCasStorage {
         data: RwLock<HashMap<String, Vec<u8>>>,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl MemoryCasStorage {
         fn new() -> Self {
             Self {
                 data: RwLock::new(HashMap::new()),
+                reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -1806,6 +2012,8 @@ mod tests {
         }
 
         async fn read_bytes(&self, address: &str) -> fluree_db_core::Result<Vec<u8>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.data
                 .read()
                 .unwrap()
@@ -1849,7 +2057,7 @@ mod tests {
         async fn content_write_bytes_with_hash(
             &self,
             _kind: fluree_db_core::ContentKind,
-            _ledger_id: &str,
+            _namespace: &fluree_db_core::StorageNamespace,
             content_hash_hex: &str,
             bytes: &[u8],
         ) -> fluree_db_core::Result<fluree_db_core::ContentWriteResult> {
@@ -1934,6 +2142,208 @@ mod tests {
         StorageNameService::new(MemoryCasStorage::new(), "test")
     }
 
+    /// `live_head` reads the main file and the binding, not the index file,
+    /// with or without one, through every wrapper a server puts around the
+    /// nameservice. One that does not forward it reads all three, as a
+    /// mounted ledger, whose full record the mount localizes, does.
+    #[tokio::test]
+    async fn live_head_skips_the_index_file_through_every_wrapper() {
+        use crate::mount::{CompositeNameService, RemoteMount};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::Arc;
+        let storage = Arc::new(make_storage_ns());
+        for (ledger, index) in [("indexed:main", true), ("plain:main", false)] {
+            crate::testing::create(&*storage, ledger).await.unwrap();
+            let commit = ContentId::new(fluree_db_core::ContentKind::Commit, b"head");
+            publish_commit(&*storage, ledger, 2, &commit).await;
+            if index {
+                let root = ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"root");
+                storage.publish_index(ledger, 1, &root).await.unwrap();
+            }
+        }
+
+        let notifying = Arc::new(crate::NotifyingNameService::new(
+            Arc::clone(&storage),
+            Arc::new(crate::LedgerEventBus::new(16)),
+        ));
+        let composite = CompositeNameService::new(
+            notifying.clone(),
+            vec![RemoteMount::new("remote", notifying.clone())],
+        )
+        .unwrap();
+        let wrapped: [(&str, Arc<dyn NameServiceLookup>, &str); 4] = [
+            ("storage", storage.clone(), ""),
+            ("notifying", notifying, ""),
+            ("composite, local", Arc::new(composite.clone()), ""),
+            ("composite, mounted", Arc::new(composite), "remote/"),
+        ];
+        for (wrapper, ns, prefix) in wrapped {
+            for ledger in ["indexed:main", "plain:main"] {
+                let id = format!("{prefix}{ledger}");
+                let before = storage.storage.reads.load(Relaxed);
+                let head = ns.live_head(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                let want = if prefix.is_empty() { 2 } else { 3 };
+                assert_eq!(reads, want, "{wrapper}: {id}");
+                assert_eq!(head.ledger_id, id, "{wrapper}");
+
+                let before = storage.storage.reads.load(Relaxed);
+                let record = ns.lookup(&id).await.unwrap().unwrap();
+                let reads = storage.storage.reads.load(Relaxed) - before;
+                assert_eq!(reads, 3, "{wrapper}: {id}, the full record");
+                assert_eq!(head, LiveHead::from(record), "{wrapper}: {id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_moves_a_legacy_store_to_the_current_address() {
+        let ns = make_storage_ns();
+        let mut record = NsRecord::new(LedgerId::parse("mydb:main").unwrap());
+        record.commit_t = 2;
+        record.commit_head_id = Some(ContentId::new(fluree_db_core::ContentKind::Commit, b"c"));
+        let legacy_key = "test/ns@v2/mydb/main.json";
+        ns.storage
+            .write_bytes(
+                legacy_key,
+                &serde_json::to_vec(&NsFileV2::for_record(&record)).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let report = ns.migrate().await.unwrap().expect("migrated");
+        assert_eq!(report.bound, vec!["mydb".to_string()]);
+        let migrated = ns.lookup("mydb:main").await.unwrap().expect("bound");
+        assert!(migrated.fence.is_some());
+        assert_eq!(migrated.commit_t, 2);
+        assert_eq!(
+            ns.storage.read_bytes(legacy_key).await.unwrap(),
+            crate::migration::RETIRED_FILE
+        );
+        assert_eq!(
+            ns.storage
+                .read_bytes("test/ns@v2.bak/mydb/main.json")
+                .await
+                .unwrap(),
+            serde_json::to_vec(&NsFileV2::for_record(&record)).unwrap()
+        );
+        assert!(ns.migrate().await.unwrap().is_none());
+    }
+
+    /// A migration resuming one that stopped after its copy refuses once an
+    /// older binary has rewritten a record under `ns@v2/`, and finishes it
+    /// while nothing there changed.
+    #[tokio::test]
+    async fn a_resumed_migration_refuses_a_copy_an_older_binary_outdated() {
+        use crate::migration::{ProgressMarker, PROGRESS_MARKER};
+        let legacy = |t: i64| {
+            let mut record = NsRecord::new(LedgerId::parse("mydb:main").unwrap());
+            record.commit_t = t;
+            serde_json::to_vec(&NsFileV2::for_record(&record)).unwrap()
+        };
+        for rewritten in [false, true] {
+            let ns = make_storage_ns();
+            let key = "test/ns@v2/mydb/main.json";
+            ns.storage.write_bytes(key, &legacy(3)).await.unwrap();
+            // What an attempt that stopped after its copy leaves.
+            ns.storage
+                .write_bytes("test/ns@v3/mydb/main.json", &legacy(3))
+                .await
+                .unwrap();
+            let marker = ProgressMarker::of(&[("mydb/main.json".to_string(), legacy(3))]);
+            ns.storage
+                .write_bytes(
+                    &format!("test/ns@v3/{PROGRESS_MARKER}"),
+                    &serde_json::to_vec(&marker).unwrap(),
+                )
+                .await
+                .unwrap();
+            if rewritten {
+                ns.storage.write_bytes(key, &legacy(5)).await.unwrap();
+                let err = ns.migrate().await.unwrap_err().to_string();
+                assert!(err.contains("Delete ns@v3/"), "{err}");
+            } else {
+                ns.migrate().await.unwrap().expect("resumed");
+                assert_eq!(ns.lookup("mydb:main").await.unwrap().unwrap().commit_t, 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_in_a_newer_format_is_refused() {
+        let ns = make_storage_ns();
+        ns.storage
+            .write_bytes(
+                "test/ns@v3/@format.json",
+                br#"{"version": 4, "migrated_at": 0}"#,
+            )
+            .await
+            .unwrap();
+        let err = ns.migrate().await.unwrap_err();
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+
+    /// A ledger an older binary creates or drops under `ns@v2/` after the
+    /// migration changes the files there, which startup notices. A commit
+    /// it publishes to an existing ledger rewrites a file in place, which
+    /// listing cannot see.
+    #[tokio::test]
+    async fn legacy_files_added_after_the_migration_are_noticed() {
+        let ns = make_storage_ns();
+        let record = NsRecord::new(LedgerId::parse("mydb:main").unwrap());
+        let bytes = serde_json::to_vec(&NsFileV2::for_record(&record)).unwrap();
+        ns.storage
+            .write_bytes("test/ns@v2/mydb/main.json", &bytes)
+            .await
+            .unwrap();
+        ns.migrate().await.unwrap().expect("migrated");
+        let marker = crate::migration::FormatMarker::parse(
+            &ns.storage
+                .read_bytes("test/ns@v3/@format.json")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ns.legacy_changes(&marker).await.unwrap(), None);
+
+        ns.storage
+            .write_bytes("test/ns@v2/mydb/main.json", &bytes)
+            .await
+            .unwrap();
+        assert_eq!(ns.legacy_changes(&marker).await.unwrap(), None);
+
+        ns.storage
+            .write_bytes("test/ns@v2/other/main.json", &bytes)
+            .await
+            .unwrap();
+        assert_eq!(ns.legacy_changes(&marker).await.unwrap(), Some((1, 2)));
+    }
+
+    /// See the file backend's test of the same name.
+    #[tokio::test]
+    async fn a_binding_in_an_unknown_state_is_refused() {
+        let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
+        let key = "test/ns@v3/mydb/@binding.json";
+        let text = String::from_utf8(ns.storage.read_bytes(key).await.unwrap()).unwrap();
+        assert!(text.contains(r#""state": "active""#), "{text}");
+        ns.storage
+            .write_bytes(
+                key,
+                text.replace(r#""state": "active""#, r#""state": "archived""#)
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        assert!(ns.lookup("mydb:main").await.is_err());
+        assert!(
+            crate::lifecycle::create_ledger(&ns, &LedgerId::parse("mydb:main").unwrap())
+                .await
+                .is_err()
+        );
+    }
+
     /// Wrapper that simulates a concurrent modification on the first
     /// `compare_and_swap` call. The closure runs but writes are silently
     /// discarded on the first attempt, forcing a retry. This tests that
@@ -1996,14 +2406,14 @@ mod tests {
         async fn content_write_bytes_with_hash(
             &self,
             kind: fluree_db_core::ContentKind,
-            ledger_id: &str,
+            namespace: &fluree_db_core::StorageNamespace,
             content_hash_hex: &str,
             bytes: &[u8],
         ) -> fluree_db_core::Result<fluree_db_core::ContentWriteResult> {
             fluree_db_core::ContentAddressedWrite::content_write_bytes_with_hash(
                 &self.inner,
                 kind,
-                ledger_id,
+                namespace,
                 content_hash_hex,
                 bytes,
             )
@@ -2073,32 +2483,6 @@ mod tests {
         ContentId::new(fluree_db_core::ContentKind::Commit, label.as_bytes())
     }
 
-    /// A reset moves the index back, even below one in the separate index
-    /// file, which otherwise wins at an equal or higher `t`.
-    #[tokio::test]
-    async fn reset_head_moves_the_index_back() {
-        let ns = make_storage_ns();
-        publish_commit(&ns, "mydb:main", 3, &dummy_cid("commit-3")).await;
-        ns.publish_index("mydb:main", 3, &dummy_cid("index-3"))
-            .await
-            .unwrap();
-        for (index, t) in [(Some(dummy_cid("index-1")), 1), (None, 0)] {
-            ns.reset_head(
-                "mydb:main",
-                crate::NsRecordSnapshot {
-                    commit_head_id: Some(dummy_cid("commit-3")),
-                    commit_t: 3,
-                    index_head_id: index.clone(),
-                    index_t: t,
-                },
-            )
-            .await
-            .unwrap();
-            let record = ns.lookup("mydb:main").await.unwrap().unwrap();
-            assert_eq!((record.index_head_id, record.index_t), (index, t));
-        }
-    }
-
     // =========================================================================
     // RefPublisher tests for StorageNameService
     // =========================================================================
@@ -2120,6 +2504,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_status_push_retries_on_etag_mismatch() {
         let ns = make_flaky_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let expected = ns.get_status("mydb:main").await.unwrap().unwrap();
@@ -2139,6 +2524,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_config_push_retries_on_etag_mismatch() {
         let ns = make_flaky_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let expected = ns.get_config("mydb:main").await.unwrap().unwrap();
@@ -2175,6 +2561,7 @@ mod tests {
             "mydb:feature.index",
             "mydb:main.json",
         ] {
+            crate::testing::create(&ns, id).await.unwrap();
             publish_commit(&ns, id, 1, &dummy_cid(id)).await;
         }
 
@@ -2225,9 +2612,16 @@ mod tests {
     async fn branch_records_lists_one_ledger_strictly() {
         let ns = make_storage_ns();
         for id in ["mydb:main", "mydb:dev", "mydb/nested:main", "other:main"] {
+            crate::testing::create(&ns, id).await.unwrap();
             publish_commit(&ns, id, 1, &dummy_cid(id)).await;
         }
-        ns.retract("mydb:dev").await.unwrap();
+        crate::lifecycle::begin_drop_branch(
+            &ns,
+            &fluree_db_core::LedgerName::parse("mydb").unwrap(),
+            "dev",
+        )
+        .await
+        .unwrap();
         ns.storage
             .write_bytes(&ns.ns_key("other", "main"), b"not json")
             .await
@@ -2259,53 +2653,110 @@ mod tests {
         );
     }
 
-    /// Ids an older release could store but the current grammar rejects
-    /// never fail the listing: `@`/`#` stay listed so GC and drop still see
-    /// them, and a name whose path can alias another ledger's is skipped.
+    /// A store holding ids an older release accepted but bindings cannot
+    /// carry (`@`, `#`) is refused before anything is written, so it still
+    /// works with that release; the refusal names every such ledger. A
+    /// name whose path can alias another ledger's is skipped, as everywhere.
     #[tokio::test]
-    async fn legacy_ids_do_not_fail_the_listing() {
+    async fn a_store_holding_ids_bindings_cannot_carry_is_left_as_it_was() {
         let ns = make_storage_ns();
-        for id in [
-            "plain:main",
-            "repQ2026:main",
-            "mydb:featureQ1",
-            "unsafeQ:main",
-        ] {
-            publish_commit(&ns, id, 1, &dummy_cid(id)).await;
-        }
-        for (from, to, (placeholder, legacy)) in [
-            ("repQ2026/main", "rep@2026/main", ("repQ2026", "rep@2026")),
-            (
-                "mydb/featureQ1",
-                "mydb/feature#1",
-                ("featureQ1", "feature#1"),
-            ),
-            ("unsafeQ/main", "unsafeQ/main", ("unsafeQ", "/unsafe")),
-        ] {
-            let from = format!("test/{NS_VERSION}/{from}.json");
-            let bytes = ns.storage.read_bytes(&from).await.unwrap();
-            let json = String::from_utf8(bytes)
+        let ids = [
+            ("plain", "main"),
+            ("rep@2026", "main"),
+            ("mydb", "feature#1"),
+        ];
+        let mut legacy = Vec::new();
+        for (name, branch) in ids.into_iter().chain([("unsafeQ", "main")]) {
+            let mut record = NsRecord::new(LedgerId::from_persisted_parts(name, branch).unwrap());
+            record.commit_t = 1;
+            let json = serde_json::to_string(&NsFileV2::for_record(&record))
                 .unwrap()
-                .replace(placeholder, legacy);
-            ns.storage.delete(&from).await.unwrap();
-            let to = format!("test/{NS_VERSION}/{to}.json");
-            ns.storage.write_bytes(&to, json.as_bytes()).await.unwrap();
+                // A stored name whose path can alias another ledger's.
+                .replace("unsafeQ", "/unsafe");
+            let key = format!("test/ns@v2/{name}/{branch}.json");
+            ns.storage.write_bytes(&key, json.as_bytes()).await.unwrap();
+            legacy.push((key, json));
         }
 
-        let mut all: Vec<String> = ns
-            .all_records()
+        let err = ns.migrate().await.unwrap_err().to_string();
+        for id in ["rep@2026:main", "mydb:feature#1"] {
+            assert!(err.contains(id), "{err}");
+        }
+        assert!(!err.contains("plain") && !err.contains("unsafe"), "{err}");
+        assert!(
+            StorageList::list_prefix(&ns.storage, &format!("test/{NS_VERSION}/"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for (key, json) in legacy {
+            assert_eq!(ns.storage.read_bytes(&key).await.unwrap(), json.as_bytes());
+        }
+    }
+
+    /// An index file a stale writer left under another fence does not keep
+    /// the record's own writer from publishing its index.
+    #[tokio::test]
+    async fn an_index_file_left_under_another_fence_is_repaired() {
+        let ns = make_storage_ns();
+        let record = crate::testing::create(&ns, "mydb:main").await.unwrap();
+        let stale = NsIndexFileV2 {
+            context: ns_context(),
+            index: IndexRef { cid: None, t: 0 },
+            index_seq: 0,
+            fence: Some(Fence::generate()),
+            frozen: false,
+            extra: Default::default(),
+        };
+        ns.storage
+            .write_bytes(
+                "test/ns@v3/mydb/main.index.json",
+                &serde_json::to_vec(&stale).unwrap(),
+            )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.ledger_id.to_string())
-            .collect();
-        all.sort();
-        assert_eq!(all, ["mydb:feature#1", "plain:main", "rep@2026:main"]);
+            .unwrap();
+
+        let index = ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"index");
+        ns.publish_index_fenced("mydb:main", record.write_basis(), 5, &index)
+            .await
+            .unwrap();
+        let after = ns.lookup("mydb:main").await.unwrap().unwrap();
+        assert_eq!((after.index_head_id, after.index_t), (Some(index), 5));
+    }
+
+    /// A reset moves the index back, even below one in the separate index
+    /// file, which otherwise wins at an equal or higher `t`.
+    #[tokio::test]
+    async fn reset_head_moves_the_index_back() {
+        let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
+        publish_commit(&ns, "mydb:main", 3, &dummy_cid("commit-3")).await;
+        let basis = ns.lookup("mydb:main").await.unwrap().unwrap().write_basis();
+        ns.publish_index_fenced("mydb:main", basis.clone(), 3, &dummy_cid("index-3"))
+            .await
+            .unwrap();
+        for (index, t) in [(Some(dummy_cid("index-1")), 1), (None, 0)] {
+            ns.reset_head_fenced(
+                "mydb:main",
+                basis.clone(),
+                crate::NsRecordSnapshot {
+                    commit_head_id: Some(dummy_cid("commit-3")),
+                    commit_t: 3,
+                    index_head_id: index.clone(),
+                    index_t: t,
+                },
+            )
+            .await
+            .unwrap();
+            let record = ns.lookup("mydb:main").await.unwrap().unwrap();
+            assert_eq!((record.index_head_id, record.index_t), (index, t));
+        }
     }
 
     #[tokio::test]
     async fn test_storage_ref_get_ref_after_publish() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 5, &dummy_cid("commit-1")).await;
 
         let commit = ns
@@ -2325,8 +2776,12 @@ mod tests {
             t: 1,
         };
 
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
+
+        let unborn = ns.get_ref("mydb:main", RefKind::CommitHead).await.unwrap();
+
         let result = ns
-            .compare_and_set_ref("mydb:main", RefKind::CommitHead, None, &new_ref)
+            .compare_and_set_ref("mydb:main", RefKind::CommitHead, unborn.as_ref(), &new_ref)
             .await
             .unwrap();
         assert_eq!(result, CasResult::Updated);
@@ -2343,6 +2798,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_cas_conflict_already_exists() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let new_ref = RefValue {
@@ -2365,6 +2821,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_cas_id_mismatch() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let expected = RefValue {
@@ -2388,6 +2845,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_cas_success() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let expected = RefValue {
@@ -2416,6 +2874,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_cas_commit_strict_monotonic() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 5, &dummy_cid("commit-1")).await;
 
         let expected = RefValue {
@@ -2440,6 +2899,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_cas_index_allows_equal_t() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         ns.publish_index("mydb:main", 5, &dummy_cid("index-1"))
             .await
             .unwrap();
@@ -2462,6 +2922,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_fast_forward_commit() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 1, &dummy_cid("commit-1")).await;
 
         let new_ref = RefValue {
@@ -2485,6 +2946,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_fast_forward_rejected_stale() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 10, &dummy_cid("commit-1")).await;
 
         let new_ref = RefValue {
@@ -2506,6 +2968,7 @@ mod tests {
     #[tokio::test]
     async fn test_storage_ref_get_index_after_publish() {
         let ns = make_storage_ns();
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 5, &dummy_cid("commit-1")).await;
         ns.publish_index("mydb:main", 3, &dummy_cid("index-1"))
             .await
@@ -2525,6 +2988,7 @@ mod tests {
         let ns = make_storage_ns();
         assert_eq!(ns.heads("mydb:main").await.unwrap(), None);
 
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         publish_commit(&ns, "mydb:main", 5, &dummy_cid("commit-1")).await;
         let heads = ns.heads("mydb:main").await.unwrap().unwrap();
         assert_eq!(heads.commit.t, 5);
@@ -2551,13 +3015,14 @@ mod tests {
             id: Some(dummy_cid("commit-2")),
             t: 2,
         };
+        crate::testing::create(&ns, "mydb:main").await.unwrap();
         let result = ns
             .compare_and_set_ref("mydb:main", RefKind::CommitHead, Some(&expected), &new_ref)
             .await
             .unwrap();
         match result {
             CasResult::Conflict { actual } => {
-                assert_eq!(actual, None);
+                assert!(actual.as_ref().is_none_or(|a| a.id.is_none()), "{actual:?}");
             }
             _ => panic!("expected conflict when ref doesn't exist"),
         }
@@ -2567,32 +3032,8 @@ mod tests {
     // StatusPublisher tests
     // =========================================================================
 
-    #[tokio::test]
-    async fn test_storage_retract_bumps_status_v() {
-        use crate::StatusLookup;
-
-        let ns = make_storage_ns();
-        ns.init("mydb:main").await.unwrap();
-
-        // Get initial status (v=1, state="ready")
-        let initial = ns.get_status("mydb:main").await.unwrap().unwrap();
-        assert_eq!(initial.v, 1);
-        assert_eq!(initial.payload.state, "ready");
-
-        // Retract the ledger
-        ns.retract("mydb:main").await.unwrap();
-
-        // Verify status_v was incremented and state changed to "retracted"
-        let after_retract = ns.get_status("mydb:main").await.unwrap().unwrap();
-        assert_eq!(
-            after_retract.v, 2,
-            "status_v should be incremented on retract"
-        );
-        assert_eq!(after_retract.payload.state, "retracted");
-    }
-
     /// Regression (#1369): a graph-source record shares the
-    /// `ns@v2/{name}/{branch}.json` key space with ledger records but uses a
+    /// `ns@v3/{name}/{branch}.json` key space with ledger records but uses a
     /// different schema (no `f:ledger`). `lookup` must report it as a clean
     /// not-found (`Ok(None)`) instead of failing to deserialize `NsFileV2`
     /// ("missing field `f:ledger`"), so single-alias query/`use` resolution can
@@ -2601,6 +3042,7 @@ mod tests {
     async fn test_storage_ns_lookup_skips_graph_source_record() {
         let ns = make_storage_ns();
 
+        crate::testing::create(&ns, "realdb:main").await.unwrap();
         publish_commit(&ns, "realdb:main", 1, &dummy_cid("commit-1")).await;
         ns.publish_graph_source(
             "gs",
@@ -2631,32 +3073,5 @@ mod tests {
             ns.lookup_any("realdb:main").await.unwrap(),
             NsLookupResult::Ledger(_)
         ));
-    }
-
-    #[tokio::test]
-    async fn drop_branch_refuses_parent_with_children() {
-        let ns = make_storage_ns();
-        ns.init("mydb:main").await.unwrap();
-        ns.create_branch("mydb", "feature", "main", None)
-            .await
-            .unwrap();
-
-        // `main` has a child — the drop must refuse and leave both
-        // records intact rather than strand `feature` with a
-        // dangling `source_branch`.
-        let err = ns
-            .drop_branch("mydb:main")
-            .await
-            .expect_err("dropping a parent with children must fail");
-        assert!(
-            err.to_string().contains("child branch"),
-            "expected child-branch refusal, got: {err}"
-        );
-        assert!(ns.lookup("mydb:main").await.unwrap().is_some());
-        assert!(ns.lookup("mydb:feature").await.unwrap().is_some());
-
-        // Leaf-first drop succeeds.
-        ns.drop_branch("mydb:feature").await.unwrap();
-        ns.drop_branch("mydb:main").await.unwrap();
     }
 }

@@ -21,7 +21,7 @@ GRAPH ex:stage { ex:marker ex:note "staged facts" . }
 
 async fn trig_ledger(ledger_id: &str) -> (Fluree, MemoryLedger) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .stage_owned(ledger)
         .upsert_turtle(DATA)
@@ -373,7 +373,7 @@ async fn named_graph_rules_work_over_an_index() {
     let ledger_id = "datalog/graphs-indexed:main";
     let (writer, reader) = instances_sharing_storage();
     let ledger = writer
-        .stage_owned(genesis_ledger(&writer, ledger_id))
+        .stage_owned(genesis_ledger(&writer, ledger_id).await)
         .upsert_turtle(DATA)
         .execute()
         .await
@@ -461,7 +461,7 @@ async fn rules_run_over_a_named_graph_as_the_default_graph() {
         let ledger_id = format!("datalog/graphs-as-default-{indexed}:main");
         let (writer, reader) = instances_sharing_storage();
         writer
-            .stage_owned(genesis_ledger(&writer, &ledger_id))
+            .stage_owned(genesis_ledger(&writer, &ledger_id).await)
             .upsert_turtle(
                 "@prefix ex: <http://example.org/> .
                  ex:x ex:parent ex:y .

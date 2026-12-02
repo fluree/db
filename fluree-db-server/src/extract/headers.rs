@@ -1000,6 +1000,7 @@ mod tests {
                     ("10", false, None, false, false, None)
                 }
                 "reasoning-time" => ("2026-01-01T00:00:00Z", false, None, false, false, None),
+                "reasoning-freshness" => ("strict", false, None, false, false, None),
                 "include-system-facts" | "union-default-graph" => {
                     ("true", false, None, false, false, None)
                 }

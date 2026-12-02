@@ -18,6 +18,8 @@ Fluree implements the W3C RDF 1.1 specification:
 
 **Deviation (ill-typed literals):** RDF 1.1 admits a literal whose lexical form is not in its datatype's lexical space, such as `"xyz"^^xsd:integer`, as a literal that denotes no value. Fluree stores typed values rather than lexical forms, so every transaction refuses one. Bulk import keeps one as text under its datatype. See [Text That Is Not a Value of Its Datatype](../concepts/datatypes.md#text-that-is-not-a-value-of-its-datatype).
 
+**Deviation (a number is its value):** RDF 1.1 tells literals apart by lexical form, so `"01"^^xsd:integer`, `"+1"^^xsd:integer` and `"1"^^xsd:integer` are three terms with one value, as are `"1.50"^^xsd:decimal` and `"1.5"^^xsd:decimal`. Fluree stores a number as its value, so each of these is one term. It reads back in canonical form: `1`, `1.5`, and `100` for `100.00`. An `xsd:float` is a single-precision value, so `"0.1234567890123"^^xsd:float` and `"0.12345679"^^xsd:float` are one term, which reads back as `1.2345679E-1`. A double or float `-0.0` is stored as `0.0`: XSD 1.1 counts negative and positive zero as two values that compare equal, and Fluree counts them as one. `DISTINCT`, `GROUP BY`, `sameTerm` and `STR()` all see one term. This applies to a write on every surface and to a query constant. A value a query computes keeps the scale its arithmetic gives: the sum of `1.5` and `1.5` is `3.0`. A number a graph source reads from a table keeps the table's form: a decimal its column's scale, and a double its `-0.0` (see [SQL graph sources](../graph-sources/sql.md)). W3C tests that tell such terms apart are registered as not supported, among them `grouping/group01` and the RDF 1.1 Turtle tests with numeric lexical forms.
+
 **Specification:** https://www.w3.org/TR/rdf11-concepts/
 
 ### RDF 1.2
@@ -27,6 +29,7 @@ Fluree implements the W3C RDF 1.1 specification:
 Fluree implements the RDF 1.2 reification model used for edge annotations:
 - `rdf:reifies` with triple terms (`<<( s p o )>>`) as the reified object
 - Reifiers identified by IRI, blank node, or variable
+- Triple terms as values under any predicate, on every write surface
 
 Fluree also exposes a non-standard extension that reads commit metadata off a
 quoted triple (`<< s p o >> f:t ?t`, `f:op ?op`) for transaction-time and
@@ -36,33 +39,36 @@ Turtle 1.2 annotation syntax is accepted on ingest — `{| ... |}` annotation
 tails, the `~` reifier, `<< s p o >>` reified triples and
 `r rdf:reifies <<( s p o )>>` — on every Turtle write path (insert, upsert,
 import, graph sync over the CLI or `/sync`), inside TriG `GRAPH { }` blocks, and in N-Triples and
-N-Quads files. All forms assert the base triple: Fluree reifies asserted
-edges, so `<< s p o >>` is asserting here where RDF 1.2 makes it
-non-asserting. The `VERSION "1.2"` / `@version`
+N-Quads files. As in RDF 1.2, only the annotation syntax asserts the triple;
+`<< s p o >>` and `rdf:reifies <<( s p o )>>` reify it without asserting it.
+The `VERSION "1.2"` / `@version`
 directive and `--ltr` / `--rtl` base-direction language tags are accepted.
-The vendored W3C RDF 1.1 and RDF 1.2 Turtle suites run in CI
-(`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the skip register.
+The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads and TriG
+suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
+skip register.
 
 Not yet supported:
-- Triple terms as arbitrary object values: `<<( ... )>>` is accepted on
-  ingest only as the object of `rdf:reifies`
-- Triple terms in subject position and nested triple terms
-- Multiple triples reified by a single annotation
+- Annotation-of-annotation (a `{| ... |}` or `<< ... >>` inside an annotation body)
 
 See [Edge annotations](../concepts/edge-annotations.md).
 
 Base-direction language tags (`"text"@en--ltr`) parse and round-trip, but are
 stored as a single `rdf:langString` whose language is the whole `en--ltr`
 string, rather than as `rdf:dirLangString` with a separate direction. Nothing
-is dropped, but `LANG()` returns `en--ltr`, JSON-LD output carries that in
-`@language`, and `langMatches(?l, "en")` will not match it. First-class
-`rdf:dirLangString` is a future extension.
+is dropped, but `LANG()` returns `en--ltr`, so `LANG(?x) = "en"` does not
+match it (`langMatches(LANG(?x), "en")` does). JSON-LD reads a value object's `@direction` into that tag
+(`{"@value": "text", "@language": "en", "@direction": "ltr"}` is
+`"text"@en--ltr`, in a transaction, a query or `fluree.parse`) and writes the
+tag back as `@language` and `@direction`. A `@direction` with no language is
+dropped, as JSON-LD's conversion to RDF drops it; a `@direction` in a
+`@context`, as the default or on a term, is not read. First-class `rdf:dirLangString` is a future
+extension.
 
 **Specification:** https://www.w3.org/TR/rdf12-concepts/
 
 ### JSON-LD 1.1
 
-**Status:** Compliant, with the deviations listed below
+**Status:** Compliant, with the deviations listed below; the other gaps the W3C suite reports are tracked in #2395
 
 Fluree supports JSON-LD 1.1:
 - @context for namespace mappings
@@ -72,21 +78,31 @@ Fluree supports JSON-LD 1.1:
 - @reverse, @included and @nest
 - @value and @type for literals
 - @language for language tags
-- Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped
+- Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped. A term's `@type` and `@language`, and the default `@language`, apply to a bare value; a value object (`{"@value": ...}`) takes only its own
 - `@container` values `@list`, `@set`, `@language` and `@index`
 - Nested objects
 - Arrays
 - @json literals, stored in the canonical form the Object-to-RDF transformation requires (RFC 8785). Integers past 2^53 are kept exact rather than rounded through a double
 
+**Bulk import and transactions read some JSON-LD differently.** [Bulk import](../cli/create.md) and [`rdf::parse`](rdf-documents.md) read a blank-node `@type` (`"@type": "_:t"`) as a blank node; a JSON-LD transaction (insert, upsert) reads `_:t` as an IRI. Bulk import refuses a node with its own `@graph`, whether it names a graph or selects one; load named graphs as TriG or N-Quads.
+
+**Numbers are typed by value (JSON-LD 1.1 API § 8.2.2).** A number is an `xsd:double` when it has a fractional part or is 10^21 or more, and an `xsd:integer` otherwise, so `1.0` and `1e3` are the integers `1` and `1000`. A transaction, a bulk import, a query's `values` and patterns, and [`rdf::parse`](rdf-documents.md) all read a number that way. For the double `1.0`, give the value its type: `{"@value": 1.0, "@type": "xsd:double"}`, or a term whose `@type` is `xsd:double`. See [the change in 5.0](#a-json-ld-number-is-typed-by-its-value-breaking).
+
 Fluree extension: a node's own `"@graph": "<graph IRI>"` writes the node, and every node nested in it, to that graph (`"default"` and `"config"` name the default graph and the ledger's config graph). `@index` is accepted and ignored.
 
 Deviations from the JSON-LD 1.1 expansion algorithm:
-- Other `@`-keywords on a node object are refused, by a transaction and by a bulk import alike, where the algorithm drops them with a warning. A refusal names the key, so the document can drop it or rename it.
-- A type-scoped context also applies to the node objects nested in the typed node (the algorithm's default is `@propagate: false`), and a node with several types applies their scoped contexts in the order written rather than in lexicographic order.
-- A term defined only in a property-scoped context, used outside it, is kept as a bare key rather than dropped.
-- A remote context is not fetched. A string `@context` sets `@vocab` to that string, so `"@context": "https://schema.org"` reads bare terms as schema.org IRIs; inline any other definitions the document needs.
+- **Plain names, by design.** A key the context maps to no IRI is stored as written, as a plain name, where the algorithm drops it. A `@type` resolves as the algorithm resolves it: against `@vocab`, and otherwise against the base, as an `@id` does; with neither, it is a plain name too. So with no `@vocab` and no `@base`, `{"@type": "Person", "name": "Ann"}` writes the class `Person` and the property `name`. Fluree keeps plain names because Cypher reads and writes the same ones (as a Cypher import does by default), so a JSON-LD write and a Cypher query meet on one ledger. A term defined only in a property-scoped context, used outside it, is a plain name the same way. A misspelled key is stored under its misspelling; a SHACL shape with `sh:closed` refuses properties a class does not declare.
+- A string starting with `?` is a variable, not a relative IRI reference, as a key, an `@id` or a `@type` (see [Relative IRIs](../concepts/iri-and-context.md#relative-iris)).
+- Other `@`-keywords on a node object are refused, by a transaction and by a bulk import alike, where the algorithm drops them with a warning. So is a key starting with `@` inside `@reverse`, and a string in keyword form that names a node (`{"@id": "@ignoreMe"}`, a value a term coerces to an `@id`, or a node's `@type`), which the algorithm ignores. A refusal names the key or the value, so the document can drop it or rename it.
+- A node with several types applies their scoped contexts in the order written rather than in lexicographic order. `@propagate` is honored on a type's scoped context only.
+- A remote context is not fetched. A string `@context` sets `@vocab` to that string, with a `/` added unless it ends in `/` or `#`, so `"@context": "https://schema.org"` reads bare terms as schema.org IRIs; inline any other definitions the document needs.
 - `@container` values `@id`, `@type` and `@graph` are refused. A property-valued `@index` is refused where an index map uses it.
 - A string `@value` on a value object typed `@json` is read as a serialized JSON document: `{"@value": "{\"a\": 1}", "@type": "@json"}` is the object, not a string. A string under a term typed `@json` is the JSON string itself.
+- A top-level object with an `@graph`, other properties and no `@id` is a transaction envelope: the other properties are the commit's metadata (see [Commit metadata](../transactions/overview.md#commit-metadata)). JSON-LD reads it as a node whose `@graph` is a graph named by a blank node.
+- There is no JSON-LD 1.0 processing mode: every document is read as JSON-LD 1.1.
+- The `rdfDirection` option of JSON-LD's conversion to RDF is not offered: a `@direction` is kept in the language tag (see base-direction tags above).
+
+The W3C json-ld-api expand and toRdf suites run in CI. `testsuite-jsonld/tests/registers/mod.rs` lists each test Fluree fails, with its cause: one of the deviations above, or an open issue (see [the JSON-LD compliance suite](../contributing/jsonld-compliance.md)).
 
 **Specification:** https://www.w3.org/TR/json-ld11/
 
@@ -141,7 +157,7 @@ Why: before this, a parsed value kept its offset and source lexical while it sat
 
 **Arithmetic over offset-carrying `xsd:date` / `xsd:time` operands (deviation from XPath):** follows from the paragraph above. XPath anchors each such operand in its own timezone; Fluree has already discarded it, so `"2026-01-01+05:00" - "2026-01-01Z"` is `PT0S` where XPath says `-PT5H`, and XPath's own `op:subtract-times` example `"17:00:00-06:00" - "08:00:00+09:00"` answers `PT9H` rather than `P1D`. `xsd:dateTime` arithmetic matches XPath exactly, since the instant is the value. Pinned across both storage lanes by `it_temporal_lane_stability`.
 
-**Lists are read as their members (deviation from RDF's list structure):** A list written as `( … )` or `{"@list": [...]}` is stored in order under the subject and property that hold it, and SPARQL reads its members as values of that property, as JSON-LD does. Its `rdf:first`/`rdf:rest` cells are not triples a query can match, so `ex:items/rdf:rest*/rdf:first` and a `( ?x ?y )` pattern find nothing for it (W3C tests `list-2` to `list-4`). The Graph Store `GET`, `fluree export` and the JSON-LD crawl return each list whole and in order, and so do a CONSTRUCT whose template repeats the WHERE triple that read the list, and DESCRIBE. See [Lists](../query/sparql.md#lists).
+**Lists are read as their members (deviation from RDF's list structure):** A list written as `( … )` or `{"@list": [...]}` is stored in order under the subject and property that hold it, and SPARQL reads its members as values of that property, as JSON-LD does. Its `rdf:first`/`rdf:rest` cells are not triples a query can match, so a `( ?x ?y )` pattern finds nothing for it (W3C tests `list-2` to `list-4`). The exceptions are `ex:items/rdf:rest*/rdf:first`, which reaches each member, and a `( … )` in a `DELETE WHERE`, which matches a list whole. The Graph Store `GET`, `fluree export` and the JSON-LD crawl return each list whole and in order, and so do a CONSTRUCT whose template repeats the WHERE triple that read the list, and DESCRIBE. See [Lists](../query/sparql.md#lists).
 
 **Dataset clauses (§13.2):** A `FROM` / `FROM NAMED` clause defines the query's dataset exhaustively — the default graph is the union of the `FROM` clauses, and `GRAPH ?g` ranges over exactly the `FROM NAMED` graphs. `FROM NAMED` with no `FROM` therefore gives an **empty default graph**. **Changed in 4.1.4:** the HTTP endpoints now implement this; earlier releases substituted a ledger's default graph, and separately enumerated the ledger alias as an extra named graph, which duplicated every `GRAPH ?g` solution. The embedded Rust API was already conformant, so this removes a divergence between surfaces rather than introducing one. The change covers all four HTTP query surfaces — ledger-scoped and connection-scoped `/query`, plus both streaming routes — and the JSON-LD `fromNamed` form follows the identical semantics, so byte-equivalent SPARQL and JSON-LD queries return the same result. A query with no dataset clause keeps its existing behavior. Requests that name only named graphs while also carrying patterns outside `GRAPH { ... }` / `["graph", ...]` receive an `x-fdb-warning` response header. See [Datasets and named graphs](../concepts/datasets-and-named-graphs.md#http-endpoints-and-default-graph-behavior).
 
@@ -180,9 +196,10 @@ Differences from the specification:
 - The reserved `#config` and `#txn-meta` graphs cannot be the target of graph
   management operations
 - A list is written and deleted through its members: deleting a value deletes
-  every entry of a list that holds it, and a compact list's cells cannot be
-  edited one by one; a list stored as its triples, such as a second list on one
-  property, is edited as triples ([Writing lists](../query/sparql.md#writing-lists))
+  every entry of a list that holds it, and a `( … )` in `DELETE WHERE` deletes
+  the lists that are it, whole ([Writing lists](../query/sparql.md#writing-lists))
+- Inserting a list a subject and property already hold, the same members in
+  the same order, restates it rather than adding a second list there
 - `ADD` of a list the destination already holds restates it, and so does
   `ADD` of the same list again beside another list there
 
@@ -229,16 +246,17 @@ Supported query and update annotation syntax:
 - Named reifiers: `?s ?p ?o ~ ?r {| ... |}` (IRI, blank-node, or variable reifier)
 - `rdf:reifies` form with `<<( s p o )>>` triple terms
 - Annotations in `INSERT DATA` / `DELETE DATA`
-- Annotations in `CONSTRUCT` templates (`~ ?r`, `{| ... |}`, and `?r rdf:reifies <<( s p o )>>`),
+- Annotations in `CONSTRUCT` templates (`~ ?r`, `{| ... |}`, `<< s p o >>` reified triples and
+  `?r rdf:reifies <<( s p o )>>`),
   written by every result format
 
+Also supported: triple terms as values, nested ones included, in patterns, `VALUES`,
+`INSERT DATA` / `DELETE DATA` / `DELETE WHERE` and templates; value equality (`=`) on
+triple terms; and the triple-term functions `TRIPLE()`, `SUBJECT()`, `PREDICATE()`,
+`OBJECT()` and `isTRIPLE()`.
+
 Not yet supported:
-- Triple-term accessor functions: `TRIPLE()`, `SUBJECT()`, `PREDICATE()`,
-  `OBJECT()`, `isTRIPLE()`
-- Triple terms as arbitrary values (a `CONSTRUCT` template accepts one only as the object of
-  `rdf:reifies`) or in subject position; multi-triple and nested annotations
-- Named-graph edge annotations in SPARQL UPDATE (default graph only)
-- W3C SPARQL 1.2 test-suite execution (manifests present but not yet run)
+- Nested annotations (annotation-of-annotation)
 
 **Specification:** https://www.w3.org/TR/sparql12-query/
 
@@ -375,6 +393,152 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 
 Changes within v1 that a client may need to account for.
 
+#### A list of lists is stored as one list (breaking)
+
+A list holding lists, a Turtle or SPARQL `((1 2) 3)` or a JSON-LD `{"@list": [{"@list": [1, 2]}, 3]}`, is stored as one list: every value in it is a value of the property that holds it, so `ex:s ex:p ?o` binds `1`, `2` and `3`, and the list keeps its shape. Since 4.2.5 a Turtle or SPARQL `((1 2) 3)` stored the inner list as its `rdf:first` / `rdf:rest` triples, its head a member of the outer list, so `ex:s ex:p ?o` bound that blank node and `3`; JSON-LD refused a nested `@list`, and an array inside the value of a term whose `@container` is `@list`, which JSON-LD 1.1 reads as an inner list and Fluree now does too. Bulk import now stores a list of lists as a transaction does.
+
+Lists stored the earlier way stay so and read as before in SPARQL. A JSON-LD crawl reads them as the nested list, where it used to write the inner list's head as a node with its `rdf:rest` folded. [Converting them](../operations/upgrading-from-4.2.md#lists-stored-as-triples) stores them as one list. Deleting a value of a nested list keeps the lists around it. See [Lists](../concepts/lists.md#lists-of-lists).
+
+#### A new ledger files an IRI ending in a delimiter under the namespace before it (breaking)
+
+A ledger created by this release encodes an IRI that ends in `/` or `#` under the namespace before that delimiter: `http://example.com/vendor7/Offer12/` is the name `Offer12/` in the namespace `http://example.com/vendor7/`. Earlier releases gave each such IRI a namespace of its own, so data whose IRIs are page addresses filled the namespace table. IRIs read and write as before; only how the ledger stores them changes.
+
+A ledger created by this release cannot be read by an earlier one, which refuses it rather than reading new IRIs differently from the ledger. A ledger created earlier keeps the encoding it was created with. To move one to the new encoding, export it and import the export into a new ledger.
+
+For Rust embedders: `LedgerSnapshot::genesis()` and `NamespaceRegistry::new()` now split under `NsSplitMode::NamedLocal`, `NsSplitMode` has that new variant, and `HOST_PLUS_N_MAX` is 253.
+
+#### Integers too large for 64 bits keep their subtype (breaking)
+
+An integer beyond the 64-bit range keeps the XSD subtype it was written with: `"18446744073709551615"^^xsd:unsignedLong` reads back as `xsd:unsignedLong`, and the same value written as `xsd:integer` or `xsd:nonNegativeInteger` is another term. Earlier releases read every such integer back from the index as `xsd:integer`, and stored two subtypes of one value as one fact. Now, as for any literal:
+
+- `DATATYPE()`, `COUNT(DISTINCT ...)`, `GROUP BY` and a datatype filter see the declared subtype, before and after indexing.
+- Writing one value under two subtypes keeps both. A `DELETE DATA` naming another subtype than the stored one deletes nothing, and a `BIND(?o AS ?v)` keeps `?o`'s subtype, so a `DELETE` of `?v` deletes it.
+- Index statistics count such a value under its datatype rather than as unknown, so the literal-count fold and the bound-decimal seeks apply to properties that hold them.
+
+A decimal that doesn't fit the index's inline encoding is stored the same way and still reads back as `xsd:decimal`.
+
+**Upgrading.** An index an earlier release built is served as it was, by value, until the ledger's next index build. That build is a full rebuild from the commits, which hold each value's datatype, so it restores every subtype: a ledger that held one value under two subtypes then holds two terms. From then on a delete names one term, so a delete naming the `xsd:integer` an earlier release read back deletes nothing where the value was written under another subtype: name the subtype it was written with. A ledger with no new commits keeps its earlier index until one is built (`fluree reindex`). Each branch has its own index and keeps the earlier one until its own next build, so reindex branches too.
+
+Until that build, a write is read against the earlier index, which holds one such value's subtypes as one fact read back as `xsd:integer`, so deleting a value it holds under any of its subtypes deletes all of them, as an earlier release did. A value first written since is held under each subtype it was written with: deleting it under one of those deletes all of them, and deleting it under another subtype deletes nothing.
+
+**Deletions written before the upgrade keep their effect.** An earlier release named a deleted value as its index read it back, `xsd:integer`, whatever subtype it was written with. Each commit records whether it was written against an index that keeps subtypes; one that wasn't (any commit an earlier release wrote, and one written over an earlier release's index) deletes such a value by value. Wherever it is read, its deletion of a value deletes every subtype of it held at that subject and property just before the commit. This covers the rebuild, a push of the commit, another instance catching up, reopening the ledger, a query as of a later `t`, a rebase, a merge of a branch holding it, and a revert of it, which restores every subtype it deleted. A value deleted or replaced before the upgrade stays deleted. Commits keep their bytes, so their ids and signatures don't change.
+
+A merge or revert reads what such a commit deleted from its branch's index. While that index is still an earlier release's, which holds a value's subtypes as one fact, the merge or revert is refused (HTTP 409) until the branch is reindexed.
+
+A commit written against an index that keeps subtypes deletes the one term it names. An incremental index build over a commit that deletes by value builds the index in full instead, since only a replay from the first commit knows what that commit deleted.
+
+#### A bound integer keeps its subtype (breaking)
+
+`BIND(?o AS ?v)` of an integer binds `?o`'s term, XSD subtype included, in SPARQL and in JSON-LD's `["bind", "?v", "?o"]`: an `xsd:int`, `xsd:short` or `xsd:unsignedLong` stays one, where earlier releases bound `xsd:integer`. So `DATATYPE(?v)`, `GROUP BY ?v` and `DISTINCT` over the bound variable see the declared subtype, and a `DELETE` of `?v` deletes the stored term.
+
+#### A SPARQL constant of any integer subtype names its value (breaking)
+
+A typed constant of an XSD integer subtype is the number it spells, under that subtype: `{ ?s ex:n "5"^^xsd:short }` finds a stored `"5"^^xsd:short`, and `"18446744073709551615"^^xsd:unsignedLong` finds that term. Earlier releases read every subtype but `xsd:integer`, `xsd:int` and `xsd:long` as a string, which matched nothing. A constant outside its subtype's range, such as `"70000"^^xsd:short`, `"-1"^^xsd:unsignedLong` or `"5000000000"^^xsd:int`, is refused as a write refuses it; `xsd:int` used to accept any 64-bit value.
+
+#### JSON-LD reads `@base` as JSON-LD 1.1 does, and a type's scoped context stops at nested nodes (breaking)
+
+A relative `@id` or reference in JSON-LD resolves against `@base` by RFC 3986, as one in Turtle already did; it used to be joined to `@base` as a string. A base ending in `/` resolves as before. Otherwise the result differs:
+
+- Under a base ending in `#`, `alice` resolves beside the document: `http://example.org/alice` under `http://example.org/ns#`. Write `#alice` for `http://example.org/ns#alice`.
+- Under a base ending in a path segment, the segment is replaced: `alice` under `http://example.org/doc` is `http://example.org/alice`.
+- Under a non-hierarchical base such as `urn:ex:`, `alice` is `urn:alice`. Define a prefix for such a namespace instead.
+
+A relative `@base` resolves against the base already in effect, and a relative `@vocab` joins the vocabulary in effect or, with none, resolves against the base (see [A JSON-LD `@vocab` is taken as written](#a-json-ld-vocab-is-taken-as-written-breaking)). A relative `@base` with no base to resolve against is refused; it used to be joined as written.
+
+**`@base` no longer names properties and types.** Earlier releases read a top-level `@base` with no `@vocab` as the `@vocab` too, in a transaction, a query, a datalog rule and a BM25 index definition, so `{"@base": "http://example.org/ns#"}` put ids, types and properties in one namespace. `@base` now resolves references only, as JSON-LD 1.1 defines, everywhere JSON-LD is read:
+
+- A key the context maps to no IRI is a plain name: `name` is `name`, where it was `http://example.org/ns#name`.
+- A `@type` (and a value object's datatype) that no term, prefix or `@vocab` maps resolves against the base, as an `@id` does: `Person` under `http://example.org/ns#` is `http://example.org/Person`. Write `#Person` for `http://example.org/ns#Person`. A bulk import, [`rdf::parse`](rdf-documents.md) and inline shapes used to store such a type as written.
+- `{"@id": "alice", "@type": "Person"}` writes `http://example.org/alice` typed `http://example.org/Person`.
+
+To keep properties and types in the base's namespace, set `@vocab` to the same IRI: `{"@base": "http://example.org/ns#", "@vocab": "http://example.org/ns#"}`. A stored datalog rule or BM25 index definition reads its context the new way too, so give a lone `@base` there its `@vocab` as well.
+
+**Check any context with a lone `@base`.** Data already written stays as it is, so on a ledger written before the upgrade the same document writes its ids, properties and types beside the stored ones, and a `where`, delete or upsert with that context no longer reaches them. Nothing reports an error; the server logs a warning, once, the first time a context sets `@base` with no `@vocab`.
+
+Query results change the same way. An `@id` under a base ending in `#` is written `#alice`, where it was `alice`. Under any other base, an id whose remainder starts with `/`, has a `:` in its first segment or holds a `.` or `..` segment is written as the full IRI, since the shortened form would resolve to something else.
+
+A type's scoped context applies to the typed node's own properties, and no longer to the node objects nested in it: JSON-LD 1.1's default. Mark it `"@propagate": true` to keep it in force for them. A property's scoped context now applies to each node object in an array value, as it did to a single one.
+
+#### A JSON-LD `@vocab` is taken as written (breaking)
+
+A term under an explicit `@vocab` is the vocabulary joined to the term, as JSON-LD 1.1 defines. A `@vocab` that ends in neither `/` nor `#` used to get a `/` first: under `"@vocab": "urn:ex:"`, `name` and the type `Person` were `urn:ex:/name` and `urn:ex:/Person`. They are now `urn:ex:name` and `urn:ex:Person`, and under `"@vocab": "http://example.org/ns"`, `name` is `http://example.org/nsname`. Under `"@vocab": "https://schema.org"`, an IRI with no path, `name` is `https://schema.orgname`, while `"@context": "https://schema.org"` still reads `https://schema.org/name`; the server logs a warning, once, the first time a `@vocab` has no path. An absolute `@vocab` ending in `/` or `#` reads as before.
+
+A `@vocab` written as a compact IRI or a term now expands: after `{"ex": "http://example.org/"}`, `"@vocab": "ex:ns/"` is `http://example.org/ns/`, where it was the IRI `ex:ns/`. A relative `@vocab` joins the vocabulary already in effect (`"./rel#"` after `http://example.org/v/` is `http://example.org/v/./rel#`), and with none it resolves against `@base` by RFC 3986. So an empty `@vocab` is the base without its fragment, with no `/` added: under `"@base": "http://example.org/ns#"`, `name` was `http://example.org/ns#name` and is now `http://example.org/nsname`, and under `"@base": "http://example.org/doc"` it was `http://example.org/doc/name` and is now `http://example.org/docname`. Write the vocabulary out, as `"@vocab": "http://example.org/ns#"`, to keep the earlier IRIs.
+
+A JSON-LD query reads its context the same way and compacts results with it, so `urn:ex:name` comes back as `name` under `"@vocab": "urn:ex:"`. Cypher and GraphQL read a ledger default context's `@vocab` as JSON-LD resolves it too. Cypher already joined an absolute `@vocab` as written, so under one like `urn:ex:` it read other IRIs than a JSON-LD write stored; and both read a relative or compact-IRI `@vocab` as its text, so under `{"@base": "http://example.org/doc/", "@vocab": ""}` neither found what a JSON-LD write stored. Each now names what a JSON-LD write under the same context stores.
+
+A string `@context`, Fluree's fallback for a remote context, keeps the `/`: `"@context": "https://schema.org"` is the vocabulary `https://schema.org/`.
+
+Data an earlier release wrote under such a `@vocab` stays as it is, and the same context no longer reaches it: a `where` pattern, a delete or an upsert under `"@vocab": "urn:ex:"` matches `urn:ex:name`, not the stored `urn:ex:/name`. Nothing reports an error. See [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently) to rename it.
+
+#### A JSON-LD scoped context's term takes the vocabulary in effect (breaking)
+
+A term that a property- or type-scoped context defines with no `@id` is now the vocabulary in effect joined to the term, as a term of the enclosing context is: the scoped context's own `@vocab`, else the enclosing one. It used to be the term itself, a plain name. An `@id`, `@reverse` or `@type` datatype that the term gives with no `:` is joined to the vocabulary the same way, where it used to be stored as written. Under `{"@vocab": "http://example.org/", "foo": {"@context": {"bar": {"@type": "@id"}}}}`, `bar` inside `foo` wrote the property `bar`. It now writes `http://example.org/bar`. Likewise, in `foo`'s context, `"qux": {"@id": "baz"}` names `http://example.org/baz`, `"bar": {"@type": "myType"}` types a value `http://example.org/myType`, and `"up": {"@reverse": "rel"}` writes the reverse property `http://example.org/rel`. A scoped context's own `@vocab` expands against the context it applies to, as a top-level one does, so a relative one joins the enclosing vocabulary: with `"@vocab": "rel/"` in `foo`'s context, `bar` is `http://example.org/rel/bar`, where it was `rel/bar`. A JSON-LD query under the same context already read `bar` through the enclosing `@vocab`, so it did not find what such an insert stored; now it does. With no vocabulary in effect, the term is still a plain name. A scoped `"@vocab": null` now clears the enclosing vocabulary, so its terms and every other key under it are plain names; the enclosing vocabulary used to stay in effect for keys the scoped context did not define.
+
+Data an earlier release wrote this way keeps the plain name. A query or a `where` pattern under the same context never found it, since a query reads `bar` through the enclosing `@vocab`. A delete under the context now removes the rest of what it names and leaves the plain-name statement, and an upsert writes a second value beside it. Nothing reports an error. See [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently) to rename it.
+
+A string in keyword form that names a node is now refused, in a transaction and in a bulk import alike: `{"@id": "@ignoreMe"}`, `"@ignoreMe"` under a term typed `@id` or `@vocab`, or a node's `"@type": "@ignoreMe"`, which names a class. It used to be stored as the IRI `@ignoreMe`. Data stored that way still answers a query that names it, but a JSON-LD write that names it is refused: a delete, an upsert, or a re-import of the ledger's own export. See [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently) to move it to an IRI. A bulk import and `rdf::parse` also refuse a key starting with `@` inside `@reverse`, as a transaction already did; they used to write it as a predicate.
+
+#### A JSON-LD number is typed by its value (breaking)
+
+A JSON-LD number with no `@type` now takes the datatype JSON-LD 1.1 gives it, which goes by the number's value: `xsd:double` with a fractional part (or from 10^21), `xsd:integer` otherwise. Earlier releases went by its spelling, so `1.0` and `1e3` were stored as `xsd:double`; they are now the integers `1` and `1000`, in a transaction, a bulk import, a query's `values`, a SPARQL parameter and a removal selector alike. The same document then stores the same data whichever client sends it: a JavaScript client never could send `1.0`, since its JSON writer drops the `.0`. An integer up to 18446744073709551615 is kept exact as an `xsd:integer`, typed or not, rather than rounded into a double; a larger one has already been read as a double, and is stored as that double's integer value.
+
+**Check clients whose JSON writer keeps the `.0`** (Python, Java, Rust). A property they wrote as doubles now takes an integer for each whole value unless the value is typed: `{"@value": 1.0, "@type": "xsd:double"}`, or a context term with `"@type": "xsd:double"`. Data already written stays as it is, so on a ledger that holds `10.0^^xsd:double`:
+
+- Inserting the same document again adds a second value, `10^^xsd:integer`, beside the stored double. `COUNT(DISTINCT ?v)` counts both, `GROUP BY ?v` gives two groups, and a JSON-LD `where` that names `10.0` returns the subject once for each.
+- An upsert of the document retracts the double and asserts the integer once, and is a no-op after that.
+- A delete that names the stored double as a bare `10.0` no longer removes it; name it with its type, or bind it in `where`.
+- With SHACL, a `sh:datatype xsd:double` shape rejects a bare whole number (`10.0`) and accepts `9.5`, so whether a write succeeds depends on the value. A `sh:maxCount 1` shape rejects the re-insert above, which used to be a no-op.
+
+Type the property's values `xsd:double` in the client's context to keep writing doubles, or convert the whole doubles already stored (see [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently)). Comparisons, a bare number in a query pattern and aggregates go by value, and are unchanged. A number in a filter expression is read as before.
+
+JSON-LD output from CONSTRUCT, `rdf::serialize` and the ontology writer writes a number or boolean bare only where a JSON-LD reader gets the same literal back: a whole `xsd:double` is written `{"@value": 10.0, "@type": "http://www.w3.org/2001/XMLSchema#double"}`, and a number or boolean under any datatype other than `xsd:integer`, `xsd:double` or `xsd:boolean` (`xsd:int`, `xsd:long`, `xsd:float`, a datatype of your own) carries its `@type`. Each used to be a bare number, read back as `xsd:integer` or `xsd:double`. A SELECT result still writes a stored `xsd:double` as a bare number, so a whole one sent back untyped is an integer.
+
+A JSON number of 16 or more significant digits can also read differently; see [A JSON number reads as the nearest double](#a-json-number-reads-as-the-nearest-double).
+
+#### A JSON-LD value object is taken as written (breaking)
+
+A value object (`{"@value": ...}`) takes only the `@type` or `@language` it names itself, as JSON-LD 1.1 defines. Earlier releases also gave it the context's default `@language` and the datatype of the term it sits under, as they do a bare value:
+
+- Under `"@language": "en"`, `{"@value": "obj"}` is the plain string `"obj"`. It was `"obj"@en`, so the JSON-LD way to keep one string out of the default language had no effect.
+- Under a term typed `xsd:integer`, `{"@value": "5"}` is the string `"5"`. It was the integer `5`. A number takes its datatype from its value: `{"@value": 5}` under a term typed `xsd:decimal` is the integer `5`.
+- A bare value is unchanged: `"plain"` takes the default language, and `"5"` under the term is the integer.
+
+This applies to every JSON-LD reader: a transaction, a bulk import, [`rdf::parse`](rdf-documents.md) and inline shapes. A JSON-LD `where` reads a constant value object the same way, so a pattern written like the insert matches what it stored. A variable written as a value object (`{"@value": "?v", "@t": "?t"}`) keeps its term's datatype, as `"?v"` does, so it matches only values of that datatype: under a term typed `xsd:integer` it does not return the string that `{"@value": "5"}` writes.
+
+Three kinds of document that were refused are accepted, and one that was accepted is refused:
+
+- A value object whose `@value` does not read as its term's datatype is stored as written: `{"@value": "abc"}` under a term typed `xsd:integer` is the string `"abc"`. It was refused, so the typed term no longer checks a value object. A value object's own `@type` is still checked (`{"@value": "abc", "@type": "xsd:integer"}` is refused), and so is a bare value under the term. To hold a property to one datatype however a document writes it, use a SHACL shape with `sh:datatype` (see the [SHACL cookbook](../guides/cookbook-shacl.md)).
+- An annotated value object (`@annotation`) under a typed term or a default language annotates the value as written. It was refused unless it named its own `@type` or `@language`.
+- `{"@value": [...]}` under a term typed `@vector` needs its own `"@type": "@vector"`, and is refused without it. A bare array under the term is unchanged. Every JSON-LD reader refuses an array or map `@value` without a `@json` or `@vector` type: a bulk import and `rdf::parse` used to drop it without an error.
+
+**Check documents that write value objects under a default `@language` or a typed term.** To keep the values they wrote, give each value object the language or datatype it used to take (`{"@value": "obj", "@language": "en"}`), or write the value bare. Data already written stays as it is, so on a ledger that holds `"obj"@en` from `{"@value": "obj"}`:
+
+- Inserting the same document again adds `"obj"` beside the stored `"obj"@en`.
+- An upsert of the document retracts `"obj"@en` and asserts `"obj"`.
+- A delete written with the same value object no longer removes the stored value.
+- A `where` pattern written with the same value object no longer finds a value stored under a typed term: `{"@value": "5"}` looks for the string. A `where` string with no language matches a stored string in any language, so it still finds `"obj"@en`.
+
+To make the stored values match, see [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently).
+
+#### A JSON-LD `context` key is data (breaking)
+
+Only `@context` sets a JSON-LD node's context. Earlier releases also read a `context` key as one, in a transaction, a bulk import, [`rdf::parse`](rdf-documents.md) and inline shapes, so a property named `context` was dropped, and a string value rewrote the node's other keys (`{"context": "notes", "title": "x"}` wrote the property `notes/title`). The key is now a property like any other: a plain name, with no `@vocab`.
+
+A document that set its context with `context` no longer gets the prefixes and terms it defined, and a transaction refuses a compact IRI whose prefix only that key defined. Rename the key to `@context`. A query's top-level `context` is unchanged.
+
+#### A result compacts every node by the query's prefixes (breaking)
+
+In JSON-LD and typed JSON results, a node IRI that a query produced rather than read from storage was written in full, even under a prefix the query declared. That covered a `GRAPH` variable's graph, an `IRI()` or `UUID()` outside the namespaces the ledger stores, a row from `SERVICE`, and a search hit from another ledger. With `PREFIX ex: <http://example.org/ns/>`, `SELECT ?g ?o WHERE { GRAPH ?g { ?s ?p ?o } }` returned `["http://example.org/ns/g1", "ex:g1"]` for a graph `ex:g1` that is also a stored object. Such a node is now compacted as a stored one is, so the row is `["ex:g1", "ex:g1"]`. The same applies when the CLI prints SPARQL JSON, CSV or TSV. A client that matched the full IRI should expand it with the query's context.
+
+When the CLI prints CSV or TSV, a node is no longer shortened by `@vocab`, as JSON-LD results already did not (see [IRIs](../query/output-formats.md#iris)). The W3C result formats (SPARQL JSON and XML, CSV and TSV) still write every node as its absolute IRI.
+
+Every IRI a graph source (R2RML, Iceberg) returns is such a node, so JSON-LD and typed JSON results now compact them too. Earlier only the CLI's SPARQL JSON output compacted them, behind the `FLUREE_R2RML_CURIE_ALIGN` switch. That switch is removed, along with the API only it used: the `from_graph_source` field of `QueryResult`, and `IriCompactor::with_graph_source_iri_compaction` and `compacts_graph_source_iris`. An embedder that set the switch, or built a `QueryResult` by hand, drops them; nothing replaces them, since every result now writes its nodes one way.
+
+#### Python RDF terms compare as RDF terms (breaking)
+
+In the Python binding, `fluree.IRI`, `fluree.BlankNode` and `fluree.LangString` are still `str` subclasses, and print, slice and pass as their text. They no longer equal a plain string with that text: `row.s == "http://example.org/alice"` is now `False`, and so is a `dict` or `set` lookup by the plain string. An `IRI` equals only an `IRI`, a `BlankNode` only a `BlankNode`, and a `LangString` only a `LangString` with the same language and direction. Compare with `fluree.IRI("http://example.org/alice")`, or with `str(row.s)` for the text alone.
+
 #### `DROP` drops a graph's history (breaking)
 
 SPARQL `DROP GRAPH`, `DROP DEFAULT`, `DROP NAMED` and `DROP ALL` used to retract the graph's facts, as `CLEAR` does. They now take the graph out of the ledger: what it held is no longer queryable at the head or as of any earlier `t`, and a query that names the graph as of a `t` before the drop is refused with a 404. The drop commits without retracting anything, so it costs the same for any size of graph and is not limited by `FLUREE_MAX_GRAPH_SCAN_FLAKES`. Writing to the graph again starts it afresh, under the same IRI. The commits that wrote the dropped facts keep them: a branch created at a `t` before the drop reads them. A drop is therefore not a deletion: the facts stay in the ledger's storage. The same applies to `fluree graph drop`, `POST /v1/fluree/drop-graph`, the Graph Store Protocol's `DELETE` of a named graph, the Python `Ledger.drop_graph`, and the source graph of `MOVE`.
@@ -386,6 +550,17 @@ SPARQL `DROP GRAPH`, `DROP DEFAULT`, `DROP NAMED` and `DROP ALL` used to retract
 - A BM25 or vector index whose indexing query reads a dropped graph is rebuilt at its next sync, and BM25 retires its snapshots from before the drop. Until that sync, searches serve the snapshot they had.
 - A reasoning query as of a `t` before the drop of a graph its `f:schemaSource` reads (the starting graph, or one it follows through `owl:imports`) is refused with a 404, as a query naming the graph is.
 - A governed query as of a `t` before the drop of the graph its stored policies live in is refused with a 404: the default graph after `DROP DEFAULT` or `DROP ALL`, or the `f:policySource` graph. Governing it with the policies gone would show what they hid. The same query without policy reads as it did.
+
+#### Configured policy and SHACL `reject` hold unless the ledger delegates overrides (breaking)
+
+A `f:policyDefaults` or `f:shaclDefaults` group that names no `f:overrideControl` used to read as `f:OverrideAll`, so any request could replace the policy a ledger configured, or soften its SHACL `reject` to `warn`. Now such a group holds:
+
+- **Policy.** The configured `f:policyClass` and `f:defaultAllow` are the policy a request gets. A request's identity still binds `?$identity` and selects its own classes where config names none, and `default-allow: false` still narrows. A request that sends a different `policy-class`, inline `policy`, `policy-values`, or `default-allow: true` over a configured deny is refused with a 400 naming the option. This includes a server's default policy class and a credential's fixed selection, which reach the ledger as request options, and a graph source registered with `default-allow` and no model ledger.
+- **SHACL.** A transaction's `opts.validationMode: "warn"` (or `# PRAGMA validation-mode: warn`) over a configured `reject` is refused with a 400 naming `validationMode`. Inline shapes are still accepted.
+- **Explicit controls.** Under `f:OverrideNone`, or an allow-list without the caller's verified identity, such requests used to be answered under the configured policy, or validated in `reject`, with the option dropped. They are now refused with the same 400.
+- **Unknown modes.** An `f:controlMode` this release does not recognize reads as naming no control.
+
+Ledgers with no policy or SHACL config, and reasoning, datalog, full-text and transact groups, are unchanged. An application that selects policy per request names `f:OverrideAll` on each ledger it configures, or `f:IdentityRestricted` listing its verified identity. See [Override control](../ledger-config/override-control.md) and [Upgrading from 4.2](../operations/upgrading-from-4.2.md).
 
 #### Writing schema triples is checked by modify policy
 
@@ -401,7 +576,7 @@ Shapes no longer enable SHACL on their own. A ledger that holds shapes but has n
 
 Ledger info reports an affected ledger as `shapes present; SHACL enforcement not configured` (`configDiagnostics`; `fluree info` prints it), and the ledger logs the same as a warning once each time it loads. A shape counts whether it is typed (`sh:NodeShape`, `sh:PropertyShape`) or only has a target (`sh:targetClass`, `sh:targetNode`, `sh:targetSubjectsOf`, `sh:targetObjectsOf`); a config that sets `f:shaclEnabled false` is not reported. A branch created from a ledger that has no index yet reads none of its source's config, so SHACL is off on that branch, where the source's shapes used to be enforced (tracked in #2069). To keep enforcing, enable SHACL in the config. For a ledger that holds shapes and no config, that is one `INSERT DATA` writing a config with `f:shaclEnabled true`; a ledger that already has a config attaches the setting to its existing config subject: [Enabling SHACL](../ledger-config/writing-config.md#enabling-shacl).
 
-Inline shapes sent with a transaction (`opts.shapes`) are now governed by the SHACL group's `f:overrideControl` rather than by `f:shaclEnabled`: they apply without config, and under `f:OverrideAll` even where `f:shaclEnabled false`; under `f:OverrideNone` (or `f:IdentityRestricted` without a matching verified identity) the transaction is refused with a 400. They validate only themselves. They are not supported in a policy-scoped request (one with an identity or policy inputs, or on a ledger whose config sets policy defaults, ledger-wide or for a graph, other than an unrestricted `f:defaultAllow true`), which is refused with a 400; support is a follow-up. The same rule applies to inline uniqueness constraints (`opts.uniqueProperties`). See [Inline shapes](../guides/cookbook-shacl.md#inline-shapes-per-transaction). A transaction body's `opts.shapes` and `opts.uniqueProperties` are now read by the embedded API and by the CLI in local mode as well as by the server (they were ignored there), a malformed value is refused, and a build without SHACL support refuses inline shapes. Inline shapes, a requested validation mode and inline uniqueness constraints passed programmatically (`TxnOpts`) now apply to a plain Turtle insert as they did to TriG (a plain Turtle document ignored them).
+Inline shapes sent with a transaction (`opts.shapes`) are now governed by the SHACL group's `f:overrideControl` rather than by `f:shaclEnabled`: they apply without config and under a group that names no control, since they only add constraints, and under `f:OverrideAll` even where `f:shaclEnabled false`; under `f:OverrideNone` (or `f:IdentityRestricted` without a matching verified identity) the transaction is refused with a 400. They validate only themselves. They are not supported in a policy-scoped request (one with an identity or policy inputs, or on a ledger whose config sets policy defaults, ledger-wide or for a graph, other than an unrestricted `f:defaultAllow true`), which is refused with a 400; support is a follow-up. The same rule applies to inline uniqueness constraints (`opts.uniqueProperties`). See [Inline shapes](../guides/cookbook-shacl.md#inline-shapes-per-transaction). A transaction body's `opts.shapes` and `opts.uniqueProperties` are now read by the embedded API and by the CLI in local mode as well as by the server (they were ignored there), a malformed value is refused, and a build without SHACL support refuses inline shapes. Inline shapes, a requested validation mode and inline uniqueness constraints passed programmatically (`TxnOpts`) now apply to a plain Turtle insert as they did to TriG (a plain Turtle document ignored them).
 
 #### Branch operations are validated like transactions, fast-forwards included
 
@@ -427,7 +602,7 @@ Since 4.2.4, a node object nested under a node with an `@graph` selector is writ
 
 A term defined in a scoped (property- or type-scoped) `@context` whose `@id` is a compact IRI over a prefix only the outer context defines (`"a": {"@id": "ex:a", "@context": {"b": {"@id": "ex:b"}}}`) now expands to the full IRI. It used to stay compact, so the key was written as the string `ex:b`, an IRI with the scheme `ex`. Data already written that way stays as it is.
 
-Related JSON-LD changes: graph names must be absolute IRIs (a relative one is resolved against `@base` and refused without one, and a graph name no longer expands through `@vocab`); `"config"` names the ledger's config graph; a graph variable in an update template writes to the graph the WHERE clause binds; a node-level `@graph` in a `where` clause is a `GRAPH` pattern, its graph name resolved as in insert and delete templates, and in a CONSTRUCT template, the `"construct": true` shorthand included, it names the graph the node's triples are written to (it was read as a property named `@graph`, and the triples went to the default graph); `@reverse`, `@included` and `@nest` are supported and other unknown `@`-keywords on a node are refused; blank node labels are scoped to the whole document; a single object with a string `@graph` has no transaction metadata; an update's `fromNamed` list that gives one name to two graphs is refused (an alias spelled `urn:default` that names another graph among them, since that name means the default graph); `"default"` in an update's `from` list reads the default graph beside the other graphs listed (it was dropped); and `opts.unionDefaultGraph` is refused on an update, as a SPARQL update refuses the `union-default-graph` pragma. Bulk JSON-LD import reads all of this as a transaction does (see below).
+Related JSON-LD changes: graph names must be absolute IRIs (a relative one is resolved against `@base` and refused without one, and a graph name no longer expands through `@vocab`); `"config"` names the ledger's config graph; a graph variable in an update template writes to the graph the WHERE clause binds; a node-level `@graph` in a `where` clause is a `GRAPH` pattern, its graph name resolved as in insert and delete templates, and in a CONSTRUCT template, the `"construct": true` shorthand included, it names the graph the node's triples are written to (it was read as a property named `@graph`, and the triples went to the default graph); `@reverse`, `@included` and `@nest` are supported and other unknown `@`-keywords on a node are refused; blank node labels are scoped to the whole document; a single object with a string `@graph` has no transaction metadata; an update's `fromNamed` list that gives one name to two graphs is refused (an alias spelled `urn:default` that names another graph among them, since that name means the default graph); `"default"` in an update's `from` list reads the default graph beside the other graphs listed (it was dropped); in an update's `delete` and `insert`, a value that starts with `?` is a variable only when the `where` or `values` mentions it, and otherwise the string (it was a variable nothing bound, so the triple was silently not written), and a node, property, type or graph variable they never mention is refused; and `opts.unionDefaultGraph` is refused on an update, as a SPARQL update refuses the `union-default-graph` pragma. Bulk JSON-LD import reads all of this as a transaction does (see below).
 
 #### Bulk JSON-LD import writes graph-scoped data, and refuses what it cannot place
 
@@ -440,6 +615,24 @@ A JSON number is now read as the double nearest to it, as the SPARQL and Turtle 
 An application that embeds `fluree-db-api` gets the same reading for its own `serde_json` parsing, because Cargo enables `float_roundtrip` for the whole build. Parsing JSON that is mostly floats takes about 20–43% longer, which makes an insert of embedding vectors about 7% slower end to end; a transaction-shaped document parses as fast as before.
 
 Data already stored is not rewritten; see [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently).
+
+#### A decimal reads back without trailing zeros, and `-0.0` as `0.0`
+
+An `xsd:decimal` in a ledger is read as its value wherever it is written or queried. So `"1.50"^^xsd:decimal` reads back as `1.5`, and `"100.00"^^xsd:decimal` as `100`. A double or float `-0.0` reads back as `0.0`. The index has always stored them this way, but a value written since the last index build was held as written. A query printed `1.50` until the ledger was indexed and `1.5` after, with no write in between.
+
+Every write lane now reads these values the way the index does, as do a commit read back from storage and a query constant (`VALUES`, `BIND`, a pattern's object). A number an update computes, with a cast or arithmetic, is stored as its value too. So a value prints the same before and after indexing. In a query's results a computed number keeps the scale it was computed with: `xsd:decimal("1.50")` prints `1.50`, as `1.50 + 1.50` prints `3.0`. Matching is unchanged: `1.50` and `1.5` were already one value for `=`, a pattern's object, `DISTINCT` and `GROUP BY`. Commits written by an earlier release keep their text, and are read as values.
+
+To show a decimal at a fixed scale, such as a price as `1.50`, format it when displaying it. See [A number is its value](#rdf-11).
+
+A SHACL constraint that reads a decimal's lexical form (`sh:pattern`, `sh:minLength`, `sh:maxLength`) now sees the stored value's form when the value is written, as it already did when indexed data was validated again. So a shape that checks a decimal's scale, such as `sh:pattern "^[0-9]+\\.[0-9]{2}$"` on a price, refuses `20.00` and `19.90`, which it used to accept. Check the value's range (`sh:minInclusive`, `sh:maxInclusive`) instead, or store a formatted price as a string.
+
+#### A float is stored at single precision (breaking)
+
+An `xsd:float` is now stored as the single-precision value XSD defines. Earlier releases stored it at double precision, so `"0.1234567890123"^^xsd:float` printed as `1.234567890123E-1` while arithmetic used `0.12345679`, and `"3.4e39"^^xsd:float` was a finite value that the cast `xsd:float("3.4e39")` made `INF`. Now the first reads back as `1.2345679E-1` and the second as `INF`, on every write surface and for a query constant.
+
+A float a query computes, such as `xsd:float("0.5")` or `?f + 0` for a float `?f`, is now the same term as the stored float. It matches the stored value in a pattern, in a join and in `GROUP BY`, and prints the same: `1.0E0` where it printed `1`. `xsd:string()` of a float still follows the XPath cast rule, so `xsd:string("1.0E0"^^xsd:float)` is `"1"`.
+
+Commits written by an earlier release are read at single precision too, and a ledger's first 5.0 index build rebuilds the index from its commits, so after that build every float is stored this way. Until then, see [Data written by an earlier release that reads differently](#data-written-by-an-earlier-release-that-reads-differently).
 
 #### JSON-LD term definitions coerce values as JSON-LD 1.1 defines
 
@@ -464,15 +657,21 @@ No stored format changes. These kinds of earlier data behave differently after t
 - **A config with two values for one setting-group pointer** (for example two `f:shaclDefaults` or `f:policyDefaults` groups on the config subject, typically a split config plus a corrected one written beside it). The reader now uses the non-empty group whose IRI sorts lowest; earlier releases could pick an empty one. A SHACL or policy group that had no effect therefore takes effect, including a stored `f:defaultAllow false`. Ledger info reports this as `ambiguous-pointer`. Remove the group you do not want, in the config graph.
 - **Edges written through a reverse-defined term** (a context term with `"@reverse"`). With `"childOf": {"@reverse": "ex:child"}`, the node `{"@id": "ex:kid", "childOf": {"@id": "ex:mom"}}` means `ex:mom ex:child ex:kid`. Earlier releases stored `ex:kid ex:child ex:mom`, as if the term were not reversed. The term is now read as JSON-LD defines it, so the same document no longer reaches an edge an earlier release stored: deleting with it does nothing. To repair a predicate that was written only through a reverse term, flip its edges once, for example `DELETE { ?s ex:child ?o } INSERT { ?o ex:child ?s } WHERE { ?s ex:child ?o }`. If it was also written in the forward direction, select only the edges the reverse term wrote.
 - **Values written through a `@vocab`, `@json` or `@index` term** (see [JSON-LD term definitions coerce values as JSON-LD 1.1 defines](#json-ld-term-definitions-coerce-values-as-json-ld-11-defines)). They keep the shape the earlier release stored, and the same context now reads and writes the new one, so a `where` pattern, a delete or an upsert written through the term no longer reaches them. A string stored through a `@vocab` term becomes the IRI with one update, here for terms relative to `http://example.org/`: `DELETE { ?s ex:status ?old } INSERT { ?s ex:status ?new } WHERE { ?s ex:status ?old FILTER(isLiteral(?old)) BIND(IRI(CONCAT("http://example.org/", STR(?old))) AS ?new) }`. Values stored through a `@json` or an `@index` term have no general rewrite (a split array does not record which values it held together): delete them by the property's full IRI and write the documents again.
+- **Properties, types and datatypes written under a `@vocab` that ends in neither `/` nor `#`** (see [A JSON-LD `@vocab` is taken as written](#a-json-ld-vocab-is-taken-as-written-breaking)). An earlier release stored them under the vocabulary with a `/` added. If the stored IRIs are the ones you meant, as under an `http(s)` vocabulary they usually are (`http://example.org/ns/name`, `https://schema.org/name`), add the `/` to the context's `@vocab` (`"@vocab": "http://example.org/ns/"`) and leave the data as it is. Otherwise, as under a `urn:` vocabulary, rename the properties once, here for `urn:ex:`: `DELETE { ?s ?p ?o } INSERT { ?s ?q ?o } WHERE { ?s ?p ?o FILTER(STRSTARTS(STR(?p), "urn:ex:/")) BIND(IRI(CONCAT("urn:ex:", STRAFTER(STR(?p), "urn:ex:/"))) AS ?q) }`. Then the types and other values written through the vocabulary (`@type`, and a `@type: @vocab` term): `DELETE { ?s ?p ?o } INSERT { ?s ?p ?n } WHERE { ?s ?p ?o FILTER(isIRI(?o) && STRSTARTS(STR(?o), "urn:ex:/")) BIND(IRI(CONCAT("urn:ex:", STRAFTER(STR(?o), "urn:ex:/"))) AS ?n) }`. The second also rewrites a reference to a node whose `@id` was written under `urn:ex:/`, while the node itself keeps its id, so run it only if no ids were written that way. Then the datatypes written through the vocabulary (a value object's `@type`): `DELETE { ?s ?p ?o } INSERT { ?s ?p ?n } WHERE { ?s ?p ?o FILTER(isLiteral(?o) && STRSTARTS(STR(DATATYPE(?o)), "urn:ex:/")) BIND(STRDT(STR(?o), IRI(CONCAT("urn:ex:", STRAFTER(STR(DATATYPE(?o)), "urn:ex:/")))) AS ?n) }`. A list on a renamed property comes back as its members without their order; write such lists again.
+- **Properties and datatypes written through a scoped context's term** (see [A JSON-LD scoped context's term takes the vocabulary in effect](#a-json-ld-scoped-contexts-term-takes-the-vocabulary-in-effect-breaking)). An earlier release stored each as the plain name. Rename it once, with an update that has no `@context`, so the key reads as the stored plain name; here for `bar` under the vocabulary `http://example.org/`: `{"where": {"@id": "?n", "bar": "?o"}, "delete": {"@id": "?n", "bar": "?o"}, "insert": {"@id": "?n", "http://example.org/bar": "?o"}}`. A property named by the term's `@id` or `@reverse` renames by the same update, with its stored name in place of `bar`. A datatype it wrote was stored as the plain name too; retype its values once, here for `myType`: `DELETE { ?s ?p ?o } INSERT { ?s ?p ?n } WHERE { ?s ?p ?o FILTER(isLiteral(?o) && STR(DATATYPE(?o)) = "myType") BIND(STRDT(STR(?o), <http://example.org/myType>) AS ?n) }`.
+- **Nodes stored under a keyword-form IRI such as `@alice`** (see [A JSON-LD scoped context's term takes the vocabulary in effect](#a-json-ld-scoped-contexts-term-takes-the-vocabulary-in-effect-breaking)). A JSON-LD write can no longer name them, so match them by a filter. This update moves a node's statements to `ex:alice`: `{"@context": {"ex": "http://example.org/"}, "where": [{"@id": "?s", "?p": "?o"}, ["filter", "(= (str ?s) \"@alice\")"]], "delete": {"@id": "?s", "?p": "?o"}, "insert": {"@id": "ex:alice", "?p": "?o"}}`. This one moves the references to it: `{"@context": {"ex": "http://example.org/"}, "where": [{"@id": "?x", "?p": "?s"}, ["filter", "(= (str ?s) \"@alice\")"]], "delete": {"@id": "?x", "?p": "?s"}, "insert": {"@id": "?x", "?p": {"@id": "ex:alice"}}}`.
 - **A JSON number an earlier release read as a neighbouring double** (see [A JSON number reads as the nearest double](#a-json-number-reads-as-the-nearest-double)). It keeps the double it was stored as, and an `xsd:decimal` its changed digit, so a JSON-LD pattern or delete that names the number no longer reaches it, inserting the same document again adds a second value beside it, and an upsert replaces it with the nearest double. Fluree cannot tell such a value from one sent as written: upsert the source documents again to repair a property, or match within a tolerance, for example `FILTER(ABS(?v - 0.9452706955539223e0) < 1e-15)`.
 - **Facts an update stored under a fallback namespace code.** A `where` constant in a namespace the ledger had not seen yet was stored under a fallback code, so once the namespace got its own code, a lookup by the IRI missed those facts. Every IRI an update writes is now stored under its canonical code. Facts already stored the fallback way stay split from the IRI's other facts; there is no migration.
+- **Whole doubles written by a client that keeps the `.0`** (see [A JSON-LD number is typed by its value](#a-json-ld-number-is-typed-by-its-value-breaking)). The same client now writes integers for those values, so the property holds both. To make the stored values integers as well, convert them once, here for `ex:price`: `DELETE { ?s ex:price ?old } INSERT { ?s ex:price ?new } WHERE { ?s ex:price ?old FILTER(DATATYPE(?old) = xsd:double && ?old = FLOOR(?old) && ABS(?old) < 1e21) BIND(xsd:integer(?old) AS ?new) }`. A whole double becomes the integer (merging with an equal integer already stored), and `2.5` stays a double. To keep the property's values doubles instead, type them `xsd:double` in the client's context.
+- **Values written as value objects under a default `@language` or a typed term** (see [A JSON-LD value object is taken as written](#a-json-ld-value-object-is-taken-as-written-breaking)). They hold the language or datatype the earlier release gave them, which the same document no longer writes. A stored value does not record whether it came from a value object or a bare value, so there is no general rewrite: convert a property only where every value it holds in that language or datatype was written as a value object with a string `@value`. Here for `ex:t`, written under `"@language": "en"`: `DELETE { ?s ex:t ?old } INSERT { ?s ex:t ?new } WHERE { ?s ex:t ?old FILTER(LANG(?old) = "en") BIND(STR(?old) AS ?new) }`. For `ex:n`, written as `{"@value": "5"}` under a term typed `xsd:integer`, the same update on `ex:n` with `FILTER(DATATYPE(?old) = xsd:integer)` in place of the `LANG` test. `STR` gives the stored value's canonical form, so a value written `{"@value": "05"}` becomes `"5"`, which the document still does not write. A number or boolean `@value` is typed by its value now, not by its term: an integer `@value` under an `xsd:integer` term is unchanged, and `{"@value": 5}` under a term typed `xsd:decimal` was a decimal and is now an integer (`{"@value": 1.5}`, a double). To keep the stored values instead, give the value objects their language or datatype.
+- **A float with more digits than single precision holds, in an index an earlier release built** (see [A float is stored at single precision](#a-float-is-stored-at-single-precision-breaking)). Until the ledger's first 5.0 index build, such a value prints as the earlier release stored it, a pattern or delete that names the value does not reach it, and a delete of it takes effect once the index is rebuilt. Run `fluree reindex <ledger>` to rebuild sooner, on each branch. A float such as `0.5` or `3.14`, written as the shortest form of a single-precision value, is stored as before; only a value single precision cannot hold changes.
 - **Vectors of more than one length on one property.** An earlier release could store vectors of several lengths on one property in one graph. Writes to such a property refuse any further length (see [A property keeps one vector length per graph](#a-property-keeps-one-vector-length-per-graph)). To fix it, export the ledger and import it into a new one, keeping one length per property or moving the others to another property.
 
 `@annotation` on a value of a reverse property (inside `@reverse`, or under a reverse-defined term) now annotates the edge in the direction it is stored.
 
 #### A JSON-LD array or map `@value` needs a `@json` or `@vector` type
 
-A value object whose `@value` is an array or a map is refused unless it, or the term it sits under, types it `@json` (or `@vector`, for an array): `{"@value": [0.5, 0.25]}` under an untyped term has no literal to stand for. A transaction refused it already, with a message that named no fix, and a bulk import and inline shapes dropped the value without an error, as a bulk import did a map typed `@vector`. Each now refuses it with a message that names the `@type` to add. A ledger built by an earlier bulk import holds nothing for such a value, and nothing records that it was dropped: to restore one, write it again with the `@type` it needs.
+A value object whose `@value` is an array or a map is refused unless its own `@type` is `@json` (or `@vector`, for an array): `{"@value": [0.5, 0.25]}` under an untyped term has no literal to stand for. A transaction refused it already, with a message that named no fix, and a bulk import and inline shapes dropped the value without an error, as a bulk import did a map typed `@vector`. Each now refuses it with a message that names the `@type` to add. A ledger built by an earlier bulk import holds nothing for such a value, and nothing records that it was dropped: to restore one, write it again with the `@type` it needs.
 
 #### Graph-source requests are checked strictly (breaking)
 
@@ -491,15 +690,23 @@ A `fluree sql map --remote` from this release sends a bearer token or OAuth2 cli
 
 #### Lists in SPARQL updates and RDF text are stored as lists
 
-A `( … )` in a SPARQL update, and a list spelled out as `rdf:first`/`rdf:rest` triples over the document's own blank nodes in a Turtle, TriG or N-Triples insert or upsert or in a SPARQL update, used to be stored as those triples. They are now stored as a list, as a JSON-LD `@list` is, so `ex:s ex:items ?o` binds the members and `rdf:rest*/rdf:first` finds nothing for them. Lists already stored as triples stay triples, and read as them. A bulk import (`fluree create --from`) still stores a spelled-out list as its triples. See [Lists](../query/sparql.md#lists).
+A `( … )` in a SPARQL update, and a list spelled out as `rdf:first`/`rdf:rest` triples over the document's own blank nodes in a Turtle, TriG or N-Triples insert or upsert or in a SPARQL update, used to be stored as those triples. They are now stored as a list, as a JSON-LD `@list` is, so `ex:s ex:items ?o` binds the members and `rdf:rest*/rdf:first` finds nothing for them. Lists already stored as triples stay triples, and read as them; [converting them](../operations/upgrading-from-4.2.md#lists-stored-as-triples) stores them as lists. A bulk import (`fluree create --from`) still stores a spelled-out list as its triples. See [Lists](../query/sparql.md#lists).
 
 - A second, different list on one subject and property used to merge into the first. It is now stored beside the first, as its triples. Inserting the same members in the same order restates the stored list, and an upsert replaces it.
 - A CONSTRUCT whose template repeats the WHERE triple that read a list, and DESCRIBE, write the list as `( … )` or `{"@list": [...]}`, in order and with repeats; they wrote its members as repeated values. `fluree export` writes lists the same way, in list order; it wrote them as repeated values in index order.
 - OWL 2 RL reasoning reads list axioms written as a Turtle `( … )` or a JSON-LD `@list`. It used to read only lists stored as triples, so such axioms were ignored.
 
+#### A second list on a property is stored as a list
+
+A second, different list on one subject and property used to be stored beside the first as its triples. It is now stored as a list of its own, as the first is: `ex:s ex:items ?o` binds its members, and it is written whole and in order wherever the first is. A second list already stored as its triples stays so, and reads as those triples. See [Writing lists](../query/sparql.md#writing-lists).
+
 #### Deleting a value a list repeats deletes every entry holding it
 
 A delete naming a value, without a list position, used to delete the first entry of a list holding it, unless its WHERE clause handed each stored entry over (`DELETE { ex:s ex:items ?o } WHERE { ex:s ex:items ?o FILTER(?o = 1) }`), which deleted every one. It now deletes every entry of a list that holds the value, and the value where it is also stored beside the list, however it is written: SPARQL `DELETE DATA`, `DELETE WHERE`, a WHERE with `VALUES`, and a JSON-LD `delete`. A value that is no list entry is deleted as before. To remove one entry of a list that repeats a value, upsert the list.
+
+#### A list in a delete names the whole list
+
+A `@list` in a JSON-LD `delete` used to delete, at each of its positions, the entry of the property's list holding that member there: `{"@list": ["a"]}` deleted the first entry of `("a" "b" "a")`. It now names a list as a delete names a value: it deletes the property's lists that are it, the same members in the same order and no more, each whole, and nothing else. In an update with a `where`, each solution's list is matched on its own. A `( … )` in a SPARQL `DELETE WHERE` used to match only a list stored as its triples. It now matches every list that is it, and deletes each whole; its members may be variables. To remove one entry of a list, upsert the list. See [Lists](../transactions/retractions.md#lists) and [Writing lists](../query/sparql.md#writing-lists).
 
 #### An update keeps a stored triple it both deletes and inserts
 
@@ -513,7 +720,7 @@ A commit can hold a fact retracted and asserted at the same `t` (one pulled from
 
 - A `DELETE DATA` or a JSON-LD `delete` that names a stored ill-typed literal (such as `"2024-02-30"^^xsd:date`) by its text used to delete it. It is now refused, as an insert of it is. Bind it through a variable instead, or replace the property's values ([Text That Is Not a Value of Its Datatype](../concepts/datatypes.md#text-that-is-not-a-value-of-its-datatype)).
 - A `dateTime` or `time` written past the microsecond used to keep every digit until the ledger was reloaded or indexed, and six after. It now keeps six fractional digits from the moment it is read, on every write path and in query constants, as the SPARQL 1.1 Query deviation above describes. A `DELETE DATA` naming such a value as it was written now finds it after a restart.
-- A big integer with an XSD subtype is one fact per value. Deleting and re-inserting one, or changing only its subtype, used to lose the value on an indexed ledger; such writes now commit nothing and keep it. A `DELETE DATA` naming it under another integer subtype deletes it.
+- An integer too large for 64 bits keeps the XSD subtype it was written with, in the index as in novelty: `"18446744073709551615"^^xsd:unsignedLong` and the same value as `xsd:integer` are two terms. It used to read back from the index as `xsd:integer`, and two subtypes of one value were one fact. Deleting and re-inserting one, or an identical re-upsert, commits nothing and keeps it. A `DELETE DATA` naming it under another subtype deletes nothing, and a `BIND(?o AS ?v)` of it keeps its subtype. See [Integers too large for 64 bits](#integers-too-large-for-64-bits-keep-their-subtype).
 - A Turtle or TriG upsert with blank nodes whose spelling differs from what is stored (`1` against `"1"^^xsd:integer`, tag case, a statement written twice) mints its blank nodes once more on the first upsert after the upgrade. Later upserts of the same document commit nothing. The orphan query in [How RDF Text Is Read](../transactions/turtle.md#how-rdf-text-is-read) lists the earlier nodes.
 
 #### A ledger's own address names its default graph in every graph position
@@ -529,7 +736,7 @@ Graph and dataset references now resolve through one table ([The ledger's own ad
 
 Earlier data:
 
-- A branch whose name begins with `/`, which v4.0.0 through v4.2.1 could create, can no longer be addressed. Its data is intact; export it (`fluree export L:/branch`) with the release you run before upgrading.
+- A branch whose name begins with `/`, which v4.0.0 through v4.2.1 could create, can no longer be addressed. Its data is intact; export it (`fluree export L:/branch`) with the release you run before upgrading. The branch stays part of its ledger: dropping the ledger drops it with the rest, and restoring the ledger brings it back.
 - A graph an earlier version registered under the ledger's address (for instance by a TriG block `GRAPH <mydb:main> { … }`) keeps its data and is reached as `<mydb:main#mydb:main>`: the address, `#`, and the IRI it is registered under. One registered under the address with a keyword is reached the same way, as `<mydb:main#mydb:main#config>`. `GRAPH ?g` lists it under that name, in queries and updates alike, so a `?g` binding reads it back. The graph-management verbs (`CLEAR`, `DROP`, `ADD`, `COPY`, `MOVE`) read `mydb:main#<g>` as the graph `<g>` too, so `DROP GRAPH <mydb:main#mydb:main#config>` acts on such a graph. The address alone keeps naming the graph registered under it, never the default graph, so they also reach that graph by the address itself. To move its data into the default graph:
 
   ```sparql
@@ -546,6 +753,10 @@ Earlier data:
 - A run whose budget leaves a negating or aggregating rule unfinished fails with an error naming the rule; it used to answer from partial input. Positive programs still answer capped.
 - Under `rdfs` or `owl2ql` without `owl2rl`, a program with a rule that negates or aggregates is refused with an error naming the rule, also when the modes come from `f:reasoningDefaults`. Add `owl2rl`, or drop the negation or aggregate.
 - Reasoning keys are read one by one, each from the top level when it is there, else from `opts`. A top-level `reasoningBudget` or `reasoningTime` beside `opts.reasoning` used to make the top level the only source and drop the mode without a word.
+
+#### A datalog rule body reads only its own ledger's graphs (breaking)
+
+A `GRAPH <iri>` in a rule body naming a graph the ledger has never had (a typo'd IRI, or a graph not yet written) or has dropped by the query's `t`, another ledger, a graph source or a system graph used to match nothing, so a `NOT EXISTS` over it held for every subject. The query now fails with a 400 naming the rule and the graph. A query whose default graph merges several graphs (two ledgers in `from`, two graphs of one, or a [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph)) and has rules to run fails the same way, instead of running them over the first graph only, and so does a query with no default graph and several named graphs (only `fromNamed`), instead of running them over the first named graph's ledger. That includes rules the ledger's config runs (`f:reasoningDefaults` with datalog) for a query that asked for no reasoning: a multi-ledger query on such a ledger now fails until it reads the other ledgers through `fromNamed`, or sends `"reasoning": "none"` where the ledger's `f:overrideControl` allows it. On a ledger whose config also turns on `f:unionDefaultGraph`, and which has a named graph, every query with rules to run fails until it sends `"opts": {"unionDefaultGraph": false}` (a query can always do this) or `"reasoning": "none"`. A rule set that reads a graph before the graph has data fails until the graph exists. See [What a body can read](../query/datalog-rules.md#what-a-body-can-read).
 
 #### Materialization and property paths are charged fuel
 
@@ -569,6 +780,30 @@ A ledger whose binary index store failed to load used to be cached without the s
 #### A server or Python process locks its file storage directory
 
 A transaction server (`fluree server run` or `start`) and Python's `connect()` now take an exclusive lock on `<root>/.fluree-lock` for as long as they hold the directory. A second server or Python process on the same directory is refused, with `err:system/StorageInUse` (HTTP 423) or `fluree.DatabaseInUseError`; it used to open the directory beside the first, uncoordinated. A filesystem that cannot lock (some network and FUSE mounts) now fails to open; set `FLUREE_STORAGE_ALLOW_UNLOCKED=true` to open it without that protection. Peers on shared storage and Raft nodes don't take the lock, and one-shot CLI commands don't either. Rust embedders opt in with `FlureeBuilder::with_storage_lock()`. See [One process per directory](../operations/storage.md#one-process-per-directory).
+
+#### Subject dictionary leaves are front-coded (breaking for earlier 5.0 alphas)
+
+An index this release writes stores its subject dictionary's reverse leaves front-coded (`DLR2`): each key stores only the bytes it does not share with the key before it. The subject dictionary is several times smaller, and a cold lookup of a constant IRI reads less. This release reads indexes earlier releases wrote, and an incremental build writes front-coded leaves beside the ones it finds.
+
+The change is one-way within the 5.0 alphas. `v5.0.0-alpha.2` and `alpha.3` open an index this release wrote and fail at its first subject lookup, a query or a write, with `reverse leaf: invalid magic`. To go back to one of them, run a full reindex there ([`fluree reindex`](../cli/reindex.md)), which rebuilds the index from the commits.
+
+Warm queries that name subjects the index holds run about as fast as before. Lookups of subjects it doesn't hold cost more: a write of new subjects takes a few percent longer, and a query naming many absent IRIs up to about 10% longer.
+
+For Rust embedders: `ReverseLeaf::iter`, `scan_range`, `first_key` and `last_key` return `Cow<[u8]>` keys, owned for a front-coded leaf, and `ReverseLeaf::fences` returns `Option<Fences>`, `None` for a leaf a fenced scan can't read.
+
+#### Long strings are keyed by prefix and hash (breaking for earlier 5.0 alphas)
+
+A full build now writes the string dictionary's reverse tree with short keys for long strings: a string longer than 81 bytes is keyed by its first 48 bytes and its SHA-256, so the tree no longer holds a second copy of every long literal. Where more than 32 long strings share their first 48 bytes, the tree keys them by value instead, so a prefix search stays exact. Queries answer as before, including `STRSTARTS` and other prefix matches. A ledger whose strings are long, such as descriptions and review text, takes noticeably less storage. Looking a long string up by value hashes it, so those lookups cost a little more.
+
+A string tree an earlier release wrote keeps its keys through incremental builds and imports, and is rekeyed at the next full rebuild ([`fluree reindex`](../cli/reindex.md)).
+
+As with front-coded subject leaves, the change is one-way within the 5.0 alphas: `v5.0.0-alpha.2` and `alpha.3` refuse an index this release wrote when they load it, and going back to one of them means a full reindex there.
+
+For Rust embedders: `LeafFormat::for_dict(dict)` is now `LeafFormat::for_tree(dict, scheme)`. `DictTreeReader::reverse_lookup`, `reverse_lookup_many` and `touched_leaf_addresses` take values and key them by the tree's own scheme; `reverse_range_scan` still takes and returns keys. `BinaryIndexStore::find_strings_by_prefix` returns ids in no particular order. `DictBranch` has `key_scheme` and `raw_groups` fields, so a struct literal needs `..Default::default()`.
+
+#### Integer arithmetic past 64 bits stays exact
+
+`xsd:integer` is unbounded, but integer `+`, `-` and `*` whose result did not fit 64 bits used to fail, which left the row unbound: `SUM(?a + ?b)` could come back short, with no error. A `SUM` answered by the fused scan stopped at 9223372036854775807 (`i64::MAX`). Negating or taking `ABS` of the smallest 64-bit integer wrapped around. Each now returns the exact `xsd:integer`, so a total that used to come back short or clipped counts every row. A client comparing answers with an earlier release can see larger totals for the same data.
 
 #### Old index versions are kept by age, with a ceiling of 10
 
@@ -616,6 +851,31 @@ only when a non-root policy context governed the request, so clients that
 ignore unknown fields are unaffected. See
 [Detecting that policy was applied](../security/policy-in-queries.md#detecting-that-policy-was-applied).
 
+#### `f:ttl` and `f:expiresAt` are lifetimes, and are refused where they are not (breaking)
+
+`f:ttl` and `f:expiresAt` now set a value's [lifetime](../transactions/ttl.md). On an annotation of exactly one triple they are an instruction to retract that value when it comes due, and in a transaction's metadata they are a default for every value it writes. Written anywhere else, such as on an ordinary node, they are refused, as are two lifetimes for one value in one transaction. Bulk import refuses data holding them, in an annotation or a TriG `#txn-meta` block: write the values that expire with a transaction. Annotations committed before a ledger's first lifetime-aware write keep their meaning and are never treated as instructions.
+
+#### After a removal, a ledger's raw storage needs audit access
+
+Once a ledger's journal records a [targeted removal](../transactions/history-retention.md#targeted-removal) or a [permanent erasure](../transactions/permanent-erasure.md), its raw content is audit data: commit show, commit export, pack, and storage-proxy reads of everything but its config answer `403` without the `fluree.ledger.audit.all` or `fluree.ledger.audit.ledgers` claim. That includes the storage-proxy reads of a query peer serving the ledger. Give each such peer a token with audit access for the ledger before making a removal there, or the peer stops serving it. See [Audit access](../transactions/history-retention.md#audit-access). Ledgers without a removal are unaffected.
+
+#### On a cluster, a removal reaches each node through replication
+
+A removal or erasure travels to a cluster's members by the normal nameservice replication. Each node serves the journal it has learned, with no leader round trip, so a lagging or partitioned node can serve history removed elsewhere until the change arrives. A removal's receipt lists any replica that had not applied it within 10 seconds (`unacknowledgedReplicas`). A node that has applied an erasure but not yet installed it answers affected reads with a retryable `503` `err:db/ReplicaNotCurrent`. See [History retention on clusters](../transactions/history-retention.md#clusters).
+
+#### Nameservice backends: writes present a `WriteBasis` (Rust)
+
+For implementers of the nameservice traits. The fenced write methods (`publish_commit_fenced`, `publish_index_fenced`, `publish_index_allow_equal_fenced`, `fast_forward_commit_fenced`, `reset_head_fenced` and `compare_and_set_ref_fenced`) now take `basis: WriteBasis`. `WriteBasis` carries the fence, the erasure generation of the view the write was made from, and the source branch's view for a merge or rebase. A backend that keeps no erasure generations, which is every backend but the Raft one, checks `basis.fence` as it checked `fence` and ignores the rest. `NsRecord::write_basis()` builds one from a loaded record.
+
+- `GraphSourcePublisher::publish_graph_source_index` takes a new `sources: &[(String, u64)]` argument, the erasure generation of each source ledger view the index was built from. Backends without generations ignore it.
+- `BranchRecordStore::thaw_record` is new and required: it undoes the freeze of a soft drop whose snapshot could not be recorded.
+- `AdminPublisher::clear_frozen_index` and `GraphSourcePublisher::publish_graph_source_index_allow_equal` are new, with defaults that refuse; implement them to support a purge on that backend.
+- `NsRecord` gains `erasure_generation` (0 outside a cluster).
+
+#### `Fluree::set_index_head` returns whether it set the index (Rust)
+
+`set_index_head`, which points a ledger at an index received by pull or clone, now returns `Result<bool>`. It returns `false`, leaving the index head alone, when this storage holds an erasure of a commit in the ledger's history: the sender may have built its index from the original commit, so the ledger builds its own from the replacements.
+
 #### Every transaction refuses an ill-typed literal (breaking)
 
 A typed literal whose lexical form is not in its datatype's lexical space, such as `"landed"^^xsd:integer` or `"300"^^xsd:byte`, is now refused by every transaction with the error `INSERT DATA` and the JSON-LD insert already gave ("Cannot parse 'landed' as integer"), and nothing is committed. These used to store it as text under its datatype:
@@ -637,6 +897,28 @@ A ledger built or extended by an import in an earlier release, with `rdf:JSON` o
 #### Bulk import keeps an out-of-range bounded integer as text
 
 A bulk import stored an out-of-range value of a bounded integer type, such as `"300"^^xsd:byte`, as the number 300 under `xsd:byte`. It now keeps it as text under its datatype, as it keeps every other literal that is not a value of its datatype (see [Text That Is Not a Value of Its Datatype](../concepts/datatypes.md#text-that-is-not-a-value-of-its-datatype)), so it no longer compares equal to a number. A transaction refuses it ("Value 300 is out of range for byte").
+
+#### Raft cluster members index the branches they own
+
+The leader used to build every index in a cluster, after every commit. Each member now builds the branches it owns, once a commit brings a branch's novelty to `--reindex-min-bytes`, so every member needs the memory and temporary disk space an index build takes, not only the leader. A member configured with `--indexing-enabled=false` now refuses to start, since no process outside the cluster can publish its indexes; on earlier releases that flag did nothing on a cluster member. Remove it before upgrading. See [Indexing](../operations/raft-clusters.md#indexing).
+
+#### A write cut off by a Raft leadership change answers `err:db/LeaderChanged`
+
+A transaction forwarded to a node that had just stopped leading, or whose wait was cut off when a new leader's snapshot replaced the node's state, was answered `503` with `"@type": "err:system/InternalError"`. It is now `503` with `err:db/LeaderChanged` and a `Retry-After` header. Retry it with the same `Idempotency-Key`: the write may have committed. Clients that matched these by `err:system/InternalError` need the new type. See [Errors](../api/errors.md).
+
+#### A `[]` inside a SPARQL `EXISTS` is a node of its own (data integrity)
+
+An unlabeled blank node (`[]` or `[ … ]`) inside `EXISTS` or `NOT EXISTS` was read as the same node as the first one written outside it. In a query's `WHERE` such a query was refused. Elsewhere it ran and matched as if the two were one node: in a `SELECT` expression, `HAVING` or `ORDER BY`, and in an update's `WHERE`. So `INSERT { ?p ex:flag "works nowhere" } WHERE { ?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] } }` flagged everyone who did not work for the node they knew, including people who work somewhere. Each `[]` is now a node of its own, as SPARQL defines.
+
+An update of that shape run on an earlier release may have written or deleted the wrong triples. To check one, run its `WHERE` as a `SELECT` on this release: the rows it returns are the ones the update should have matched.
+
+#### A JSON-LD `construct` template node without an `@id` is a fresh blank node (data integrity)
+
+A node in an explicit JSON-LD `construct` template with no `@id`, such as the `{"ex:name": "?friend"}` in `{"@id": "?p", "ex:knows": {"ex:name": "?friend"}}`, could take the value of a `where` node that also had no `@id`, and then wrote triples the data does not hold. With `where: [{"@id": "?p", "ex:worksFor": {"ex:name": "?co"}}, {"@id": "?p", "ex:knows": {"ex:name": "?friend"}}]`, that template wrote `ex:alice ex:knows ex:acme` and `ex:acme ex:name "Bob"`. When no `where` node matched it up, the template node wrote nothing. Such a node is now a fresh blank node for each solution, as a `[ … ]` node in a SPARQL `CONSTRUCT` template is. A template that restated the `where` shape node for node got the `where`'s node by coincidence and now gets a blank node. To keep the `where`'s node, name it with `"@id": "?var"` in both places. `"construct": true` is unchanged. See [Solution multiplicity](../query/construct.md#solution-multiplicity-blank-nodes-and-limit).
+
+#### `fluree doc` re-ingests every document once after upgrading
+
+This release moves the document parser to a newer revision. The ingest skips a document only when the parser revision it was read with is the current one, so the first `fluree doc ingest` after the upgrade re-parses every document, re-embeds every chunk and re-extracts the chunks whose text changed (the extraction cache answers the rest). With a hosted embedding or extraction model, that run is billed like a first ingest. Ledgers nobody re-ingests are unchanged. The structure graph changes too: a PDF's title is a `doco:Title`, a deck's speaker notes are read, and a paragraph a page break cut is linked across it (`doc:continues`). Element IRIs may shift, as on any re-extraction. See [What gets built](../unstructured/concepts/what-gets-built.md).
 
 ## Supported Data Formats
 
@@ -665,6 +947,10 @@ Supported SPARQL versions:
 
 Import accepts `.ttl`, `.nt`, `.nq`, `.trig`, and `.jsonld`/`.jsonl` files, each
 with transparent `.gz` / `.zst` decompression.
+
+Without a ledger, `fluree.parse` / `fluree.serialize` (Python) and
+`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads and
+JSON-LD; see [RDF documents](rdf-documents.md).
 
 ## Protocol Support
 
@@ -758,7 +1044,7 @@ Export Fluree data to:
 - SPARQL 1.1 Federation: remote `SERVICE` endpoints (local-ledger `SERVICE` is supported)
 - Remote `LOAD` in SPARQL UPDATE
 - GeoSPARQL: remaining OGC functions (only `geof:distance` is implemented today)
-- RDF 1.2 / SPARQL 1.2: triple terms as values and the triple-term accessor functions; the RDF 1.2 Turtle evaluation suite (blocked on triple terms)
+- RDF 1.2 / SPARQL 1.2: annotation-of-annotation
 
 **Storage:**
 - Additional cloud providers (GCP, Azure)

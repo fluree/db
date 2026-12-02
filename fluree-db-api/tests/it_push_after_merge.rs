@@ -63,10 +63,10 @@ async fn read_commits(
 ) -> Vec<Base64Bytes> {
     let mut out = Vec::with_capacity(cids.len());
     for cid in cids {
-        let bytes = store.get(cid).await.unwrap();
+        let bytes = store.get(cid).await.unwrap().into_vec();
         let commit = fluree_db_core::commit::codec::read_commit(&bytes).unwrap();
         if let Some(txn_cid) = &commit.txn {
-            let txn_bytes = store.get(txn_cid).await.unwrap();
+            let txn_bytes = store.get(txn_cid).await.unwrap().into_vec();
             blobs.insert(txn_cid.to_string(), Base64Bytes(txn_bytes));
         }
         out.push(Base64Bytes(bytes));
@@ -108,6 +108,9 @@ async fn build_bundle_from(
         blobs,
         missing_blobs: Vec::new(),
         merged_commits,
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -399,7 +402,18 @@ async fn lineage_export_pulls_a_merge() {
     assert_eq!(page.next_cursor_id, None);
 
     let result = fluree
-        .import_commits_incremental(target, page.commits, page.merged_commits, page.blobs)
+        .import_commits_incremental(
+            target,
+            fluree_db_api::PushCommitsRequest {
+                commits: page.commits,
+                blobs: page.blobs,
+                missing_blobs: Vec::new(),
+                merged_commits: page.merged_commits,
+                commit_ids: page.commit_ids,
+                merged_commit_ids: page.merged_commit_ids,
+                ..Default::default()
+            },
+        )
         .await
         .expect("import should be accepted");
     assert_eq!(result.head_t, 3);

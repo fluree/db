@@ -127,12 +127,13 @@ pub fn encode_op(
         buf.extend_from_slice(lang_bytes);
     }
 
-    // Optional list index (unsigned varint — negative indices not supported)
-    if let Some(i) = flake.m.as_ref().and_then(|m| m.i) {
+    // Optional list place (unsigned varint, `crate::list_index::pack` —
+    // negative positions not supported)
+    if let Some((list, i)) = flake.m.as_ref().and_then(FlakeMeta::place) {
         if i < 0 {
             return Err(CommitCodecError::NegativeListIndex(i));
         }
-        encode_varint(i as u64, buf);
+        encode_varint(crate::list_index::pack(list, i), buf);
     }
 
     Ok(())
@@ -149,6 +150,23 @@ fn encode_object(
             encode_varint(sid.namespace_code as u64, buf);
             let name_id = dicts.object_ref.insert(sid.name.as_ref());
             encode_varint(name_id as u64, buf);
+        }
+        FlakeValue::TripleTerm(term) => {
+            buf.push(OTag::TripleTerm as u8);
+            encode_varint(term.s.namespace_code as u64, buf);
+            encode_varint(dicts.subject.insert(term.s.name.as_ref()) as u64, buf);
+            encode_varint(term.p.namespace_code as u64, buf);
+            encode_varint(dicts.predicate.insert(term.p.name.as_ref()) as u64, buf);
+            encode_varint(term.dt.namespace_code as u64, buf);
+            encode_varint(dicts.datatype.insert(term.dt.name.as_ref()) as u64, buf);
+            match &term.lang {
+                Some(lang) => {
+                    buf.push(1);
+                    encode_len_prefixed_str(lang, buf);
+                }
+                None => buf.push(0),
+            }
+            encode_object(&term.o, dicts, buf)?;
         }
         FlakeValue::Long(n) => {
             buf.push(OTag::Long as u8);
@@ -370,28 +388,14 @@ pub fn decode_op(
         None
     };
 
-    // Optional list index (unsigned varint)
-    let i = if flags & OP_FLAG_HAS_I != 0 {
-        let raw = decode_varint(data, pos)?;
-        if raw > i32::MAX as u64 {
-            return Err(CommitCodecError::InvalidOp(format!(
-                "list index {raw} exceeds i32::MAX"
-            )));
-        }
-        Some(raw as i32)
+    // Optional list place (unsigned varint)
+    let place = if flags & OP_FLAG_HAS_I != 0 {
+        Some(decode_place(decode_varint(data, pos)?)?)
     } else {
         None
     };
 
-    let meta = match (&lang, i) {
-        (Some(l), Some(idx)) => Some(FlakeMeta {
-            lang: Some(l.clone()),
-            i: Some(idx),
-        }),
-        (Some(l), None) => Some(FlakeMeta::with_lang(l)),
-        (None, Some(idx)) => Some(FlakeMeta::with_index(idx)),
-        (None, None) => None,
-    };
+    let meta = FlakeMeta::from_place(lang.as_deref(), place);
 
     Ok(match g {
         Some(g) => Flake::new_in_graph(g, s, p, o, dt, t, op, meta),
@@ -424,6 +428,17 @@ fn decode_object(
 // Tests
 // =============================================================================
 
+/// The list and position a commit's list place `raw` packs
+/// (`crate::list_index`): a commit written before lists had identities
+/// holds the position alone, list 0. The reverse does not hold: a reader from
+/// before lists had identities takes a place past list 0 for a position past
+/// `i32::MAX` and refuses the commit.
+pub(crate) fn decode_place(raw: u64) -> Result<(u32, i32), CommitCodecError> {
+    crate::list_index::unpack(raw).ok_or_else(|| {
+        CommitCodecError::InvalidOp(format!("list place {raw} holds a position past i32::MAX"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +469,54 @@ mod tests {
             predicate: StringDict::deserialize(&dicts.predicate.serialize()).unwrap(),
             datatype: StringDict::deserialize(&dicts.datatype.serialize()).unwrap(),
             object_ref: StringDict::deserialize(&dicts.object_ref.serialize()).unwrap(),
+        }
+    }
+
+    /// A link `r rdf:reifies <<( s p o )>>` round-trips with each kind of
+    /// term object: a node, a language-tagged string, and a decimal.
+    #[test]
+    fn test_round_trip_triple_term() {
+        use crate::TripleTermValue;
+        let ex = |name: &str| Sid::new(101, name);
+        let objects = [
+            (FlakeValue::Ref(ex("bob")), Sid::new(1, "id"), None),
+            (
+                FlakeValue::String("chat".into()),
+                Sid::new(3, "langString"),
+                Some("fr".to_string()),
+            ),
+            (
+                FlakeValue::Decimal(Box::new("1.50".parse().unwrap())),
+                Sid::new(2, "decimal"),
+                None,
+            ),
+        ];
+        for (o, dt, lang) in objects {
+            let term = TripleTermValue {
+                s: ex("alice"),
+                p: ex("knows"),
+                o,
+                dt,
+                lang,
+            };
+            let flake = Flake::new(
+                ex("claim1"),
+                crate::rdf_reifies_sid().clone(),
+                FlakeValue::TripleTerm(Box::new(term.clone())),
+                crate::triple_term_datatype_sid().clone(),
+                7,
+                true,
+                None,
+            );
+            let mut dicts = CommitDicts::new();
+            let mut buf = Vec::new();
+            encode_op(&flake, &mut dicts, &mut buf).unwrap();
+            let mut pos = 0;
+            let decoded = decode_op(&buf, &mut pos, &round_trip_dicts(&dicts), 7).unwrap();
+            assert_eq!(pos, buf.len());
+            assert_eq!(decoded.o, FlakeValue::TripleTerm(Box::new(term)));
+            assert_eq!(decoded.s, flake.s);
+            assert_eq!(decoded.dt, flake.dt);
         }
     }
 
@@ -606,6 +669,68 @@ mod tests {
         match decoded.o {
             FlakeValue::Double(d) => assert!((d - 3.13159).abs() < f64::EPSILON),
             _ => panic!("expected Double"),
+        }
+    }
+
+    /// A commit written before decimals and doubles were normalized where
+    /// they are read holds a decimal's trailing zeros and a `-0.0`. Decoding
+    /// one gives the value as stored now, as the index decodes it.
+    #[test]
+    fn decoding_reads_a_number_as_its_value() {
+        // A double, and a float as the double that prints its canonical form.
+        let doubles = [
+            (-0.0, "double", 0.0),
+            (0.123_456_789_012_3, "double", 0.123_456_789_012_3),
+            (0.123_456_789_012_3, "float", 0.123_456_79),
+            (3.4e39, "float", f64::INFINITY),
+            (-0.0, "float", 0.0),
+        ];
+        let mut cases = vec![
+            (
+                FlakeValue::Decimal(Box::new("1.50".parse().unwrap())),
+                "decimal",
+                None,
+            ),
+            (
+                FlakeValue::Decimal(Box::new("100.00".parse().unwrap())),
+                "decimal",
+                None,
+            ),
+        ];
+        cases.extend(
+            doubles
+                .into_iter()
+                .map(|(written, dt, read)| (FlakeValue::Double(written), dt, Some(read))),
+        );
+        for (o, dt, read_as) in cases {
+            let flake = Flake::new(
+                Sid::new(101, "x"),
+                Sid::new(101, "val"),
+                o.clone(),
+                Sid::new(2, dt),
+                1,
+                true,
+                None,
+            );
+            let mut dicts = CommitDicts::new();
+            let mut buf = Vec::new();
+            encode_op(&flake, &mut dicts, &mut buf).unwrap();
+            let mut pos = 0;
+            let decoded = decode_op(&buf, &mut pos, &round_trip_dicts(&dicts), 1).unwrap();
+            match (&o, &decoded.o) {
+                (FlakeValue::Decimal(written), FlakeValue::Decimal(read)) => {
+                    assert_eq!(
+                        read.as_bigint_and_exponent(),
+                        written.normalized().as_bigint_and_exponent(),
+                        "{written}"
+                    );
+                }
+                (FlakeValue::Double(written), FlakeValue::Double(read)) => {
+                    let expected: f64 = read_as.expect("a double case");
+                    assert_eq!(read.to_bits(), expected.to_bits(), "{written}^^{dt}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

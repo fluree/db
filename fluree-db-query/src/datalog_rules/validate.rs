@@ -218,8 +218,7 @@ fn walk_patterns(
                 patterns: inner, ..
             }
             | Pattern::DefaultGraphSource { patterns: inner }
-            | Pattern::EdgeAnnotation { body: inner, .. }
-            | Pattern::AnnotationTarget { body: inner, .. } => {
+            | Pattern::EdgeAnnotation { body: inner, .. } => {
                 walk_patterns(inner, snapshot, rule, origin)?;
             }
             // Graph-source patterns read data from outside the ledger's own
@@ -234,8 +233,14 @@ fn walk_patterns(
             // rather than a where-pattern), so there is nothing to write a
             // rule against. The protection that matters is the exhaustive
             // match itself — a surface that starts producing one has to come
-            // back here first.
+            // back here first. A `GRAPH <alias>` naming a graph source is not
+            // one of these (that rewrite happens when a query's dataset is
+            // resolved, which a rule body never is); it is refused with every
+            // other name the ledger has no graph under, as of the `t` the
+            // rules run at, in `inputs.rs`.
             Pattern::R2rml(_) => return Err(non_local(rule, "an R2RML graph source")),
+            // Reads the ledger's own term dictionary.
+            Pattern::TermComponents(_) => {}
             // Introduced just before planning a SPARQL request; a rule body
             // never holds one.
             Pattern::ListView(_) => {}
@@ -660,8 +665,7 @@ fn collect_positions(
                     literal_capable.insert(*v);
                 }
             }
-            Pattern::EdgeAnnotation { edge, body, .. }
-            | Pattern::AnnotationTarget { edge, body, .. } => {
+            Pattern::EdgeAnnotation { edge, body, .. } => {
                 collect_positions(
                     std::slice::from_ref(&Pattern::Triple(edge.clone())),
                     iri_position,

@@ -117,27 +117,37 @@ impl Durability {
     }
 }
 
+mod content_bytes;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod file;
 mod memory;
+pub mod pins;
+mod range_source;
 pub mod residency;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod root_lock;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod wal;
 
+pub use content_bytes::ContentBytes;
+#[cfg(not(target_arch = "wasm32"))]
+pub use content_bytes::DEFAULT_MMAP_MIN_BYTES;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::{FileStorage, STORAGE_METHOD_FILE};
+pub use file::{DeleteLease, FileStorage, StoppedLogs, STORAGE_METHOD_FILE};
 pub use memory::{MemoryContentStore, MemoryStorage, STORAGE_METHOD_MEMORY};
+pub use pins::{
+    Abandoned, BlobClaim, BlobPin, BlobPinner, BlobPins, PinWaits, RootCollection, RootHold,
+    Unpublished,
+};
+pub use range_source::RangeSource;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use root_lock::{RootLock, RootLockError, ALLOW_UNLOCKED_ENV_VAR, ROOT_LOCK_FILE};
 
-use crate::address_path::{storage_ledger_id, SHARED_NAMESPACE};
+use crate::address_path::StorageNamespace;
 use crate::error::Result;
 use async_trait::async_trait;
 use sha2::Digest;
 use std::fmt::Debug;
-use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -224,29 +234,36 @@ pub trait StorageRead: Debug + Send + Sync {
     /// - Small, bounded prefixes
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
 
-    /// Resolve a CAS address to a local filesystem path, if available.
+    /// The bytes at `address` when this machine already has them: a local
+    /// file, mapped (or read, when small), or bytes held in process memory.
     ///
-    /// Returns `Some(path)` for storage backends where data is already on
-    /// the local filesystem (e.g., `FileStorage`). Returns `None` for
-    /// remote or in-memory backends.
+    /// Synchronous: it never leaves the machine and never touches the
+    /// sync→async bridge, so sync readers call it on their hot path.
     ///
-    /// Callers read or map the path in place, and never copy it into the
-    /// disk cache. A storage whose reads transform the bytes at rest
-    /// (decryption) must return `None`.
-    fn resolve_local_path(&self, address: &str) -> Option<PathBuf> {
+    /// - `Ok(Some(bytes))`: served locally.
+    /// - `Ok(None)`: not here — absent, a zero-length file, or a remote
+    ///   storage. The caller fetches with [`Self::read_bytes`].
+    /// - `Err`: the local copy exists but cannot be read (permissions, I/O,
+    ///   decryption). Surfaced rather than masked by a fetch.
+    ///
+    /// The default answers `Ok(None)`.
+    fn get_local(&self, address: &str) -> Result<Option<ContentBytes>> {
         let _ = address;
-        None
+        Ok(None)
     }
 
-    /// Bytes this storage already holds in process memory for `address`,
-    /// shared rather than copied: the in-memory counterpart of
-    /// [`Self::resolve_local_path`]. Readers borrow them in place and never
-    /// copy them into the disk cache. No I/O and no blocking; a storage
-    /// whose reads transform the bytes at rest (decryption) must return
-    /// `None`, which is the default.
-    fn resolve_local_bytes(&self, address: &str) -> Option<Arc<[u8]>> {
+    /// The object at `address` as a [`RangeSource`], when it is on this
+    /// machine and this storage reads ranges of it for less than
+    /// [`Self::get_local`] costs: a storage that decrypts on read, for an
+    /// object encrypted in independently readable segments.
+    ///
+    /// `Ok(None)` when there is no such source: the object is not here, or
+    /// this storage reads it whole. The caller then uses `get_local`. Errors
+    /// as for `get_local`. Synchronous, never leaves the machine, and the
+    /// default answers `Ok(None)`.
+    fn get_local_ranged(&self, address: &str) -> Result<Option<Arc<dyn RangeSource>>> {
         let _ = address;
-        None
+        Ok(None)
     }
 
     /// Whether bytes read from this storage may be persisted unencrypted
@@ -279,14 +296,13 @@ pub trait StorageRead: Debug + Send + Sync {
     /// default would report an encrypted store as plaintext.
     fn encryption_admin(&self) -> Option<Arc<dyn EncryptionAdmin>>;
 
-    /// Synchronous, non-blocking lookup of already-resident bytes for a CID.
+    /// Synchronous, non-blocking lookup of a residency tier's bytes for a CID.
     ///
-    /// Mirror of [`ContentStore::resolve_cached_bytes`] for address-keyed
-    /// backends: `StorageContentStore` forwards the CID straight through
-    /// (no address formatting on the lookup), so a `StorageRead` implementor
-    /// with a resident tier — e.g. a browser fetch-backed storage that
-    /// caches by CID — is consulted by the sync read path. Implementations
-    /// must not perform I/O or block; the default returns `None`.
+    /// For storages with a CID-keyed resident tier (the browser
+    /// fetch-backed storage): `StorageContentStore::get_local` consults it
+    /// before formatting an address for [`Self::get_local`].
+    /// Implementations must not perform I/O or block; the default returns
+    /// `None`.
     fn resolve_cached_bytes(&self, id: &ContentId) -> Option<Arc<[u8]>> {
         let _ = id;
         None
@@ -302,6 +318,20 @@ pub trait StorageRead: Debug + Send + Sync {
     /// Begin an in-flight window on the store's residency tier. Mirror of
     /// [`ContentStore::query_guard`].
     fn query_guard(&self) -> Option<residency::InFlightGuard> {
+        None
+    }
+
+    /// The registry protecting this storage's unpublished commit and
+    /// transaction blobs from a collector, when one collects here.
+    fn blob_pins(&self) -> Option<Arc<pins::BlobPins>> {
+        None
+    }
+
+    /// How many of a cluster's collection intents this member had loaded
+    /// when asked, where its writes are checked against them. A write that
+    /// stores outside the scope publishing it presents this, read before
+    /// it stores.
+    fn intents_loaded(&self) -> Option<u64> {
         None
     }
 
@@ -412,6 +442,19 @@ pub trait StorageWrite: Debug + Send + Sync {
         failures
     }
 
+    /// Delete an object so that no write-ahead log replay can redo the
+    /// delete: a later write of the same address survives a replay of this
+    /// storage's log. Nothing is deleted if `until` has passed when the
+    /// unlink would begin: `false` then. Durable on return. The default is
+    /// [`Self::delete`], for backends that keep no log of their deletes.
+    async fn delete_unlogged(&self, address: &str, until: std::time::Instant) -> Result<bool> {
+        if std::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        self.delete(address).await?;
+        Ok(true)
+    }
+
     /// Make every write this storage reported complete short of the device
     /// durable now.
     ///
@@ -457,7 +500,7 @@ pub trait ContentAddressedWrite: StorageWrite {
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> Result<ContentWriteResult>;
@@ -466,11 +509,11 @@ pub trait ContentAddressedWrite: StorageWrite {
     async fn content_write_bytes(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         bytes: &[u8],
     ) -> Result<ContentWriteResult> {
         let hash_hex = sha256_hex(bytes);
-        self.content_write_bytes_with_hash(kind, ledger_id, &hash_hex, bytes)
+        self.content_write_bytes_with_hash(kind, namespace, &hash_hex, bytes)
             .await
     }
 }
@@ -568,12 +611,12 @@ impl StorageRead for Arc<dyn Storage> {
         self.as_ref().list_prefix_with_metadata(prefix).await
     }
 
-    fn resolve_local_path(&self, address: &str) -> Option<PathBuf> {
-        self.as_ref().resolve_local_path(address)
+    fn get_local(&self, address: &str) -> Result<Option<ContentBytes>> {
+        self.as_ref().get_local(address)
     }
 
-    fn resolve_local_bytes(&self, address: &str) -> Option<Arc<[u8]>> {
-        self.as_ref().resolve_local_bytes(address)
+    fn get_local_ranged(&self, address: &str) -> Result<Option<Arc<dyn RangeSource>>> {
+        self.as_ref().get_local_ranged(address)
     }
 
     fn permits_plaintext_cache(&self) -> bool {
@@ -599,6 +642,14 @@ impl StorageRead for Arc<dyn Storage> {
     fn query_guard(&self) -> Option<residency::InFlightGuard> {
         self.as_ref().query_guard()
     }
+
+    fn blob_pins(&self) -> Option<Arc<pins::BlobPins>> {
+        self.as_ref().blob_pins()
+    }
+
+    fn intents_loaded(&self) -> Option<u64> {
+        self.as_ref().intents_loaded()
+    }
 }
 
 #[async_trait]
@@ -615,6 +666,10 @@ impl StorageWrite for Arc<dyn Storage> {
         self.as_ref().delete_many(addresses).await
     }
 
+    async fn delete_unlogged(&self, address: &str, until: std::time::Instant) -> Result<bool> {
+        self.as_ref().delete_unlogged(address, until).await
+    }
+
     async fn sync(&self) -> Result<()> {
         self.as_ref().sync().await
     }
@@ -625,12 +680,12 @@ impl ContentAddressedWrite for Arc<dyn Storage> {
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> Result<ContentWriteResult> {
         self.as_ref()
-            .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+            .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
             .await
     }
 }
@@ -645,7 +700,7 @@ impl StorageMethod for Arc<dyn Storage> {
 // ContentStore Trait (CID-first storage abstraction)
 // ============================================================================
 
-use crate::content_id::ContentId;
+use crate::content_id::{ContentId, HashAlgorithm};
 
 /// Content-addressed store operating on `ContentId` (CIDv1).
 ///
@@ -662,7 +717,7 @@ pub trait ContentStore: Debug + Send + Sync {
     async fn has(&self, id: &ContentId) -> Result<bool>;
 
     /// Retrieve object bytes by CID.
-    async fn get(&self, id: &ContentId) -> Result<Vec<u8>>;
+    async fn get(&self, id: &ContentId) -> Result<ContentBytes>;
 
     /// Store bytes, computing CID from kind + bytes. Returns the CID.
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> Result<ContentId>;
@@ -672,54 +727,70 @@ pub trait ContentStore: Debug + Send + Sync {
     /// Implementations MUST call `id.verify(bytes)` and reject mismatches.
     ///
     /// V4 commit blobs can be stored with this method since their CID
-    /// is `SHA-256(full blob)`, matching `id.verify(bytes)`.
+    /// hashes the full blob, matching `id.verify(bytes)`.
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> Result<()>;
 
-    /// Resolve a CID to a local filesystem path, if available.
-    ///
-    /// Returns `Some(path)` for storage backends where data is already on
-    /// the local filesystem (e.g., `FileContentStore`). Returns `None` for
-    /// remote or in-memory backends.
-    fn resolve_local_path(&self, id: &ContentId) -> Option<std::path::PathBuf> {
-        let _ = id;
+    /// Store bytes under the CID `alg` mints for them. SHA2-256 is
+    /// [`Self::put`].
+    async fn put_hashed(
+        &self,
+        alg: HashAlgorithm,
+        kind: ContentKind,
+        bytes: &[u8],
+    ) -> Result<ContentId> {
+        if alg == HashAlgorithm::Sha2_256 {
+            return self.put(kind, bytes).await;
+        }
+        let id = ContentId::new_with(alg, kind, bytes);
+        self.put_with_id(&id, bytes).await?;
+        Ok(id)
+    }
+
+    /// [`Self::put_with_id`] for an id the caller just minted from `bytes`,
+    /// which a store may skip verifying.
+    async fn put_minted(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
+        self.put_with_id(id, bytes).await
+    }
+
+    /// Where writes to this store are pinned against a collector, when one
+    /// collects here: see [`pins`].
+    fn blob_pinner(&self) -> Option<pins::BlobPinner> {
         None
     }
 
-    /// Whether bytes returned by [`Self::get`] may be persisted unencrypted
-    /// outside this store — see [`StorageRead::permits_plaintext_cache`],
-    /// including why there is no default. The disk artifact cache consults
-    /// this, through [`crate::disk_cache::uses_disk_cache`], before reading or
-    /// writing an artifact in its directory.
-    fn permits_plaintext_cache(&self) -> bool;
-
-    /// Whether [`Self::get`] leaves the machine — see
-    /// [`StorageRead::is_remote`], including why there is no default.
-    /// Callers deciding whether to use the disk artifact cache go through
-    /// [`crate::disk_cache::uses_disk_cache`] rather than reading this.
-    fn is_remote(&self) -> bool;
-
-    /// Synchronous, non-blocking lookup of already-resident bytes for a CID.
-    ///
-    /// This is the sync residency tier for targets without a sync→async
-    /// bridge (`wasm32`): the binary-index read path consults it instead of
-    /// filesystem probes or a bridged CAS fetch, and surfaces a typed
-    /// `NeedFetch` miss when it returns `None` so an async caller can fetch
-    /// and retry. Implementations must not perform I/O or block — a hit is
-    /// an O(1) map lookup returning a shared `Arc` clone (zero copy); on a
-    /// backend with no resident tier the default returns `None`.
-    ///
-    /// Content is immutable (CID-addressed), so implementations may pin and
-    /// serve entries indefinitely without invalidation.
-    fn resolve_cached_bytes(&self, id: &ContentId) -> Option<std::sync::Arc<[u8]>> {
-        let _ = id;
+    /// See [`Storage::intents_loaded`].
+    fn intents_loaded(&self) -> Option<u64> {
         None
+    }
+
+    /// The object's bytes when this machine already has them, without
+    /// fetching: see [`StorageRead::get_local`] for the contract.
+    ///
+    /// Sync readers call this first and fall back to [`Self::get`] (over
+    /// the sync→async bridge) on `Ok(None)`. For a store with a residency
+    /// tier ([`Self::miss_register`] returns `Some`) it is that tier's
+    /// lookup, and must not perform I/O or block. The default answers
+    /// `Ok(None)`.
+    fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// The object as a [`RangeSource`] when it is on this machine and the
+    /// store reads ranges of it for less than [`Self::get_local`] costs; see
+    /// [`StorageRead::get_local_ranged`]. Readers ask only a store with
+    /// [`Self::costly_local_reads`], and fall back to `get_local` on
+    /// `Ok(None)`. The default answers `Ok(None)`.
+    fn get_local_ranged(&self, id: &ContentId) -> Result<Option<Arc<dyn RangeSource>>> {
+        let _ = id;
+        Ok(None)
     }
 
     /// The store's residency miss register, if it participates in the sync
     /// residency tier.
     ///
     /// Returning `Some` is the participation signal: the sync read path then
-    /// serves reads *exclusively* from [`Self::resolve_cached_bytes`] —
+    /// serves reads *exclusively* from [`Self::get_local`] —
     /// never the filesystem or a bridged fetch — and records every miss into
     /// this register for an async retry frame to drain (see
     /// [`residency::MissRegister`]). A participating store must uphold the
@@ -785,6 +856,39 @@ pub trait ContentStore: Debug + Send + Sync {
         Ok(full[start..end].to_vec())
     }
 
+    /// Warm the store's local tier with `id` ahead of sync reads, so they
+    /// find it without a fetch. A hint: a store with no tier to warm does
+    /// nothing, which is the default.
+    async fn prefetch(&self, id: &ContentId) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Offer `bytes`, just written as `id`, to the store's local tier for
+    /// reads about to follow in this process: an index build seeds what its
+    /// readers open next. A hint, never required for correctness; a store
+    /// with nowhere to keep them ignores it, which is the default.
+    fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
+        let _ = (id, bytes);
+    }
+
+    /// Whether [`Self::get_range`] reads only the requested bytes. When it
+    /// does not — the default `get_range` fetches the whole object, and so
+    /// does any store that must decrypt the whole object — readers fetch an
+    /// object whole once rather than issue several range reads against it.
+    fn supports_ranged_reads(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::get_local`] does work in proportion to the object —
+    /// decrypting it — rather than hand back bytes this machine already
+    /// holds. A reader that may be asked for one object from several threads
+    /// at once then loads it once, off the async workers. The default is
+    /// `false`.
+    fn costly_local_reads(&self) -> bool {
+        false
+    }
+
     /// Make every write this store reported complete short of the device
     /// durable now; see [`StorageWrite::sync`]. Call it before publishing a
     /// pointer to content written through this store.
@@ -806,7 +910,7 @@ impl ContentStore for Arc<dyn ContentStore> {
         self.as_ref().sync().await
     }
 
-    async fn get(&self, id: &ContentId) -> Result<Vec<u8>> {
+    async fn get(&self, id: &ContentId) -> Result<ContentBytes> {
         self.as_ref().get(id).await
     }
 
@@ -814,24 +918,37 @@ impl ContentStore for Arc<dyn ContentStore> {
         self.as_ref().put(kind, bytes).await
     }
 
+    async fn put_hashed(
+        &self,
+        alg: HashAlgorithm,
+        kind: ContentKind,
+        bytes: &[u8],
+    ) -> Result<ContentId> {
+        self.as_ref().put_hashed(alg, kind, bytes).await
+    }
+
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
         self.as_ref().put_with_id(id, bytes).await
     }
 
-    fn resolve_local_path(&self, id: &ContentId) -> Option<std::path::PathBuf> {
-        self.as_ref().resolve_local_path(id)
+    async fn put_minted(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
+        self.as_ref().put_minted(id, bytes).await
     }
 
-    fn permits_plaintext_cache(&self) -> bool {
-        self.as_ref().permits_plaintext_cache()
+    fn blob_pinner(&self) -> Option<pins::BlobPinner> {
+        self.as_ref().blob_pinner()
     }
 
-    fn is_remote(&self) -> bool {
-        self.as_ref().is_remote()
+    fn intents_loaded(&self) -> Option<u64> {
+        self.as_ref().intents_loaded()
     }
 
-    fn resolve_cached_bytes(&self, id: &ContentId) -> Option<std::sync::Arc<[u8]>> {
-        self.as_ref().resolve_cached_bytes(id)
+    fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+        self.as_ref().get_local(id)
+    }
+
+    fn get_local_ranged(&self, id: &ContentId) -> Result<Option<Arc<dyn RangeSource>>> {
+        self.as_ref().get_local_ranged(id)
     }
 
     fn miss_register(&self) -> Option<&residency::MissRegister> {
@@ -853,11 +970,106 @@ impl ContentStore for Arc<dyn ContentStore> {
     async fn get_range(&self, id: &ContentId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
         self.as_ref().get_range(id, range).await
     }
+
+    fn supports_ranged_reads(&self) -> bool {
+        self.as_ref().supports_ranged_reads()
+    }
+
+    fn costly_local_reads(&self) -> bool {
+        self.as_ref().costly_local_reads()
+    }
+
+    fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
+        self.as_ref().keep_local(id, bytes);
+    }
+
+    async fn prefetch(&self, id: &ContentId) -> Result<()> {
+        self.as_ref().prefetch(id).await
+    }
 }
 
 // ============================================================================
 // StorageContentStore (bridge adapter: existing Storage → ContentStore)
 // ============================================================================
+
+/// `FLUREE_FORCE_REMOTE_READS=1` makes a local store behave like a remote
+/// one for reads: `get_local` answers nothing and the backend is fronted by
+/// the disk artifact cache, so every artifact goes through `get` /
+/// `get_range` and the cache, exactly as it would against S3. A measurement
+/// switch; see `io_stats`.
+fn force_remote_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLUREE_FORCE_REMOTE_READS").is_ok_and(|v| v != "0"))
+}
+
+/// Count one artifact read under `source`. Dictionary blobs share a codec,
+/// so they are told apart by their format magic.
+pub(crate) fn record_read(id: &ContentId, source: &'static str, bytes: &[u8]) {
+    if !crate::io_stats::enabled() {
+        return;
+    }
+    crate::io_stats::record(|| read_label(id, bytes), source, bytes.len());
+}
+
+/// The artifact kind a read of `bytes` under `id` is counted as.
+fn read_label(id: &ContentId, bytes: &[u8]) -> String {
+    match (id.content_kind(), bytes.get(..4)) {
+        (Some(ContentKind::DictBlob { .. }), Some(b"FPK1")) => match bytes.get(5) {
+            Some(0) => "string-pack".to_string(),
+            Some(1) => "subject-pack".to_string(),
+            Some(2) => "term-pack".to_string(),
+            _ => "pack".to_string(),
+        },
+        (Some(ContentKind::DictBlob { .. }), Some(b"DLR1" | b"DLR2")) => "dict-leaf".to_string(),
+        (Some(ContentKind::DictBlob { .. }), Some(b"DTB1" | b"DTB2")) => "dict-branch".to_string(),
+        (Some(ContentKind::DictBlob { .. }), _) => "dictblob".to_string(),
+        (Some(k), _) => format!("{k:?}").to_lowercase(),
+        (None, _) => "unknown".to_string(),
+    }
+}
+
+/// `source`, counting each range it serves under `local-range` when read
+/// accounting is on.
+fn counted_source(id: &ContentId, source: Arc<dyn RangeSource>) -> Arc<dyn RangeSource> {
+    if !crate::io_stats::enabled() {
+        return source;
+    }
+    let label = id.content_kind().map_or_else(
+        || "unknown".to_string(),
+        |k| format!("{k:?}").to_lowercase(),
+    );
+    Arc::new(CountedSource { label, source })
+}
+
+#[derive(Debug)]
+struct CountedSource {
+    label: String,
+    source: Arc<dyn RangeSource>,
+}
+
+impl RangeSource for CountedSource {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn read_range(&self, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+        let bytes = self.source.read_range(range)?;
+        crate::io_stats::record(|| self.label.clone(), "local-range", bytes.len());
+        Ok(bytes)
+    }
+
+    fn read_unit(&self) -> u64 {
+        self.source.read_unit()
+    }
+
+    fn cache_weight(&self) -> usize {
+        self.source.cache_weight()
+    }
+
+    fn cache_identity(&self) -> u128 {
+        self.source.cache_identity()
+    }
+}
 
 /// Bridge adapter that wraps an existing `S: Storage` to provide `ContentStore`.
 ///
@@ -865,16 +1077,14 @@ impl ContentStore for Arc<dyn ContentStore> {
 /// `S: Storage` can obtain a `ContentStore` without rewriting storage
 /// implementations.
 ///
-/// The adapter is constructed with a ledger scope (`ledger_id`) and a
-/// storage method name (e.g., `"file"`, `"memory"`, `"s3"`), which together
-/// determine the layout rule for mapping CIDs to legacy address strings.
+/// The adapter is constructed with a [`StorageNamespace`] and a storage
+/// method name (e.g., `"file"`, `"memory"`, `"s3"`), which together determine
+/// the layout rule for mapping CIDs to address strings.
 #[derive(Debug, Clone)]
 pub struct StorageContentStore<S: Storage> {
     storage: S,
-    ledger_id: String,
+    namespace: StorageNamespace,
     method: String,
-    /// `(name/branch, name/@shared)`, derived once rather than per address.
-    prefixes: (String, String),
 }
 
 impl<S: Storage> StorageContentStore<S> {
@@ -883,16 +1093,13 @@ impl<S: Storage> StorageContentStore<S> {
     /// # Arguments
     ///
     /// * `storage` - The underlying legacy storage implementation
-    /// * `ledger_id` - Ledger identifier (e.g., `"mydb:main"`)
+    /// * `namespace` - Where the branch's artifacts live
     /// * `method` - Storage method name for address generation (e.g., `"file"`, `"memory"`)
-    pub fn new(storage: S, ledger_id: impl Into<String>, method: impl Into<String>) -> Self {
-        let ledger_id = ledger_id.into();
-        let prefixes = storage_path_prefixes(&ledger_id);
+    pub fn new(storage: S, namespace: StorageNamespace, method: impl Into<String>) -> Self {
         Self {
             storage,
-            ledger_id,
+            namespace,
             method: method.into(),
-            prefixes,
         }
     }
 
@@ -901,22 +1108,25 @@ impl<S: Storage> StorageContentStore<S> {
         let kind = id.content_kind().ok_or_else(|| {
             crate::error::Error::storage(format!("unknown codec {} in CID {}", id.codec(), id))
         })?;
-        let (prefix, shared) = &self.prefixes;
-        let path = content_path_from_prefixes(kind, prefix, shared, &id.digest_hex());
-        Ok(format!("fluree:{}://{path}", self.method))
+        Ok(content_address(
+            &self.method,
+            kind,
+            &self.namespace,
+            &id.address_digest(),
+        ))
     }
 
     /// For dict blobs, return the pre-global-dicts address where dicts lived
     /// under the per-branch namespace (`mydb/main/index/objects/dicts/{sha}.dict`).
     /// Returns `None` for non-dict CIDs.
     fn legacy_dict_address(&self, id: &ContentId) -> Option<String> {
-        legacy_dict_address(&self.method, &self.ledger_id, id)
+        legacy_dict_address(&self.method, &self.namespace, id)
     }
 
     /// Index roots were stored with a `.json` extension before the switch to `.fir6`.
     /// Returns `None` for non-IndexRoot CIDs.
     fn legacy_index_root_address(&self, id: &ContentId) -> Option<String> {
-        legacy_index_root_address(&self.method, &self.ledger_id, id)
+        legacy_index_root_address(&self.method, &self.namespace, id)
     }
 }
 
@@ -924,12 +1134,16 @@ impl<S: Storage> StorageContentStore<S> {
 /// namespace (`mydb/main/index/objects/dicts/{sha}.dict`).
 ///
 /// Returns `None` for non-dict CIDs.
-pub fn legacy_dict_address(method: &str, ledger_id: &str, id: &ContentId) -> Option<String> {
+pub fn legacy_dict_address(
+    method: &str,
+    namespace: &StorageNamespace,
+    id: &ContentId,
+) -> Option<String> {
     if id.codec() != crate::CODEC_FLUREE_DICT_BLOB {
         return None;
     }
-    let prefix = ledger_id_prefix_for_path(ledger_id);
-    let hex = id.digest_hex();
+    let prefix = namespace.branch_prefix();
+    let hex = id.address_digest();
     Some(format!(
         "fluree:{method}://{prefix}/index/objects/dicts/{hex}.dict"
     ))
@@ -938,12 +1152,16 @@ pub fn legacy_dict_address(method: &str, ledger_id: &str, id: &ContentId) -> Opt
 /// The index-root address from before the `.json` to `.fir6` rename.
 ///
 /// Returns `None` for non-`IndexRoot` CIDs.
-fn legacy_index_root_address(method: &str, ledger_id: &str, id: &ContentId) -> Option<String> {
+fn legacy_index_root_address(
+    method: &str,
+    namespace: &StorageNamespace,
+    id: &ContentId,
+) -> Option<String> {
     if id.codec() != crate::CODEC_FLUREE_INDEX_ROOT {
         return None;
     }
-    let prefix = ledger_id_prefix_for_path(ledger_id);
-    let hex = id.digest_hex();
+    let prefix = namespace.branch_prefix();
+    let hex = id.address_digest();
     Some(format!("fluree:{method}://{prefix}/index/roots/{hex}.json"))
 }
 
@@ -959,13 +1177,22 @@ fn legacy_index_root_address(method: &str, ledger_id: &str, id: &ContentId) -> O
 /// Returns an empty vector when the CID's codec is unrecognised. Callers that
 /// delete must treat that as "cannot locate this blob" and decline to act, not
 /// as "this blob occupies no addresses".
-pub fn candidate_addresses(method: &str, ledger_id: &str, id: &ContentId) -> Vec<String> {
+pub fn candidate_addresses(
+    method: &str,
+    namespace: &StorageNamespace,
+    id: &ContentId,
+) -> Vec<String> {
     let mut addresses = Vec::new();
     if let Some(kind) = id.content_kind() {
-        addresses.push(content_address(method, kind, ledger_id, &id.digest_hex()));
+        addresses.push(content_address(
+            method,
+            kind,
+            namespace,
+            &id.address_digest(),
+        ));
     }
-    addresses.extend(legacy_dict_address(method, ledger_id, id));
-    addresses.extend(legacy_index_root_address(method, ledger_id, id));
+    addresses.extend(legacy_dict_address(method, namespace, id));
+    addresses.extend(legacy_index_root_address(method, namespace, id));
     addresses
 }
 
@@ -991,33 +1218,48 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         Ok(false)
     }
 
-    async fn get(&self, id: &ContentId) -> Result<Vec<u8>> {
+    async fn get(&self, id: &ContentId) -> Result<ContentBytes> {
         let address = self.cid_to_address(id)?;
         // Keep the primary miss's message rather than discarding it: it carries
         // the resolved path, and — for a zero-length blob — the reason the
         // backend called it absent. Rebuilding a bare `not_found(address)` here
         // throws both away, and this is the error a caller actually sees.
         let primary = match self.storage.read_bytes(&address).await {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                record_read(id, "store", &bytes);
+                return Ok(bytes.into());
+            }
             Err(crate::error::Error::NotFound(reason)) => reason,
             Err(e) => return Err(e),
         };
         // Fallback: dicts moved from per-branch to @shared namespace
         if let Some(legacy) = self.legacy_dict_address(id) {
-            return self.storage.read_bytes(&legacy).await;
+            let bytes = self.storage.read_bytes(&legacy).await?;
+            record_read(id, "store", &bytes);
+            return Ok(bytes.into());
         }
         // Fallback: index roots stored with .json before .fir6 rename
         if let Some(legacy) = self.legacy_index_root_address(id) {
-            return self.storage.read_bytes(&legacy).await;
+            let bytes = self.storage.read_bytes(&legacy).await?;
+            record_read(id, "store", &bytes);
+            return Ok(bytes.into());
         }
         Err(crate::error::Error::not_found(primary))
     }
 
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> Result<ContentId> {
-        let id = ContentId::new(kind, bytes);
-        let hex_digest = id.digest_hex();
+        self.put_hashed(HashAlgorithm::Sha2_256, kind, bytes).await
+    }
+
+    async fn put_hashed(
+        &self,
+        alg: HashAlgorithm,
+        kind: ContentKind,
+        bytes: &[u8],
+    ) -> Result<ContentId> {
+        let id = ContentId::new_with(alg, kind, bytes);
         self.storage
-            .content_write_bytes_with_hash(kind, &self.ledger_id, &hex_digest, bytes)
+            .content_write_bytes_with_hash(kind, &self.namespace, &id.address_digest(), bytes)
             .await?;
         Ok(id)
     }
@@ -1038,9 +1280,29 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         // land on the same answer either way; a path that ingests index blobs
         // by CID would silently start fsyncing them.
         self.storage
-            .content_write_bytes_with_hash(kind, &self.ledger_id, &id.digest_hex(), bytes)
+            .content_write_bytes_with_hash(kind, &self.namespace, &id.address_digest(), bytes)
             .await?;
         Ok(())
+    }
+
+    async fn put_minted(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
+        let kind = id.content_kind().ok_or_else(|| {
+            crate::error::Error::storage(format!("unknown codec {} in CID {}", id.codec(), id))
+        })?;
+        self.storage
+            .content_write_bytes_with_hash(kind, &self.namespace, &id.address_digest(), bytes)
+            .await?;
+        Ok(())
+    }
+
+    fn blob_pinner(&self) -> Option<pins::BlobPinner> {
+        self.storage
+            .blob_pins()
+            .map(|pins| pins::BlobPinner::new(pins, self.namespace.clone()))
+    }
+
+    fn intents_loaded(&self) -> Option<u64> {
+        self.storage.intents_loaded()
     }
 
     async fn release(&self, id: &ContentId) -> Result<()> {
@@ -1049,7 +1311,7 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         // `.fir6` rename, the only copy sits at a legacy address, and
         // releasing just the canonical one silently reclaims nothing.
         let mut deleted = Ok(());
-        for address in candidate_addresses(&self.method, &self.ledger_id, id) {
+        for address in candidate_addresses(&self.method, &self.namespace, id) {
             match self.storage.delete(&address).await {
                 Ok(()) | Err(crate::error::Error::NotFound(_)) => {}
                 Err(e) => {
@@ -1058,14 +1320,6 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
                 }
             }
         }
-
-        // After the deletes, never before: evicting first leaves a window
-        // where a concurrent reader repopulates the entry from storage that
-        // still holds the blob. Runs even when a delete failed — the blob may
-        // be partly gone by then, and a needless eviction only costs a refetch.
-        // Off-native there is no disk cache to hold a stale entry.
-        #[cfg(feature = "native")]
-        crate::disk_cache::evict_cached_cid(id);
 
         deleted
     }
@@ -1077,19 +1331,13 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         let mut addresses = Vec::with_capacity(ids.len() * 2);
         let mut owner: Vec<usize> = Vec::with_capacity(ids.len() * 2);
         for (i, id) in ids.iter().enumerate() {
-            for address in candidate_addresses(&self.method, &self.ledger_id, id) {
+            for address in candidate_addresses(&self.method, &self.namespace, id) {
                 addresses.push(address);
                 owner.push(i);
             }
         }
 
         let failed = self.storage.delete_many(&addresses).await;
-
-        // Deletes before evictions, for the reason `release` gives.
-        #[cfg(feature = "native")]
-        for id in ids {
-            crate::disk_cache::evict_cached_cid(id);
-        }
 
         // One failure per id, the first address that failed.
         let mut seen = std::collections::HashSet::new();
@@ -1106,34 +1354,67 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         failures
     }
 
-    fn resolve_cached_bytes(&self, id: &ContentId) -> Option<std::sync::Arc<[u8]>> {
-        // CID-keyed straight through — no address formatting on the lookup.
-        // A resident tier indexes by CID regardless of which (current or
-        // legacy) address the bytes were fetched from.
+    fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+        if force_remote_reads() {
+            return Ok(None);
+        }
+        // A residency tier indexes by CID regardless of which (current or
+        // legacy) address the bytes were fetched from, so it is asked first
+        // and without formatting an address.
         if let Some(bytes) = self.storage.resolve_cached_bytes(id) {
-            return Some(bytes);
+            return Ok(Some(ContentBytes::Shared(bytes)));
         }
-        // A storage holding its bytes in memory is keyed by address: the same
-        // current-then-legacy order as `resolve_local_path`.
-        let address = self.cid_to_address(id).ok()?;
-        if let Some(bytes) = self.storage.resolve_local_bytes(&address) {
-            return Some(bytes);
-        }
-        if let Some(legacy) = self.legacy_dict_address(id) {
-            if let Some(bytes) = self.storage.resolve_local_bytes(&legacy) {
-                return Some(bytes);
+        let Ok(address) = self.cid_to_address(id) else {
+            return Ok(None);
+        };
+        let mut bytes = self.storage.get_local(&address)?;
+        // The same legacy fallbacks as `get`: dicts moved from per-branch to
+        // the @shared namespace, and index roots were stored with `.json`.
+        if bytes.is_none() {
+            if let Some(legacy) = self.legacy_dict_address(id) {
+                bytes = self.storage.get_local(&legacy)?;
             }
         }
-        let legacy = self.legacy_index_root_address(id)?;
-        self.storage.resolve_local_bytes(&legacy)
+        if bytes.is_none() {
+            if let Some(legacy) = self.legacy_index_root_address(id) {
+                bytes = self.storage.get_local(&legacy)?;
+            }
+        }
+        if let Some(bytes) = &bytes {
+            record_read(id, "local", bytes);
+        }
+        Ok(bytes)
     }
 
-    fn permits_plaintext_cache(&self) -> bool {
-        self.storage.permits_plaintext_cache()
+    fn get_local_ranged(&self, id: &ContentId) -> Result<Option<Arc<dyn RangeSource>>> {
+        if force_remote_reads() {
+            return Ok(None);
+        }
+        let Ok(address) = self.cid_to_address(id) else {
+            return Ok(None);
+        };
+        let mut source = self.storage.get_local_ranged(&address)?;
+        // The same legacy fallbacks as `get_local`.
+        if source.is_none() {
+            if let Some(legacy) = self.legacy_dict_address(id) {
+                source = self.storage.get_local_ranged(&legacy)?;
+            }
+        }
+        if source.is_none() {
+            if let Some(legacy) = self.legacy_index_root_address(id) {
+                source = self.storage.get_local_ranged(&legacy)?;
+            }
+        }
+        Ok(source.map(|source| counted_source(id, source)))
     }
 
-    fn is_remote(&self) -> bool {
-        self.storage.is_remote()
+    fn supports_ranged_reads(&self) -> bool {
+        self.storage.supports_ranged_reads()
+    }
+
+    /// A storage that encrypts at rest decrypts every local read.
+    fn costly_local_reads(&self) -> bool {
+        self.storage.encryption_admin().is_some()
     }
 
     fn miss_register(&self) -> Option<&residency::MissRegister> {
@@ -1144,27 +1425,14 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
         self.storage.query_guard()
     }
 
-    fn resolve_local_path(&self, id: &ContentId) -> Option<std::path::PathBuf> {
-        let address = self.cid_to_address(id).ok()?;
-        if let Some(path) = self.storage.resolve_local_path(&address) {
-            return Some(path);
-        }
-        // Fallback: dicts moved from per-branch to @shared namespace
-        if let Some(legacy) = self.legacy_dict_address(id) {
-            if let Some(path) = self.storage.resolve_local_path(&legacy) {
-                return Some(path);
-            }
-        }
-        // Fallback: index roots stored with .json before .fir6 rename
-        let legacy = self.legacy_index_root_address(id)?;
-        self.storage.resolve_local_path(&legacy)
-    }
-
     async fn get_range(&self, id: &ContentId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
         let address = self.cid_to_address(id)?;
         // Same reason-preservation as `get` above.
         let primary = match self.storage.read_byte_range(&address, range.clone()).await {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                record_read(id, "store-range", &bytes);
+                return Ok(bytes);
+            }
             Err(crate::error::Error::NotFound(reason)) => reason,
             Err(e) => return Err(e),
         };
@@ -1192,10 +1460,10 @@ impl<S: Storage + Send + Sync> ContentStore for StorageContentStore<S> {
 /// existing address via `parse_fluree_address().method`.
 pub fn bridge_content_store<S: Storage>(
     storage: S,
-    ledger_id: &str,
+    namespace: &StorageNamespace,
     method: &str,
 ) -> StorageContentStore<S> {
-    StorageContentStore::new(storage, ledger_id, method)
+    StorageContentStore::new(storage, namespace.clone(), method)
 }
 
 /// Construct a `ContentStore` from a `Storage` backend using its declared method.
@@ -1204,12 +1472,14 @@ pub fn bridge_content_store<S: Storage>(
 /// from the storage's [`StorageMethod::storage_method()`] implementation, so
 /// callers never need to supply a method string manually.
 ///
-/// The `namespace_id` is typically a ledger ID (e.g., `"mydb:main"`) or a
-/// graph source ID (e.g., `"my-search:main"`) — it determines the CAS
-/// namespace prefix for physical key layout.
-pub fn content_store_for<S: Storage>(storage: S, namespace_id: &str) -> StorageContentStore<S> {
+/// The `namespace` is a ledger branch's (from its nameservice record) or a
+/// graph source's — it determines the physical key layout.
+pub fn content_store_for<S: Storage>(
+    storage: S,
+    namespace: &StorageNamespace,
+) -> StorageContentStore<S> {
     let method = storage.storage_method().to_string();
-    StorageContentStore::new(storage, namespace_id, method)
+    StorageContentStore::new(storage, namespace.clone(), method)
 }
 
 // ============================================================================
@@ -1252,6 +1522,31 @@ pub enum StorageBackend {
     /// Namespace-routed composition: mounted alias prefixes read through
     /// their own backend, everything else uses the default backend.
     Routed(Arc<RoutedBackend>),
+    /// A remote backend whose content stores are fronted by the disk
+    /// artifact cache; see [`StorageBackend::with_disk_cache`].
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    Cached(Arc<CachedBackend>),
+}
+
+/// A backend whose content stores read through
+/// [`CachedContentStore`](crate::disk_cache::CachedContentStore).
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+pub struct CachedBackend {
+    inner: StorageBackend,
+    /// `None` when the backend's bytes may not sit on disk in plaintext.
+    disk: Option<Arc<crate::disk_cache::DiskArtifactCache>>,
+    /// This backend's in-flight fetches, never shared with another backend.
+    flights: Arc<crate::disk_cache::StoreFlights>,
+}
+
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+impl Debug for CachedBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedBackend")
+            .field("inner", &self.inner)
+            .field("cache_dir", &self.disk.as_ref().map(|cache| cache.root()))
+            .finish()
+    }
 }
 
 /// Namespace-prefix routing table for [`StorageBackend::Routed`].
@@ -1275,13 +1570,13 @@ impl RoutedBackend {
         Self { default, mounts }
     }
 
-    /// Select the backend owning `namespace_id` (a ledger ID or name).
-    fn backend_for(&self, namespace_id: &str) -> &StorageBackend {
+    /// Select the backend owning `namespace`, by its storage root.
+    fn backend_for(&self, namespace: &StorageNamespace) -> &StorageBackend {
+        let root = namespace.root().as_str();
         self.mounts
             .iter()
             .find(|(prefix, _)| {
-                namespace_id
-                    .strip_prefix(prefix.as_str())
+                root.strip_prefix(prefix.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
             })
             .map_or(&self.default, |(_, backend)| backend)
@@ -1301,22 +1596,108 @@ impl Debug for RoutedBackend {
 }
 
 impl StorageBackend {
-    /// Create an `Arc<dyn ContentStore>` scoped to the given namespace
-    /// (typically a ledger ID).
+    /// Create an `Arc<dyn ContentStore>` scoped to the given namespace.
     ///
     /// For `Managed` backends, this constructs a [`StorageContentStore`] that
     /// maps CIDs to physical addresses under the namespace. For `Permanent`
     /// backends, the inner store is returned directly. For `Routed` backends,
     /// the namespace's owning backend (mount or default) is selected first.
-    pub fn content_store(&self, namespace_id: &str) -> Arc<dyn ContentStore> {
+    pub fn content_store(&self, namespace: &StorageNamespace) -> Arc<dyn ContentStore> {
         match self {
             StorageBackend::Managed(storage) => {
-                Arc::new(content_store_for(storage.clone(), namespace_id))
+                Arc::new(content_store_for(storage.clone(), namespace))
             }
             StorageBackend::Permanent(store) => Arc::clone(store),
             StorageBackend::Routed(routed) => {
-                routed.backend_for(namespace_id).content_store(namespace_id)
+                routed.backend_for(namespace).content_store(namespace)
             }
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(cached) => {
+                Arc::new(crate::disk_cache::CachedContentStore::in_backend(
+                    cached.inner.content_store(namespace),
+                    cached.disk.clone(),
+                    Arc::clone(&cached.flights),
+                    namespace.branch_prefix(),
+                ))
+            }
+        }
+    }
+
+    /// Front every remote store in this backend with the disk artifact cache
+    /// in `cache_dir`; local stores are left as they are, and the directory
+    /// is not created unless something is cached in it.
+    ///
+    /// This is the one place that asks whether a storage is remote: a disk
+    /// copy only pays off when reads leave the machine, and is only allowed
+    /// when the bytes may sit outside the storage in plaintext. A remote
+    /// storage that decrypts on read still gets its fetches coalesced, among
+    /// its own readers only, and so does a `Permanent` store, which can't be
+    /// asked; one known to allow a disk copy opts in with
+    /// [`Self::cached_permanent`]. Applying it twice changes nothing.
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    pub fn with_disk_cache(self, cache_dir: &std::path::Path) -> Self {
+        use crate::disk_cache::DiskArtifactCache;
+        match self {
+            StorageBackend::Managed(storage) if !storage.is_remote() && !force_remote_reads() => {
+                StorageBackend::Managed(storage)
+            }
+            StorageBackend::Managed(storage) => {
+                let disk = storage
+                    .permits_plaintext_cache()
+                    .then(|| DiskArtifactCache::for_dir(cache_dir));
+                StorageBackend::Cached(Arc::new(CachedBackend {
+                    inner: StorageBackend::Managed(storage),
+                    disk,
+                    flights: Arc::default(),
+                }))
+            }
+            StorageBackend::Permanent(store) => StorageBackend::Cached(Arc::new(CachedBackend {
+                inner: StorageBackend::Permanent(store),
+                disk: None,
+                flights: Arc::default(),
+            })),
+            StorageBackend::Routed(routed) => StorageBackend::Routed(Arc::new(RoutedBackend {
+                default: routed.default.clone().with_disk_cache(cache_dir),
+                mounts: routed
+                    .mounts
+                    .iter()
+                    .map(|(prefix, backend)| {
+                        (prefix.clone(), backend.clone().with_disk_cache(cache_dir))
+                    })
+                    .collect(),
+            })),
+            cached @ StorageBackend::Cached(_) => cached,
+        }
+    }
+
+    /// A `Permanent` store fronted by the disk artifact cache in `cache_dir`,
+    /// for a store whose bytes at rest may be copied to local disk (IPFS
+    /// returns them as published).
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    pub fn cached_permanent(store: Arc<dyn ContentStore>, cache_dir: &std::path::Path) -> Self {
+        StorageBackend::Cached(Arc::new(CachedBackend {
+            inner: StorageBackend::Permanent(store),
+            disk: Some(crate::disk_cache::DiskArtifactCache::for_dir(cache_dir)),
+            flights: Arc::default(),
+        }))
+    }
+
+    /// This backend with every disk-cache wrapper removed: reads go to the
+    /// storage itself. For checks that must observe what the storage holds,
+    /// not a copy taken earlier.
+    pub fn without_disk_cache(&self) -> Self {
+        match self {
+            StorageBackend::Managed(_) | StorageBackend::Permanent(_) => self.clone(),
+            StorageBackend::Routed(routed) => StorageBackend::Routed(Arc::new(RoutedBackend {
+                default: routed.default.without_disk_cache(),
+                mounts: routed
+                    .mounts
+                    .iter()
+                    .map(|(prefix, backend)| (prefix.clone(), backend.without_disk_cache()))
+                    .collect(),
+            })),
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(cached) => cached.inner.without_disk_cache(),
         }
     }
 
@@ -1329,6 +1710,8 @@ impl StorageBackend {
             StorageBackend::Managed(storage) => Some(storage.as_ref()),
             StorageBackend::Permanent(_) => None,
             StorageBackend::Routed(routed) => routed.default.admin_storage(),
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(cached) => cached.inner.admin_storage(),
         }
     }
 
@@ -1341,6 +1724,8 @@ impl StorageBackend {
             StorageBackend::Managed(storage) => Some(Arc::clone(storage)),
             StorageBackend::Permanent(_) => None,
             StorageBackend::Routed(routed) => routed.default.admin_storage_cloned(),
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(cached) => cached.inner.admin_storage_cloned(),
         }
     }
 }
@@ -1351,6 +1736,8 @@ impl Debug for StorageBackend {
             StorageBackend::Managed(s) => f.debug_tuple("Managed").field(s).finish(),
             StorageBackend::Permanent(s) => f.debug_tuple("Permanent").field(s).finish(),
             StorageBackend::Routed(s) => f.debug_tuple("Routed").field(s).finish(),
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(s) => f.debug_tuple("Cached").field(s).finish(),
         }
     }
 }
@@ -1361,6 +1748,8 @@ impl Clone for StorageBackend {
             StorageBackend::Managed(s) => StorageBackend::Managed(Arc::clone(s)),
             StorageBackend::Permanent(s) => StorageBackend::Permanent(Arc::clone(s)),
             StorageBackend::Routed(s) => StorageBackend::Routed(Arc::clone(s)),
+            #[cfg(any(feature = "native", target_arch = "wasm32"))]
+            StorageBackend::Cached(s) => StorageBackend::Cached(Arc::clone(s)),
         }
     }
 }
@@ -1432,7 +1821,7 @@ impl ContentStore for BranchedContentStore {
         Ok(false)
     }
 
-    async fn get(&self, id: &ContentId) -> Result<Vec<u8>> {
+    async fn get(&self, id: &ContentId) -> Result<ContentBytes> {
         match self.branch_store.get(id).await {
             Ok(bytes) => return Ok(bytes),
             Err(e) if self.parents.is_empty() => return Err(e),
@@ -1453,8 +1842,50 @@ impl ContentStore for BranchedContentStore {
         self.branch_store.put(kind, bytes).await
     }
 
+    async fn put_hashed(
+        &self,
+        alg: HashAlgorithm,
+        kind: ContentKind,
+        bytes: &[u8],
+    ) -> Result<ContentId> {
+        self.branch_store.put_hashed(alg, kind, bytes).await
+    }
+
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
         self.branch_store.put_with_id(id, bytes).await
+    }
+
+    async fn put_minted(&self, id: &ContentId, bytes: &[u8]) -> Result<()> {
+        self.branch_store.put_minted(id, bytes).await
+    }
+
+    fn blob_pinner(&self) -> Option<pins::BlobPinner> {
+        self.branch_store.blob_pinner()
+    }
+
+    fn intents_loaded(&self) -> Option<u64> {
+        self.branch_store.intents_loaded()
+    }
+
+    /// Writes land in the branch's own store, so it is the one to keep them.
+    fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
+        self.branch_store.keep_local(id, bytes);
+    }
+
+    /// Warms whichever store in the ancestry holds `id`, as `get` reads it.
+    async fn prefetch(&self, id: &ContentId) -> Result<()> {
+        match self.branch_store.prefetch(id).await {
+            Err(crate::error::Error::NotFound(_)) if !self.parents.is_empty() => {}
+            other => return other,
+        }
+        let mut last_err = None;
+        for parent in &self.parents {
+            match Box::pin(parent.prefetch(id)).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| crate::error::Error::not_found(id.to_string())))
     }
 
     async fn release(&self, id: &ContentId) -> Result<()> {
@@ -1465,32 +1896,41 @@ impl ContentStore for BranchedContentStore {
         self.branch_store.release_many(ids).await
     }
 
-    fn resolve_local_path(&self, id: &ContentId) -> Option<std::path::PathBuf> {
-        self.branch_store
-            .resolve_local_path(id)
-            .or_else(|| self.parents.iter().find_map(|p| p.resolve_local_path(id)))
+    fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+        if let Some(bytes) = self.branch_store.get_local(id)? {
+            return Ok(Some(bytes));
+        }
+        for parent in &self.parents {
+            if let Some(bytes) = parent.get_local(id)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
     }
 
-    fn resolve_cached_bytes(&self, id: &ContentId) -> Option<std::sync::Arc<[u8]>> {
-        self.branch_store
-            .resolve_cached_bytes(id)
-            .or_else(|| self.parents.iter().find_map(|p| p.resolve_cached_bytes(id)))
+    fn get_local_ranged(&self, id: &ContentId) -> Result<Option<Arc<dyn RangeSource>>> {
+        if let Some(source) = self.branch_store.get_local_ranged(id)? {
+            return Ok(Some(source));
+        }
+        for parent in &self.parents {
+            if let Some(source) = parent.get_local_ranged(id)? {
+                return Ok(Some(source));
+            }
+        }
+        Ok(None)
     }
 
-    /// A read may be served by any ancestor, so every store in the
-    /// ancestry must permit the spill.
-    fn permits_plaintext_cache(&self) -> bool {
-        self.branch_store.permits_plaintext_cache()
-            && self
-                .parents
-                .iter()
-                .all(ContentStore::permits_plaintext_cache)
+    /// A read may be served by any ancestor, so every store in the ancestry
+    /// must read ranges natively.
+    fn supports_ranged_reads(&self) -> bool {
+        self.branch_store.supports_ranged_reads()
+            && self.parents.iter().all(ContentStore::supports_ranged_reads)
     }
 
-    /// A read may be served by any ancestor, so one remote store in the
-    /// ancestry makes the whole chain remote.
-    fn is_remote(&self) -> bool {
-        self.branch_store.is_remote() || self.parents.iter().any(ContentStore::is_remote)
+    /// A local read may be served by any ancestor.
+    fn costly_local_reads(&self) -> bool {
+        self.branch_store.costly_local_reads()
+            || self.parents.iter().any(ContentStore::costly_local_reads)
     }
 
     fn miss_register(&self) -> Option<&residency::MissRegister> {
@@ -1563,26 +2003,6 @@ pub fn address_path(relative: &std::path::Path) -> String {
         .join("/")
 }
 
-/// Convert a ledger ID to a path prefix (`"mydb:main"` -> `"mydb/main"`).
-pub fn ledger_id_prefix_for_path(ledger_id: &str) -> String {
-    storage_path_prefixes(ledger_id).0
-}
-
-/// `(name/branch, name/@shared)` for a ledger id a storage seam received.
-///
-/// An id that neither the current nor the persisted grammar accepts is never
-/// listed or addressed; its paths keep the pre-validation shape so a read of
-/// it misses rather than landing in another ledger's namespace.
-fn storage_path_prefixes(ledger_id: &str) -> (String, String) {
-    match storage_ledger_id(ledger_id, "a storage path") {
-        Ok(id) => (id.path_prefix(), id.shared_prefix()),
-        Err(_) => (
-            ledger_id.replace(':', "/"),
-            format!("{ledger_id}/{SHARED_NAMESPACE}").replace(':', "/"),
-        ),
-    }
-}
-
 /// Leading path segment under which graph-source artifacts (snapshots and
 /// mappings) are stored. Unlike every other content kind, these addresses do
 /// NOT begin with the owning id — they begin with this literal segment and
@@ -1594,14 +2014,19 @@ pub const GRAPH_SOURCES_PATH_SEGMENT: &str = "graph-sources";
 /// Build a storage path for content-addressed data.
 ///
 /// This determines the directory structure for different content types:
-/// - Commits: `{ledger_id}/commit/{hash}.fcv2`
-/// - Index roots: `{ledger_id}/index/roots/{hash}.fir6`
-/// - Graph sources: `graph-sources/{graph_source_id}/snapshots/{hash}.gssnap`
-///   (note: keyed by graph_source_id, not a ledger id)
+/// - Commits: `{root}/{branch}/commit/{hash}.fcv2`
+/// - Index roots: `{root}/{branch}/index/roots/{hash}.fir6`
+/// - Dictionaries: `{root}/@shared/dicts/{hash}.{ext}`
+/// - Graph sources: `graph-sources/{name}/{branch}/snapshots/{hash}.gssnap`
+///   (graph-source namespaces only)
 /// - etc.
-pub fn content_path(kind: ContentKind, ledger_id: &str, hash_hex: &str) -> String {
-    let (prefix, shared) = storage_path_prefixes(ledger_id);
-    content_path_from_prefixes(kind, &prefix, &shared, hash_hex)
+pub fn content_path(kind: ContentKind, namespace: &StorageNamespace, hash_hex: &str) -> String {
+    content_path_from_prefixes(
+        kind,
+        namespace.branch_prefix(),
+        namespace.shared_prefix(),
+        hash_hex,
+    )
 }
 
 fn content_path_from_prefixes(
@@ -1637,6 +2062,11 @@ fn content_path_from_prefixes(
         ContentKind::GraphSourceMapping => {
             format!("{GRAPH_SOURCES_PATH_SEGMENT}/{prefix}/mapping/{hash_hex}.ttl")
         }
+        ContentKind::RetentionState => format!("{prefix}/retention/{hash_hex}.frs"),
+        // Outside `index/`: the sweep lists a head's `index/` and reclaims what
+        // its roots do not reach, and no root reaches these.
+        ContentKind::ReasoningManifest => format!("{prefix}/manifests/{hash_hex}.frm1"),
+        ContentKind::DerivedFacts => format!("{prefix}/derived/{hash_hex}.fds1"),
         // Forward-compatibility: unknown kinds go to a generic blob directory
         #[allow(unreachable_patterns)]
         _ => format!("{prefix}/blob/{hash_hex}.bin"),
@@ -1649,14 +2079,19 @@ fn content_path_from_prefixes(
 ///
 /// * `method` - Storage method identifier (e.g., "file", "s3", "memory")
 /// * `kind` - The type of content being stored
-/// * `ledger_id` - Ledger ID (e.g., "mydb:main")
+/// * `namespace` - Where the branch's artifacts live
 /// * `hash_hex` - Content hash as hex string
 ///
 /// # Returns
 ///
 /// A Fluree address like `fluree:file://mydb/main/commit/{hash}.fcv2`
-pub fn content_address(method: &str, kind: ContentKind, ledger_id: &str, hash_hex: &str) -> String {
-    let path = content_path(kind, ledger_id, hash_hex);
+pub fn content_address(
+    method: &str,
+    kind: ContentKind,
+    namespace: &StorageNamespace,
+    hash_hex: &str,
+) -> String {
+    let path = content_path(kind, namespace, hash_hex);
     format!("fluree:{method}://{path}")
 }
 
@@ -1897,66 +2332,181 @@ pub trait StorageCas: Debug + Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dictionary blobs are counted by their format magic, every branch
+    /// layout as a branch.
+    #[test]
+    fn a_dictionary_read_is_counted_by_its_magic() {
+        let kind = ContentKind::DictBlob {
+            dict: crate::DictKind::StringReverse,
+        };
+        let label = |bytes: &[u8]| read_label(&ContentId::new(kind, bytes), bytes);
+        assert_eq!(label(b"DTB1...."), "dict-branch");
+        assert_eq!(label(b"DTB2...."), "dict-branch");
+        assert_eq!(label(b"DLR2...."), "dict-leaf");
+        assert_eq!(label(b"XXXX...."), "dictblob");
+    }
     use crate::content_kind::DictKind;
     use crate::storage::memory::MemoryStorage;
+    use std::sync::Mutex;
 
-    const LEDGER: &str = "mydb:main";
-
-    /// Releasing a blob must take its cached copy with it. A cache entry that
-    /// outlives its blob reads back as a live object, so a caller deciding
-    /// what storage holds — the index-chain walk, which ends at a root storage
-    /// no longer has — would not see the ending.
-    #[cfg(feature = "native")]
-    #[tokio::test]
-    async fn releasing_a_blob_evicts_its_cached_copy() {
-        let storage = MemoryStorage::new().simulating_remote();
-        let store = content_store_for(storage.clone(), LEDGER);
-        let bytes = b"root bytes";
-        let id = store.put(ContentKind::IndexRoot, bytes).await.unwrap();
-
-        let cache_dir = std::env::temp_dir().join(format!(
-            "fluree-release-evicts-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&cache_dir);
-        crate::disk_cache::fetch_cached_bytes_cid(&store, &id, &cache_dir)
-            .await
-            .unwrap();
-        let cached = cache_dir.join(id.to_string());
-        assert!(cached.exists(), "the fetch should have populated the cache");
-
-        store.release(&id).await.unwrap();
-
-        assert!(
-            !cached.exists(),
-            "a released blob is still readable from the disk cache"
-        );
-        let _ = std::fs::remove_dir_all(&cache_dir);
+    fn ledger() -> StorageNamespace {
+        StorageNamespace::parse_legacy("mydb:main").unwrap()
     }
 
-    /// `candidate_addresses` exists so that callers deciding a blob is
-    /// unreferenced see every address `ContentStore::get` would resolve it to.
-    /// A dict blob left at the pre-`@shared` address is readable, so it must
-    /// also be listed — otherwise a sweep deletes a live blob.
-    /// Memory storage is keyed by address while readers ask by CID: the
-    /// bridge resolves resident bytes at every address the blob could sit
-    /// at, as it does for local paths, without copying them.
+    /// Holds `held` and records which hints reach it.
+    #[derive(Debug, Default)]
+    struct HintRecorder {
+        held: Vec<ContentId>,
+        ranged: bool,
+        costly: bool,
+        kept: Mutex<Vec<ContentId>>,
+        prefetched: Mutex<Vec<ContentId>>,
+    }
+
+    impl HintRecorder {
+        fn holding(id: &ContentId) -> Arc<Self> {
+            Arc::new(Self {
+                held: vec![id.clone()],
+                ranged: true,
+                costly: true,
+                ..Self::default()
+            })
+        }
+
+        fn kept(&self) -> Vec<ContentId> {
+            self.kept.lock().unwrap().clone()
+        }
+
+        fn prefetched(&self) -> Vec<ContentId> {
+            self.prefetched.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ContentStore for HintRecorder {
+        async fn has(&self, id: &ContentId) -> Result<bool> {
+            Ok(self.held.contains(id))
+        }
+        async fn get(&self, id: &ContentId) -> Result<ContentBytes> {
+            self.get_local(id)?
+                .ok_or_else(|| crate::error::Error::not_found(id.to_string()))
+        }
+        fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+            Ok(self.held.contains(id).then(|| b"held".to_vec().into()))
+        }
+        async fn put(&self, _kind: ContentKind, _bytes: &[u8]) -> Result<ContentId> {
+            unimplemented!()
+        }
+        async fn put_with_id(&self, _id: &ContentId, _bytes: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        async fn release(&self, _id: &ContentId) -> Result<()> {
+            unimplemented!()
+        }
+        fn supports_ranged_reads(&self) -> bool {
+            self.ranged
+        }
+        fn costly_local_reads(&self) -> bool {
+            self.costly
+        }
+        fn keep_local(&self, id: &ContentId, _bytes: &[u8]) {
+            self.kept.lock().unwrap().push(id.clone());
+        }
+        async fn prefetch(&self, id: &ContentId) -> Result<()> {
+            if !self.held.contains(id) {
+                return Err(crate::error::Error::not_found(id.to_string()));
+            }
+            self.prefetched.lock().unwrap().push(id.clone());
+            Ok(())
+        }
+    }
+
+    /// Every hint passes through the `Arc<dyn ContentStore>` impl: its
+    /// defaults would otherwise drop them without a trace.
     #[tokio::test]
-    async fn resolve_cached_bytes_borrows_memory_storage_bytes_at_any_candidate_address() {
+    async fn an_arc_dyn_store_forwards_every_hint() {
+        async fn hints<S: ContentStore>(store: &S, id: &ContentId) {
+            assert!(store.supports_ranged_reads());
+            assert!(store.costly_local_reads());
+            assert!(store.get_local(id).unwrap().is_some());
+            store.keep_local(id, b"bytes");
+            store.prefetch(id).await.unwrap();
+        }
+        let id = ContentId::new(ContentKind::IndexLeaf, b"leaf");
+        let recorder = HintRecorder::holding(&id);
+        let store: Arc<dyn ContentStore> = recorder.clone();
+        hints(&store, &id).await;
+        assert_eq!(recorder.kept(), vec![id.clone()]);
+        assert_eq!(recorder.prefetched(), vec![id]);
+    }
+
+    /// A branched store keeps writes in the branch's own store, warms the
+    /// ancestor that holds the object, serves local bytes from any ancestor,
+    /// and reads ranges natively only when every ancestor does.
+    #[tokio::test]
+    async fn a_branched_store_routes_every_hint() {
+        let own = ContentId::new(ContentKind::IndexLeaf, b"own");
+        let inherited = ContentId::new(ContentKind::IndexLeaf, b"inherited");
+        let absent = ContentId::new(ContentKind::IndexLeaf, b"absent");
+        let branch = HintRecorder::holding(&own);
+        let parent = HintRecorder::holding(&inherited);
+        let store = BranchedContentStore::with_parents(
+            branch.clone(),
+            vec![BranchedContentStore::leaf(parent.clone())],
+        );
+
+        assert!(store.supports_ranged_reads());
+        assert!(store.costly_local_reads());
+        assert!(store.get_local(&inherited).unwrap().is_some());
+        store.keep_local(&inherited, b"bytes");
+        assert_eq!(branch.kept(), vec![inherited.clone()]);
+        assert!(parent.kept().is_empty());
+
+        store.prefetch(&own).await.unwrap();
+        store.prefetch(&inherited).await.unwrap();
+        assert_eq!(branch.prefetched(), vec![own]);
+        assert_eq!(parent.prefetched(), vec![inherited]);
+        assert!(matches!(
+            store.prefetch(&absent).await,
+            Err(crate::error::Error::NotFound(_))
+        ));
+
+        let unranged = BranchedContentStore::with_parents(
+            branch,
+            vec![BranchedContentStore::leaf(
+                Arc::new(HintRecorder::default()),
+            )],
+        );
+        assert!(!unranged.supports_ranged_reads());
+        let cheap = BranchedContentStore::with_parents(
+            Arc::new(HintRecorder::default()),
+            vec![BranchedContentStore::leaf(
+                Arc::new(HintRecorder::default()),
+            )],
+        );
+        assert!(!cheap.costly_local_reads());
+    }
+
+    /// Memory storage is keyed by address while readers ask by CID: the
+    /// bridge serves local bytes at every address the blob could sit at,
+    /// without copying them.
+    #[tokio::test]
+    async fn get_local_borrows_memory_storage_bytes_at_any_candidate_address() {
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(storage.clone(), &ledger());
 
         let leaf = store
             .put(ContentKind::IndexLeaf, b"leaf bytes")
             .await
             .unwrap();
-        let resident = store
-            .resolve_cached_bytes(&leaf)
-            .expect("resident at the current address");
-        assert_eq!(&resident[..], b"leaf bytes");
+        let local = store
+            .get_local(&leaf)
+            .unwrap()
+            .expect("local at the current address");
+        assert_eq!(local, b"leaf bytes");
         assert!(
-            Arc::ptr_eq(&resident, &store.resolve_cached_bytes(&leaf).unwrap()),
+            local.ptr_eq(&store.get_local(&leaf).unwrap().unwrap()),
             "the bytes are shared, not copied"
         );
 
@@ -1966,25 +2516,31 @@ mod tests {
             },
             b"dict bytes",
         );
-        let legacy = legacy_dict_address(storage.storage_method(), LEDGER, &dict).unwrap();
+        let legacy = legacy_dict_address(storage.storage_method(), &ledger(), &dict).unwrap();
         storage.write_bytes(&legacy, b"dict bytes").await.unwrap();
         assert_eq!(
-            &store
-                .resolve_cached_bytes(&dict)
-                .expect("resident at the legacy address")[..],
+            store
+                .get_local(&dict)
+                .unwrap()
+                .expect("local at the legacy address"),
             b"dict bytes"
         );
 
         let absent = ContentId::new(ContentKind::IndexLeaf, b"absent");
-        assert!(store.resolve_cached_bytes(&absent).is_none());
+        assert!(store.get_local(&absent).unwrap().is_none());
         assert!(
-            content_store_for(storage.simulating_remote(), LEDGER)
-                .resolve_cached_bytes(&leaf)
+            content_store_for(storage.simulating_remote(), &ledger())
+                .get_local(&leaf)
+                .unwrap()
                 .is_none(),
-            "a remote view holds nothing resident"
+            "a remote view holds nothing locally"
         );
     }
 
+    /// `candidate_addresses` exists so that callers deciding a blob is
+    /// unreferenced see every address `ContentStore::get` would resolve it to.
+    /// A dict blob left at the pre-`@shared` address is readable, so it must
+    /// also be listed — otherwise a sweep deletes a live blob.
     #[tokio::test]
     async fn candidate_addresses_cover_the_legacy_dict_fallback() {
         let storage = MemoryStorage::new();
@@ -1994,18 +2550,18 @@ mod tests {
             },
             b"dict bytes",
         );
-        let legacy = legacy_dict_address(storage.storage_method(), LEDGER, &id)
+        let legacy = legacy_dict_address(storage.storage_method(), &ledger(), &id)
             .expect("dict CIDs have a legacy address");
         storage.write_bytes(&legacy, b"dict bytes").await.unwrap();
 
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(storage.clone(), &ledger());
         assert_eq!(
             store.get(&id).await.unwrap(),
             b"dict bytes",
             "reads fall back to the legacy dict address"
         );
         assert!(
-            candidate_addresses(storage.storage_method(), LEDGER, &id).contains(&legacy),
+            candidate_addresses(storage.storage_method(), &ledger(), &id).contains(&legacy),
             "the address reads fall back to must be listed as a candidate"
         );
     }
@@ -2016,18 +2572,18 @@ mod tests {
     async fn candidate_addresses_cover_the_legacy_index_root_fallback() {
         let storage = MemoryStorage::new();
         let id = ContentId::new(ContentKind::IndexRoot, b"root bytes");
-        let legacy = legacy_index_root_address(storage.storage_method(), LEDGER, &id)
+        let legacy = legacy_index_root_address(storage.storage_method(), &ledger(), &id)
             .expect("index-root CIDs have a legacy address");
         storage.write_bytes(&legacy, b"root bytes").await.unwrap();
 
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(storage.clone(), &ledger());
         assert_eq!(
             store.get(&id).await.unwrap(),
             b"root bytes",
             "reads fall back to the legacy index-root address"
         );
         assert!(
-            candidate_addresses(storage.storage_method(), LEDGER, &id).contains(&legacy),
+            candidate_addresses(storage.storage_method(), &ledger(), &id).contains(&legacy),
             "the address reads fall back to must be listed as a candidate"
         );
     }
@@ -2045,11 +2601,11 @@ mod tests {
             },
             b"legacy dict",
         );
-        let legacy = legacy_dict_address(storage.storage_method(), LEDGER, &id)
+        let legacy = legacy_dict_address(storage.storage_method(), &ledger(), &id)
             .expect("dict CIDs have a legacy address");
         storage.write_bytes(&legacy, b"legacy dict").await.unwrap();
 
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(storage.clone(), &ledger());
         store.release(&id).await.expect("release succeeds");
 
         assert!(
@@ -2070,8 +2626,8 @@ mod tests {
         let canonical = content_address(
             storage.storage_method(),
             ContentKind::IndexLeaf,
-            LEDGER,
-            &canonical_id.digest_hex(),
+            &ledger(),
+            &canonical_id.address_digest(),
         );
         storage
             .write_bytes(&canonical, b"leaf bytes")
@@ -2084,13 +2640,13 @@ mod tests {
             },
             b"legacy dict",
         );
-        let legacy = legacy_dict_address(storage.storage_method(), LEDGER, &legacy_id)
+        let legacy = legacy_dict_address(storage.storage_method(), &ledger(), &legacy_id)
             .expect("dict CIDs have a legacy address");
         storage.write_bytes(&legacy, b"legacy dict").await.unwrap();
 
         let absent_id = ContentId::new(ContentKind::IndexLeaf, b"never written");
 
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(storage.clone(), &ledger());
         let failures = store
             .release_many(&[canonical_id.clone(), legacy_id.clone(), absent_id])
             .await;
@@ -2110,12 +2666,17 @@ mod tests {
     #[test]
     fn candidate_addresses_lead_with_the_current_layout() {
         let id = ContentId::new(ContentKind::IndexLeaf, b"leaf");
-        let addresses = candidate_addresses("memory", LEDGER, &id);
+        let addresses = candidate_addresses("memory", &ledger(), &id);
         assert_eq!(
             addresses.first().map(String::as_str),
             Some(
-                content_address("memory", ContentKind::IndexLeaf, LEDGER, &id.digest_hex())
-                    .as_str()
+                content_address(
+                    "memory",
+                    ContentKind::IndexLeaf,
+                    &ledger(),
+                    &id.address_digest()
+                )
+                .as_str()
             )
         );
     }

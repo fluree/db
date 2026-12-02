@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::{
     content_address, CasAction, CasOutcome, ContentAddressedWrite, ContentId, ContentKind,
     ContentStore, ContentWriteResult, StorageCas, StorageExtError, StorageExtResult, StorageMethod,
-    StorageRead, StorageWrite,
+    StorageNamespace, StorageRead, StorageWrite,
 };
 
 /// Storage method for in-memory storage.
@@ -93,13 +93,18 @@ impl StorageRead for MemoryStorage {
     }
 
     /// The stored bytes themselves, shared. A [`Self::simulating_remote`]
-    /// view holds nothing resident: a remote store's bytes are not in this
+    /// view holds nothing locally: a remote store's bytes are not in this
     /// process.
-    fn resolve_local_bytes(&self, address: &str) -> Option<Arc<[u8]>> {
+    fn get_local(&self, address: &str) -> Result<Option<super::ContentBytes>> {
         if self.remote {
-            return None;
+            return Ok(None);
         }
-        self.data.read().get(address).cloned()
+        Ok(self
+            .data
+            .read()
+            .get(address)
+            .cloned()
+            .map(super::ContentBytes::Shared))
     }
 
     fn encryption_admin(&self) -> Option<std::sync::Arc<dyn crate::EncryptionAdmin>> {
@@ -185,11 +190,11 @@ impl ContentAddressedWrite for MemoryStorage {
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> Result<ContentWriteResult> {
-        let address = content_address(STORAGE_METHOD_MEMORY, kind, ledger_id, content_hash_hex);
+        let address = content_address(STORAGE_METHOD_MEMORY, kind, namespace, content_hash_hex);
         self.insert(&address, bytes.to_vec());
         Ok(ContentWriteResult {
             address,
@@ -236,7 +241,7 @@ impl StorageCas for MemoryStorage {
 /// This is the CID-first counterpart to [`MemoryStorage`].
 #[derive(Debug, Clone)]
 pub struct MemoryContentStore {
-    data: Arc<RwLock<HashMap<ContentId, Vec<u8>>>>,
+    data: Arc<RwLock<HashMap<ContentId, Arc<[u8]>>>>,
 }
 
 impl Default for MemoryContentStore {
@@ -256,31 +261,37 @@ impl MemoryContentStore {
 
 #[async_trait]
 impl ContentStore for MemoryContentStore {
-    /// Reads return exactly the bytes at rest.
-    fn permits_plaintext_cache(&self) -> bool {
-        true
-    }
-
-    /// Reads are served from memory.
-    fn is_remote(&self) -> bool {
-        false
-    }
-
     async fn has(&self, id: &ContentId) -> Result<bool> {
         Ok(self.data.read().contains_key(id))
     }
 
-    async fn get(&self, id: &ContentId) -> Result<Vec<u8>> {
-        self.data
-            .read()
-            .get(id)
-            .cloned()
+    async fn get(&self, id: &ContentId) -> Result<super::ContentBytes> {
+        self.get_local(id)?
             .ok_or_else(|| crate::error::Error::not_found(id.to_string()))
     }
 
+    fn get_local(&self, id: &ContentId) -> Result<Option<super::ContentBytes>> {
+        Ok(self
+            .data
+            .read()
+            .get(id)
+            .cloned()
+            .map(super::ContentBytes::Shared))
+    }
+
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> Result<ContentId> {
-        let id = ContentId::new(kind, bytes);
-        self.data.write().insert(id.clone(), bytes.to_vec());
+        self.put_hashed(crate::HashAlgorithm::Sha2_256, kind, bytes)
+            .await
+    }
+
+    async fn put_hashed(
+        &self,
+        alg: crate::HashAlgorithm,
+        kind: ContentKind,
+        bytes: &[u8],
+    ) -> Result<ContentId> {
+        let id = ContentId::new_with(alg, kind, bytes);
+        self.data.write().insert(id.clone(), Arc::from(bytes));
         Ok(id)
     }
 
@@ -290,7 +301,7 @@ impl ContentStore for MemoryContentStore {
                 "CID verification failed: provided CID {id} does not match bytes"
             )));
         }
-        self.data.write().insert(id.clone(), bytes.to_vec());
+        self.data.write().insert(id.clone(), Arc::from(bytes));
         Ok(())
     }
 
@@ -310,6 +321,10 @@ impl ContentStore for MemoryContentStore {
             return Ok(Vec::new());
         }
         Ok(full[start..end].to_vec())
+    }
+
+    fn supports_ranged_reads(&self) -> bool {
+        true
     }
 }
 
@@ -331,22 +346,20 @@ mod tests {
     }
 
     #[test]
-    fn resolve_local_bytes_shares_the_stored_bytes() {
+    fn get_local_shares_the_stored_bytes() {
         let storage = MemoryStorage::new();
         storage.insert("test/path", b"hello world".to_vec());
 
-        let first = storage.resolve_local_bytes("test/path").expect("resident");
-        let second = storage.resolve_local_bytes("test/path").expect("resident");
-        assert_eq!(&first[..], b"hello world");
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "each lookup shares one allocation"
-        );
-        assert!(storage.resolve_local_bytes("nonexistent").is_none());
+        let first = storage.get_local("test/path").unwrap().expect("local");
+        let second = storage.get_local("test/path").unwrap().expect("local");
+        assert_eq!(first, b"hello world");
+        assert!(first.ptr_eq(&second), "each lookup shares one allocation");
+        assert!(storage.get_local("nonexistent").unwrap().is_none());
         assert!(
             storage
                 .simulating_remote()
-                .resolve_local_bytes("test/path")
+                .get_local("test/path")
+                .unwrap()
                 .is_none(),
             "a remote store's bytes are not in this process"
         );
@@ -434,7 +447,11 @@ mod tests {
         let storage = MemoryStorage::new();
         let bytes = br#"{"hello":"world"}"#;
         let res = storage
-            .content_write_bytes(ContentKind::Commit, "mydb:main", bytes)
+            .content_write_bytes(
+                ContentKind::Commit,
+                &StorageNamespace::parse_legacy("mydb:main").unwrap(),
+                bytes,
+            )
             .await
             .unwrap();
 
@@ -498,7 +515,11 @@ mod tests {
     #[tokio::test]
     async fn test_bridge_adapter_roundtrip() {
         let storage = MemoryStorage::new();
-        let store = StorageContentStore::new(storage.clone(), "mydb:main", "memory");
+        let store = StorageContentStore::new(
+            storage.clone(),
+            StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            "memory",
+        );
 
         let data = b"bridge test data";
         let id = store.put(ContentKind::Commit, data).await.unwrap();
@@ -512,7 +533,11 @@ mod tests {
     #[tokio::test]
     async fn test_bridge_adapter_put_with_id() {
         let storage = MemoryStorage::new();
-        let store = StorageContentStore::new(storage, "mydb:main", "memory");
+        let store = StorageContentStore::new(
+            storage,
+            StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            "memory",
+        );
 
         let data = b"bridge put_with_id test";
         let id = ContentId::new(ContentKind::IndexRoot, data);
@@ -524,7 +549,11 @@ mod tests {
     #[tokio::test]
     async fn test_bridge_adapter_put_with_id_rejects_mismatch() {
         let storage = MemoryStorage::new();
-        let store = StorageContentStore::new(storage, "mydb:main", "memory");
+        let store = StorageContentStore::new(
+            storage,
+            StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            "memory",
+        );
 
         let id = ContentId::new(ContentKind::IndexRoot, b"real data");
         let result = store.put_with_id(&id, b"fake data").await;
@@ -534,7 +563,11 @@ mod tests {
     #[tokio::test]
     async fn test_bridge_adapter_cid_matches_content_id_new() {
         let storage = MemoryStorage::new();
-        let store = StorageContentStore::new(storage, "test:main", "memory");
+        let store = StorageContentStore::new(
+            storage,
+            StorageNamespace::parse_legacy("test:main").unwrap(),
+            "memory",
+        );
 
         let data = b"cid consistency check";
         let id_from_store = store.put(ContentKind::Commit, data).await.unwrap();

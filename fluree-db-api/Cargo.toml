@@ -46,6 +46,9 @@ shacl = ["dep:fluree-db-shacl", "fluree-db-transact/shacl"]
 graphql = ["dep:fluree-db-graphql", "shacl"]
 # Temporary benchmark examples (opt-in so `cargo test` stays fast)
 benchmarks = []
+# Entry points for other crates' tests, such as accepting an erasure on a
+# cluster member. Never enabled outside dev-dependencies.
+testing = []
 # Remote search client (HTTP client for remote search service)
 search-remote-client = ["dep:reqwest"]
 # Embedded vector search (HNSW-based approximate nearest neighbor)
@@ -117,6 +120,7 @@ uuid = { version = "1", features = ["v4"] }
 # Base64 for encryption key decoding
 base64 = "0.22"
 hex.workspace = true
+ulid = { workspace = true }
 # Fast integer formatting for TSV output (zero-alloc); doubles use the
 # canonical xsd:double writer from fluree-graph-ir
 itoa.workspace = true
@@ -148,6 +152,7 @@ tempfile = "3.19"
 # it_import_low_fd: the re-exec'd child lowers RLIMIT_NOFILE on itself.
 libc = "0.2"
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
 fs2 = "0.4"
 # Used by import tests to produce .gz / .zst fixtures inline.
 flate2 = { workspace = true }
@@ -166,6 +171,8 @@ fluree-test-support = { path = "../fluree-test-support" }
 fluree-bench-alloc = { path = "../fluree-bench-alloc" }
 rand = { workspace = true }
 fluree-db-nameservice-sync = { path = "../fluree-db-nameservice-sync" }
+# The lifecycle conformance suite, run here against DynamoDB on LocalStack.
+fluree-db-nameservice = { path = "../fluree-db-nameservice", default-features = false, features = ["conformance"] }
 wiremock = { workspace = true }
 # it_iceberg_local_fs writes a modified manifest list into a staged table copy.
 apache-avro = { workspace = true }
@@ -197,6 +204,23 @@ path = "tests/grp_graphsource.rs"
 [[test]]
 name = "grp_import"
 path = "tests/grp_import.rs"
+
+# Own binary: the triple-term link lowering tests set a process-wide flag.
+[[test]]
+name = "grp_triple_terms"
+path = "tests/grp_triple_terms.rs"
+
+# Standalone: wildcard join routing and the process-global fast-path switch.
+[[test]]
+name = "it_wildcard_batched_join"
+path = "tests/it_wildcard_batched_join.rs"
+required-features = ["native"]
+
+# Standalone: independent scan replay routing and the global fast-path switch.
+[[test]]
+name = "it_independent_scan_replay"
+path = "tests/it_independent_scan_replay.rs"
+required-features = ["native"]
 
 # Standalone (NOT in grp_import): re-execs itself and lowers RLIMIT_NOFILE
 # hard+soft in the child, which must not share a process with other tests.
@@ -383,6 +407,10 @@ path = "tests/it_reasoning_lane_cache.rs"
 name = "grp_transact"
 path = "tests/grp_transact.rs"
 
+[[test]]
+name = "grp_retention"
+path = "tests/grp_retention.rs"
+
 # Own binary: installs a process-global tracing subscriber and asserts on every
 # `fluree::cow_probe` event the process emits, so it must not share a process
 # with other tests that commit.
@@ -467,10 +495,35 @@ name = "it_xsd_double_fast_paths"
 path = "tests/it_xsd_double_fast_paths.rs"
 required-features = ["native"]
 
+[[test]]
+name = "it_xsd_float_bounds"
+path = "tests/it_xsd_float_bounds.rs"
+required-features = ["native"]
+
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
 name = "it_datetime_component_presence"
 path = "tests/it_datetime_component_presence.rs"
+
+[[test]]
+name = "it_integer_overflow_aggregates"
+path = "tests/it_integer_overflow_aggregates.rs"
+
+[[test]]
+name = "it_integer_summary_collection"
+path = "tests/it_integer_summary_collection.rs"
+
+[[test]]
+name = "it_integer_summary_queries"
+path = "tests/it_integer_summary_queries.rs"
+
+[[test]]
+name = "it_value_table_queries"
+path = "tests/it_value_table_queries.rs"
+
+[[test]]
+name = "it_integer_summary_init"
+path = "tests/it_integer_summary_init.rs"
 
 [[test]]
 name = "it_timezone_accessors"
@@ -497,6 +550,12 @@ path = "tests/it_exists_semijoin_correlation.rs"
 [[test]]
 name = "it_repeated_var_fast_path_guards"
 path = "tests/it_repeated_var_fast_path_guards.rs"
+
+# Own binary: toggles the process-global fast-path kill switch AND asserts
+# fast-path routing, so it must not share a process with either.
+[[test]]
+name = "it_fast_path_unknown_predicate"
+path = "tests/it_fast_path_unknown_predicate.rs"
 
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
@@ -573,6 +632,11 @@ path = "tests/it_bm25_sync_scoping.rs"
 [[test]]
 name = "it_minmax_fast_path_fired"
 path = "tests/it_minmax_fast_path_fired.rs"
+
+# Standalone routing-stamp test, same convention as above.
+[[test]]
+name = "it_scan_count_drain"
+path = "tests/it_scan_count_drain.rs"
 
 # Standalone (not in grp_transact): asserts on the `upsert deletion subject
 # pre-check` tracing event via the thread-local span capture, so it must be the
@@ -666,6 +730,10 @@ name = "it_key_rotation"
 path = "tests/it_key_rotation.rs"
 
 [[test]]
+name = "it_encrypted_cache_reservation"
+path = "tests/it_encrypted_cache_reservation.rs"
+
+[[test]]
 name = "it_credential"
 path = "tests/it_credential.rs"
 required-features = ["credential"]
@@ -713,7 +781,7 @@ required-features = ["iceberg"]
 [[test]]
 name = "it_storage_s3_testcontainers"
 path = "tests/it_storage_s3_testcontainers.rs"
-required-features = ["aws-testcontainers"]
+required-features = ["aws", "aws-testcontainers"]
 
 [[test]]
 name = "it_vended_credentials_testcontainers"
@@ -735,6 +803,10 @@ name = "it_select_star_deep_crawl_stack"
 path = "tests/it_select_star_deep_crawl_stack.rs"
 
 [[example]]
+name = "reasoning_index_spike"
+required-features = ["native"]
+
+[[example]]
 name = "sql_pushdown_lane_probe"
 required-features = ["sql", "native"]
 
@@ -744,6 +816,14 @@ required-features = ["iceberg"]
 
 [[bench]]
 name = "query_hot_list_view"
+harness = false
+
+[[bench]]
+name = "query_hot_pooled_graphs"
+harness = false
+
+[[bench]]
+name = "format_node_iris"
 harness = false
 
 [[bench]]
@@ -773,6 +853,10 @@ harness = false
 
 [[bench]]
 name = "transact_commit"
+harness = false
+
+[[bench]]
+name = "content_hash"
 harness = false
 
 [[bench]]
@@ -828,6 +912,14 @@ name = "query_hot_values_star"
 harness = false
 
 [[bench]]
+name = "query_hot_point_lookup"
+harness = false
+
+[[bench]]
+name = "query_hot_vector_keying"
+harness = false
+
+[[bench]]
 name = "query_overlay_matrix"
 harness = false
 
@@ -856,6 +948,10 @@ name = "query_hot_negation_count"
 harness = false
 
 [[bench]]
+name = "query_hot_annotation_links"
+harness = false
+
+[[bench]]
 name = "query_hot_limit_startup"
 harness = false
 
@@ -866,6 +962,16 @@ harness = false
 [[bench]]
 name = "query_hot_grouped_projection"
 harness = false
+
+[[bench]]
+name = "query_string_prefix_count"
+harness = false
+required-features = ["native"]
+
+[[bench]]
+name = "query_numeric_range_count"
+harness = false
+required-features = ["native"]
 
 [[test]]
 name = "it_absent_subject_scan_narrowing"
@@ -880,14 +986,6 @@ workspace = true
 name = "policy_authorization"
 harness = false
 required-features = ["credential"]
-
-[[bench]]
-name = "annotation_hydration"
-harness = false
-
-[[bench]]
-name = "annotation_planner"
-harness = false
 
 [[bench]]
 name = "datalog_fixpoint"
@@ -912,6 +1010,43 @@ name = "it_literal_identity"
 path = "tests/it_literal_identity.rs"
 required-features = ["native"]
 
+# Standalone: batched pair-join routing and the process-global fast-path switch.
+[[test]]
+name = "it_batched_pair_join"
+path = "tests/it_batched_pair_join.rs"
+required-features = ["native"]
+
+# Standalone: captures fast-path stamps through a test tracing subscriber.
+[[test]]
+name = "it_explain_analyze"
+path = "tests/it_explain_analyze.rs"
+required-features = ["native"]
+
+# Standalone: directory-only aggregates over leaflets whose routing keys
+# history widened; toggles the process-global fast-path switch and the
+# parallel-walk threshold, and asserts routing via span capture.
+[[test]]
+name = "it_leaflet_live_edges"
+path = "tests/it_leaflet_live_edges.rs"
+required-features = ["native"]
+
+# Own binary: prefix block-count routing and the process-global fast-path switch.
+[[test]]
+name = "it_string_prefix_count"
+path = "tests/it_string_prefix_count.rs"
+required-features = ["native"]
+
+# Own binary: numeric metadata routing and the process-global fast-path switch.
+[[test]]
+name = "it_numeric_range_count"
+path = "tests/it_numeric_range_count.rs"
+required-features = ["native"]
+
+[[test]]
+name = "it_unchanged_predicate_novelty"
+path = "tests/it_unchanged_predicate_novelty.rs"
+required-features = ["native"]
+
 # Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill
 # switch AND asserts membership-join routing via span capture.
 [[test]]
@@ -921,6 +1056,13 @@ required-features = ["native"]
 
 # Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill
 # switch AND asserts stats-merge routing via span capture.
+# Own binary: holds an index install through a tracing subscriber, which
+# concurrently running tests' subscribers would disturb.
+[[test]]
+name = "it_class_store_install_race"
+path = "tests/it_class_store_install_race.rs"
+required-features = ["native"]
+
 [[test]]
 name = "it_fast_stats_1391_regression"
 path = "tests/it_fast_stats_1391_regression.rs"
@@ -956,15 +1098,23 @@ required-features = ["native"]
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Test hooks: halting a ledger, and building incrementally without fallback.
 fluree-db-indexer = { path = "../fluree-db-indexer", features = ["test-utils"] }
+# A native prover with fake receipts, for erasure workflow tests.
+fluree-db-erasure = { path = "../fluree-db-erasure", features = ["testing"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 moka = { workspace = true }
+# Permanent erasure: the redaction transform (to check a request against
+# what the prover will do) and the proof verifier.
+fluree-db-redaction = { path = "../fluree-db-redaction", default-features = false, features = ["host-sha", "c-zstd"] }
+fluree-db-erasure = { path = "../fluree-db-erasure" }
 fluree-db-transact = { path = "../fluree-db-transact", features = ["import"] }
 fluree-db-indexer = { path = "../fluree-db-indexer" }
 fluree-db-spatial = { path = "../fluree-db-spatial" }
 tokio = { workspace = true }
 # Platform directory resolution (XDG on Linux, Application Support on macOS)
 dirs = "5"
+# Cluster collection: each intent object's nonce.
+rand = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 fluree-db-transact = { path = "../fluree-db-transact" }

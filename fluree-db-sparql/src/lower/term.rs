@@ -35,7 +35,7 @@ pub(super) fn parse_decimal_value(
 ) -> Result<FlakeValue> {
     value
         .parse::<bigdecimal::BigDecimal>()
-        .map(|d| FlakeValue::Decimal(Box::new(d)))
+        .map(FlakeValue::decimal)
         .map_err(|_| LowerError::invalid_decimal(value, span))
 }
 
@@ -225,7 +225,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
     /// Like [`Self::lower_literal`] but also returns the
     /// datatype/language constraint that pins the lexical value to a
     /// specific RDF datatype or language tag.
-    fn lower_literal_with_constraint(
+    pub(super) fn lower_literal_with_constraint(
         &mut self,
         lit: &Literal,
     ) -> Result<(Term, Option<DatatypeConstraint>)> {
@@ -259,7 +259,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                 DatatypeConstraint::Explicit(Sid::new(XSD, xsd_names::DECIMAL)),
             ),
             LiteralValue::Double(d) => (
-                FlakeValue::Double(*d),
+                FlakeValue::double(*d),
                 DatatypeConstraint::Explicit(Sid::new(XSD, xsd_names::DOUBLE)),
             ),
             LiteralValue::Boolean(b) => (
@@ -310,17 +310,19 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
 
         match dt_iri.as_str() {
             xsd::STRING => Ok(FlakeValue::String(value.to_string())),
-            // xsd:integer is unbounded: promote past i64 instead of erroring.
-            xsd::INTEGER => match value.parse::<i64>() {
-                Ok(i) => Ok(FlakeValue::Long(i)),
-                Err(_) => parse_big_integer_value(value, datatype.span),
-            },
-            // xsd:int / xsd:long are bounded; out-of-range is a lexical error.
-            xsd::INT | xsd::LONG => {
-                let i: i64 = value
-                    .parse()
-                    .map_err(|_| LowerError::invalid_integer(value, datatype.span))?;
-                Ok(FlakeValue::Long(i))
+            // The write surfaces' parser, so a constant of any integer
+            // subtype names the value a transaction stores under it, and one
+            // outside the subtype's range is refused as a write refuses it.
+            dt if xsd::is_integer_family(dt) => {
+                fluree_db_core::coerce::coerce_string_value(value, dt).map_err(|e| {
+                    let name = xsd::datatype_local_name(dt).unwrap_or(dt);
+                    LowerError::invalid_literal(
+                        value,
+                        format!("xsd:{name}"),
+                        e.message,
+                        datatype.span,
+                    )
+                })
             }
             xsd::DECIMAL => parse_decimal_value(value, datatype.span),
             // The write surfaces' parser, so a query literal accepts exactly
@@ -490,7 +492,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     Sid::new(XSD, xsd_names::INTEGER),
                 )),
                 LiteralValue::Double(d) => Ok(Binding::lit(
-                    FlakeValue::Double(*d),
+                    FlakeValue::double(*d),
                     Sid::new(XSD, xsd_names::DOUBLE),
                 )),
                 LiteralValue::Boolean(b) => Ok(Binding::lit(
@@ -535,12 +537,54 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                 "RDF 1.2 reified triples (`<< s p o >>`) as VALUES data",
                 qt.span,
             )),
-            // SPARQL 1.2 triple-term value as VALUES data: parse-accepted,
-            // lower-deferred (burn-down D-1).
-            SparqlTerm::TripleTerm(tt) => Err(LowerError::not_implemented(
-                "SPARQL 1.2 triple-term values (`<<( s p o )>>`) as VALUES data",
-                tt.span,
-            )),
+            SparqlTerm::TripleTerm(tt) => {
+                let node = |binding: Binding| match binding {
+                    Binding::Sid { sid, .. } => Ok(sid),
+                    _ => Err(LowerError::not_implemented(
+                        "a triple term in VALUES data whose subject is not an IRI",
+                        tt.span,
+                    )),
+                };
+                let s = match &tt.subject {
+                    SubjectTerm::Iri(iri) => {
+                        node(self.term_to_binding(&SparqlTerm::Iri(iri.clone()))?)?
+                    }
+                    _ => node(Binding::Unbound)?,
+                };
+                let p = match &tt.predicate {
+                    PredicateTerm::Iri(iri) => {
+                        node(self.term_to_binding(&SparqlTerm::Iri(iri.clone()))?)?
+                    }
+                    PredicateTerm::Var(_) => node(Binding::Unbound)?,
+                };
+                let (o, dt, lang) = match self.term_to_binding(&tt.object)? {
+                    Binding::Sid { sid, .. } => (
+                        FlakeValue::Ref(sid),
+                        fluree_db_core::edge::id_datatype_sid(),
+                        None,
+                    ),
+                    Binding::Lit { val, dtc, .. } => {
+                        let lang = dtc.lang_tag().map(str::to_string);
+                        (val, dtc.datatype().clone(), lang)
+                    }
+                    _ => {
+                        return Err(LowerError::not_implemented(
+                            "a triple term in VALUES data whose object is not a constant",
+                            tt.span,
+                        ))
+                    }
+                };
+                Ok(Binding::lit(
+                    FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                        s,
+                        p,
+                        o,
+                        dt,
+                        lang,
+                    })),
+                    fluree_db_core::triple_term_datatype_sid().clone(),
+                ))
+            }
         }
     }
 }

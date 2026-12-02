@@ -379,7 +379,7 @@ impl EncObj {
             o_key,
             p_id,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             fluree_db_core::NO_ARENA_GRAPH,
         ) {
@@ -421,7 +421,7 @@ impl EncObj {
                 self.o_key,
                 self.p_id,
                 0,
-                u32::MAX,
+                fluree_db_core::list_index::NONE,
                 None,
                 emit.arena_graph,
             ) {
@@ -473,9 +473,9 @@ fn is_arena_o_type(o_type: u16) -> bool {
 /// Each member's rows arrive grouped by subject, and a full scan of a ref
 /// predicate arrives sorted, so the stable sort's run detection merges the
 /// members' runs rather than sorting from scratch.
-fn set_union<O: Ord + Copy>(rows: &mut Vec<(u64, O)>, list_index: &[u32]) {
+fn set_union<O: Ord + Copy>(rows: &mut Vec<(u64, O)>, list_index: &[u64]) {
     debug_assert_eq!(rows.len(), list_index.len());
-    let mut facts: Vec<(u64, O, u32)> = rows
+    let mut facts: Vec<(u64, O, u64)> = rows
         .iter()
         .zip(list_index)
         .map(|(&(s, o), &i)| (s, o, i))
@@ -896,7 +896,7 @@ impl CyclicBgpOperator {
         pred_sid: &fluree_db_core::Sid,
     ) -> Result<bool> {
         let (store, g_id) = (read.member.store(), read.member.g_id());
-        if self.graphs <= 1 || store.branch_for_order(g_id, RunSortOrder::Psot).is_some() {
+        if self.graphs <= 1 || store.dedicated_branch(g_id, RunSortOrder::Psot).is_some() {
             return Ok(false);
         }
         if !overlay_carries_novelty(read.member.overlay()) {
@@ -914,7 +914,7 @@ impl CyclicBgpOperator {
         &self,
         read: &MemberRead<'_, '_>,
         edge: &CyclicEdge,
-        mut list_index: Option<&mut Vec<u32>>,
+        mut list_index: Option<&mut Vec<u64>>,
     ) -> Result<Option<Vec<(u64, u64)>>> {
         let span = tracing::debug_span!(
             "cyclic_scan_relation",
@@ -960,7 +960,7 @@ impl CyclicBgpOperator {
                 }
                 rows.push((batch.s_id.get(row), batch.o_key.get(row)));
                 if let Some(list_index) = list_index.as_mut() {
-                    list_index.push(batch.o_i.get_or(row, u32::MAX));
+                    list_index.push(batch.o_i.get_or(row, fluree_db_core::list_index::NONE));
                 }
                 if rows.len() as u64 > row_cap {
                     self.log_fast_path_bail("predicate-row-cap-exceeded", Some(edge));
@@ -977,7 +977,7 @@ impl CyclicBgpOperator {
         &self,
         read: &MemberRead<'_, '_>,
         edge: &CyclicEdge,
-        mut list_index: Option<&mut Vec<u32>>,
+        mut list_index: Option<&mut Vec<u64>>,
     ) -> Result<Option<Vec<(u64, EncObj)>>> {
         let span = tracing::debug_span!(
             "cyclic_scan_relation",
@@ -1024,7 +1024,7 @@ impl CyclicBgpOperator {
                     p_id,
                 });
                 if let Some(list_index) = list_index.as_mut() {
-                    list_index.push(batch.o_i.get_or(row, u32::MAX));
+                    list_index.push(batch.o_i.get_or(row, fluree_db_core::list_index::NONE));
                 }
                 if raw_rows.len() as u64 > row_cap {
                     self.log_fast_path_bail("predicate-row-cap-exceeded", Some(edge));
@@ -1077,7 +1077,7 @@ impl CyclicBgpOperator {
         edge: &CyclicEdge,
         subjects: &FxHashSet<u64>,
         overlay_ops: Option<&SharedOverlayOps>,
-        mut list_index: Option<&mut Vec<u32>>,
+        mut list_index: Option<&mut Vec<u64>>,
     ) -> Result<Option<Vec<(u64, EncObj)>>> {
         let span = tracing::debug_span!(
             "cyclic_scan_relation",
@@ -1283,7 +1283,7 @@ impl CyclicBgpOperator {
         edge: &CyclicEdge,
         subjects: &FxHashSet<u64>,
         overlay_ops: Option<&SharedOverlayOps>,
-        mut list_index: Option<&mut Vec<u32>>,
+        mut list_index: Option<&mut Vec<u64>>,
     ) -> Result<Option<Vec<(u64, u64)>>> {
         let span = tracing::debug_span!(
             "cyclic_scan_relation",
@@ -1535,14 +1535,14 @@ impl CyclicBgpOperator {
         edge: &CyclicEdge,
         mut scan: impl FnMut(
             &MemberRead<'_, '_>,
-            Option<&mut Vec<u32>>,
+            Option<&mut Vec<u64>>,
         ) -> Result<Option<Vec<(u64, O)>>>,
     ) -> Result<Option<Vec<(u64, O)>>> {
         if let [read] = reads {
             return scan(read, None);
         }
         let mut rows: Vec<(u64, O)> = Vec::new();
-        let mut list_index: Vec<u32> = Vec::new();
+        let mut list_index: Vec<u64> = Vec::new();
         for read in reads {
             let Some(part) = scan(read, Some(&mut list_index))? else {
                 return Ok(None);
@@ -3071,6 +3071,10 @@ impl Operator for CyclicBgpOperator {
             .collect()
     }
 
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
+
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -3288,7 +3292,15 @@ mod tests {
                 dt_id,
                 lang_id,
                 ..
-            }) = late_materialized_object_binding(raw, 1, 1, 0, u32::MAX, None, 0)
+            }) = late_materialized_object_binding(
+                raw,
+                1,
+                1,
+                0,
+                fluree_db_core::list_index::NONE,
+                None,
+                0,
+            )
             else {
                 continue;
             };
@@ -3597,7 +3609,7 @@ mod tests {
         let triples = vec![triple(0, "p1", 1), triple(1, "p2", 2), triple(2, "p3", 0)];
         let op = operator_for(&triples);
         let edge = &op.plan.edges[0];
-        const PLAIN: u32 = u32::MAX;
+        const PLAIN: u64 = fluree_db_core::list_index::NONE;
         // Member one: (1, 2) as list items 0 and 1, and (1, 3). Member two:
         // the same two list items, (1, 2) as a plain fact, and (4, 5).
         let mut rows = vec![(1, 2), (1, 2), (1, 3), (1, 2), (1, 2), (1, 2), (4, 5)];
@@ -3628,7 +3640,7 @@ mod tests {
             (1, string(10)),
             (1, EncObj::from_ref(10)),
         ];
-        set_union(&mut rows, &[u32::MAX; 4]);
+        set_union(&mut rows, &[fluree_db_core::list_index::NONE; 4]);
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()

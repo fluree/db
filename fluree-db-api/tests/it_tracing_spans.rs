@@ -16,7 +16,7 @@ use serde_json::json;
 
 /// Seed a small dataset and return the ledger state.
 async fn seed_people(fluree: &support::MemoryFluree, ledger_id: &str) -> support::MemoryLedger {
-    let ledger0 = support::genesis_ledger(fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(fluree, ledger_id).await;
     let insert = json!({
         "@context": {
             "ex": "http://example.org/ns/",
@@ -202,7 +202,7 @@ async fn ac2a_insert_waterfall() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac2a:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac2a:main").await;
 
     let insert = json!({
         "@context": {
@@ -322,7 +322,8 @@ async fn ac2b_update_waterfall() {
         },
         "where": {
             "@id": "?s",
-            "schema:name": "Alice"
+            "schema:name": "Alice",
+            "schema:age": "?any"
         },
         "delete": {
             "@id": "?s",
@@ -462,7 +463,7 @@ async fn ac3_deferred_fields_recorded() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac3:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac3:main").await;
 
     let insert = json!({
         "@context": {
@@ -507,7 +508,7 @@ async fn ac3_deferred_fields_recorded() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let ledger = fluree
-        .insert(support::genesis_ledger(&fluree, "ac3b:main"), &insert)
+        .insert(support::genesis_ledger(&fluree, "ac3b:main").await, &insert)
         .await
         .unwrap()
         .ledger;
@@ -548,7 +549,7 @@ async fn ac4_commit_subspan_hierarchy() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac4:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac4:main").await;
 
     let insert = json!({
         "@context": {
@@ -671,7 +672,7 @@ async fn api_transaction_hierarchy_has_stage_and_commit_at_top() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac6-te:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac6-te:main").await;
 
     let insert = json!({
         "@context": {
@@ -711,7 +712,7 @@ async fn query_spans_not_in_transaction_path() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac7-neg:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac7-neg:main").await;
 
     // Only do an insert (no query)
     let insert = json!({
@@ -817,7 +818,7 @@ async fn all_spans_properly_closed() {
     let (store, _guard) = span_capture::init_test_tracing();
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "ac8:main");
+    let ledger0 = support::genesis_ledger(&fluree, "ac8:main").await;
 
     let insert = json!({
         "@context": {
@@ -846,21 +847,19 @@ async fn all_spans_properly_closed() {
 }
 
 // =============================================================================
-// Annotation read-path spans — inject_annotations + annotation_arena_lookup
+// Annotation read-path span — inject_annotations
 // =============================================================================
 
 #[tokio::test(flavor = "current_thread")]
 async fn annotation_hydration_emits_inject_annotations_span() {
     // A subject-hydration query against an annotated edge should emit
-    // an `inject_annotations` span tagged with the chosen path
-    // (`scan` here — no arena reader on a memory ledger that hasn't
-    // been reindexed). On non-annotation ledgers the formatter's
+    // an `inject_annotations` span. On non-annotation ledgers the formatter's
     // zero-cost gate skips the span entirely; that contract is
     // covered by `ac5_zero_noise_at_info` above (any span at all
     // would fail it on a non-annotation workload — the API layer is
     // span-clean at INFO).
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "tracing-annotations:main");
+    let ledger0 = support::genesis_ledger(&fluree, "tracing-annotations:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -902,35 +901,20 @@ async fn annotation_hydration_emits_inject_annotations_span() {
         tracing::Level::DEBUG,
         "inject_annotations must be DEBUG (per CLAUDE.md tracing convention)"
     );
-    let path = inject
-        .fields
-        .get("path")
-        .map(String::as_str)
-        .unwrap_or("<missing>");
-    assert_eq!(
-        path, "scan",
-        "memory ledger without a sealed arena takes the scan path; got {path:?}"
-    );
     assert!(
         inject.fields.contains_key("annotation_count"),
         "inject_annotations must record annotation_count: fields = {:?}",
         inject.fields
     );
-
-    // Without an arena reader the inner span should not fire.
-    assert!(
-        !store.has_span("annotation_arena_lookup"),
-        "annotation_arena_lookup must not fire when no arena is sealed"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn annotation_cascade_emits_cascade_reifies_bundle_span() {
-    // Retracting a base edge that has annotations should emit a
-    // `cascade_reifies_bundle` span tagged with the cascade row
+    // Retracting a base edge that has annotations in LPG mode should
+    // emit a `cascade_reifies_bundle` span tagged with the cascade row
     // count. On non-annotation ledgers the gate skips it.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, "tracing-cascade:main");
+    let ledger0 = support::genesis_ledger(&fluree, "tracing-cascade:main").await;
     let after_insert = fluree
         .insert(
             ledger0,
@@ -960,7 +944,8 @@ async fn annotation_cascade_emits_cascade_reifies_bundle_span() {
                 "delete": {
                     "@id": "ex:alice",
                     "ex:worksFor": { "@id": "ex:acme" }
-                }
+                },
+                "opts": { "lpgEdgeLifecycle": true }
             }),
         )
         .await
@@ -1015,7 +1000,7 @@ async fn ac9_cyclic_bgp_operator_spans() {
                 reindex_min_bytes: 0,
                 reindex_max_bytes: 10_000_000,
             };
-            let ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id);
+            let ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
             let insert = json!({
                 "@context": {"ex": "http://example.org/ns/"},
                 "@graph": [
@@ -1092,13 +1077,16 @@ async fn ac9_cyclic_bgp_operator_spans() {
 
 /// Seed + reindex + one novelty commit against a file-backed ledger, so a
 /// query's scan open takes the binary path and runs `overlay_translate`
-/// (memory-only ledgers never open a binary cursor).
+/// (memory-only ledgers never open a binary cursor). No background indexer:
+/// one that indexed the novelty commit before the query would leave the scan
+/// nothing to translate.
 #[cfg(feature = "native")]
 async fn seed_overlay_ledger() -> (fluree_db_api::Fluree, tempfile::TempDir) {
     use fluree_db_api::ReindexOptions;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
         .build()
         .expect("build");
     let ledger = fluree
@@ -1232,7 +1220,7 @@ async fn ac10_index_install_spans() {
                 reindex_min_bytes: 0,
                 reindex_max_bytes: 10_000_000,
             };
-            let ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id);
+            let ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
             let insert = json!({
                 "@context": {"ex": "http://example.org/ns/"},
                 "@id": "ex:alice",

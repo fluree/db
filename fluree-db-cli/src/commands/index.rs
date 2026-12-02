@@ -3,7 +3,7 @@ use crate::error::{CliError, CliResult};
 use colored::Colorize;
 use fluree_db_api::server_defaults::FlureeDir;
 use fluree_db_api::wire::ReindexResponse;
-use fluree_db_api::{Fluree, ReindexOptions};
+use fluree_db_api::{Fluree, MaintainIndexOptions, ReindexOptions};
 
 /// What an index build produced.
 pub struct IndexOutcome {
@@ -11,11 +11,11 @@ pub struct IndexOutcome {
     pub root_id: String,
 }
 
-/// Run incremental indexing for a ledger.
+/// Run incremental indexing for a ledger, then fold its pooled delta into
+/// its base.
 ///
-/// Uses `build_index_for_ledger` which tries incremental indexing first
-/// (merges only new commits into the existing index), falling back to
-/// a full rebuild when incremental isn't possible.
+/// Indexes only new commits when it can, falling back to a full rebuild
+/// when incremental isn't possible.
 pub async fn run_index(ledger: Option<&str>, dirs: &FlureeDir) -> CliResult<()> {
     let alias = context::resolve_ledger(ledger, dirs)?;
     let fluree = build_fluree(dirs).await?;
@@ -27,10 +27,21 @@ pub async fn run_index(ledger: Option<&str>, dirs: &FlureeDir) -> CliResult<()> 
     }
 
     eprintln!("  {} indexing {}...", "index:".cyan().bold(), alias);
-    let result = index_ledger(&fluree, &ledger_id).await?;
+    let result = fluree
+        .maintain_index(&ledger_id, MaintainIndexOptions::default())
+        .await
+        .map_err(|e| CliError::Import(format!("indexing failed: {e}")))?;
+    let root = result
+        .root_id
+        .map_or_else(|| "none".to_string(), |id| id.to_string());
+    let compacted = if result.compacted {
+        "; pooled delta compacted"
+    } else {
+        ""
+    };
     println!(
-        "Indexed {} to t={} (root: {})",
-        alias, result.index_t, result.root_id
+        "Indexed {} to t={} (root: {root}){compacted}",
+        alias, result.index_t
     );
     Ok(())
 }
@@ -40,54 +51,10 @@ pub async fn run_index(ledger: Option<&str>, dirs: &FlureeDir) -> CliResult<()> 
 /// `fluree index` and by commands that write in bulk and should not leave
 /// every later invocation replaying their commits.
 pub async fn index_ledger(fluree: &Fluree, ledger_id: &str) -> CliResult<IndexOutcome> {
-    // Attach the api-side full-text config provider so each incremental
-    // build picks up `f:fullTextDefaults` changes — otherwise configured
-    // plain-string values written since the last reindex wouldn't flow
-    // into BM25 arenas.
-    let mut config = fluree_db_indexer::IndexerConfig::default()
-        .with_fulltext_config_provider(fluree.fulltext_config_provider());
-
-    // Resolve the attachment-events provider into a concrete
-    // coverage envelope so an annotated ledger seals an
-    // authoritative `f:reifies*` arena on this indexing run.
-    // `build_index_for_ledger` reads `IndexerConfig.attachment_events`
-    // directly — only the orchestrator's job dispatcher consults
-    // the provider trait, so we have to resolve here. Without this,
-    // the indexer takes the defensive-drop path (`annotation_index
-    // = None`) and queries fall back to the M2a scan path —
-    // correct but slower. The provider reads from the running
-    // `LedgerManager`, so we cache the ledger first to make sure
-    // its attachment overlay is loaded.
-    //
-    // **Sticky-bit gate.** Mirror `admin.rs::reindex`: only resolve
-    // for ledgers that have actually observed a `f:reifies*` flake.
-    // On non-annotation ledgers, going through the provider has been
-    // observed to disturb novelty bookkeeping for unrelated facts
-    // (regression caught by
-    // `it_select_star_novelty_retract::expansion_applies_novelty_retractions`).
-    // The CLI shared the same code shape pre-gate and was vulnerable
-    // to the same regression; keep the two paths symmetric.
-    if let Some(provider) = fluree.attachment_events_provider() {
-        let handle = fluree.ledger_cached(ledger_id).await.map_err(|e| {
-            CliError::Import(format!("indexing failed: failed to load ledger: {e}"))
-        })?;
-        let view = handle.snapshot().await;
-        let ledger_has_annotations =
-            view.snapshot.has_annotations || view.novelty.attachments.has_annotations();
-        if ledger_has_annotations {
-            config.attachment_events = provider.attachment_events(handle.id()).await;
-        }
-    }
-
-    let cs = fluree
-        .branched_content_store(ledger_id)
+    let result = fluree
+        .build_index(ledger_id)
         .await
         .map_err(|e| CliError::Import(format!("indexing failed: {e}")))?;
-
-    let result =
-        fluree_db_indexer::build_index_for_ledger(cs, fluree.nameservice(), ledger_id, config)
-            .await
-            .map_err(|e| CliError::Import(format!("indexing failed: {e}")))?;
 
     // Publish the new index
     fluree
@@ -96,7 +63,7 @@ pub async fn index_ledger(fluree: &Fluree, ledger_id: &str) -> CliResult<IndexOu
         .ok_or_else(|| {
             CliError::Config("write operations require a read-write nameservice".into())
         })?
-        .publish_index_allow_equal(ledger_id, result.index_t, &result.root_id)
+        .publish_index_allow_equal_fenced(ledger_id, result.basis, result.index_t, &result.root_id)
         .await
         .map_err(|e| CliError::Import(format!("failed to publish index: {e}")))?;
 
@@ -115,7 +82,6 @@ pub async fn run_reindex(
     ledger: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    direct: bool,
 ) -> CliResult<()> {
     if let Some(remote_name) = remote_flag {
         let alias = context::resolve_ledger(ledger, dirs)?;
@@ -130,11 +96,7 @@ pub async fn run_reindex(
 
     let mode = {
         let mode = context::resolve_ledger_mode(ledger, dirs).await?;
-        if direct {
-            mode
-        } else {
-            context::try_server_route(mode, dirs)
-        }
+        mode
     };
 
     match mode {

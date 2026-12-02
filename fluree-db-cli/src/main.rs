@@ -203,6 +203,13 @@ async fn shutdown_tracer() {
 /// lazily, so the unused headroom costs no resident memory.
 const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// Stack size for the thread that drives the CLI's top-level future.
+///
+/// A command runs on that thread, not on a worker, and an unoptimized build's
+/// async chain for a load or an ingest (planning a query inside a commit)
+/// outgrows the 8 MB an OS gives a main thread, whose size cannot be set.
+const DRIVER_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 /// How long the runtime waits on blocking tasks after the command returns.
 /// Dropping a runtime waits on them without limit, so one stuck task would
 /// keep a server that has drained on SIGTERM from exiting.
@@ -214,8 +221,17 @@ fn main() {
         .thread_stack_size(WORKER_STACK_SIZE)
         .build()
         .expect("failed to build Tokio runtime");
-    runtime.block_on(async_main());
-    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    let driver = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(DRIVER_STACK_SIZE)
+        .spawn(move || {
+            runtime.block_on(async_main());
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+        })
+        .expect("failed to start the CLI's driver thread");
+    if let Err(panic) = driver.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn async_main() {
@@ -255,6 +271,9 @@ async fn async_main() {
     fluree_db_core::fd_limit::log_raise_outcome(&fd_raise);
 
     let result = fluree_db_cli::run(cli).await;
+    if let Some(report) = fluree_db_core::io_stats::report() {
+        eprintln!("{report}");
+    }
     shutdown_tracer().await;
 
     if let Err(e) = result {

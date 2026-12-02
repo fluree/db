@@ -156,8 +156,11 @@ about *which* IRIs each keyword may shorten:
   not `@vocab`.
 
 Explicit prefix/term mappings apply in both positions. As a special case,
-setting `@vocab: ""` maps the vocabulary to `@base`, so bare terms and
-base-relative identifiers share the same namespace.
+setting `@vocab: ""` maps the vocabulary to `@base`. Bare terms and
+base-relative identifiers then share a namespace when `@base` ends in `/`.
+Under any other base they differ: a term is appended to the base, and an
+identifier resolves against it by RFC 3986 (`alice` under
+`http://example.org/ns#` is `http://example.org/alice`; write `#alice`).
 
 ## IRI Resolution Rules
 
@@ -177,8 +180,30 @@ These expand using @context:
 
 ### Relative IRIs
 
-These are resolved relative to a base IRI:
+A relative reference in an `@id` or reference position resolves against `@base`
+by the rules of RFC 3986, in JSON-LD as in Turtle:
 - `alice` → `http://example.org/ns/alice` (if base is `http://example.org/ns/`)
+- `alice` → `http://example.org/alice` (if base is `http://example.org/doc` — the last segment is replaced)
+- `#alice` → `http://example.org/ns#alice` (if base is `http://example.org/ns#`)
+- `../b` → `http://example.org/b` (if base is `http://example.org/x/y`)
+
+A base ending in `/` gives what joining the strings would. A relative `@base`
+resolves against the base already in effect. A reference starting with `?`
+is a variable in Fluree, not a relative IRI.
+
+### Plain names
+
+A key that the context maps to no IRI (no term, no prefix, no `@vocab`) is
+stored as written, as a plain name: `{"@type": "Person", "name": "Ann"}`
+writes the class `Person` and the property `name`. This is a choice. Cypher
+reads and writes the same plain names, so a JSON-LD write and a Cypher query
+agree with no context at all. JSON-LD 1.1 would drop such a key (see [the
+JSON-LD deviations](../reference/compatibility.md#json-ld-11)). A `@type`
+resolves against `@vocab`, and otherwise against `@base` as an `@id` does, so
+it is a plain name only when there is neither. Set `@vocab` to put names under
+a namespace. A misspelled key is stored under its
+misspelling; a SHACL shape with `sh:closed` refuses properties a class does not
+declare.
 
 ## Strict Compact-IRI Guard
 

@@ -50,6 +50,9 @@ pub struct CommitOps {
     /// [`super::legacy_v3::load_commit_ops_v3`]; always `false` for v4 ops
     /// produced by [`load_commit_ops_v4`].
     legacy_v3_canonicalize: bool,
+    /// What the commit's retractions of big integers name
+    /// ([`crate::Commit::num_big_typing`]).
+    pub num_big_typing: crate::NumBigTyping,
 }
 
 impl CommitOps {
@@ -69,7 +72,35 @@ impl CommitOps {
             dicts,
             ops_data,
             legacy_v3_canonicalize: false,
+            num_big_typing: crate::NumBigTyping::ByValue,
         }
+    }
+
+    /// Set what the commit's retractions of big integers name, from its
+    /// header.
+    pub(in crate::commit::codec) fn with_num_big_typing(
+        mut self,
+        typing: crate::NumBigTyping,
+    ) -> Self {
+        self.num_big_typing = typing;
+        self
+    }
+
+    /// Whether the commit retracts an integer too large for 64 bits by value
+    /// ([`crate::Commit::num_big_typing`]). Decodes the ops of such a commit
+    /// only.
+    pub fn retracts_big_integers_by_value(&self) -> Result<bool, CommitCodecError> {
+        if self.num_big_typing == crate::NumBigTyping::Declared {
+            return Ok(false);
+        }
+        let mut found = false;
+        self.for_each_op(|op| {
+            if !op.op && matches!(op.o, RawObject::BigIntStr(s) if is_big_integer_lexical(s)) {
+                found = true;
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     /// Return a `CommitOps` that will canonicalize legacy v3 datatype
@@ -157,11 +188,13 @@ pub struct RawOp<'a> {
     pub op: bool,
     /// Language tag (if present), borrowed from ops buffer.
     pub lang: Option<&'a str>,
-    /// List index (if present).
-    pub i: Option<i32>,
+    /// List place (if present): which list of its graph, subject and
+    /// predicate, and the position in it (`crate::list_index`).
+    pub place: Option<(u32, i32)>,
 }
 
 /// Object value without allocation. Borrows from ops buffer or dicts.
+#[derive(Clone)]
 pub enum RawObject<'a> {
     /// IRI reference: namespace code + local name from object_ref dict.
     Ref { ns_code: u16, name: &'a str },
@@ -207,6 +240,19 @@ pub enum RawObject<'a> {
     GeoPoint { lat: f64, lng: f64 },
     /// Vector of f64 elements (embedding).
     Vector(Vec<f64>),
+    /// An RDF 1.2 triple term.
+    TripleTerm(Box<RawTripleTerm<'a>>),
+}
+
+/// A triple term's components as the commit stores them: names borrowed from
+/// the commit's subject, predicate and datatype dictionaries.
+#[derive(Clone)]
+pub struct RawTripleTerm<'a> {
+    pub s: (u16, &'a str),
+    pub p: (u16, &'a str),
+    pub dt: (u16, &'a str),
+    pub lang: Option<&'a str>,
+    pub o: RawObject<'a>,
 }
 
 impl<'a> TryFrom<RawObject<'a>> for crate::FlakeValue {
@@ -226,9 +272,19 @@ impl<'a> TryFrom<RawObject<'a>> for crate::FlakeValue {
         }
 
         match raw {
+            RawObject::TripleTerm(term) => {
+                let RawTripleTerm { s, p, dt, lang, o } = *term;
+                Ok(FlakeValue::TripleTerm(Box::new(crate::TripleTermValue {
+                    s: Sid::new(s.0, s.1),
+                    p: Sid::new(p.0, p.1),
+                    o: FlakeValue::try_from(o)?,
+                    dt: Sid::new(dt.0, dt.1),
+                    lang: lang.map(str::to_string),
+                })))
+            }
             RawObject::Ref { ns_code, name } => Ok(FlakeValue::Ref(Sid::new(ns_code, name))),
             RawObject::Long(n) => Ok(FlakeValue::Long(n)),
-            RawObject::Double(n) => Ok(FlakeValue::Double(n)),
+            RawObject::Double(n) => Ok(FlakeValue::double(n)),
             RawObject::Str(s) => Ok(FlakeValue::String(s.to_string())),
             RawObject::Boolean(b) => Ok(FlakeValue::Boolean(b)),
             RawObject::Null => Ok(FlakeValue::Null),
@@ -248,7 +304,7 @@ impl<'a> TryFrom<RawObject<'a>> for crate::FlakeValue {
                 .map_err(|e| parse_err!("bigint", e)),
             RawObject::DecimalStr(s) => s
                 .parse::<bigdecimal::BigDecimal>()
-                .map(|v| FlakeValue::Decimal(Box::new(v)))
+                .map(FlakeValue::decimal)
                 .map_err(|e| parse_err!("decimal", e)),
             RawObject::GYearStr(s) => GYear::parse(s)
                 .map(|v| FlakeValue::GYear(Box::new(v)))
@@ -361,13 +417,16 @@ pub(crate) fn load_commit_ops_v4(bytes: &[u8]) -> Result<CommitOps, CommitCodecE
     let mut envelope = envelope;
     envelope.t = header.t;
 
-    Ok(CommitOps::new(
-        envelope,
-        header.t,
-        header.op_count,
-        dicts,
-        ops_data,
-    ))
+    Ok(
+        CommitOps::new(envelope, header.t, header.op_count, dicts, ops_data)
+            .with_num_big_typing(header.num_big_typing()),
+    )
+}
+
+/// Whether a big integer's lexical form, as a commit stores it, is of an
+/// integer too large for 64 bits ([`crate::FlakeValue::is_big_integer`]).
+pub fn is_big_integer_lexical(lexical: &str) -> bool {
+    lexical.parse::<i64>().is_err() && lexical.parse::<num_bigint::BigInt>().is_ok()
 }
 
 // ============================================================================
@@ -423,15 +482,9 @@ fn decode_raw_op<'a>(
         None
     };
 
-    // Optional list index (unsigned varint)
-    let i = if flags & OP_FLAG_HAS_I != 0 {
-        let raw = decode_varint(data, pos)?;
-        if raw > i32::MAX as u64 {
-            return Err(CommitCodecError::InvalidOp(format!(
-                "list index {raw} exceeds i32::MAX"
-            )));
-        }
-        Some(raw as i32)
+    // Optional list place (unsigned varint)
+    let place = if flags & OP_FLAG_HAS_I != 0 {
+        Some(super::op_codec::decode_place(decode_varint(data, pos)?)?)
     } else {
         None
     };
@@ -448,24 +501,35 @@ fn decode_raw_op<'a>(
         o,
         op,
         lang,
-        i,
+        place,
     })
 }
 
 /// Read a string object under a typed XSD datatype as that datatype's value,
-/// and a `geo:wktLiteral` POINT as a geo point.
+/// a `geo:wktLiteral` POINT as a geo point, and an `xsd:float` as the
+/// single-precision value it is stored as.
 ///
 /// SPARQL UPDATE used to commit well-typed literals such as
 /// `"2026-09-08"^^xsd:date` as plain strings (#1987), while every other
 /// surface commits the parsed value. Retagging on read gives those commits the
 /// same fact identity, index encoding and query semantics. A lexical that does
 /// not parse as its datatype is an ill-typed literal and stays a string, as
-/// does WKT other than a POINT.
+/// does WKT other than a POINT. Earlier releases committed an `xsd:float` at
+/// double precision.
 pub(super) fn retype_string_literal<'a>(
     raw: RawObject<'a>,
     dt_ns_code: u16,
     dt_name: &str,
 ) -> RawObject<'a> {
+    if let RawObject::Double(d) = raw {
+        return if dt_ns_code == namespaces::XSD && dt_name == xsd_names::FLOAT {
+            RawObject::Double(fluree_graph_ir::float_as_stored_double(
+                fluree_graph_ir::float_from_double(d),
+            ))
+        } else {
+            raw
+        };
+    }
     let RawObject::Str(lexical) = raw else {
         return raw;
     };
@@ -611,6 +675,29 @@ pub(super) fn decode_raw_object<'a>(
                 vec.push(element);
             }
             Ok(RawObject::Vector(vec))
+        }
+        OTag::TripleTerm => {
+            let mut name = |dict: &'a super::string_dict::StringDict| -> Result<(u16, &'a str), CommitCodecError> {
+                let ns_code = decode_varint(data, pos)? as u16;
+                let name_id = decode_varint(data, pos)? as u32;
+                Ok((ns_code, dict.get(name_id)?))
+            };
+            let s = name(&dicts.subject)?;
+            let p = name(&dicts.predicate)?;
+            let dt = name(&dicts.datatype)?;
+            let lang = match read_u8(data, pos)? {
+                0 => None,
+                _ => Some(decode_inline_str(data, pos)?),
+            };
+            let o_tag = OTag::from_u8(read_u8(data, pos)?)?;
+            let o = retype_string_literal(decode_raw_object(o_tag, data, pos, dicts)?, dt.0, dt.1);
+            Ok(RawObject::TripleTerm(Box::new(RawTripleTerm {
+                s,
+                p,
+                dt,
+                lang,
+                o,
+            })))
         }
     }
 }
@@ -759,7 +846,7 @@ mod tests {
             assert!(matches!(raw.o, RawObject::Long(30)));
             assert!(raw.op); // assert
             assert!(raw.lang.is_none());
-            assert!(raw.i.is_none());
+            assert!(raw.place.is_none());
             assert_eq!(raw.g_ns_code, 0);
             assert_eq!(raw.g_name, "");
             count += 1;
@@ -946,10 +1033,7 @@ mod tests {
                 Sid::new(3, "langString"),
                 1,
                 true,
-                Some(FlakeMeta {
-                    lang: Some("fr".into()),
-                    i: Some(0),
-                }),
+                FlakeMeta::from_parts(Some("fr"), Some(0)),
             ),
         ];
 
@@ -961,15 +1045,15 @@ mod tests {
             match idx {
                 0 => {
                     assert_eq!(raw.lang, Some("en"));
-                    assert_eq!(raw.i, None);
+                    assert_eq!(raw.place, None);
                 }
                 1 => {
                     assert_eq!(raw.lang, None);
-                    assert_eq!(raw.i, Some(3));
+                    assert_eq!(raw.place, Some((0, 3)));
                 }
                 2 => {
                     assert_eq!(raw.lang, Some("fr"));
-                    assert_eq!(raw.i, Some(0));
+                    assert_eq!(raw.place, Some((0, 0)));
                 }
                 _ => panic!("too many ops"),
             }
@@ -977,6 +1061,42 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// The raw reader, which index builds read commits through, reads a float
+    /// committed at double precision as its single-precision value, and
+    /// leaves a double as written.
+    #[test]
+    fn a_raw_float_reads_at_single_precision() {
+        let flake = |p: &str, dt: &str| {
+            Flake::new(
+                Sid::new(101, "x"),
+                Sid::new(101, p),
+                FlakeValue::Double(0.123_456_789_012_3),
+                Sid::new(2, dt),
+                1,
+                true,
+                None,
+            )
+        };
+        let blob = build_test_blob(&[flake("f", "float"), flake("d", "double")], 1);
+        let mut read = Vec::new();
+        load_commit_ops_v4(&blob)
+            .unwrap()
+            .for_each_op(|raw| {
+                if let RawObject::Double(d) = raw.o {
+                    read.push((raw.p_name.to_string(), d));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            read,
+            [
+                ("f".to_string(), 0.123_456_79),
+                ("d".to_string(), 0.123_456_789_012_3)
+            ]
+        );
     }
 
     #[test]
@@ -1045,5 +1165,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(names, vec!["Alice", "Bob", "Alice"]);
+    }
+
+    /// A commit carries what its retractions of big integers name in its
+    /// header: set when written here, clear on an earlier release's commit.
+    /// Only a by-value commit's retraction of a value beyond 64 bits depends
+    /// on what was stored before it.
+    #[cfg(feature = "credential")]
+    #[test]
+    fn a_commit_carries_how_it_names_big_integers() {
+        use crate::commit::codec::{load_commit_ops, read_commit, write_commit};
+        use crate::{Commit, NumBigTyping};
+        let flake = |o: FlakeValue, op: bool| {
+            Flake::new(
+                Sid::new(100, "s"),
+                Sid::new(100, "p"),
+                o,
+                Sid::xsd_integer(),
+                1,
+                op,
+                None,
+            )
+        };
+        let big = || FlakeValue::BigInt(Box::new("18446744073709551615".parse().unwrap()));
+        let small = || FlakeValue::BigInt(Box::new(7.into()));
+        for (typing, flakes, by_value) in [
+            (NumBigTyping::Declared, vec![flake(big(), false)], false),
+            (NumBigTyping::ByValue, vec![flake(big(), false)], true),
+            (NumBigTyping::ByValue, vec![flake(big(), true)], false),
+            (NumBigTyping::ByValue, vec![flake(small(), false)], false),
+        ] {
+            let mut commit = Commit::new(1, flakes);
+            commit.num_big_typing = typing;
+            let bytes = write_commit(&commit, false, None).unwrap().bytes;
+            assert_eq!(
+                bytes[5] & format::FLAG_NUM_BIG_DECLARED != 0,
+                typing == NumBigTyping::Declared
+            );
+            let read = read_commit(&bytes).unwrap();
+            assert_eq!(read.num_big_typing, typing);
+            assert_eq!(read.retracts_big_integers_by_value(), by_value);
+            let ops = load_commit_ops(&bytes).unwrap();
+            assert_eq!(ops.num_big_typing, typing);
+            assert_eq!(ops.retracts_big_integers_by_value().unwrap(), by_value);
+        }
+        assert_eq!(
+            Commit::new(1, Vec::new()).num_big_typing,
+            NumBigTyping::Declared
+        );
     }
 }

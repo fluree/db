@@ -36,7 +36,9 @@ use crate::index_scope::IndexScope;
 use crate::ir::triple::TriplePattern;
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::inline::{extend_schema, InlineOperator};
-use crate::operator::{BoxedOperator, CountGroup, Operator, OperatorState, RowFact};
+use crate::operator::{
+    count_operator, BoxedOperator, CountGroup, Operator, OperatorState, RowFact,
+};
 use crate::sort::SortSpec;
 use crate::temporal_mode::TemporalMode;
 use crate::union_fact::{FactRef, UnionFactSet};
@@ -406,6 +408,8 @@ pub struct DatasetOperator {
     /// Whether a row has been drawn from the members since `open`; a grouped
     /// count drain answers only an undrawn input.
     drawn: bool,
+    /// The planner's estimate for this step, for `EXPLAIN` only.
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl DatasetOperator {
@@ -454,6 +458,7 @@ impl DatasetOperator {
             row_budget: None,
             topk: None,
             drawn: false,
+            step_estimate: None,
         }
     }
 
@@ -705,24 +710,6 @@ fn sid_to_iri_match(
     ))
 }
 
-/// Count a single member to exhaustion, preferring its `drain_count`
-/// (count-only, no binding materialization) and falling back to a streaming
-/// `next_batch` row count when the member declines count-only mode.
-async fn count_member(op: &mut BoxedOperator, ctx: &ExecutionContext<'_>) -> Result<u64> {
-    if let Some(n) = op.drain_count(ctx).await? {
-        return Ok(n);
-    }
-    let mut n: u64 = 0;
-    while let Some(batch) = op.next_batch(ctx).await? {
-        ctx.check_cancelled()?;
-        n = n
-            .checked_add(batch.len() as u64)
-            .ok_or_else(|| QueryError::execution("COUNT(*) overflow in dataset drain_count"))?;
-    }
-    ctx.check_cancelled()?;
-    Ok(n)
-}
-
 #[async_trait]
 impl Operator for DatasetOperator {
     fn schema(&self) -> &[VarId] {
@@ -760,7 +747,15 @@ impl Operator for DatasetOperator {
         if self.dedup.is_some() {
             details.insert("default_union_set_merge".to_string(), true.into());
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut details);
+        }
         details
+    }
+
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
 
     async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
@@ -1028,11 +1023,14 @@ impl Operator for DatasetOperator {
             let n = match &graphs {
                 ActiveGraphs::Many(g) => {
                     let graph_ctx = ctx.with_graph_ref(g[self.current_member]);
-                    count_member(&mut self.members[self.current_member].operator, &graph_ctx)
-                        .await?
+                    count_operator(
+                        self.members[self.current_member].operator.as_mut(),
+                        &graph_ctx,
+                    )
+                    .await?
                 }
                 ActiveGraphs::Single => {
-                    count_member(&mut self.members[self.current_member].operator, ctx).await?
+                    count_operator(self.members[self.current_member].operator.as_mut(), ctx).await?
                 }
             };
             total = total

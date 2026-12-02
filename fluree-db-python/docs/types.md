@@ -12,7 +12,8 @@ pass the plain values shown.
 ## Data
 
 `str | dict | list | os.PathLike`: JSON-LD (a dict, a list, or JSON text),
-Turtle or TriG text, or a path to a file holding any of them.
+Turtle or TriG text, a path to a file holding any of them, or a list of
+{py:class}`fluree.Quad`.
 
 (type-format)=
 ## Format
@@ -24,6 +25,12 @@ file extension does not settle it.
 ## ExportFormat
 
 `"turtle" | "trig" | "ntriples" | "nquads" | "jsonld"`.
+
+(type-rdfformat)=
+## RdfFormat
+
+`"turtle" | "trig" | "ntriples" | "nquads" | "jsonld"`: the formats
+{py:func}`fluree.parse` reads and {py:func}`fluree.serialize` writes.
 
 (type-language)=
 ## Language
@@ -46,6 +53,13 @@ settle it.
 
 `"take-both" | "abort" | "take-source" | "take-branch"`: how a merge settles a
 property both branches changed; see {py:meth}`fluree.Ledger.merge`.
+
+(type-liststorage)=
+## ListStorage
+
+`"compact" | "rdf"`: how a ledger stores lists, fixed when it is created:
+compactly, or each list as its `rdf:first`/`rdf:rest` triples; see
+{py:meth}`fluree.Connection.create`.
 
 (type-rebasestrategy)=
 ## RebaseStrategy

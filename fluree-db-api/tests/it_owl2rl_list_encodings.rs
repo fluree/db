@@ -55,7 +55,7 @@ async fn ledger_with(
     encoding: Encoding,
     data: &JsonValue,
 ) -> fluree_db_api::LedgerState {
-    let ledger0 = genesis_ledger(fluree, &format!("owl2rl-lists/{name}-{encoding:?}"));
+    let ledger0 = genesis_ledger(fluree, &format!("owl2rl-lists/{name}-{encoding:?}")).await;
     let ledger1 = match encoding {
         Encoding::TurtleCollection => {
             let list = format!("( {} )", axiom.members.join(" "));

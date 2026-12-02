@@ -276,6 +276,59 @@ The request conflicts with current server state.
 - Handle concurrent modifications with retry logic
 - Check resource state before modifying
 
+**`err:db/Fenced`** — a write to a ledger that was dropped, restored or
+replaced since the server loaded it, or that a drop in progress has frozen.
+The server reloads the ledger when it refuses the write, so retrying the
+request runs it against whatever ledger holds the name now (or returns `404`
+if none does).
+
+```json
+{
+  "error": "Ledger was dropped or replaced since it was loaded: mydb:main",
+  "status": 409,
+  "@type": "err:db/Fenced"
+}
+```
+
+**`err:db/LifecycleConflict`** — a create, drop, restore or purge that another
+one got to first: the name is being created, dropped or restored, or the
+dropped ledger is being restored or purged. Retrying once that operation
+finishes may succeed.
+
+```json
+{
+  "error": "Conflict: 'mydb' is being restored; retry the drop once it finishes",
+  "status": 409,
+  "@type": "err:db/LifecycleConflict"
+}
+```
+
+**`err:db/GraphSourceSuspended`** — a sync of a BM25 or vector index whose
+source ledger was dropped and replaced by another ledger of the same name, or
+a query against an Iceberg, SQL or Delta source whose model ledger was.
+Retrying does not help: restore the dropped ledger, or drop the graph source
+and create it again over the new ledger. See
+[When the Source Ledger Is Dropped](../indexing-and-search/bm25.md#when-the-source-ledger-is-dropped)
+and [Iceberg → Access policy](../graph-sources/iceberg.md#where-policies-live-the-model-ledger).
+
+#### 410 Gone
+
+`err:db/HistoryUnavailable`: the read needs history that a [targeted removal](../transactions/history-retention.md#targeted-removal) took out. This happens for a query as of an earlier point, a history range, or an export that could touch a removed occurrence. It also happens for a search of a full-text or vector index that has not yet synced past a removal.
+
+```json
+{
+  "error": "history unavailable: a removed occurrence of <https://example.org/email> on mydb:main falls in the requested range",
+  "status": 410,
+  "@type": "err:db/HistoryUnavailable"
+}
+```
+
+The message names the removed property only when the read's own pattern named it. A read of a subject's every property, or of everything, is told `a removed occurrence this read could reach on mydb:main falls in the requested range`.
+
+**How to Fix:**
+- Read as of the current head, or narrow the query to predicates and subjects the removal does not cover
+- For a search index, retry once it has synced
+
 #### 413 Payload Too Large
 
 The request was refused because of its size. The server emits **two distinct
@@ -514,7 +567,9 @@ of them indicate a fault in the request. The `@type` identifies the cause:
 | `err:db/NoveltyAtMax` | Novelty backpressure: in-memory novelty is at `reindex_max_bytes` (or this transaction would cross it, while still fitting once novelty drains). Clears when the indexer catches up. |
 | `err:db/NoveltyDeferred` | Materialization deferred by the same novelty capacity condition (including a fan-out window where every incomplete target was deferred, none failed). |
 | `err:db/CommitContention` | Every commit attempt the server made lost its race with other writers to the same ledger. Nothing was committed; the same request can succeed once the other writers ease off. |
+| `err:db/ReplicaNotCurrent` | A locally applied erasure is not installed yet, or a fetched [removal journal](../transactions/history-retention.md#clusters) is older than a revision this node has learned. Retry after local installation or replication catches up. Write-side erasure coordination also uses this error when leader catch-up fails; ordinary reads make no leader round trip. |
 | `err:db/IndexNotLoaded` | The server has not loaded the ledger's index: it failed to load, or the one the server holds is older than the ledger's. The write was refused before it read or committed anything; the same request can succeed once the index loads. |
+| `err:db/LeaderChanged` | A Raft cluster's leadership changed while the write was in flight: the node it reached was no longer the leader, or a new leader's snapshot replaced the state the write was waiting on. Retry with the same `Idempotency-Key`: the write may have committed. |
 | `err:system/InternalError` | Status passthrough from the consensus committer's admission control ("committer overloaded; in-flight operation cap reached") — still retryable capacity, but without a dedicated code yet. |
 
 **Example:**
@@ -535,8 +590,7 @@ Retry-After: 5
 **How to Fix:**
 - Wait at least `Retry-After` seconds, then retry the same request
 - Idempotent retries are safe: replay the request with the same
-  `Idempotency-Key` — a novelty or index-not-loaded refusal does not
-  consume the key
+  `Idempotency-Key` — no 503 consumes the key
 - Keep your own exponential backoff as the outer bound for repeated 503s
 - If a ledger 503s persistently, check indexer health and
   `--reindex-max-bytes` sizing; for `err:db/IndexNotLoaded`, check the

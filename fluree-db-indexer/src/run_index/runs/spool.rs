@@ -25,16 +25,18 @@
 //!
 //! ## Wire format
 //!
-//! Each record is exactly [`SPOOL_RECORD_WIRE_SIZE`] (36) bytes, little-endian,
+//! Each record is exactly [`SPOOL_RECORD_WIRE_SIZE`] (42) bytes, little-endian,
 //! serialized via [`RunRecord::write_spool_le`] / [`RunRecord::read_spool_le`].
-//! Unlike the 34-byte run wire format, spool records include `g_id: u16`
+//! Unlike the 38-byte run wire format, spool records include `g_id: fluree_db_core::GraphId`
 //! because spool files are pre-graph-partition.
 
+use crate::run_index::build::graph_scope::GraphScope;
 use fluree_db_binary_index::format::run_record::{RunRecord, SPOOL_RECORD_WIRE_SIZE};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_core::o_type_registry::OTypeRegistry;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ============================================================================
 // Remap table abstractions (memory-friendly)
@@ -263,7 +265,7 @@ impl StringRemap for MmapStringRemap {
 pub const SPOOL_MAGIC: [u8; 4] = *b"FSP2";
 
 /// Current version of the versioned spool format.
-pub const SPOOL_VERSION: u8 = 2;
+pub const SPOOL_VERSION: u8 = 3;
 
 /// Fixed header length in bytes for versioned spool files.
 pub const SPOOL_HEADER_LEN: usize = 32;
@@ -721,6 +723,9 @@ impl super::streaming_reader::MergeSource for V1SpoolMergeAdapter {
 /// Magic bytes for a V2-native sorted-commit artifact.
 pub const SORTED_COMMIT_V2_MAGIC: [u8; 4] = *b"FSV2";
 
+/// Sorted-commit file version: records hold a 64-bit list place.
+const SORTED_COMMIT_V2_VERSION: u8 = 3;
+
 /// Fixed header length in bytes for versioned V2 sorted-commit files.
 pub const SORTED_COMMIT_V2_HEADER_LEN: usize = 32;
 
@@ -762,7 +767,7 @@ impl SortedCommitV2Header {
             ));
         }
         let version = buf[4];
-        if version != 2 {
+        if version != SORTED_COMMIT_V2_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("sorted commit v2: unsupported version {version}"),
@@ -806,7 +811,7 @@ impl SortedCommitWriterV2 {
         };
 
         let header = SortedCommitV2Header {
-            version: 2,
+            version: SORTED_COMMIT_V2_VERSION,
             flags,
             chunk_idx: chunk_idx as u32,
             record_count: 0,
@@ -856,7 +861,7 @@ impl SortedCommitWriterV2 {
 
         file.seek(SeekFrom::Start(0))?;
         let header = SortedCommitV2Header {
-            version: 2,
+            version: SORTED_COMMIT_V2_VERSION,
             flags: self.flags,
             chunk_idx: self.chunk_idx as u32,
             record_count: self.record_count,
@@ -976,13 +981,32 @@ impl Iterator for SortedCommitReaderV2 {
 
 /// Merge source that streams V2 sorted-commit records, applies global remaps,
 /// and exposes the result through the standard V2 merge interface.
+///
+/// Subject and string remaps are monotone, so remapped records stay in the
+/// commit's order. A triple term's handle is not monotone in its ordinal (a
+/// term interned by an earlier chunk, or held by the ledger, has the lower
+/// handle), so in a chunk with a term table the records that differ only in
+/// their term are re-sorted as a group before they are handed out.
 pub struct SortedCommitMergeReaderV2<S: SubjectRemap, R: StringRemap> {
     reader: SortedCommitReaderV2,
     subject_remap: S,
     string_remap: R,
     lang_remap: Vec<u16>,
-    target_g_id: u16,
+    scope: GraphScope,
+    term_ctx: Option<Arc<TermRemapCtx>>,
     current: Option<RunRecordV2>,
+    /// Only for a chunk with a term table: a chunk without one holds no
+    /// triple-term records, and its records take the plain path.
+    regroup: Option<Box<TermRegroup>>,
+}
+
+#[derive(Default)]
+struct TermRegroup {
+    /// The rest of a re-sorted group, in order.
+    pending: std::collections::VecDeque<RunRecordV2>,
+    /// The remapped record that ended a group.
+    lookahead: Option<RunRecordV2>,
+    group: Vec<RunRecordV2>,
 }
 
 impl<S: SubjectRemap, R: StringRemap> SortedCommitMergeReaderV2<S, R> {
@@ -992,24 +1016,88 @@ impl<S: SubjectRemap, R: StringRemap> SortedCommitMergeReaderV2<S, R> {
         subject_remap: S,
         string_remap: R,
         lang_remap: Vec<u16>,
-        target_g_id: u16,
+        scope: GraphScope,
+        term_ctx: Option<Arc<TermRemapCtx>>,
     ) -> io::Result<Self> {
+        let regroup = term_ctx.as_ref().map(|_| Box::default());
         let mut reader = Self {
             reader: SortedCommitReaderV2::open(path, record_count)?,
             subject_remap,
             string_remap,
             lang_remap,
-            target_g_id,
+            scope,
+            term_ctx,
             current: None,
+            regroup,
         };
         reader.advance_to_next()?;
         Ok(reader)
     }
 
+    #[inline]
     fn advance_to_next(&mut self) -> io::Result<()> {
-        self.current = None;
+        if self.regroup.is_some() {
+            return self.advance_regrouped();
+        }
+        self.current = self.next_remapped()?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn advance_regrouped(&mut self) -> io::Result<()> {
+        let mut regroup = self.regroup.take().expect("a chunk with a term table");
+        let result = self.next_regrouped(&mut regroup);
+        self.regroup = Some(regroup);
+        result
+    }
+
+    fn next_regrouped(&mut self, rg: &mut TermRegroup) -> io::Result<()> {
+        use fluree_db_binary_index::format::run_record_v2::cmp_v2_g_spot;
+        use fluree_db_core::o_type::{DecodeKind, OType};
+
+        if let Some(record) = rg.pending.pop_front() {
+            self.current = Some(record);
+            return Ok(());
+        }
+        self.current = match rg.lookahead.take() {
+            Some(record) => Some(record),
+            None => self.next_remapped()?,
+        };
+        let Some(first) = self.current else {
+            return Ok(());
+        };
+        if OType::from_u16(first.o_type).decode_kind() != DecodeKind::TripleTermDict {
+            return Ok(());
+        }
+        let same_group = |r: &RunRecordV2| {
+            (r.g_id, r.s_id, r.p_id, r.o_type) == (first.g_id, first.s_id, first.p_id, first.o_type)
+        };
+        rg.group.clear();
+        rg.group.push(first);
+        loop {
+            match self.next_remapped()? {
+                Some(record) if same_group(&record) => rg.group.push(record),
+                other => {
+                    rg.lookahead = other;
+                    break;
+                }
+            }
+        }
+        if rg.group.len() > 1 {
+            // Stable, so a term's ops keep the commit's order. Within the
+            // group every merge order compares as this one does.
+            rg.group.sort_by(cmp_v2_g_spot);
+            rg.pending.extend(rg.group.drain(..));
+            self.current = rg.pending.pop_front();
+        }
+        Ok(())
+    }
+
+    /// The next record the scope accepts, remapped.
+    #[inline]
+    fn next_remapped(&mut self) -> io::Result<Option<RunRecordV2>> {
         while let Some(mut record) = self.reader.next_record()? {
-            if record.g_id != self.target_g_id {
+            if !self.scope.accepts(record.g_id) {
                 continue;
             }
             let lang_remap = if self.lang_remap.is_empty() {
@@ -1022,11 +1110,11 @@ impl<S: SubjectRemap, R: StringRemap> SortedCommitMergeReaderV2<S, R> {
                 &self.subject_remap,
                 &self.string_remap,
                 lang_remap,
+                self.term_ctx.as_deref(),
             )?;
-            self.current = Some(record);
-            return Ok(());
+            return Ok(Some(record));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1037,6 +1125,7 @@ impl<S: SubjectRemap, R: StringRemap> crate::run_index::runs::streaming_reader::
         self.current.as_ref()
     }
 
+    #[inline]
     fn advance(&mut self) -> io::Result<()> {
         self.advance_to_next()
     }
@@ -1234,12 +1323,113 @@ fn cmp_run_record_as_v2_g_spot(
         .then(a.i.cmp(&b.i))
 }
 
+/// Per-chunk context that turns a link record's term ordinal into a global
+/// triple-term handle.
+///
+/// The chunk's term table holds one V2 pseudo-record per reified base edge in
+/// sorted-local ids. Resolving an ordinal remaps that entry with the same
+/// tables the chunk's records use, then interns the resulting `TermKey` in
+/// the build-wide dictionary. Interning is idempotent, so every phase that
+/// reads the chunk resolves the same ordinal to the same handle.
+pub struct TermRemapCtx {
+    terms: Vec<RunRecordV2>,
+    builder: Arc<std::sync::Mutex<fluree_db_binary_index::dict::TermDictBuilder>>,
+}
+
+impl TermRemapCtx {
+    /// Load a chunk's term table.
+    pub fn load(
+        path: &Path,
+        record_count: u64,
+        builder: Arc<std::sync::Mutex<fluree_db_binary_index::dict::TermDictBuilder>>,
+    ) -> io::Result<Self> {
+        let mut terms = Vec::with_capacity(record_count as usize);
+        for r in SortedCommitReaderV2::open(path, record_count)? {
+            terms.push(r?);
+        }
+        Ok(Self { terms, builder })
+    }
+
+    /// The global handle for the term at `ordinal`.
+    pub fn handle_for<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
+        &self,
+        ordinal: u64,
+        subject_remap: &S,
+        string_remap: &R,
+        lang_remap: Option<&[u16]>,
+    ) -> io::Result<u64> {
+        let mut term = *self.terms.get(ordinal as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "term ordinal {ordinal} out of range (table holds {})",
+                    self.terms.len()
+                ),
+            )
+        })?;
+        remap_term_entry(
+            &mut term,
+            subject_remap,
+            string_remap,
+            lang_remap,
+            &mut |inner| self.handle_for(inner, subject_remap, string_remap, lang_remap),
+        )?;
+        let key = term_key_of(&term);
+        self.builder
+            .lock()
+            .map_err(|_| io::Error::other("term dictionary builder lock poisoned"))?
+            .get_or_insert(key)
+    }
+}
+
+/// Translate a term-table entry through a chunk's remaps: its subject, its
+/// object, and its language, as [`remap_v2_record`] does a record, except
+/// that a lexical term object
+/// ([`is_lexical_term_object`](fluree_db_core::triple_term::is_lexical_term_object))
+/// is a string id, and an inner term's `o_key`, its ordinal in the same
+/// table, goes through `inner`.
+pub fn remap_term_entry<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
+    term: &mut RunRecordV2,
+    subject_remap: &S,
+    string_remap: &R,
+    lang_remap: Option<&[u16]>,
+    inner: &mut dyn FnMut(u64) -> io::Result<u64>,
+) -> io::Result<()> {
+    use fluree_db_core::o_type::{DecodeKind, OType};
+    use fluree_db_core::subject_id::SubjectId;
+
+    term.s_id = SubjectId::from_u64(subject_remap.get(term.s_id.as_u64() as usize)?);
+    let o_type = OType::from_u16(term.o_type);
+    term.o_key = match o_type.decode_kind() {
+        DecodeKind::IriRef => subject_remap.get(term.o_key as usize)?,
+        DecodeKind::StringDict => u64::from(string_remap.get(term.o_key as usize)?),
+        DecodeKind::TripleTermDict => inner(term.o_key)?,
+        _ if fluree_db_core::triple_term::is_lexical_term_object(o_type) => {
+            u64::from(string_remap.get(term.o_key as usize)?)
+        }
+        _ => term.o_key,
+    };
+    remap_v2_lang(term, lang_remap);
+    Ok(())
+}
+
+/// The key a translated term-table entry is interned under.
+pub fn term_key_of(term: &RunRecordV2) -> fluree_db_core::triple_term::TermKey {
+    fluree_db_core::triple_term::TermKey {
+        s_id: term.s_id.as_u64(),
+        p_id: term.p_id,
+        o_type: fluree_db_core::o_type::OType::from_u16(term.o_type),
+        o_key: term.o_key,
+    }
+}
+
 #[inline]
 pub fn remap_v2_record<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
     record: &mut RunRecordV2,
     subject_remap: &S,
     string_remap: &R,
     lang_remap: Option<&[u16]>,
+    term_ctx: Option<&TermRemapCtx>,
 ) -> io::Result<()> {
     use fluree_db_core::o_type::{DecodeKind, OType};
     use fluree_db_core::subject_id::SubjectId;
@@ -1247,7 +1437,7 @@ pub fn remap_v2_record<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
     let global_s = subject_remap.get(record.s_id.as_u64() as usize)?;
     record.s_id = SubjectId::from_u64(global_s);
 
-    let mut o_type = OType::from_u16(record.o_type);
+    let o_type = OType::from_u16(record.o_type);
     match o_type.decode_kind() {
         DecodeKind::IriRef => {
             record.o_key = subject_remap.get(record.o_key as usize)?;
@@ -1259,21 +1449,38 @@ pub fn remap_v2_record<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
         _ if o_type.is_string_keyed() => {
             record.o_key = string_remap.get(record.o_key as usize)? as u64;
         }
+        DecodeKind::TripleTermDict => {
+            let ctx = term_ctx.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "triple-term record in a chunk without a term table",
+                )
+            })?;
+            record.o_key = ctx.handle_for(record.o_key, subject_remap, string_remap, lang_remap)?;
+        }
         _ => {}
     }
 
-    if let Some(lang_remap) = lang_remap {
-        if let Some(local_lang_id) = o_type.lang_id() {
-            if !lang_remap.is_empty() && local_lang_id != 0 {
-                if let Some(&global_lang_id) = lang_remap.get(local_lang_id as usize) {
-                    o_type = OType::lang_string(global_lang_id);
-                    record.o_type = o_type.as_u16();
-                }
-            }
+    remap_v2_lang(record, lang_remap);
+    Ok(())
+}
+
+/// Translate a record's language tag through `lang_remap`.
+#[inline]
+fn remap_v2_lang(record: &mut RunRecordV2, lang_remap: Option<&[u16]>) {
+    use fluree_db_core::o_type::OType;
+
+    let Some(lang_remap) = lang_remap else {
+        return;
+    };
+    let Some(local_lang_id) = OType::from_u16(record.o_type).lang_id() else {
+        return;
+    };
+    if !lang_remap.is_empty() && local_lang_id != 0 {
+        if let Some(&global_lang_id) = lang_remap.get(local_lang_id as usize) {
+            record.o_type = OType::lang_string(global_lang_id).as_u16();
         }
     }
-
-    Ok(())
 }
 
 #[inline]
@@ -1298,6 +1505,8 @@ pub(crate) fn stats_record_for_remapped_run_record(
         t: record.t as i64,
         op: record.op != 0,
         lang_id: record.lang_id,
+        integer: None,
+        o_type: None,
     }
 }
 
@@ -1307,7 +1516,7 @@ fn remap_records_to_runs<I, S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
     subject_remap: &S,
     string_remap: &R,
     lang_remap: Option<&[u16]>,
-    target_g_id: Option<u16>,
+    target_g_id: Option<fluree_db_core::GraphId>,
     registry: &OTypeRegistry,
     writer: &mut super::run_writer::MultiOrderRunWriter,
     mut stats_hook: Option<&mut crate::stats::IdStatsHook>,
@@ -1431,7 +1640,7 @@ pub fn remap_commit_to_runs<S: SubjectRemap + ?Sized, R: StringRemap + ?Sized>(
     subject_remap: &S,
     string_remap: &R,
     lang_remap: &[u16],
-    target_g_id: u16,
+    target_g_id: fluree_db_core::GraphId,
     registry: &OTypeRegistry,
     writer: &mut super::run_writer::MultiOrderRunWriter,
     stats_hook: Option<&mut crate::stats::IdStatsHook>,
@@ -1458,7 +1667,8 @@ pub fn remap_sorted_commit_v2_to_runs<S: SubjectRemap + ?Sized, R: StringRemap +
     subject_remap: &S,
     string_remap: &R,
     lang_remap: &[u16],
-    target_g_id: u16,
+    scope: &GraphScope,
+    term_ctx: Option<&TermRemapCtx>,
     writer: &mut super::run_writer::MultiOrderRunWriter,
     mut stats_hook: Option<&mut crate::stats::IdStatsHook>,
     progress: Option<&std::sync::atomic::AtomicU64>,
@@ -1476,10 +1686,16 @@ pub fn remap_sorted_commit_v2_to_runs<S: SubjectRemap + ?Sized, R: StringRemap +
     let mut progress_batch = 0u64;
     for result in reader {
         let mut record = result?;
-        if record.g_id != target_g_id {
+        if !scope.accepts(record.g_id) {
             continue;
         }
-        remap_v2_record(&mut record, subject_remap, string_remap, lang_remap_opt)?;
+        remap_v2_record(
+            &mut record,
+            subject_remap,
+            string_remap,
+            lang_remap_opt,
+            term_ctx,
+        )?;
         if let Some(ref mut hook) = stats_hook {
             let stats_record = crate::stats::stats_record_from_v2(&record, 1);
             hook.on_record(&stats_record);
@@ -1541,7 +1757,7 @@ pub(crate) fn remap_commit_to_runs_with_op<S: SubjectRemap, R: StringRemap>(
     subject_remap: &S,
     string_remap: &R,
     lang_remap: &[u16],
-    target_g_id: u16,
+    scope: &crate::run_index::build::graph_scope::GraphScope,
     registry: &OTypeRegistry,
     writer: &mut super::run_writer::MultiOrderRunWriterWithOp,
 ) -> io::Result<u64> {
@@ -1555,7 +1771,7 @@ pub(crate) fn remap_commit_to_runs_with_op<S: SubjectRemap, R: StringRemap>(
     let mut count = 0u64;
     for result in reader {
         let v1_record = result?;
-        if v1_record.g_id != target_g_id {
+        if !scope.accepts(v1_record.g_id) {
             continue;
         }
         let op = v1_record.op;
@@ -1594,13 +1810,23 @@ pub struct SortedCommitInfo {
     pub string_count: u64,
     /// Path to the types-map sidecar (`.types`), if rdf:type extraction was enabled.
     ///
-    /// Contains `(g_id: u16, s_sorted_local: u64, class_sorted_local: u64)` tuples
-    /// (18 bytes each) for every `rdf:type` assertion. Used after Phase B vocab merge
-    /// to build the global subject→class bitset table.
+    /// Contains `(g_id: u32, s_sorted_local: u64, class_sorted_local: u64, t: u32, op: u8)`
+    /// records (`TYPES_RECORD_BYTES` each) for every `rdf:type` assertion and retraction. Used
+    /// after Phase B vocab merge to build the global subject→class table.
     pub types_map_path: Option<PathBuf>,
     /// Duplicate statements collapsed by the within-chunk dedup (step 4b).
     /// `record_count` is the post-dedup count.
     pub duplicates_removed: u64,
+    /// Triple-term table `(path, record_count)`: V2 pseudo-records for the
+    /// chunk's reified base edges in ordinal order, sorted-local ids. `None`
+    /// when the chunk reified nothing.
+    pub term_table: Option<(PathBuf, u64)>,
+    /// Post-dedup asserts and retracts per graph, ascending by `g_id` — what a
+    /// build sizes each graph by to place it in the pool or its own tree.
+    pub graph_events: Vec<(
+        fluree_db_core::GraphId,
+        crate::run_index::build::graph_scope::GraphEvents,
+    )>,
 }
 
 /// Sort, remap, and write a sorted commit file from buffered parse output.
@@ -1636,6 +1862,7 @@ pub const TYPES_MAP_ENTRY_SIZE: usize = 18;
 #[allow(clippy::too_many_arguments)]
 pub fn sort_remap_and_write_sorted_commit(
     mut records: Vec<RunRecord>,
+    mut terms: Vec<RunRecord>,
     subjects: crate::run_index::resolve::chunk_dict::ChunkSubjectDict,
     strings: crate::run_index::resolve::chunk_dict::ChunkStringDict,
     subject_vocab_path: &Path,
@@ -1689,7 +1916,7 @@ pub fn sort_remap_and_write_sorted_commit(
                 // Raw tags that normalize identically collapse to one dict id.
                 old_to_lex[*old_id as usize] = lang_dict.get_or_insert(Some(tag));
             }
-            for record in &mut records {
+            for record in records.iter_mut().chain(terms.iter_mut()) {
                 if record.lang_id != 0 {
                     record.lang_id = old_to_lex[record.lang_id as usize];
                 }
@@ -1727,6 +1954,20 @@ pub fn sort_remap_and_write_sorted_commit(
             remap_record(record, &subject_remap, &string_remap)?;
         }
     }
+    // Term-table entries keep their ordinal order (link records address them
+    // by position), so they are remapped but never sorted. A decimal,
+    // big-integer or vector object there holds a string id, not an arena
+    // handle.
+    use fluree_db_core::value_id::{ObjKey, ObjKind};
+    for term in &mut terms {
+        remap_record(term, &subject_remap, &string_remap)?;
+        let kind = ObjKind::from_u8(term.o_kind);
+        if kind == ObjKind::NUM_BIG || kind == ObjKind::VECTOR_ID {
+            let local = ObjKey::from_u64(term.o_key).decode_u32_id() as usize;
+            term.o_key =
+                ObjKey::encode_u32_id(StringRemap::get(&string_remap[..], local)?).as_u64();
+        }
+    }
 
     // A.2 step 4: Sort records by the V2-native graph-prefixed SPOT key without
     // materializing a second full-size record buffer.
@@ -1761,6 +2002,18 @@ pub fn sort_remap_and_write_sorted_commit(
     }
     let spool_info = writer.finish()?;
 
+    let term_table = if terms.is_empty() {
+        None
+    } else {
+        let path = commit_path.with_extension("terms");
+        let mut tw = SortedCommitWriterV2::new(&path, chunk_idx)?;
+        for term in &terms {
+            tw.push(&RunRecordV2::from_v1(term, otype_registry))?;
+        }
+        let info = tw.finish()?;
+        Some((info.path, info.record_count))
+    };
+
     // A.3b: Optionally extract rdf:type edges into a tiny sidecar file.
     // Records are already remapped to sorted-local IDs (step A.2), so both
     // s_id and o_key (class) are sorted-position IDs that can be remapped to
@@ -1771,11 +2024,11 @@ pub fn sort_remap_and_write_sorted_commit(
         let file = std::fs::File::create(&path)?;
         let mut bw = BufWriter::new(file);
         let mut count: u64 = 0;
+        // Retractions too, each event with its `t`: a rebuild over history
+        // nets them, so a type retracted later is not the subject's.
         for record in &records {
-            if record.p_id == tm.rdf_type_p_id && record.o_kind == ref_id && record.op == 1 {
-                bw.write_all(&record.g_id.to_le_bytes())?;
-                bw.write_all(&record.s_id.as_u64().to_le_bytes())?;
-                bw.write_all(&record.o_key.to_le_bytes())?;
+            if record.p_id == tm.rdf_type_p_id && record.o_kind == ref_id {
+                crate::run_index::build::build_from_commits::write_type_event(&mut bw, record)?;
                 count += 1;
             }
         }
@@ -1786,6 +2039,11 @@ pub fn sort_remap_and_write_sorted_commit(
         None
     };
 
+    // Records are sorted graph-first, so each graph is one run.
+    let graph_events = crate::run_index::build::graph_scope::graph_event_counts(
+        records.iter().map(|r| (r.g_id, r.op)),
+    );
+
     Ok(SortedCommitInfo {
         path: spool_info.path,
         record_count: spool_info.record_count,
@@ -1795,6 +2053,8 @@ pub fn sort_remap_and_write_sorted_commit(
         string_count,
         types_map_path,
         duplicates_removed,
+        term_table,
+        graph_events,
     })
 }
 
@@ -1806,7 +2066,8 @@ pub fn sort_remap_and_write_sorted_commit(
 /// monotone. A merge over an existing dictionary breaks that: existing terms
 /// keep their ids and new ones are numbered above the watermark. Renumbering
 /// each id by the rank of its global id restores it. Rewrites the commit
-/// (re-sorted), its types-map sidecar, and both remap files in place, and
+/// (re-sorted), its term table, its types-map sidecar, and both remap files
+/// in place, and
 /// returns the commit's info and language remap to use from then on.
 pub fn relocalize_sorted_commit(
     info: &SortedCommitInfo,
@@ -1815,6 +2076,7 @@ pub fn relocalize_sorted_commit(
     lang_remap: &[u16],
 ) -> io::Result<(SortedCommitInfo, Vec<u16>)> {
     use fluree_db_binary_index::format::run_record_v2::cmp_v2_g_spot;
+    use fluree_db_core::o_type::{DecodeKind, OType};
 
     /// `remap` reordered by value, and each old index's rank in that order.
     fn by_rank<T: Copy + Ord>(remap: &[T]) -> (Vec<T>, Vec<u64>) {
@@ -1859,14 +2121,28 @@ pub fn relocalize_sorted_commit(
     let new_lang_remap: Vec<u16> = std::iter::once(0).chain(langs_by_rank).collect();
 
     let mut records: Vec<RunRecordV2> = Vec::with_capacity(info.record_count as usize);
+    let keep_ordinal = &mut |ordinal| Ok(ordinal);
     for record in SortedCommitReaderV2::open(&info.path, info.record_count)? {
         let mut record = record?;
-        remap_v2_record(
-            &mut record,
-            &subject_rank,
-            &string_rank,
-            Some(lang_rank.as_slice()),
-        )?;
+        if OType::from_u16(record.o_type).decode_kind() == DecodeKind::TripleTermDict {
+            // A link names its term by ordinal, the term's position in the
+            // table, which renumbering keeps.
+            remap_term_entry(
+                &mut record,
+                &subject_rank,
+                &string_rank,
+                Some(lang_rank.as_slice()),
+                keep_ordinal,
+            )?;
+        } else {
+            remap_v2_record(
+                &mut record,
+                &subject_rank,
+                &string_rank,
+                Some(lang_rank.as_slice()),
+                None,
+            )?;
+        }
         records.push(record);
     }
     records.sort_unstable_by(cmp_v2_g_spot);
@@ -1879,10 +2155,32 @@ pub fn relocalize_sorted_commit(
     let written = writer.finish()?;
     std::fs::rename(&tmp_path, &info.path)?;
 
+    // The term table renumbers in place, entry by entry, so every ordinal
+    // still names its term.
+    if let Some((terms_path, count)) = &info.term_table {
+        let tmp_path = terms_path.with_extension("terms-relocalized");
+        let mut writer = SortedCommitWriterV2::new(&tmp_path, info.chunk_idx)?;
+        for term in SortedCommitReaderV2::open(terms_path, *count)? {
+            let mut term = term?;
+            remap_term_entry(
+                &mut term,
+                &subject_rank,
+                &string_rank,
+                Some(lang_rank.as_slice()),
+                keep_ordinal,
+            )?;
+            writer.push(&term)?;
+        }
+        writer.finish()?;
+        std::fs::rename(&tmp_path, terms_path)?;
+    }
+
     if let Some(types_path) = &info.types_map_path {
+        use crate::run_index::build::build_from_commits::TYPES_RECORD_BYTES;
         let mut bytes = std::fs::read(types_path)?;
-        for entry in bytes.chunks_exact_mut(18) {
-            for field in [2..10, 10..18] {
+        // `[g_id: u32][subject: u64][class: u64]`: both ids are subjects.
+        for entry in bytes.chunks_exact_mut(TYPES_RECORD_BYTES) {
+            for field in [4..12, 12..20] {
                 let local = u64::from_le_bytes(entry[field.clone()].try_into().unwrap());
                 let rank = subject_rank.get(local as usize)?;
                 entry[field].copy_from_slice(&rank.to_le_bytes());
@@ -1948,9 +2246,16 @@ mod tests {
         let subjects: Vec<u64> = vec![40];
         let strings: Vec<u32> = vec![11, 12, 13];
         let remapped = |o_type: OType, o_key: u64| {
-            let mut record =
-                RunRecordV2::new(0, SubjectId::from_u64(0), 1, o_type, o_key, u32::MAX, 1);
-            remap_v2_record(&mut record, &subjects, &strings, None).unwrap();
+            let mut record = RunRecordV2::new(
+                0,
+                SubjectId::from_u64(0),
+                1,
+                o_type,
+                o_key,
+                LIST_INDEX_NONE,
+                1,
+            );
+            remap_v2_record(&mut record, &subjects, &strings, None, None).unwrap();
             (record.s_id.as_u64(), record.o_key)
         };
         for (o_type, local) in [
@@ -2509,6 +2814,7 @@ mod tests {
 
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &subj_vocab,
@@ -2599,6 +2905,7 @@ mod tests {
         let registry = OTypeRegistry::builtin_only();
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &dir.join("subjects.voc"),
@@ -2636,7 +2943,7 @@ mod tests {
                 .unwrap()
                 .map(|r| {
                     let mut r = r.unwrap();
-                    remap_v2_record(&mut r, &s_remap, &str_remap, Some(lang_remap)).unwrap();
+                    remap_v2_record(&mut r, &s_remap, &str_remap, Some(lang_remap), None).unwrap();
                     r
                 })
                 .collect()
@@ -2659,10 +2966,10 @@ mod tests {
         let s_remap = MmapSubjectRemap::open(&subject_path).unwrap();
         let types = std::fs::read(info.types_map_path.as_ref().unwrap()).unwrap();
         let edges: Vec<(u64, u64)> = types
-            .chunks_exact(18)
+            .chunks_exact(crate::run_index::build::build_from_commits::TYPES_RECORD_BYTES)
             .map(|e| {
-                let s = u64::from_le_bytes(e[2..10].try_into().unwrap());
-                let c = u64::from_le_bytes(e[10..18].try_into().unwrap());
+                let s = u64::from_le_bytes(e[4..12].try_into().unwrap());
+                let c = u64::from_le_bytes(e[12..20].try_into().unwrap());
                 (
                     s_remap.get(s as usize).unwrap(),
                     s_remap.get(c as usize).unwrap(),
@@ -2670,6 +2977,127 @@ mod tests {
             })
             .collect();
         assert_eq!(edges, vec![(100, 900)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chunk's links still name the same global terms after relocalizing,
+    /// nested ones included: the term table renumbers in place, so every
+    /// ordinal keeps its entry.
+    #[test]
+    fn relocalized_term_table_names_the_same_terms() {
+        use crate::run_index::resolve::chunk_dict::{ChunkStringDict, ChunkSubjectDict};
+        use fluree_db_binary_index::dict::TermDictBuilder;
+        use fluree_db_core::triple_term::TermKey;
+
+        let dir = std::env::temp_dir().join("fluree_test_relocalize_terms");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut subj_dict = ChunkSubjectDict::new();
+        let alice = subj_dict.get_or_insert(5, b"Alice");
+        let bob = subj_dict.get_or_insert(5, b"Bob");
+        let carol = subj_dict.get_or_insert(5, b"Carol");
+        let r1 = subj_dict.get_or_insert(5, b"r1");
+        let r2 = subj_dict.get_or_insert(5, b"r2");
+        let mut str_dict = ChunkStringDict::new();
+        let a = u64::from(str_dict.get_or_insert(b"a"));
+        let b = u64::from(str_dict.get_or_insert(b"b"));
+
+        const REIFIES: u32 = 30;
+        // Term 0: `<< Carol p10 Alice >>`; term 1: `<< Bob p11 "b" >>`; term
+        // 2: `<< Alice p12 term0 >>`, nested.
+        let terms = vec![
+            make_record(carol, 10, ObjKind::REF_ID, alice, 0),
+            make_record(bob, 11, ObjKind::LEX_ID, b, 0),
+            make_record(alice, 12, ObjKind::TRIPLE_TERM, 0, 0),
+        ];
+        let records = vec![
+            make_record(r1, REIFIES, ObjKind::TRIPLE_TERM, 0, 1),
+            make_record(r2, REIFIES, ObjKind::TRIPLE_TERM, 1, 1),
+            make_record(r2, REIFIES, ObjKind::TRIPLE_TERM, 2, 1),
+            make_record(r1, 20, ObjKind::LEX_ID, a, 1),
+        ];
+        let registry = OTypeRegistry::builtin_only();
+        let info = sort_remap_and_write_sorted_commit(
+            records,
+            terms,
+            subj_dict,
+            str_dict,
+            &dir.join("subjects.voc"),
+            &dir.join("strings.voc"),
+            &dir.join("commit_0.fsv2"),
+            0,
+            None,
+            None,
+            &registry,
+        )
+        .unwrap();
+        assert!(info.term_table.is_some());
+
+        // Sorted-local ids are Alice, Bob, Carol, r1, r2 / "a", "b"; an
+        // existing dictionary gave them global ids in no such order.
+        let subject_path = dir.join("subjects.rmp");
+        let string_path = dir.join("strings.rmp");
+        let subjects: Vec<u8> = [900u64, 100, 500, 300, 700]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(&subject_path, subjects).unwrap();
+        let strings: Vec<u8> = [7u32, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&string_path, strings).unwrap();
+
+        // Each link's subject and term, the term's inner terms spelled out.
+        let links = |info: &SortedCommitInfo| -> Vec<(u64, Vec<TermKey>)> {
+            let s_remap = MmapSubjectRemap::open(&subject_path).unwrap();
+            let str_remap = MmapStringRemap::open(&string_path).unwrap();
+            let builder = Arc::new(std::sync::Mutex::new(TermDictBuilder::new()));
+            let (terms_path, count) = info.term_table.clone().unwrap();
+            let ctx = TermRemapCtx::load(&terms_path, count, Arc::clone(&builder)).unwrap();
+            let mut handles = Vec::new();
+            for record in SortedCommitReaderV2::open(&info.path, info.record_count).unwrap() {
+                let mut record = record.unwrap();
+                if record.p_id != REIFIES {
+                    continue;
+                }
+                remap_v2_record(&mut record, &s_remap, &str_remap, None, Some(&ctx)).unwrap();
+                handles.push((record.s_id.as_u64(), record.o_key));
+            }
+            let by_handle: std::collections::HashMap<u64, TermKey> = builder
+                .lock()
+                .unwrap()
+                .entries_sorted()
+                .into_iter()
+                .collect();
+            let mut out: Vec<(u64, Vec<TermKey>)> = handles
+                .into_iter()
+                .map(|(s, mut handle)| {
+                    let mut chain = Vec::new();
+                    loop {
+                        let mut key = by_handle[&handle];
+                        let inner = (key.o_type == fluree_db_core::o_type::OType::TRIPLE_TERM)
+                            .then_some(key.o_key);
+                        if inner.is_some() {
+                            key.o_key = 0;
+                        }
+                        chain.push(key);
+                        match inner {
+                            Some(next) => handle = next,
+                            None => break,
+                        }
+                    }
+                    (s, chain)
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let before = links(&info);
+        assert_eq!(before.len(), 3);
+        assert_eq!(before.iter().map(|(_, c)| c.len()).max(), Some(2));
+
+        let (info, _) = relocalize_sorted_commit(&info, &subject_path, &string_path, &[]).unwrap();
+        assert_eq!(links(&info), before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2697,6 +3125,7 @@ mod tests {
 
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &dir.join("subjects.voc"),
@@ -2757,6 +3186,7 @@ mod tests {
         let lang_vocab = dir.join("languages.voc");
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &dir.join("subjects.voc"),
@@ -2821,6 +3251,7 @@ mod tests {
 
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &subj_vocab,
@@ -2877,6 +3308,7 @@ mod tests {
 
         let info = sort_remap_and_write_sorted_commit(
             records,
+            Vec::new(),
             subj_dict,
             str_dict,
             &dir.join("subj.voc"),
@@ -2911,7 +3343,8 @@ mod tests {
             &subject_remap,
             &string_remap,
             &[], // no lang remap
-            0,   // target g_id (default graph)
+            &GraphScope::One(0),
+            None, // no term table
             &mut writer,
             Some(&mut stats_hook),
             None,

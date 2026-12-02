@@ -25,6 +25,7 @@ fluree-vocab = { path = "../fluree-vocab" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+async-trait.workspace = true
 tracing.workspace = true
 
 # Index format dependencies
@@ -36,6 +37,7 @@ ciborium = "0.2"
 # moka is native-only: its eviction clock aborts on wasm32 (see fluree-db-core::wasm_cache)
 
 # Concurrency
+arc-swap = "1.9.2"
 once_cell.workspace = true
 parking_lot = "0.12"
 futures.workspace = true
@@ -60,10 +62,15 @@ regex = "1"
 rust-stemmers = "1.2"
 
 [dev-dependencies]
-async-trait.workspace = true
+criterion = "0.5"
+crossbeam-epoch = "0.9"
 fluree-db-novelty = { path = "../fluree-db-novelty" }
 fluree-test-support = { path = "../fluree-test-support" }
 tracing-subscriber.workspace = true
+
+[[bench]]
+name = "reverse_leaf"
+harness = false
 
 [lints]
 workspace = true

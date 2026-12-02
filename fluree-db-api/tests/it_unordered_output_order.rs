@@ -82,7 +82,7 @@ async fn jsonld_rows(fluree: &MemoryFluree, ledger: &MemoryLedger, query: &JsonV
 #[tokio::test]
 async fn a_generic_group_by_emits_its_groups_in_one_order() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "it/unordered-order/groupby:main");
+    let ledger = genesis_ledger(&fluree, "it/unordered-order/groupby:main").await;
     let ttl: String = (0..120)
         .map(|i| format!("ex:s{i} ex:k \"key-{}\" ; ex:v {i} .\n", i % 48))
         .collect();
@@ -125,7 +125,7 @@ async fn a_generic_group_by_emits_its_groups_in_one_order() {
 #[tokio::test]
 async fn a_closure_with_both_ends_unbound_answers_in_one_order() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "it/unordered-order/path:main");
+    let ledger = genesis_ledger(&fluree, "it/unordered-order/path:main").await;
     // Six chains of eight nodes: 48 nodes, each reaching the rest of its chain.
     let ttl: String = (0..6)
         .flat_map(|c| (0..7).map(move |i| format!("ex:n{c}_{i} ex:next ex:n{c}_{} .\n", i + 1)))
@@ -166,7 +166,7 @@ async fn a_closure_with_both_ends_unbound_answers_in_one_order() {
 async fn the_list_view_reads_its_predicates_in_one_order() {
     let fluree = FlureeBuilder::memory().build_memory();
     let id = "it/unordered-order/lists:main";
-    let ledger = genesis_ledger(&fluree, id);
+    let ledger = genesis_ledger(&fluree, id).await;
     let ttl: String = (0..24)
         .map(|p| format!("ex:s ex:p{p} ({p} {}) .\n", p + 100))
         .collect();
@@ -216,7 +216,7 @@ async fn the_list_view_reads_its_predicates_in_one_order() {
 #[tokio::test]
 async fn a_graph_crawl_over_a_cycle_renders_the_same_graph_every_run() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "it/unordered-order/crawl:main");
+    let ledger = genesis_ledger(&fluree, "it/unordered-order/crawl:main").await;
     // Per root: two paths to one shared node `b`, which points back at `x`.
     let ttl: String = (0..12)
         .map(|r| {

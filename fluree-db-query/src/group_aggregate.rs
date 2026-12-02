@@ -1283,6 +1283,10 @@ impl Operator for GroupAggregateOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
     }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
+    }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
     }
@@ -1788,18 +1792,17 @@ mod fail_closed_decode {
     use fluree_db_binary_index::BinaryIndexStore;
 
     fn empty_terms() -> TermView {
-        let dir = std::env::temp_dir().join(format!("fail-closed-{}", std::process::id()));
-        TermView::new(Arc::new(BinaryIndexStore::empty(dir)), None)
+        TermView::new(Arc::new(BinaryIndexStore::empty()), None)
     }
 
-    fn arena_lit(o_kind: u8, arena_g_id: u16) -> Binding {
+    fn arena_lit(o_kind: u8, arena_g_id: fluree_db_core::GraphId) -> Binding {
         Binding::EncodedLit {
             o_kind,
             o_key: 0,
             p_id: 1,
             dt_id: 0,
             lang_id: 0,
-            i_val: i32::MIN,
+            i_val: fluree_db_core::list_index::NONE,
             t: 0,
             arena_g_id,
         }
@@ -2495,7 +2498,7 @@ mod tests {
         assert!(arena.has_duplicate_handles());
 
         const P_ID: u32 = 7;
-        let mut store = BinaryIndexStore::empty(std::env::temp_dir());
+        let mut store = BinaryIndexStore::empty();
         store.set_numbig_arena_for_test(0, P_ID, arena);
         let snapshot = make_test_snapshot();
         let vars = VarRegistry::new();
@@ -2507,7 +2510,7 @@ mod tests {
                 handle,
                 P_ID,
                 1,
-                u32::MAX,
+                fluree_db_core::list_index::NONE,
                 None,
                 0,
             )

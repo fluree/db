@@ -81,6 +81,9 @@ pub const ATTR_COMMIT_T: &str = "commit_t";
 // ── Index item attributes (ledger + graph source) ───────────────────────────
 pub const ATTR_INDEX_ID: &str = "index_id";
 pub const ATTR_INDEX_T: &str = "index_t";
+/// How many times the ledger's index head has changed; see
+/// `NsRecord::index_seq`. Absent on an item no head change has counted.
+pub const ATTR_INDEX_SEQ: &str = "index_seq";
 
 // ── Commit-CID index items (per advanced commit head) ────────────────────────
 /// Sort-key prefix for per-commit index items. The `t` is zero-padded so
@@ -117,6 +120,11 @@ pub const ATTR_STATUS_META: &str = "status_meta";
 // ── Common attributes ───────────────────────────────────────────────────────
 /// Last update timestamp (epoch milliseconds)
 pub const ATTR_UPDATED_AT_MS: &str = "updated_at_ms";
+/// The branch's reasoning-indexes document, as JSON, on the status item: it
+/// carries the branch fence and frozen flag, and exists for every record.
+pub const ATTR_REASONING_INDEXES: &str = "reasoning_indexes";
+/// The reasoning-indexes document's compare-and-swap version; absent = 0.
+pub const ATTR_REASONING_INDEXES_V: &str = "reasoning_indexes_v";
 /// Schema version number
 pub const ATTR_SCHEMA: &str = "schema";
 /// Current schema version
@@ -125,6 +133,32 @@ pub const SCHEMA_VERSION: i64 = 2;
 // ── Status values ───────────────────────────────────────────────────────────
 pub const STATUS_READY: &str = "ready";
 pub const STATUS_RETRACTED: &str = "retracted";
+
+// ── Lifecycle items ─────────────────────────────────────────────────────────
+// A name binding lives at `pk = <name>` (no `:`, so it cannot collide with a
+// branch record's `name:branch` pk); a dropped-ledger entry at
+// `pk = @<instance>` (`@` is reserved in names). Neither shares a partition
+// with a branch record, so their sort keys never enter a head read's range.
+pub const SK_BINDING: &str = "binding";
+pub const SK_DROPPED: &str = "dropped";
+/// Partition key of the item recording the nameservice format, in its
+/// `schema` attribute: `@` keeps it apart from every name, and `format` is
+/// no instance id.
+pub const PK_FORMAT: &str = "@format";
+/// GSI1 kinds for listing bindings and dropped ledgers.
+pub const KIND_BINDING: &str = "binding";
+pub const KIND_DROPPED: &str = "dropped_ledger";
+/// Version counter on a binding or registry item; survives a delete, whose
+/// item stays as a tombstone without its value attribute.
+pub const ATTR_V: &str = "v";
+/// The binding, as JSON. Absent on a tombstone.
+pub const ATTR_BINDING: &str = "binding";
+/// The dropped-ledger entry, as JSON. Absent on a tombstone.
+pub const ATTR_ENTRY: &str = "entry";
+/// A branch record's fence (16 hex digits), on every item of the record.
+pub const ATTR_FENCE: &str = "fence";
+/// Set on every item of a branch record by a drop.
+pub const ATTR_FROZEN: &str = "frozen";
 
 // ── GSI1 ────────────────────────────────────────────────────────────────────
 pub const GSI1_NAME: &str = "gsi1-kind";

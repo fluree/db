@@ -26,11 +26,11 @@
 
 pub mod address;
 pub mod address_path;
-pub mod annotation_index;
 pub mod cancellation;
 pub mod clock;
 pub mod coerce;
 pub mod commit;
+pub mod commit_subject;
 pub mod comparator;
 pub mod conflict_key;
 pub mod content_id;
@@ -49,6 +49,7 @@ pub mod disk_cache;
 pub mod edge;
 pub mod error;
 pub mod fd_limit;
+pub mod fir6_frame;
 pub mod flake;
 pub mod geo;
 pub mod graph_db_ref;
@@ -56,8 +57,12 @@ pub mod graph_registry;
 pub mod ids;
 pub mod index_schema;
 pub mod index_stats;
+pub mod integer_summary;
+pub mod io_stats;
 pub mod ledger_config;
 pub mod ledger_id;
+pub mod link;
+pub mod list_index;
 pub mod namespaces;
 pub mod nonempty;
 pub mod ns_encoding;
@@ -67,10 +72,13 @@ pub mod o_type_registry;
 pub mod overlay;
 pub mod pack;
 pub mod prefix_trie;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod process;
 pub mod query_bounds;
 pub mod range;
 pub mod range_provider;
 pub mod rdf_list;
+pub mod reasoning_index;
 pub mod runtime_small_dicts;
 pub mod same_t;
 pub mod schema_hierarchy;
@@ -87,7 +95,9 @@ pub mod task;
 pub mod temporal;
 pub mod topk;
 pub mod tracking;
+pub mod triple_term;
 pub mod value;
+pub mod value_counts;
 pub mod value_id;
 pub mod vec_bi_dict;
 pub mod vector;
@@ -99,8 +109,8 @@ pub mod wasm_cache;
 
 // Re-export main types
 pub use address::{extract_identifier, extract_path, parse_fluree_address, ParsedFlureeAddress};
-pub use annotation_index::{AnnotationIndexRoot, AnnotationStats};
-pub use cancellation::{QueryCancellation, QueryCancellationReason};
+pub use address_path::{InstanceId, StorageNamespace, StorageRoot};
+pub use cancellation::{MemoryCharge, QueryCancellation, QueryCancellationReason};
 pub use coerce::{coerce_json_value, coerce_value, CoercionError, CoercionResult};
 pub use commit::{
     collect_dag_cids, collect_first_parent_cids, collect_first_parent_cids_with_split_mode,
@@ -108,12 +118,13 @@ pub use commit::{
     load_commit_by_id, load_commit_envelope_by_id, plan_commit_transfer, plan_commit_transfer_page,
     trace_commit_envelopes_by_id, trace_commits_by_id, trace_first_parent_commits_by_id,
     walk_commit_summaries, BranchDiff, Commit, CommitEnvelope, CommitGraphLifecycle, CommitSummary,
-    CommitTransferPage, CommitTransferPlan, CommonAncestor, GraphRegistrationProbe, TxnMetaEntry,
-    TxnMetaValue, TxnSignature, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES,
+    CommitTransferPage, CommitTransferPlan, CommonAncestor, FirstParentWalk,
+    GraphRegistrationProbe, Redaction, TxnMetaEntry, TxnMetaValue, TxnSignature,
+    MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES,
 };
 pub use comparator::IndexType;
 pub use conflict_key::ConflictKey;
-pub use content_id::{CommitId, ContentId, IndexRootId, TxnId};
+pub use content_id::{CommitId, ContentId, HashAlgorithm, IndexRootId, TxnId};
 pub use content_kind::{
     ContentKind, DictKind, CODEC_FLUREE_ANNOTATION_FORWARD_BRANCH,
     CODEC_FLUREE_ANNOTATION_FORWARD_LEAF, CODEC_FLUREE_ANNOTATION_REVERSE_BRANCH,
@@ -131,7 +142,7 @@ pub use dataset_ref::{
 pub use datatype_constraint::DatatypeConstraint;
 pub use db::{load_ledger_snapshot, LedgerSnapshot, LedgerSnapshotMetadata};
 pub use dict_novelty::DictNovelty;
-pub use edge::{id_datatype_sid, xsd_string_datatype_sid, EdgeKey, EdgeKeyDecodeError};
+pub use edge::{id_datatype_sid, xsd_string_datatype_sid, EdgeKey};
 pub use error::{Error, Result};
 pub use flake::{normalize_lang_tag, Flake, FlakeMeta};
 pub use graph_db_ref::GraphDbRef;
@@ -146,7 +157,7 @@ pub use ids::{
 pub use index_schema::{IndexSchema, SchemaPredicateInfo, SchemaPredicates};
 pub use index_stats::{
     ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
-    IndexStats, PropertyStatEntry,
+    IndexStats, LinkStatEntry, PropertyStatEntry, SharedList,
 };
 pub use ledger_id::{
     format_ledger_id, normalize_ledger_id, parse_ledger_id_with_time, parse_time_travel_spec,
@@ -155,15 +166,16 @@ pub use ledger_id::{
     COMMIT_PREFIX_MIN_LEN, DEFAULT_BRANCH, LEDGER_URN_PREFIX, TIME_TRAVEL_TAGS,
 };
 pub use namespaces::{
-    default_namespace_codes, is_owl_class_class, is_owl_datatype_property_class,
-    is_owl_equivalent_class, is_owl_equivalent_property, is_owl_functional_property,
-    is_owl_imports, is_owl_inverse_functional_property, is_owl_inverse_of,
-    is_owl_object_property_class, is_owl_ontology_class, is_owl_same_as, is_owl_symmetric_property,
-    is_owl_transitive_property, is_rdf_first, is_rdf_nil, is_rdf_property_class, is_rdf_rest,
-    is_rdf_type, is_rdfs_domain, is_rdfs_range, is_rdfs_subclass_of, is_rdfs_subproperty_of,
-    is_reifies_datatype, is_reifies_graph, is_reifies_lang, is_reifies_list_index,
-    is_reifies_object, is_reifies_predicate, is_reifies_subject, is_reserved_reifies_predicate,
-    is_schema_class, is_schema_predicate, reifies_predicate_sids,
+    default_namespace_codes, is_annotation_predicate, is_owl_class_class,
+    is_owl_datatype_property_class, is_owl_equivalent_class, is_owl_equivalent_property,
+    is_owl_functional_property, is_owl_imports, is_owl_inverse_functional_property,
+    is_owl_inverse_of, is_owl_object_property_class, is_owl_ontology_class, is_owl_same_as,
+    is_owl_symmetric_property, is_owl_transitive_property, is_rdf_first, is_rdf_nil,
+    is_rdf_property_class, is_rdf_reifies, is_rdf_rest, is_rdf_type, is_rdfs_domain, is_rdfs_range,
+    is_rdfs_subclass_of, is_rdfs_subproperty_of, is_reifies_datatype, is_reifies_graph,
+    is_reifies_lang, is_reifies_list_index, is_reifies_object, is_reifies_predicate,
+    is_reifies_subject, is_reserved_reifies_predicate, is_scan_hidden_predicate, is_schema_class,
+    is_schema_predicate, rdf_reifies_sid, reifies_predicate_sids, triple_term_datatype_sid,
 };
 pub use nonempty::NonEmpty;
 pub use ns_encoding::{
@@ -185,28 +197,41 @@ pub use schema_hierarchy::{
     compute_schema_hierarchy_with_overlay, SchemaHierarchy, SchemaHierarchyCache,
 };
 pub use sid::{Sid, SidInterner};
-pub use stats_view::{PropertyStatData, StatsView};
+pub use stats_view::{PropertyStatData, StatsIriEncoder, StatsView};
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+pub use storage::CachedBackend;
 pub use storage::EncryptionAdmin;
+#[cfg(not(target_arch = "wasm32"))]
+pub use storage::DEFAULT_MMAP_MIN_BYTES;
 pub use storage::{
     bridge_content_store,
     content_address,
     content_path,
     content_store_for,
     // Helper functions for storage implementations
-    ledger_id_prefix_for_path,
     sha256_hex,
+    Abandoned,
+    BlobClaim,
+    BlobPin,
+    BlobPinner,
+    BlobPins,
     BranchedContentStore,
     CasAction,
     CasOutcome,
     ContentAddressedWrite,
+    ContentBytes,
     ContentStore,
     ContentWriteResult,
     Durability,
     ListResult,
     MemoryContentStore,
     MemoryStorage,
+    PinWaits,
+    RangeSource,
     ReadHint,
     RemoteObject,
+    RootCollection,
+    RootHold,
     Storage,
     StorageBackend,
     StorageCas,
@@ -218,26 +243,29 @@ pub use storage::{
     StorageMethod,
     StorageRead,
     StorageWrite,
+    Unpublished,
     STORAGE_METHOD_IPFS,
     STORAGE_METHOD_MEMORY,
     STORAGE_METHOD_S3,
 };
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use storage::{
-    FileStorage, RootLock, RootLockError, ALLOW_UNLOCKED_ENV_VAR, ROOT_LOCK_FILE,
-    STORAGE_METHOD_FILE,
+    DeleteLease, FileStorage, RootLock, RootLockError, StoppedLogs, ALLOW_UNLOCKED_ENV_VAR,
+    ROOT_LOCK_FILE, STORAGE_METHOD_FILE,
 };
 pub use subject_id::{SubjectId, SubjectIdColumn, SubjectIdEncoding};
 pub use temporal::{Date, DateTime, Time};
 pub use tracking::{
-    FuelExceededError, PolicyEnforcement, PolicyStats, PushedStatement, ReasoningTally, Tracker,
-    TrackingOptions, TrackingTally,
+    FuelExceededError, PolicyEnforcement, PolicyStats, PushedStatement, ReasoningIndexTally,
+    ReasoningTally, Tracker, TrackingOptions, TrackingTally,
 };
 pub use value::{
     parse_decimal, parse_decimal_string, parse_double, parse_integer, parse_integer_string,
-    FlakeValue, GeoPointBits,
+    FlakeValue, GeoPointBits, TripleTermValue,
 };
-pub use value_id::{ObjKey, ObjKeyError, ObjKind, ObjPair, ValueTypeTag};
+pub use value_id::{
+    DecimalEncoding, NumBigTyping, ObjKey, ObjKeyError, ObjKind, ObjPair, ValueTypeTag,
+};
 pub use verified_identity::VerifiedIdentity;
 
 /// Prelude module for convenient imports of storage traits and common types.

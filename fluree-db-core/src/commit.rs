@@ -16,7 +16,7 @@
 pub mod codec;
 
 use crate::error::{Error, Result};
-use crate::{CommitId, ContentId, ContentStore, Flake};
+use crate::{CommitId, ContentId, ContentStore, Flake, GraphId};
 use codec::format::CommitSignature;
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -217,7 +217,7 @@ pub struct Commit {
     /// - `0`: default graph
     /// - `1`: txn-meta graph (`#txn-meta`)
     /// - `2+`: user-defined named graphs
-    pub graph_delta: HashMap<u16, String>,
+    pub graph_delta: HashMap<GraphId, String>,
 
     /// Graphs this commit drops, by IRI, ascending; the default graph is
     /// [`crate::DEFAULT_GRAPH_IRI`], which no named graph may take.
@@ -236,9 +236,62 @@ pub struct Commit {
     /// Ledger-fixed split mode for canonical IRI encoding.
     /// Set in the genesis commit; absent in subsequent commits.
     pub ns_split_mode: Option<crate::ns_encoding::NsSplitMode>,
+
+    /// Set when the commit was read from a redacted replacement: `flakes`
+    /// are then only its surviving operations.
+    pub redaction: Option<Redaction>,
+
+    /// How the index the commit was staged against typed integers too large
+    /// for 64 bits ([`crate::NumBigTyping`]), and so what its retractions of
+    /// them name.
+    ///
+    /// [`Declared`](crate::NumBigTyping::Declared): each retraction names one
+    /// term, its declared subtype included. [`ByValue`](crate::NumBigTyping::ByValue):
+    /// the commit was written by an earlier release, or against such a
+    /// release's index, where every subtype of one big integer was one fact
+    /// read back as `xsd:integer`. Its retraction of a big integer retracts
+    /// the value under every subtype stored at its slot just before the
+    /// commit, whatever subtype it names. The rest of its ops name one term,
+    /// as a declared commit's do.
+    ///
+    /// Carried in the header's [`FLAG_NUM_BIG_DECLARED`](codec::format::FLAG_NUM_BIG_DECLARED),
+    /// so a commit keeps it through every copy.
+    pub num_big_typing: crate::NumBigTyping,
+}
+
+/// What a commit read from a redacted replacement no longer holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redaction {
+    /// The original slot of each flake in [`Commit::flakes`], ascending.
+    pub slots: Vec<u32>,
+    /// Operations in the original commit.
+    pub op_count: u32,
+    /// Signers of the original commit, as the redaction proof verified them.
+    pub signers: Vec<String>,
 }
 
 impl Commit {
+    /// Each flake with its operation slot in the original commit. Use this,
+    /// not the flake's position, wherever a slot names an occurrence: the
+    /// two differ once a commit has been redacted.
+    pub fn occurrences(&self) -> impl Iterator<Item = (u32, &Flake)> {
+        self.flakes.iter().enumerate().map(|(i, flake)| {
+            let slot = match &self.redaction {
+                Some(r) => r.slots[i],
+                None => i as u32,
+            };
+            (slot, flake)
+        })
+    }
+
+    /// The flake at original slot `slot`, if the commit still holds it.
+    pub fn at_slot(&self, slot: u32) -> Option<&Flake> {
+        match &self.redaction {
+            Some(r) => r.slots.binary_search(&slot).ok().map(|i| &self.flakes[i]),
+            None => self.flakes.get(slot as usize),
+        }
+    }
+
     /// Create a new commit (id is set to `None` until serialized and hashed)
     pub fn new(t: i64, flakes: Vec<Flake>) -> Self {
         Self {
@@ -255,6 +308,8 @@ impl Commit {
             graph_delta: HashMap::new(),
             graph_drops: Vec::new(),
             ns_split_mode: None,
+            redaction: None,
+            num_big_typing: crate::NumBigTyping::Declared,
         }
     }
 
@@ -283,6 +338,14 @@ impl Commit {
     pub fn with_merge_parents(mut self, refs: Vec<CommitId>) -> Self {
         self.parents = refs;
         self
+    }
+
+    /// Whether the commit retracts an integer too large for 64 bits by value
+    /// ([`Self::num_big_typing`]), so that what it retracts depends on what
+    /// was stored before it.
+    pub fn retracts_big_integers_by_value(&self) -> bool {
+        self.num_big_typing == crate::NumBigTyping::ByValue
+            && self.flakes.iter().any(|f| !f.op && f.o.is_big_integer())
     }
 
     /// Set the transaction CID
@@ -373,9 +436,9 @@ pub struct CommitEnvelope {
     /// envelope so envelope-only walkers (`walk_dag`, callers of
     /// [`load_commit_envelope_by_id`]) can detect that a particular named
     /// graph has ever been registered without paying for a full ops fetch.
-    /// Used by `ApiFulltextConfigProvider` to short-circuit when the config
+    /// Used by `ApiLedgerConfigProvider` to short-circuit when the config
     /// graph was never registered anywhere in the chain.
-    pub graph_delta: HashMap<u16, String>,
+    pub graph_delta: HashMap<GraphId, String>,
 
     /// Graphs this commit drops. Same shape as [`Commit::graph_drops`].
     pub graph_drops: Vec<String>,
@@ -383,6 +446,10 @@ pub struct CommitEnvelope {
     /// Ledger-fixed split mode for canonical IRI encoding.
     /// Set once in the genesis commit; absent in subsequent commits.
     pub ns_split_mode: Option<crate::ns_encoding::NsSplitMode>,
+
+    /// How the commit names big integers it retracts; see
+    /// [`Commit::num_big_typing`]. Read from the header.
+    pub num_big_typing: crate::NumBigTyping,
 }
 
 impl CommitEnvelope {
@@ -424,6 +491,15 @@ pub async fn load_commit_envelope_by_id<C: ContentStore + ?Sized>(
     Ok(envelope)
 }
 
+/// A failed read of commit `id`'s envelope. A missing commit stays
+/// [`Error::NotFound`], which callers take as nothing stored.
+fn envelope_read_error(id: &ContentId, e: Error) -> Error {
+    match e {
+        Error::NotFound(what) => Error::NotFound(format!("commit envelope {id}: {what}")),
+        other => Error::storage(format!("Failed to read commit envelope {id}: {other}")),
+    }
+}
+
 /// Internal sibling of [`load_commit_envelope_by_id`] that also reports the
 /// commit-blob version byte read from the header.
 ///
@@ -440,7 +516,7 @@ async fn load_commit_envelope_with_version<C: ContentStore + ?Sized>(
     let probe = store
         .get_range(id, 0..ENVELOPE_PROBE_LEN)
         .await
-        .map_err(|e| Error::storage(format!("Failed to read commit envelope {id}: {e}")))?;
+        .map_err(|e| envelope_read_error(id, e))?;
 
     if probe.len() < HEADER_LEN {
         return Err(Error::invalid_commit(format!(
@@ -448,6 +524,18 @@ async fn load_commit_envelope_with_version<C: ContentStore + ?Sized>(
             id,
             probe.len()
         )));
+    }
+
+    // An erased commit reads as its replacement, whose envelope sits after
+    // the original's CID and header: decode it whole.
+    if codec::replacement::is_replacement(&probe) {
+        let data = store
+            .get(id)
+            .await
+            .map_err(|e| envelope_read_error(id, e))?;
+        let envelope =
+            codec::read_commit_envelope(&data).map_err(|e| Error::invalid_commit(e.to_string()))?;
+        return Ok((envelope, codec::format::VERSION));
     }
 
     // Header byte 4 is the codec version; capture it before the envelope
@@ -463,11 +551,11 @@ async fn load_commit_envelope_with_version<C: ContentStore + ?Sized>(
         probe
     } else {
         // Oversized envelope — rare path. Fetch the full blob.
-        store.get(id).await.map_err(|e| {
-            Error::storage(format!(
-                "Failed to read oversized commit envelope {id}: {e}"
-            ))
-        })?
+        store
+            .get(id)
+            .await
+            .map_err(|e| envelope_read_error(id, e))?
+            .into_vec()
     };
 
     // Sync decode — span guard lives only for the non-await block so callers
@@ -538,7 +626,7 @@ pub enum GraphRegistrationProbe {
 ///   immediately on first such envelope; callers must fall through to a
 ///   full-chain load if correctness depends on the answer.
 ///
-/// Used by [`ApiFulltextConfigProvider`][^1] to short-circuit fulltext
+/// Used by [`ApiLedgerConfigProvider`][^1] to short-circuit fulltext
 /// config resolution on first-ever reindex when the config graph was
 /// never written to. For a chain with no config graph at all, this
 /// avoids the per-commit full-blob read + zstd decompress + flake
@@ -554,7 +642,7 @@ pub enum GraphRegistrationProbe {
 /// future optimization (see follow-up notes in the PR description that
 /// added this helper).
 ///
-/// [^1]: `fluree-db-api/src/indexer_fulltext_provider.rs`
+/// [^1]: `fluree-db-api/src/indexer_config_provider.rs`
 pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
     store: &C,
     head_id: &ContentId,
@@ -642,14 +730,11 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
     store: &C,
     head_id: &ContentId,
     stop_at_t: i64,
-) -> Result<(
-    Vec<(i64, ContentId)>,
-    crate::ns_encoding::NsSplitMode,
-    Vec<CommitGraphLifecycle>,
-)> {
+) -> Result<FirstParentWalk> {
     let mut result = Vec::new();
     let mut split_mode = crate::ns_encoding::NsSplitMode::default();
     let mut lifecycles = Vec::new();
+    let mut last_by_value_t = None;
     let mut next = Some(head_id.clone());
 
     while let Some(cid) = next {
@@ -672,6 +757,9 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
         if let Some(mode) = envelope.ns_split_mode {
             split_mode = mode;
         }
+        if envelope.num_big_typing == crate::NumBigTyping::ByValue {
+            last_by_value_t.get_or_insert(envelope.t);
+        }
         if !envelope.graph_drops.is_empty() || !envelope.graph_delta.is_empty() {
             lifecycles.push(CommitGraphLifecycle {
                 t: envelope.t,
@@ -690,7 +778,28 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
         result.push((envelope.t, cid));
     }
 
-    Ok((result, split_mode, lifecycles))
+    Ok(FirstParentWalk {
+        commits: result,
+        split_mode,
+        lifecycles,
+        last_by_value_t,
+    })
+}
+
+/// What [`collect_first_parent_cids_with_split_mode`] reads from a
+/// first-parent lineage's envelopes.
+#[derive(Debug, Clone)]
+pub struct FirstParentWalk {
+    /// `(t, ContentId)` of each commit, newest first.
+    pub commits: Vec<(i64, ContentId)>,
+    /// The lineage's `NsSplitMode`, from its genesis commit.
+    pub split_mode: crate::ns_encoding::NsSplitMode,
+    /// Newest first, the graph lifecycle of every commit that drops or
+    /// registers a graph.
+    pub lifecycles: Vec<CommitGraphLifecycle>,
+    /// The `t` of the newest commit staged by value
+    /// ([`Commit::num_big_typing`]), if any.
+    pub last_by_value_t: Option<i64>,
 }
 
 /// One commit's graph lifecycle, as the first-parent walk reads it from the
@@ -726,23 +835,18 @@ pub async fn collect_first_parent_cids<C: ContentStore + ?Sized>(
     head_id: &ContentId,
     stop_at_t: i64,
 ) -> Result<Vec<(i64, ContentId)>> {
-    let (cids, _split_mode, _lifecycles) = walk_first_parent(store, head_id, stop_at_t).await?;
-    Ok(cids)
+    Ok(walk_first_parent(store, head_id, stop_at_t).await?.commits)
 }
 
 /// Like [`collect_first_parent_cids`], and also return the authoritative
-/// `NsSplitMode` for the lineage and, newest first, the graph lifecycle of
-/// every commit that drops or registers a graph — what a rebuild needs to
-/// leave out what the drops took.
+/// `NsSplitMode` for the lineage, newest first the graph lifecycle of every
+/// commit that drops or registers a graph (what a rebuild needs to leave out
+/// what the drops took), and the newest commit staged by value.
 pub async fn collect_first_parent_cids_with_split_mode<C: ContentStore + ?Sized>(
     store: &C,
     head_id: &ContentId,
     stop_at_t: i64,
-) -> Result<(
-    Vec<(i64, ContentId)>,
-    crate::ns_encoding::NsSplitMode,
-    Vec<CommitGraphLifecycle>,
-)> {
+) -> Result<FirstParentWalk> {
     walk_first_parent(store, head_id, stop_at_t).await
 }
 
@@ -1719,6 +1823,7 @@ mod tests {
             graph_delta: HashMap::new(),
             graph_drops: Vec::new(),
             ns_split_mode: None,
+            num_big_typing: crate::NumBigTyping::Declared,
         };
 
         assert_eq!(envelope.t, 5);
@@ -1793,6 +1898,62 @@ mod tests {
     async fn store_commit(store: &MemoryContentStore, commit: &Commit) -> ContentId {
         let result = codec::write_commit(commit, false, None).unwrap();
         store.put(ContentKind::Commit, &result.bytes).await.unwrap()
+    }
+
+    /// A commit that is not stored reads as not found, so a caller can tell
+    /// it from a failed read.
+    #[tokio::test]
+    async fn a_missing_commits_envelope_is_not_found() {
+        let store = MemoryContentStore::new();
+        let missing = ContentId::new(ContentKind::Commit, b"never stored");
+        let read = load_commit_envelope_by_id(&store, &missing).await;
+        assert!(matches!(read, Err(Error::NotFound(_))), "{read:?}");
+    }
+
+    /// A commit deleted between the header read and the full fetch of its
+    /// oversized envelope is not found either.
+    #[tokio::test]
+    async fn a_commit_gone_before_its_oversized_envelope_is_read_is_not_found() {
+        #[derive(Debug)]
+        struct Deleted;
+        #[async_trait::async_trait]
+        impl ContentStore for Deleted {
+            async fn has(&self, _id: &ContentId) -> Result<bool> {
+                Ok(false)
+            }
+            async fn get(&self, id: &ContentId) -> Result<crate::ContentBytes> {
+                Err(Error::not_found(id.to_string()))
+            }
+            async fn get_range(
+                &self,
+                _id: &ContentId,
+                _range: std::ops::Range<u64>,
+            ) -> Result<Vec<u8>> {
+                let mut header = vec![0; codec::format::HEADER_LEN];
+                codec::format::CommitHeader {
+                    version: codec::format::VERSION,
+                    flags: 0,
+                    t: 1,
+                    op_count: 0,
+                    envelope_len: ENVELOPE_PROBE_LEN as u32,
+                    sig_block_len: 0,
+                }
+                .write_to(&mut header);
+                Ok(header)
+            }
+            async fn put(&self, _kind: ContentKind, _bytes: &[u8]) -> Result<ContentId> {
+                unimplemented!()
+            }
+            async fn put_with_id(&self, _id: &ContentId, _bytes: &[u8]) -> Result<()> {
+                unimplemented!()
+            }
+            async fn release(&self, _id: &ContentId) -> Result<()> {
+                unimplemented!()
+            }
+        }
+        let id = ContentId::new(ContentKind::Commit, b"deleted");
+        let read = load_commit_envelope_by_id(&Deleted, &id).await;
+        assert!(matches!(read, Err(Error::NotFound(_))), "{read:?}");
     }
 
     #[cfg(feature = "credential")]
@@ -2690,6 +2851,42 @@ mod tests {
         // Only the merge commit has two parents; nothing from branch_b streamed.
         assert_eq!(commits[0].parents.len(), 2);
         assert!(commits[1..].iter().all(|c| c.parents.len() <= 1));
+    }
+
+    /// The walk reports the newest commit staged by value, read from each
+    /// envelope's header: the commit a rebuild keeps its big-integer table
+    /// through.
+    #[cfg(feature = "credential")]
+    #[tokio::test]
+    async fn test_first_parent_walk_reports_the_last_commit_staged_by_value() {
+        use crate::NumBigTyping::{ByValue, Declared};
+
+        async fn head_of(store: &MemoryContentStore, typings: &[crate::NumBigTyping]) -> ContentId {
+            let mut parent: Option<ContentId> = None;
+            for (t, typing) in (1..).zip(typings) {
+                let mut commit = Commit::new(t, vec![make_test_flake(1, 1, t, t)]);
+                commit.num_big_typing = *typing;
+                if let Some(p) = parent.take() {
+                    commit = commit.with_parent(p);
+                }
+                parent = Some(store_commit(store, &commit).await);
+            }
+            parent.expect("a commit")
+        }
+
+        let store = MemoryContentStore::new();
+        for (typings, last) in [
+            (vec![ByValue, ByValue, Declared], Some(2)),
+            (vec![Declared, ByValue, Declared], Some(2)),
+            (vec![ByValue, Declared, ByValue], Some(3)),
+            (vec![Declared, Declared], None),
+        ] {
+            let head = head_of(&store, &typings).await;
+            let walk = collect_first_parent_cids_with_split_mode(&store, &head, 0)
+                .await
+                .unwrap();
+            assert_eq!(walk.last_by_value_t, last, "{typings:?}");
+        }
     }
 
     #[cfg(feature = "credential")]

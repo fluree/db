@@ -69,6 +69,11 @@ Notes:
 Supported:
 - `parallelism` (default 4)
 - `cacheMaxMb` (supports `ConfigurationValue`)
+- `cacheDictionaryMaxMb` (supports `ConfigurationValue`): on encrypted storage,
+  the part of `cacheMaxMb` that dictionary packs may hold decrypted whole
+  (default 60%, at most 90%), given back to the leaflet cache if the data
+  cannot use it; see
+  [Storage Encryption](../security/encryption.md#performance-considerations)
 - `queryResultCacheMaxMb` (supports `ConfigurationValue`): ceiling for [cached query answers](../query/result-cache.md), in addition to `cacheMaxMb`. Default 10% of `cacheMaxMb`; `0` disables. Nothing is allocated until a query opts in
 - `indexStorage` (required): reference to a `Storage` node
 - `commitStorage` (optional): reference to a `Storage` node
@@ -301,6 +306,7 @@ carry an explicit storage identifier.
 Rust supports the tiered `commitStorage` + `indexStorage` format via `FlureeBuilder::from_json_ld()` / `build_client()`.
 Internally, Rust routes:
 - `.../commit/...` and `.../txn/...` → commit storage
+- `@retention/...` (retention records, which commits do not rebuild) → commit storage
 - everything else → index storage
 
 **S3 only today.** The routing itself (`TieredStorage`) is backend-agnostic, but

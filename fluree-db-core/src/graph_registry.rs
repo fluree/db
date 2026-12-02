@@ -200,13 +200,23 @@ pub struct GraphDrop {
 }
 
 /// Wire form of a root's graph drops (`IndexRoot::graph_drops` in
-/// `fluree-db-binary-index`): `u32` count, then per graph
-/// `g_id: u16`, `floor: i64`, `revived: u8 presence + i64`, all little-endian.
-/// Shared by both FIR6 decoders.
-pub fn encode_graph_drops(drops: &[(GraphId, GraphDrop)], buf: &mut Vec<u8>) {
+/// `fluree-db-binary-index`): `u32` count, then per graph `g_id` (16 bits in
+/// `main`'s v2 roots, 32 in v5: `width`), `floor: i64`, `revived: u8
+/// presence + i64`, all little-endian. Shared by both FIR6 decoders.
+pub fn encode_graph_drops(
+    drops: &[(GraphId, GraphDrop)],
+    width: crate::stats_wire::GraphWidth,
+    buf: &mut Vec<u8>,
+) {
     buf.extend_from_slice(&(drops.len() as u32).to_le_bytes());
     for (g_id, drop) in drops {
-        buf.extend_from_slice(&g_id.to_le_bytes());
+        match width {
+            crate::stats_wire::GraphWidth::Narrow => {
+                let narrow = u16::try_from(*g_id).expect("main's layout holds 16-bit graph ids");
+                buf.extend_from_slice(&narrow.to_le_bytes());
+            }
+            crate::stats_wire::GraphWidth::Wide => buf.extend_from_slice(&g_id.to_le_bytes()),
+        }
         buf.extend_from_slice(&drop.floor.to_le_bytes());
         match drop.revived {
             Some(t) => {
@@ -225,8 +235,13 @@ pub fn encode_graph_drops(drops: &[(GraphId, GraphDrop)], buf: &mut Vec<u8>) {
 pub fn decode_graph_drops(
     data: &[u8],
     pos: &mut usize,
+    width: crate::stats_wire::GraphWidth,
 ) -> std::io::Result<Vec<(GraphId, GraphDrop)>> {
-    const ENTRY_LEN: usize = 2 + 8 + 1 + 8;
+    let g_len = match width {
+        crate::stats_wire::GraphWidth::Narrow => 2,
+        crate::stats_wire::GraphWidth::Wide => 4,
+    };
+    let entry_len = g_len + 8 + 1 + 8;
     let bad = |msg: &str| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -239,17 +254,23 @@ pub fn decode_graph_drops(
     let count = u32::from_le_bytes(count_bytes.try_into().expect("4 bytes")) as usize;
     *pos += 4;
     let body = data
-        .get(*pos..*pos + count.saturating_mul(ENTRY_LEN))
+        .get(*pos..*pos + count.saturating_mul(entry_len))
         .ok_or_else(|| bad("truncated entries"))?;
     let mut drops: Vec<(GraphId, GraphDrop)> = Vec::with_capacity(count);
-    for entry in body.chunks_exact(ENTRY_LEN) {
-        let g_id = u16::from_le_bytes([entry[0], entry[1]]);
-        let floor = i64::from_le_bytes(entry[2..10].try_into().expect("8 bytes"));
-        let revived = match entry[10] {
+    for entry in body.chunks_exact(entry_len) {
+        let (g_id, rest) = entry.split_at(g_len);
+        let g_id = match width {
+            crate::stats_wire::GraphWidth::Narrow => {
+                GraphId::from(u16::from_le_bytes(g_id.try_into().expect("2 bytes")))
+            }
+            crate::stats_wire::GraphWidth::Wide => {
+                u32::from_le_bytes(g_id.try_into().expect("4 bytes"))
+            }
+        };
+        let floor = i64::from_le_bytes(rest[0..8].try_into().expect("8 bytes"));
+        let revived = match rest[8] {
             0 => None,
-            1 => Some(i64::from_le_bytes(
-                entry[11..19].try_into().expect("8 bytes"),
-            )),
+            1 => Some(i64::from_le_bytes(rest[9..17].try_into().expect("8 bytes"))),
             other => return Err(bad(&format!("revived presence byte {other}"))),
         };
         if drops.last().is_some_and(|(last, _)| *last >= g_id) {
@@ -700,16 +721,22 @@ impl GraphRegistry {
     pub fn merge_graph_drops_by_iri(&mut self, other: &GraphRegistry) {
         let drops: Vec<(GraphId, GraphDrop)> = other
             .graph_drops()
-            .filter_map(|(g_id, drop)| {
-                let ours = if g_id == DEFAULT_GRAPH_ID {
-                    DEFAULT_GRAPH_ID
-                } else {
-                    self.assigned_graph_id(other.iri_for_graph_id(g_id)?)?
-                };
-                drop_may_take(ours).then_some((ours, drop))
-            })
+            .filter_map(|(g_id, drop)| Some((self.droppable_graph_of(other, g_id)?, drop)))
             .collect();
         self.merge_graph_drops(drops);
+    }
+
+    /// `other`'s graph `g_id` as this registry numbers it, for a drop record:
+    /// matched by IRI, the default graph (which has none) as itself. `None`
+    /// when this registry does not register it, or registers it as a system
+    /// graph.
+    pub fn droppable_graph_of(&self, other: &GraphRegistry, g_id: GraphId) -> Option<GraphId> {
+        let ours = if g_id == DEFAULT_GRAPH_ID {
+            DEFAULT_GRAPH_ID
+        } else {
+            self.assigned_graph_id(other.iri_for_graph_id(g_id)?)?
+        };
+        drop_may_take(ours).then_some(ours)
     }
 
     /// Replace the drop records, as an index root or another registry for the
@@ -1000,9 +1027,9 @@ mod tests {
         let txn_meta = txn_meta_graph_iri("test:a");
         let config = config_graph_iri("test:a");
         let entries = vec![
-            (1u16, txn_meta.as_str()),
-            (2u16, config.as_str()),
-            (3u16, "http://example.org/g1"),
+            (1u32, txn_meta.as_str()),
+            (2u32, config.as_str()),
+            (3u32, "http://example.org/g1"),
         ];
         let reg = GraphRegistry::seed_from_entries(&entries).unwrap();
 
@@ -1023,14 +1050,14 @@ mod tests {
     #[test]
     fn test_seed_from_entries_single_gid1() {
         let txn_meta = txn_meta_graph_iri("test:a");
-        let entries = vec![(1u16, txn_meta.as_str())];
+        let entries = vec![(1u32, txn_meta.as_str())];
         let reg = GraphRegistry::seed_from_entries(&entries).unwrap();
         assert_eq!(reg.next_id(), FIRST_USER_GRAPH_ID);
     }
 
     #[test]
     fn test_seed_from_entries_rejects_gid0() {
-        let entries = vec![(0u16, "bad")];
+        let entries = vec![(0u32, "bad")];
         let err = GraphRegistry::seed_from_entries(&entries).unwrap_err();
         assert!(err.to_string().contains("g_id=0"));
     }

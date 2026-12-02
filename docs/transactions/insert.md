@@ -374,16 +374,24 @@ Inline `@annotation` queries return one row per occurrence.
 }
 ```
 
+**Triple terms as values:** a value whose `@id` is the node of one triple stores that triple term, without asserting or reifying the triple (see [Triple terms as values](../concepts/edge-annotations.md#triple-terms-as-values)):
+
+```json
+{
+  "@id": "ex:doc",
+  "ex:mentions": { "@id": { "@id": "ex:alice", "ex:knows": { "@id": "ex:bob" } } }
+}
+```
+
 **Deferred shapes** error with explicit messages:
 
 - Annotations on list-occurrence triples (`@list` membership).
-- Reifiers for unasserted triples (`@reifies` must point at an asserted edge).
-- Multi-triple `@reifies` (more than one predicate-object pair under `@reifies`).
+- More than one predicate-object pair in one `@reifies` block (use an array of blocks to
+  reify several triples).
 - Annotation-of-annotation (nested `@annotation` inside an annotation body).
-- `@reifies` on the insert side (use the inline `@annotation` form instead).
 - Hand-authored mention of the [reserved system predicates](../reference/vocabulary.md#edge-annotation-predicates-reserved) that back annotations (compact or full IRI form).
 
-For the full surface — including SPARQL 1.2 / RDF 1.2 annotation tails (`{| |}`), the named reifier (`~`), the cardinality / multiplicity contract, anonymous vs explicit-IRI lifecycle, and named-graph behavior — see the [Edge annotations concept doc](../concepts/edge-annotations.md). For cascade semantics when a base edge or annotation metadata is removed, see [Retractions](retractions.md).
+For the full surface — including SPARQL 1.2 / RDF 1.2 annotation tails (`{| |}`), the named reifier (`~`), the cardinality / multiplicity contract, anonymous vs explicit-IRI lifecycle, and named-graph behavior — see the [Edge annotations concept doc](../concepts/edge-annotations.md). For what a retraction leaves, and the LPG-mode cascade, see [Retractions](retractions.md#edge-annotation-cascade).
 
 ## Named graphs in JSON-LD
 
@@ -435,7 +443,7 @@ GRAPH <http://example.org/graphs/hr> {
 
 A body with graph blocks is read as TriG even when sent as `text/turtle`. From the CLI, `fluree insert -f data.trig` does the same. See [Turtle and TriG](turtle.md) for the syntax, the TriG rules, and querying named graphs.
 
-A list, a Turtle `( … )` or the same list written out as `rdf:first` / `rdf:rest` triples over the document's own blank nodes (N-Triples has no `( … )`), is stored as a JSON-LD `@list` is. A second list on one subject and property, or one whose cells carry other triples, is stored as its triples.
+A list, a Turtle `( … )` or the same list written out as `rdf:first` / `rdf:rest` triples over the document's own blank nodes (N-Triples has no `( … )`), is stored as a JSON-LD `@list` is. A subject can hold several lists on one property; each keeps its own members in order. A list whose cells carry other triples is stored as its triples. A list may hold lists, `((1 2) 3)` or a `@list` inside a `@list`, and is stored as one list (see [Lists](../concepts/lists.md)).
 
 Inserting a list that a subject and property already hold, the same members in the same order, restates it, as inserting a stored fact does. A different list is a second list on the property, beside the first. To replace a list, upsert it.
 

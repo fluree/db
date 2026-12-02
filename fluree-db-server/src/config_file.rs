@@ -66,6 +66,7 @@ pub struct ServerFileConfig {
     pub graphql_max_depth: Option<usize>,
     pub graphql_max_complexity: Option<usize>,
     pub cache_max_mb: Option<usize>,
+    pub cache_dictionary_max_mb: Option<usize>,
     pub disk_cache_max_mb: Option<usize>,
     pub query_result_cache_max_mb: Option<usize>,
 
@@ -136,8 +137,21 @@ pub struct IndexingFileConfig {
     /// How often to re-sweep for stalled ledgers, in seconds. `0` disables the
     /// re-sweep; the start-up sweep always runs.
     pub indexer_catchup_interval_secs: Option<u64>,
+    /// Directory index builds stage in; see `--index-staging-dir`.
+    pub index_staging_dir: Option<String>,
+    /// How often to sweep storage for instance folders no ledger references,
+    /// in seconds. `0` never does.
+    pub orphan_sweep_interval_secs: Option<u64>,
+    /// How often to reconcile each ledger's commit and transaction files in
+    /// the background, in seconds. `0` never does.
+    pub garbage_reconcile_interval_secs: Option<u64>,
+    /// How often the retention worker runs a pass over TTL-enabled ledgers,
+    /// in seconds.
+    pub retention_interval_secs: Option<u64>,
     /// Keep BM25 full-text indexes current automatically.
     pub bm25_auto_sync: Option<bool>,
+    /// Maintain registered reasoning indexes automatically (default false).
+    pub reasoning_index_auto_refresh: Option<bool>,
     /// Old index versions to retain before GC.
     pub gc_max_old_indexes: Option<u32>,
     /// Minimum age in minutes before an index version can be collected.
@@ -439,14 +453,20 @@ pub const CONFIG_FILE_ARG_IDS: &[&str] = &[
     "query_refresh_enabled",
     "query_refresh_ttl_ms",
     "cache_max_mb",
+    "cache_dictionary_max_mb",
     "disk_cache_max_mb",
     "query_result_cache_max_mb",
     "iceberg_local_roots",
     "indexing_enabled",
     "bm25_auto_sync",
+    "reasoning_index_auto_refresh",
     "reindex_min_bytes",
     "reindex_max_bytes",
     "indexer_catchup_interval_secs",
+    "index_staging_dir",
+    "orphan_sweep_interval_secs",
+    "garbage_reconcile_interval_secs",
+    "retention_interval_secs",
     "gc_max_old_indexes",
     "gc_min_time_mins",
     "gc_hard_max_old_indexes",
@@ -578,6 +598,11 @@ pub fn apply_to_server_config(
             config.cache_max_mb = Some(v);
         }
     }
+    if is_default("cache_dictionary_max_mb") {
+        if let Some(v) = file.cache_dictionary_max_mb {
+            config.cache_dictionary_max_mb = Some(v);
+        }
+    }
     if is_default("disk_cache_max_mb") {
         if let Some(v) = file.disk_cache_max_mb {
             config.disk_cache_max_mb = Some(v);
@@ -615,6 +640,11 @@ pub fn apply_to_server_config(
                 config.indexing_enabled = v;
             }
         }
+        if is_default("reasoning_index_auto_refresh") {
+            if let Some(v) = idx.reasoning_index_auto_refresh {
+                config.reasoning_index_auto_refresh = v;
+            }
+        }
         if is_default("bm25_auto_sync") {
             if let Some(v) = idx.bm25_auto_sync {
                 config.bm25_auto_sync = v;
@@ -633,6 +663,26 @@ pub fn apply_to_server_config(
         if is_default("indexer_catchup_interval_secs") {
             if let Some(v) = idx.indexer_catchup_interval_secs {
                 config.indexer_catchup_interval_secs = v;
+            }
+        }
+        if is_default("index_staging_dir") {
+            if let Some(ref v) = idx.index_staging_dir {
+                config.index_staging_dir = Some(PathBuf::from(v));
+            }
+        }
+        if is_default("orphan_sweep_interval_secs") {
+            if let Some(v) = idx.orphan_sweep_interval_secs {
+                config.orphan_sweep_interval_secs = v;
+            }
+        }
+        if is_default("garbage_reconcile_interval_secs") {
+            if let Some(v) = idx.garbage_reconcile_interval_secs {
+                config.garbage_reconcile_interval_secs = v;
+            }
+        }
+        if is_default("retention_interval_secs") {
+            if let Some(v) = idx.retention_interval_secs {
+                config.retention_interval_secs = v;
             }
         }
         if is_default("gc_max_old_indexes") {
@@ -1181,6 +1231,58 @@ mod tests {
         }
     }
 
+    /// The dictionary allowance comes from the config file unless the
+    /// command line sets it.
+    #[test]
+    fn the_dictionary_allowance_settles_by_source() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[server]\ncache_dictionary_max_mb = 3000\n").unwrap();
+        let section = load_config(&path).unwrap().server.unwrap();
+        for (args, expected) in [
+            (vec!["fluree-server"], Some(3000)),
+            (
+                vec!["fluree-server", "--cache-dictionary-max-mb", "1000"],
+                Some(1000),
+            ),
+        ] {
+            let matches = ServerConfig::command().try_get_matches_from(args).unwrap();
+            let mut config = ServerConfig::from_arg_matches(&matches).unwrap();
+            apply_to_server_config(&section, &mut config, &matches);
+            assert_eq!(config.cache_dictionary_max_mb, expected);
+        }
+    }
+
+    /// The index staging directory comes from `[server.indexing]` unless the
+    /// command line sets it.
+    #[test]
+    fn the_index_staging_dir_settles_by_source() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[server.indexing]\nindex_staging_dir = \"/from/file\"\n",
+        )
+        .unwrap();
+        let section = load_config(&path).unwrap().server.unwrap();
+        for (args, expected) in [
+            (vec!["fluree-server"], "/from/file"),
+            (
+                vec!["fluree-server", "--index-staging-dir", "/from/flag"],
+                "/from/flag",
+            ),
+        ] {
+            let matches = ServerConfig::command().try_get_matches_from(args).unwrap();
+            let mut config = ServerConfig::from_arg_matches(&matches).unwrap();
+            apply_to_server_config(&section, &mut config, &matches);
+            assert_eq!(config.index_staging_dir, Some(PathBuf::from(expected)));
+        }
+    }
+
     /// An explicit `--config-file` is loaded (it was once ignored with a
     /// warning), and one that doesn't exist is an error.
     #[test]
@@ -1309,6 +1411,7 @@ ttl_ms = 200
 
 [server.indexing]
 enabled = true
+reasoning_index_auto_refresh = true
 reindex_min_bytes = 200000
 reindex_max_bytes = 2000000
 gc_max_old_indexes = 3
@@ -1339,6 +1442,7 @@ default_policy_class = "ex:DefaultPolicy"
 
         let idx = server.indexing.unwrap();
         assert_eq!(idx.enabled, Some(true));
+        assert_eq!(idx.reasoning_index_auto_refresh, Some(true));
         assert_eq!(idx.reindex_min_bytes, Some(200_000));
         assert_eq!(idx.reindex_max_bytes, Some(2_000_000));
         assert_eq!(idx.gc_max_old_indexes, Some(3));
@@ -1399,8 +1503,13 @@ default_policy_class = "ex:DefaultPolicy"
                 enabled: Some(false),
                 reindex_min_bytes: Some(100_000),
                 indexer_catchup_interval_secs: None,
+                index_staging_dir: None,
+                orphan_sweep_interval_secs: None,
+                garbage_reconcile_interval_secs: None,
+                retention_interval_secs: None,
                 reindex_max_bytes: Some(1_000_000),
                 bm25_auto_sync: None,
+                reasoning_index_auto_refresh: None,
                 gc_max_old_indexes: Some(5),
                 gc_min_time_mins: None,
                 gc_hard_max_old_indexes: None,
@@ -1414,8 +1523,13 @@ default_policy_class = "ex:DefaultPolicy"
                 enabled: Some(true),
                 reindex_min_bytes: None, // should NOT override
                 indexer_catchup_interval_secs: None,
+                index_staging_dir: None,
+                orphan_sweep_interval_secs: None,
+                garbage_reconcile_interval_secs: None,
+                retention_interval_secs: None,
                 reindex_max_bytes: None, // should NOT override
                 bm25_auto_sync: None,
+                reasoning_index_auto_refresh: None,
                 gc_max_old_indexes: None, // should NOT override
                 gc_min_time_mins: None,
                 gc_hard_max_old_indexes: Some(40),

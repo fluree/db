@@ -81,6 +81,21 @@ pub(crate) fn procedure_call_query(
     // the full catalog unfiltered — the same as today's behavior.
     let policy = policy.filter(|p| !p.is_root());
 
+    // Labels come from the class union; one the index keeps in its store
+    // that could not be read is unknown, not empty.
+    if matches!(name.as_str(), "db.labels" | "db.schema.visualization")
+        && snapshot.needs_class_union()
+    {
+        return Err(ApiError::cypher(
+            format!(
+                "procedure `{}` needs the ledger's class statistics, which could not be read \
+                 from the index; retry once storage is reachable",
+                call.name
+            ),
+            Vec::new(),
+        ));
+    }
+
     let (columns, rows): (&[&str], Vec<Vec<Expr>>) = match name.as_str() {
         "db.labels" => {
             require_no_args(call)?;
@@ -437,7 +452,7 @@ fn meta_data_rows(
 /// Mirror of the runtime-stats flake filter: commit metadata and txn-meta
 /// graph flakes are not part of the user's property graph.
 fn meta_include(flake: &fluree_db_core::Flake) -> bool {
-    if flake.s.namespace_code == fluree_vocab::namespaces::FLUREE_COMMIT {
+    if fluree_db_core::commit_subject::is_commit_sid(&flake.s) {
         return false;
     }
     if let Some(g) = &flake.g {
@@ -515,13 +530,17 @@ struct SchemaNames {
 /// Render a class/predicate SID back to the identifier a Cypher user would
 /// write: term overrides reversed, `@vocab` prefix stripped, otherwise the
 /// full IRI. `None` for Fluree system vocabulary (commit metadata,
-/// edge-annotation reifiers, …) — not part of the user's property graph.
+/// edge-annotation reifiers, …) and for `rdf:reifies`, the link an
+/// annotation's reifier holds — not part of the user's property graph.
 fn display_name(
     sid: &Sid,
     snapshot: &LedgerSnapshot,
     vocab: Option<&str>,
     overrides: &HashMap<String, String>,
 ) -> Option<String> {
+    if fluree_db_core::is_rdf_reifies(sid) {
+        return None;
+    }
     let iri = snapshot.decode_sid(sid)?;
     if iri.starts_with("https://ns.flur.ee/") {
         return None;

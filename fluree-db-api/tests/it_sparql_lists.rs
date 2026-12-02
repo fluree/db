@@ -15,7 +15,7 @@ PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 ";
 
 async fn ledger_with(fluree: &fluree_db_api::Fluree, name: &str, ttl: &str) -> LedgerState {
-    let ledger = support::genesis_ledger(fluree, &format!("it/sparql-lists/{name}"));
+    let ledger = support::genesis_ledger(fluree, &format!("it/sparql-lists/{name}")).await;
     fluree
         .insert_turtle(
             ledger,
@@ -132,6 +132,73 @@ async fn indexed_ledger_with(fluree: &fluree_db_api::Fluree, name: &str, ttl: &s
         !ledger.novelty.has_list_meta,
         "{name}: novelty holds no list"
     );
+    ledger
+}
+
+/// `ledger` with `owner ex:items` a list of `members` stored as its
+/// `rdf:first`/`rdf:rest` triples. A transaction stores a chain of its own
+/// plain cells as a list, so the cells are written after the edge that names
+/// them, as an earlier release could leave them.
+async fn with_stored_chain(
+    fluree: &fluree_db_api::Fluree,
+    ledger: LedgerState,
+    owner: &str,
+    members: &[&str],
+) -> LedgerState {
+    let ttl = |body: &str| {
+        format!(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n{body}"
+        )
+    };
+    let ledger = fluree
+        .insert_turtle(ledger, &ttl(&format!("{owner} ex:items _:head .")))
+        .await
+        .expect("insert the edge")
+        .ledger;
+    let head = rows(
+        fluree,
+        &ledger,
+        &format!("SELECT ?h WHERE {{ {owner} ex:items ?h FILTER(isBlank(?h)) }}"),
+    )
+    .await;
+    let head = head[0][0]
+        .as_str()
+        .expect("the edge's blank node")
+        .to_string();
+    let cells: Vec<String> = (0..members.len())
+        .map(|k| {
+            if k == 0 {
+                head.clone()
+            } else {
+                format!("_:cell{k}")
+            }
+        })
+        .collect();
+    let body: String = members
+        .iter()
+        .enumerate()
+        .map(|(k, member)| {
+            let rest = cells.get(k + 1).map_or("rdf:nil", String::as_str);
+            format!("{} rdf:first {member} ; rdf:rest {rest} .\n", cells[k])
+        })
+        .collect();
+    let ledger = fluree
+        .insert_turtle(ledger, &ttl(&body))
+        .await
+        .expect("insert the cells")
+        .ledger;
+    // Outside the RDF view, a compact list has no cells to match.
+    let firsts = support::query_sparql(
+        fluree,
+        &ledger,
+        &format!("{PREFIXES}SELECT ?v WHERE {{ {head} rdf:first ?v }}"),
+    )
+    .await
+    .expect("query")
+    .to_jsonld(&ledger.snapshot)
+    .expect("to_jsonld");
+    assert_eq!(firsts, json!([[members[0]]]), "stored as triples");
     ledger
 }
 
@@ -303,6 +370,59 @@ async fn construct_writes_a_list_as_a_collection() {
         json!([{"@id": "ex:s", "ex:items": {"@list": [1, 2, 3]}}]),
         "{graph}"
     );
+}
+
+/// Lists on one property are apart in the view, from novelty and from the
+/// index: each its own head and cells, a collection pattern matched within
+/// one list, and CONSTRUCT writing each as its own collection.
+#[tokio::test]
+async fn lists_on_one_property_are_apart() {
+    use fluree_db_api::format::{format_results_string, FormatterConfig};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ttl = "ex:s ex:items (1 2), (3 1) .";
+    for ledger in [
+        ledger_with(&fluree, "apart", ttl).await,
+        indexed_ledger_with(&fluree, "apart-indexed", ttl).await,
+    ] {
+        let heads = rows(&fluree, &ledger, "SELECT ?h WHERE { ex:s ex:items ?h }").await;
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads.iter().all(is_blank), "{heads:?}");
+        let pairs = rows(
+            &fluree,
+            &ledger,
+            "SELECT ?x ?y WHERE { ex:s ex:items (?x ?y) }",
+        )
+        .await;
+        assert_eq!(pairs, [json!([1, 2]), json!([3, 1])]);
+        let triples = rows(
+            &fluree,
+            &ledger,
+            "SELECT ?x WHERE { ex:s ex:items (?x ?y ?z) }",
+        )
+        .await;
+        assert!(triples.is_empty(), "no list has three members: {triples:?}");
+        let seconds = rows(
+            &fluree,
+            &ledger,
+            "SELECT ?x WHERE { ex:s ex:items/rdf:rest/rdf:first ?x }",
+        )
+        .await;
+        assert_eq!(seconds, [json!([1]), json!([2])]);
+
+        let query = format!("{PREFIXES}CONSTRUCT {{ ?s ?p ?o }} WHERE {{ ?s ?p ?o }}");
+        let result = rdf_query(&fluree, &ledger, &query)
+            .await
+            .expect("construct");
+        let ttl = format_results_string(
+            &result,
+            &result.context,
+            &ledger.snapshot,
+            &FormatterConfig::turtle(),
+        )
+        .expect("turtle");
+        assert!(ttl.contains("( 1 2 )") && ttl.contains("( 3 1 )"), "{ttl}");
+    }
 }
 
 /// Lists on several predicates are met in the same order by every request,
@@ -547,7 +667,7 @@ async fn a_chain_written_out_is_stored_as_a_list() {
         _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .
         _:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .
         ";
-    let ledger = support::genesis_ledger(&fluree, "it/sparql-lists/chain");
+    let ledger = support::genesis_ledger(&fluree, "it/sparql-lists/chain").await;
     let ledger = fluree
         .insert_turtle(ledger, chain)
         .await
@@ -582,8 +702,8 @@ async fn a_chain_written_out_is_stored_as_a_list() {
     );
 }
 
-/// A `( … )` an update writes is stored compactly when it is the first list
-/// on its property, and as triples beside one.
+/// A `( … )` an update writes is stored compactly, beside a list its
+/// property holds as well.
 #[tokio::test]
 async fn insert_data_writes_a_list() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -596,6 +716,11 @@ async fn insert_data_writes_a_list() {
     );
     let ledger = update(&fluree, ledger, "INSERT DATA { ex:t ex:items (3 4) }").await;
     assert_eq!(lists(&ledger, "t").await, [vec![1, 2], vec![3, 4]]);
+    assert_eq!(
+        values(&fluree, &ledger, "ex:t").await,
+        [json!(1), json!(2), json!(3), json!(4)],
+        "compact"
+    );
     let all = rows(&fluree, &ledger, "SELECT ?s ?p ?o WHERE { ?s ?p ?o }").await;
     assert_eq!(all.len(), 1 + 2 * (1 + 2 * 2), "{all:?}");
 }
@@ -795,7 +920,7 @@ async fn allowing_all_but(
     .expect("policy")
 }
 
-/// A second list on one subject and property is stored as its triples, and a
+/// A list whose cell carries another triple is stored as its triples, and a
 /// change to its cells, wherever along the list, is judged as a change to the
 /// owner's property.
 #[tokio::test]
@@ -810,7 +935,11 @@ async fn a_change_to_a_stored_cell_is_judged_as_its_owners() {
     let ledger = update(
         &fluree,
         ledger,
-        "INSERT DATA { ex:s ex:items (3 4) . ex:t ex:tags (7 8) }",
+        "INSERT DATA { \
+         ex:s ex:items _:a . _:a rdf:first 3 ; rdf:rest _:b ; ex:note 0 . \
+         _:b rdf:first 4 ; rdf:rest rdf:nil . \
+         ex:t ex:tags _:c . _:c rdf:first 7 ; rdf:rest _:d ; ex:note 0 . \
+         _:d rdf:first 8 ; rdf:rest rdf:nil }",
     )
     .await;
     let policy = allowing_all_but(
@@ -977,11 +1106,10 @@ async fn whole_graph_counts_add_the_list_triples() {
     assert_eq!(grouped, by_predicate(3, 2, 1, 6));
 }
 
-/// A JSON-LD crawl reads a list stored as `rdf:first`/`rdf:rest` triples as
-/// its members, as it reads a compact list: one whose head carries another
-/// property, and a second list on the property.
+/// A JSON-LD crawl wraps a list stored as `rdf:first`/`rdf:rest` triples
+/// separately from a compact list on the same property.
 #[tokio::test]
-async fn jsonld_reads_a_list_stored_as_triples_as_its_members() {
+async fn jsonld_preserves_lists_stored_as_triples() {
     let fluree = FlureeBuilder::memory().build_memory();
     let id = "it/sparql-lists/stored-as-triples:main";
     let ctx = json!({"ex": "http://example.org/"});
@@ -1006,21 +1134,10 @@ async fn jsonld_reads_a_list_stored_as_triples_as_its_members() {
                 .clone()
         }
     };
-    let ids = |ids: &[&str]| json!(ids.iter().map(|i| json!({"@id": i})).collect::<Vec<_>>());
+    let ids =
+        |ids: &[&str]| json!({"@list": ids.iter().map(|i| json!({"@id": i})).collect::<Vec<_>>()});
     let ledger = fluree.create_ledger(id).await.expect("create");
-    let ledger = fluree
-        .insert_turtle(
-            ledger,
-            "@prefix ex: <http://example.org/> .
-             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-             ex:c ex:items _:h .
-             _:h rdf:first ex:A ; rdf:rest _:b ; ex:note \"x\" .
-             _:b rdf:first ex:B ; rdf:rest _:c .
-             _:c rdf:first ex:C ; rdf:rest rdf:nil .",
-        )
-        .await
-        .expect("insert")
-        .ledger;
+    let ledger = with_stored_chain(&fluree, ledger, "ex:c", &["ex:A", "ex:B", "ex:C"]).await;
     assert_eq!(items(ledger.clone()).await, ids(&["ex:A", "ex:B", "ex:C"]));
 
     // Each list in its order; two lists on a property in no set order.
@@ -1031,8 +1148,8 @@ async fn jsonld_reads_a_list_stored_as_triples_as_its_members() {
         .ledger;
     let got = items(ledger).await;
     assert!(
-        got == ids(&["ex:A", "ex:B", "ex:C", "ex:X", "ex:Y"])
-            || got == ids(&["ex:X", "ex:Y", "ex:A", "ex:B", "ex:C"]),
+        got == json!([ids(&["ex:A", "ex:B", "ex:C"]), ids(&["ex:X", "ex:Y"])])
+            || got == json!([ids(&["ex:X", "ex:Y"]), ids(&["ex:A", "ex:B", "ex:C"])]),
         "{got}"
     );
 }
@@ -1060,15 +1177,14 @@ async fn a_crawl_reads_a_list_stored_as_triples_from_the_index_or_novelty() {
             .expect("to_jsonld")
         }
     };
-    let chain = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-        ex:c ex:items _:h .
-        _:h rdf:first ex:A ; rdf:rest _:t ; ex:note \"x\" .
-        _:t rdf:first ex:B ; rdf:rest rdf:nil .";
-
-    let indexed = indexed_ledger_with(&fluree, "crawl-indexed-chain", chain).await;
+    let id = "it/sparql-lists/crawl-indexed-chain:main";
+    let ledger = fluree.create_ledger(id).await.expect("create");
+    with_stored_chain(&fluree, ledger, "ex:c", &["ex:A", "ex:B"]).await;
+    support::rebuild_and_publish_index(&fluree, id).await;
+    let indexed = fluree.ledger(id).await.expect("reload");
     assert_eq!(
         crawl(indexed, "ex:c").await["ex:items"],
-        json!([{"@id": "ex:A"}, {"@id": "ex:B"}])
+        json!({"@list": [{"@id": "ex:A"}, {"@id": "ex:B"}]})
     );
 
     let ledger = indexed_ledger_with(
@@ -1082,17 +1198,10 @@ async fn a_crawl_reads_a_list_stored_as_triples_from_the_index_or_novelty() {
         addr["@id"].as_str().is_some_and(|id| id.starts_with("_:")),
         "a blank node, not a list: {addr}"
     );
-    let ledger = fluree
-        .insert_turtle(
-            ledger,
-            &format!("@prefix ex: <http://example.org/> .\n{chain}"),
-        )
-        .await
-        .expect("insert")
-        .ledger;
+    let ledger = with_stored_chain(&fluree, ledger, "ex:c", &["ex:A", "ex:B"]).await;
     assert_eq!(
         crawl(ledger, "ex:c").await["ex:items"],
-        json!([{"@id": "ex:A"}, {"@id": "ex:B"}])
+        json!({"@list": [{"@id": "ex:A"}, {"@id": "ex:B"}]})
     );
 }
 

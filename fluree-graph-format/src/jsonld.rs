@@ -288,10 +288,25 @@ pub fn format_jsonld_dataset(
     dataset: &Dataset,
     config: &JsonLdFormatConfig,
 ) -> Result<JsonValue, LiteralAsNode> {
+    format_jsonld_dataset_ordered(dataset, &[], config)
+}
+
+/// [`format_jsonld_dataset`], writing the graphs in `graph_order`, each a
+/// graph name or `None` for the default graph, whose nodes stand where it
+/// comes; graphs it leaves out follow, the default graph first.
+pub fn format_jsonld_dataset_ordered(
+    dataset: &Dataset,
+    graph_order: &[Option<Term>],
+    config: &JsonLdFormatConfig,
+) -> Result<JsonValue, LiteralAsNode> {
     let mut bnode_renamer = BlankNodeRenamer::new(config.blank_node_policy.clone());
     let shared = blank_nodes_in_several_graphs(dataset);
-    let mut nodes = graph_nodes(&dataset.default, config, &shared, &mut bnode_renamer)?;
-    for (name, graph) in &dataset.named {
+    let mut nodes = Vec::new();
+    for (name, graph) in crate::rdf_text::graphs_in_order(dataset, graph_order) {
+        let Some(name) = name else {
+            nodes.extend(graph_nodes(graph, config, &shared, &mut bnode_renamer)?);
+            continue;
+        };
         let mut node = Map::new();
         node.insert(
             "@id".to_string(),
@@ -350,6 +365,35 @@ fn graph_nodes<'g>(
     for (subj_key, subj_data) in subjects {
         let node = subj_data.into_jsonld_node(config, bnode_renamer, &reifiers, &collections)?;
         nodes.insert(subj_key, node);
+    }
+
+    // A reification of a triple the graph does not assert has no edge to
+    // annotate: its reifier names the triple with `@reifies`.
+    let asserted: std::collections::HashSet<&fluree_graph_ir::Triple> = graph.iter().collect();
+    for reification in graph.reifications() {
+        let triple = &reification.triple;
+        if asserted.contains(triple) {
+            continue;
+        }
+        let Term::Iri(p) = &triple.p else {
+            continue;
+        };
+        let mut block = Map::new();
+        block.insert(
+            "@id".to_string(),
+            JsonValue::String(term_to_subject_key(&triple.s, config, bnode_renamer)?),
+        );
+        block.insert(
+            config.compact_vocab_iri(p),
+            term_to_object(&triple.o, config, bnode_renamer),
+        );
+        let reifier = term_to_subject_key(&reification.reifier, config, bnode_renamer)?;
+        let node = nodes.entry(reifier.clone()).or_insert_with(|| {
+            let mut node = Map::new();
+            node.insert("@id".to_string(), JsonValue::String(reifier));
+            node
+        });
+        add_property(node, "@reifies", JsonValue::Object(block));
     }
 
     // Post-process: wrap single values in arrays if multicardinal_arrays is enabled
@@ -434,18 +478,23 @@ impl SubjectData {
             // Check if this predicate is a list (any triple has list_index)
             let is_list = triples.iter().any(|(idx, _)| idx.is_some());
 
-            // Handle rdf:type specially. `@type` holds only IRIs, so an
-            // annotated type, or a list, is written as an `rdf:type` property.
+            // Handle rdf:type specially. `@type` holds only IRIs and blank
+            // nodes and cannot carry an annotation, so an annotated type, a
+            // list, or one that is a literal or a triple term, is written as
+            // an `rdf:type` property.
             if pred_iri == dt_iri::RDF_TYPE && config.type_handling.use_at_type() {
                 let mut types = HashSet::new();
                 for (_, triple) in &triples {
-                    let rs = reifiers.get(triple);
-                    if rs.is_none() && !collections.heads.contains_key(&triple.o) {
+                    let reified = reifiers.get(triple);
+                    if reified.is_none()
+                        && matches!(triple.o, Term::Iri(_) | Term::BlankNode(_))
+                        && !collections.heads.contains_key(&triple.o)
+                    {
                         add_type_value(&mut node, &triple.o, config, bnode_renamer, &mut types);
                         continue;
                     }
                     let mut obj = collections.object(&triple.o, config, bnode_renamer);
-                    if let Some(rs) = rs {
+                    if let Some(rs) = reified {
                         obj = annotate(obj, rs, bnode_renamer, config)?;
                     }
                     let pred_key = config.compact_vocab_iri(&pred_iri);
@@ -566,7 +615,7 @@ fn term_to_subject_key(
     match term {
         Term::Iri(iri) => Ok(config.compact_id_iri(iri)),
         Term::BlankNode(id) => Ok(bnode_renamer.rename(id)),
-        Term::Literal { .. } => Err(LiteralAsNode),
+        Term::Literal { .. } | Term::TripleTerm(_) => Err(LiteralAsNode),
     }
 }
 
@@ -587,7 +636,57 @@ fn term_to_object(
             value,
             datatype,
             language,
-        } => format_literal(value, datatype, language.as_deref()),
+        } => {
+            let exact = language.is_none();
+            match exact.then(|| exact_native_value(value, datatype)).flatten() {
+                Some(typed) => typed,
+                None => format_literal(value, datatype, language.as_deref()),
+            }
+        }
+        // A JSON-LD-star embedded node, as query results write a term.
+        Term::TripleTerm(t) => {
+            let mut node = Map::new();
+            if let Ok(s) = term_to_subject_key(&t[0], config, bnode_renamer) {
+                node.insert("@id".to_string(), JsonValue::String(s));
+            }
+            if let Term::Iri(p) = &t[1] {
+                node.insert(
+                    config.compact_vocab_iri(p),
+                    term_to_object(&t[2], config, bnode_renamer),
+                );
+            }
+            json!({ "@id": node })
+        }
+    }
+}
+
+/// The value object for a number or boolean that JSON-LD would not read back
+/// as this literal from the bare value; `None` where the bare value reads
+/// back as it is. So an `xsd:double` holding `1.0` is written
+/// `{"@value": 1.0, "@type": "xsd:double"}`, and a number or boolean under
+/// another datatype keeps that datatype.
+///
+/// JSON-LD 1.1 API § 8.2.2 reads a bare number as an `xsd:double` when it has
+/// a fractional part or is at least 10^21 and as an `xsd:integer` otherwise,
+/// and a number under `xsd:double` as a double whatever its value.
+fn exact_native_value(value: &LiteralValue, datatype: &Datatype) -> Option<JsonValue> {
+    let iri = datatype.as_iri();
+    let typed = |value: JsonValue| Some(json!({"@value": value, "@type": iri}));
+    match value {
+        LiteralValue::Boolean(b) if iri != dt_iri::XSD_BOOLEAN => typed(json!(b)),
+        LiteralValue::Integer(i) if iri != dt_iri::XSD_INTEGER => typed(json!(i)),
+        LiteralValue::Double(d) if d.is_finite() => {
+            let reads_as_double = d.fract() != 0.0 || d.abs() >= 1e21;
+            match (iri == dt_iri::XSD_DOUBLE, reads_as_double) {
+                (true, true) => None,
+                (true, false) => typed(json!(d)),
+                (false, true) => typed(json!(d)),
+                // A whole number under another datatype reads back in its
+                // integer form, so the lexical form is written.
+                (false, false) => typed(json!(value.lexical())),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -595,10 +694,17 @@ fn term_to_object(
 fn format_literal(value: &LiteralValue, datatype: &Datatype, language: Option<&str>) -> JsonValue {
     // Handle language-tagged strings
     if let Some(lang) = language {
-        return json!({
-            "@value": literal_value_to_json(value),
-            "@language": lang
-        });
+        return match fluree_vocab::rdf::split_base_direction(lang) {
+            (lang, Some(direction)) => json!({
+                "@value": literal_value_to_json(value),
+                "@language": lang,
+                "@direction": direction
+            }),
+            (lang, None) => json!({
+                "@value": literal_value_to_json(value),
+                "@language": lang
+            }),
+        };
     }
 
     // Handle values with inferable types (output as plain JSON values)
@@ -668,7 +774,8 @@ fn add_type_value(
     let type_iri = match object {
         Term::Iri(iri) => config.compact_vocab_iri(iri),
         Term::BlankNode(id) => bnode_renamer.rename(id),
-        Term::Literal { .. } => return, // Types should be IRIs
+        // Written as an `rdf:type` property instead (see `into_jsonld_node`).
+        Term::Literal { .. } | Term::TripleTerm(_) => return,
     };
 
     match node.get_mut("@type") {
@@ -738,6 +845,51 @@ mod tests {
 
         graph.sort();
         graph
+    }
+
+    /// A number or boolean is bare only where JSON-LD reads the same literal
+    /// back: a whole double, and a value under another datatype, carry their
+    /// `@type`.
+    #[test]
+    fn a_number_or_boolean_keeps_its_datatype() {
+        let custom = Datatype::from_iri("http://example.org/dt");
+        let typed = |value, datatype: &Datatype| Term::Literal {
+            value,
+            datatype: datatype.clone(),
+            language: None,
+        };
+        let terms = [
+            Term::integer(3),
+            Term::double(2.5),
+            Term::double(1.0),
+            Term::double(1e21),
+            Term::boolean(true),
+            typed(LiteralValue::Integer(5), &custom),
+            typed(LiteralValue::Double(5.5), &custom),
+            typed(LiteralValue::Double(6.0), &custom),
+            typed(LiteralValue::Boolean(false), &custom),
+        ];
+        let config = JsonLdFormatConfig::default();
+        let mut renamer = BlankNodeRenamer::new(BlankNodePolicy::PreserveLabeled);
+        let written: Vec<JsonValue> = terms
+            .iter()
+            .map(|term| term_to_object(term, &config, &mut renamer))
+            .collect();
+        let (double, dt) = (dt_iri::XSD_DOUBLE, "http://example.org/dt");
+        assert_eq!(
+            written,
+            [
+                json!(3),
+                json!(2.5),
+                json!({"@value": 1.0, "@type": double}),
+                json!(1e21),
+                json!(true),
+                json!({"@value": 5, "@type": dt}),
+                json!({"@value": 5.5, "@type": dt}),
+                json!({"@value": "6.0E0", "@type": dt}),
+                json!({"@value": false, "@type": dt}),
+            ]
+        );
     }
 
     #[test]
@@ -918,6 +1070,22 @@ mod tests {
         let name = &result["@graph"][0]["http://xmlns.com/foaf/0.1/name"];
         assert_eq!(name["@value"], "Alicia");
         assert_eq!(name["@language"], "es");
+    }
+
+    /// A directional string's tag (`ar--rtl`) is written as its language
+    /// and its `@direction`: the tag itself is no valid `@language`.
+    #[test]
+    fn directional_string_writes_its_direction() {
+        let mut graph = Graph::new();
+        graph.add_triple(
+            Term::iri("http://example.org/s"),
+            Term::iri("http://example.org/p"),
+            Term::lang_string("مرحبا", "ar--rtl"),
+        );
+        let result = format_jsonld(&graph, &JsonLdFormatConfig::default()).unwrap();
+        let value = &result["@graph"][0]["http://example.org/p"];
+        assert_eq!(value["@language"], "ar", "{result}");
+        assert_eq!(value["@direction"], "rtl", "{result}");
     }
 
     #[test]

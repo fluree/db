@@ -110,6 +110,9 @@ struct Inner {
     budget_wait: Duration,
     register: MissRegister,
     counters: Counters,
+    /// Bumped by [`BrowserCasStorage::invalidate`]: a read begun before it
+    /// keeps nothing it brings.
+    epoch: AtomicU64,
 }
 
 /// Engine-facing storage for a browser peer. Cheap to clone; clones share
@@ -148,7 +151,22 @@ impl BrowserCasStorage {
                 budget_wait: config.budget_wait,
                 register: MissRegister::new(),
                 counters: Counters::default(),
+                epoch: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// Hold no block from here on, in memory or in the persistent cache:
+    /// a ledger's stored history changed in place (an erasure published, or
+    /// a purge rewrote its index), and blocks are cached under CIDs that do
+    /// not change with it. A read already under way serves its caller what
+    /// it brings and keeps none of it.
+    pub async fn invalidate(&self) {
+        self.inner.epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner.residency.invalidate();
+        let (reply, done) = oneshot::channel();
+        if self.inner.io.send(IoJob::CacheClear { reply }).is_ok() {
+            let _ = done.await;
         }
     }
 
@@ -196,16 +214,20 @@ impl BrowserCasStorage {
         self.inner.residency.begin_query()
     }
 
-    /// The canonical storage address for a CID under `ledger`, using this
+    /// The canonical storage address for a CID under `namespace`, using this
     /// storage's method. `None` for CIDs whose kind has no distinct address
     /// (the annotation arenas).
-    pub fn address_for(&self, ledger: &str, cid: &ContentId) -> Option<String> {
+    pub fn address_for(
+        &self,
+        namespace: &fluree_db_core::StorageNamespace,
+        cid: &ContentId,
+    ) -> Option<String> {
         let kind = cid.content_kind()?;
         Some(fluree_db_core::content_address(
             self.storage_method(),
             kind,
-            ledger,
-            &cid.digest_hex(),
+            namespace,
+            &cid.address_digest(),
         ))
     }
 
@@ -214,12 +236,16 @@ impl BrowserCasStorage {
     /// reads. This is the fetch half of the miss-register drain loop —
     /// hand it the CIDs from the drained wants. Returns per-CID failures;
     /// empty means everything is resident.
-    pub async fn fetch_cids<I>(&self, ledger: &str, cids: I) -> Vec<(ContentId, CoreError)>
+    pub async fn fetch_cids<I>(
+        &self,
+        namespace: &fluree_db_core::StorageNamespace,
+        cids: I,
+    ) -> Vec<(ContentId, CoreError)>
     where
         I: IntoIterator<Item = ContentId>,
     {
         let futures = cids.into_iter().map(|cid| async move {
-            let result = match self.address_for(ledger, &cid) {
+            let result = match self.address_for(namespace, &cid) {
                 Some(address) => self.load(&address).await.map(|_| ()),
                 None => Err(CoreError::storage(format!(
                     "CID {cid} has no addressable storage kind"
@@ -239,14 +265,14 @@ impl BrowserCasStorage {
     /// retry primitive, for callers that hold the ledger context.
     pub async fn fetch_wants<I>(
         &self,
-        ledger: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         wants: I,
         pins: &PinSet,
     ) -> Vec<(ContentId, CoreError)>
     where
         I: IntoIterator<Item = Want>,
     {
-        self.fetch_cids_pinned(ledger, wants.into_iter().map(|w| w.cid), pins)
+        self.fetch_cids_pinned(namespace, wants.into_iter().map(|w| w.cid), pins)
             .await
     }
 
@@ -254,7 +280,7 @@ impl BrowserCasStorage {
     /// CID into `pins` so it survives until the pin set drops.
     pub async fn fetch_cids_pinned<I>(
         &self,
-        ledger: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         cids: I,
         pins: &PinSet,
     ) -> Vec<(ContentId, CoreError)>
@@ -262,7 +288,7 @@ impl BrowserCasStorage {
         I: IntoIterator<Item = ContentId>,
     {
         let cids: Vec<ContentId> = cids.into_iter().collect();
-        let mut failures = self.fetch_cids(ledger, cids.clone()).await;
+        let mut failures = self.fetch_cids(namespace, cids.clone()).await;
         for cid in &cids {
             if failures.iter().any(|(failed, _)| failed == cid) {
                 continue;
@@ -370,6 +396,7 @@ impl BrowserCasStorage {
     }
 
     async fn fetch_into_residency(&self, cid: &ContentId, address: &str) -> Result<Arc<[u8]>> {
+        let epoch = self.inner.epoch.load(Ordering::SeqCst);
         if self.inner.cache_enabled {
             if let Some(bytes) = self.cache_get(cid).await {
                 // Re-verify a cache hit against its CID before trusting it.
@@ -388,7 +415,7 @@ impl BrowserCasStorage {
                         .fetch_add(1, Ordering::Relaxed);
                     let resident: Arc<[u8]> = Arc::from(&bytes[..]);
                     drop(bytes);
-                    return self.make_resident(cid, resident, None).await;
+                    return self.make_resident(cid, resident, None, epoch).await;
                 }
                 // Tampered or corrupt row: do not serve it. Fall through to
                 // the origin fetch, which verifies and (via make_resident's
@@ -436,7 +463,7 @@ impl BrowserCasStorage {
 
         let resident: Arc<[u8]> = Arc::from(&bytes[..]);
         drop(bytes);
-        self.make_resident(cid, resident, permit).await
+        self.make_resident(cid, resident, permit, epoch).await
     }
 
     /// Insert verified bytes into the residency tier and, for network
@@ -449,7 +476,12 @@ impl BrowserCasStorage {
         cid: &ContentId,
         bytes: Arc<[u8]>,
         permit: Option<WriteBehindPermit>,
+        epoch: u64,
     ) -> Result<Arc<[u8]>> {
+        // Read before an invalidation: served, not kept.
+        if self.inner.epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(bytes);
+        }
         if let Some(permit) = permit {
             // Driver gone → nothing to persist to (the dropped permit
             // credits the gauge); not a read failure.
@@ -632,25 +664,25 @@ impl ContentAddressedWrite for BrowserCasStorage {
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_alias: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> Result<ContentWriteResult> {
         self.inner
             .proxy
-            .content_write_bytes_with_hash(kind, ledger_alias, content_hash_hex, bytes)
+            .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
             .await
     }
 
     async fn content_write_bytes(
         &self,
         kind: ContentKind,
-        ledger_alias: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         bytes: &[u8],
     ) -> Result<ContentWriteResult> {
         self.inner
             .proxy
-            .content_write_bytes(kind, ledger_alias, bytes)
+            .content_write_bytes(kind, namespace, bytes)
             .await
     }
 }
@@ -694,6 +726,10 @@ pub(crate) mod tests {
     pub(crate) const API_BASE: &str = "http://origin.example/v1/fluree";
     pub(crate) const LEDGER: &str = "mydb:main";
 
+    pub(crate) fn ledger_namespace() -> fluree_db_core::StorageNamespace {
+        fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap()
+    }
+
     /// Shared state of the mock driver: canned objects by CID string, the
     /// persistent-cache contents, and observation logs.
     #[derive(Default)]
@@ -719,6 +755,8 @@ pub(crate) mod tests {
         pub sse_script: std::collections::VecDeque<Vec<Vec<u8>>>,
         /// Every SSE connect observed: `(url, headers)`.
         pub sse_log: Vec<(String, Vec<(&'static str, String)>)>,
+        /// Persistent-cache clears observed.
+        pub clears: usize,
     }
 
     fn cid_from_url(url: &str) -> String {
@@ -830,6 +868,12 @@ pub(crate) mod tests {
                             drop(permit);
                         });
                     }
+                    IoJob::CacheClear { reply } => {
+                        let mut s = state.lock().unwrap();
+                        s.cache.clear();
+                        s.clears += 1;
+                        let _ = reply.send(());
+                    }
                     IoJob::Shutdown => break,
                 }
             }
@@ -842,8 +886,8 @@ pub(crate) mod tests {
         let address = fluree_db_core::content_address(
             "proxy",
             ContentKind::IndexLeaf,
-            LEDGER,
-            &id.digest_hex(),
+            &ledger_namespace(),
+            &id.address_digest(),
         );
         (id, address, bytes)
     }
@@ -871,6 +915,49 @@ pub(crate) mod tests {
             residency_budget_bytes: 1024,
             ..Default::default()
         }
+    }
+
+    /// A refresh drops every block held, in memory and in the persistent
+    /// cache: a ledger's history changed in place under CIDs that stay. A
+    /// read under way across it serves its caller and keeps nothing.
+    #[tokio::test]
+    async fn invalidating_drops_held_blocks_and_what_reads_under_way_bring() {
+        let (id, address, bytes) = object(1, 16);
+        let (late, late_address, late_bytes) = object(2, 16);
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut s = state.lock().unwrap();
+            s.objects.insert(id.to_string(), (200, bytes.clone()));
+            s.objects
+                .insert(late.to_string(), (200, late_bytes.clone()));
+        }
+        let (storage, io, driver) = storage_with(&state, &config());
+
+        assert_eq!(storage.read_bytes(&address).await.unwrap(), bytes);
+        assert_eq!(storage.read_bytes(&address).await.unwrap(), bytes);
+        assert_eq!(state.lock().unwrap().fetch_log.len(), 1);
+        storage.invalidate().await;
+        assert!(!storage.residency().contains(&id));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.clears, 1);
+            assert!(s.cache.is_empty());
+        }
+        assert_eq!(storage.read_bytes(&address).await.unwrap(), bytes);
+        assert_eq!(state.lock().unwrap().fetch_log.len(), 2);
+
+        state.lock().unwrap().hold = Some(Duration::from_millis(200));
+        let reading = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.read_bytes(&late_address).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        storage.invalidate().await;
+        assert_eq!(reading.await.unwrap().unwrap(), late_bytes);
+        assert!(!storage.residency().contains(&late));
+        assert!(!state.lock().unwrap().puts.contains(&late.to_string()));
+        io.shutdown();
+        driver.await.expect("driver exits");
     }
 
     #[tokio::test]
@@ -1110,8 +1197,10 @@ pub(crate) mod tests {
         driver.await.unwrap();
     }
 
+    /// An object the server refuses reads as not found, and is not thereby
+    /// absent: whether it exists is not known.
     #[tokio::test]
-    async fn forbidden_maps_to_not_found_and_exists_is_false() {
+    async fn forbidden_maps_to_not_found_and_exists_is_unknown() {
         let (id, address, _bytes) = object(6, 8);
         let state = Arc::new(Mutex::new(MockState::default()));
         state
@@ -1122,7 +1211,11 @@ pub(crate) mod tests {
         let (storage, io, driver) = storage_with(&state, &config());
         let err = storage.read_bytes(&address).await.expect_err("403");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err:?}");
-        assert!(!storage.exists(&address).await.unwrap());
+        let unknown = storage.exists(&address).await.expect_err("unknown");
+        assert!(
+            !matches!(unknown, CoreError::NotFound(_)),
+            "got {unknown:?}"
+        );
         // Coalesced waiters see the same NotFound class.
         io.shutdown();
         driver.await.unwrap();
@@ -1382,7 +1475,9 @@ pub(crate) mod tests {
             .map(|(id, _, _)| id.clone())
             .chain([missing.0.clone()])
             .collect();
-        let failures = storage.fetch_cids_pinned(LEDGER, wants, &pins).await;
+        let failures = storage
+            .fetch_cids_pinned(&ledger_namespace(), wants, &pins)
+            .await;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].0, missing.0);
         assert!(matches!(failures[0].1, CoreError::NotFound(_)));
@@ -1417,7 +1512,8 @@ pub(crate) mod tests {
             .objects
             .insert(id.to_string(), (200, bytes.clone()));
         let (storage, io, driver) = storage_with(&state, &config());
-        let bridge = fluree_db_core::storage::content_store_for(storage.clone(), LEDGER);
+        let bridge =
+            fluree_db_core::storage::content_store_for(storage.clone(), &ledger_namespace());
 
         // Retry frames hold a query guard; eviction stays frozen throughout.
         let _guard = storage.query_guard();

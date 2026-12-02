@@ -53,7 +53,7 @@ async fn seed_minus_regression_people(fluree: &MemoryFluree, ledger_id: &str) ->
         .collect();
     fluree
         .insert(
-            genesis_ledger(fluree, ledger_id),
+            genesis_ledger(fluree, ledger_id).await,
             &json!({"@context": ctx_ex(), "@graph": graph}),
         )
         .await
@@ -278,7 +278,7 @@ async fn minus_single_key_preserves_mixed_bindings_and_visible_facts() {
     const PEOPLE: usize = 1200;
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "minus-single-key:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let graph: Vec<_> = (0..PEOPLE)
         .map(|i| {
             let mut person =
@@ -401,7 +401,7 @@ fn filter_rows_subject_ex(v: &serde_json::Value) -> serde_json::Value {
 }
 
 async fn seed_people(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let ctx = ctx_ex();
 
     let insert = json!({
@@ -750,7 +750,7 @@ async fn inner_filter_not_exists_vs_minus_behavior() {
     // Scenario: demonstrates that NOT-EXISTS sees existing bindings for filter,
     // while MINUS does not (i.e. filter inside MINUS can't reference outer vars).
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "negation:inner-filters");
+    let ledger0 = genesis_ledger(&fluree, "negation:inner-filters").await;
     let ctx = ctx_ex();
 
     let insert = json!({
@@ -778,7 +778,7 @@ async fn inner_filter_not_exists_vs_minus_behavior() {
         .unwrap()
         .to_jsonld(&ledger.snapshot)
         .unwrap();
-    assert_eq!(r1, json!([["ex:b", 3.0]]));
+    assert_eq!(r1, json!([["ex:b", 3]]));
 
     let q_minus = json!({
         "@context": ctx,
@@ -798,7 +798,7 @@ async fn inner_filter_not_exists_vs_minus_behavior() {
         .unwrap();
     assert_eq!(
         normalize_rows(&r2),
-        normalize_rows(&json!([["ex:a", 1], ["ex:b", 3.0]]))
+        normalize_rows(&json!([["ex:a", 1], ["ex:b", 3]]))
     );
 }
 
@@ -890,7 +890,7 @@ async fn filter_not_exists_expression_equals_pattern_level() {
 /// alice's only acquaintance works somewhere but alice doesn't; carol works at
 /// a different org than her acquaintance; dave's acquaintance has no employer.
 async fn seed_knows_works_for(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let ttl = r"@prefix ex: <http://example.com/> .
 ex:alice ex:knows ex:bob .
 ex:bob ex:worksFor ex:acme .
@@ -1044,6 +1044,122 @@ SELECT ?p ?org WHERE {
     assert_eq!(normalize_rows(&rows), expected);
 }
 
+/// A small outer side seeds the semijoin's build with its own keys. An
+/// unbound OPTIONAL key seeds as a free variable, so its projected lookup
+/// still sees every match.
+#[tokio::test]
+async fn semijoin_seeds_its_build_from_a_small_outer_side() {
+    use fluree_db_api::{QueryInput, ReindexOptions};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:seeded-semijoin";
+    seed_knows_works_for(&fluree, ledger_id).await;
+    let not_exists = r"PREFIX ex: <http://example.com/>
+SELECT ?p ?org WHERE {
+  ?p ex:knows ?f .
+  OPTIONAL { ?p ex:worksFor ?org }
+  FILTER NOT EXISTS { ?p ex:knows ?x . ?x ex:worksFor ?org }
+}";
+    let cases = [
+        (
+            not_exists.to_string(),
+            json!([["ex:carol", "ex:globex"], ["ex:dave", null]]),
+        ),
+        (
+            not_exists.replace("NOT EXISTS", "EXISTS"),
+            json!([["ex:alice", null]]),
+        ),
+    ];
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(ledger_id, ReindexOptions::default())
+                .await
+                .expect("reindex");
+        }
+        let view = fluree.db(ledger_id).await.expect("view");
+        for (query, expected) in &cases {
+            let result = fluree
+                .query(&view, QueryInput::Sparql(query))
+                .await
+                .expect("query");
+            assert_eq!(
+                normalize_rows(&result.to_jsonld(&view.snapshot).unwrap()),
+                normalize_rows(expected),
+                "indexed={indexed}: {query}"
+            );
+        }
+    }
+}
+
+/// An outer side past one seeded build's keys is seeded a chunk at a time,
+/// so annotated edges on a much larger predicate are checked against their
+/// base triples without building the whole predicate, and every chunk is
+/// probed against its own keys.
+#[tokio::test]
+async fn semijoin_seeds_a_large_outer_side_chunk_by_chunk() {
+    use fluree_db_api::{QueryInput, ReindexOptions};
+
+    const HUB_LIKES: usize = 2_500;
+    const OTHER_LIKES: usize = 60_000;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:chunked-semijoin";
+    let mut ttl = String::from("VERSION \"1.2\"\n@prefix ex: <http://example.com/> .\n");
+    for i in 0..HUB_LIKES {
+        ttl.push_str(&format!("ex:post{i} ex:author ex:hub .\n"));
+        // Every tenth edge is reified without being asserted.
+        if i % 10 == 0 {
+            ttl.push_str(&format!(
+                "<< ex:liker{i} ex:likes ex:post{i} >> ex:at {i} .\n"
+            ));
+        } else {
+            ttl.push_str(&format!(
+                "ex:liker{i} ex:likes ex:post{i} {{| ex:at {i} |}} .\n"
+            ));
+        }
+    }
+    for i in 0..OTHER_LIKES {
+        ttl.push_str(&format!("ex:fan{i} ex:likes ex:other{} .\n", i % 97));
+    }
+    fluree
+        .upsert_turtle(genesis_ledger(&fluree, ledger_id).await, &ttl)
+        .await
+        .expect("seed");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let asserted = HUB_LIKES - HUB_LIKES / 10;
+    let count = |body: &str| {
+        format!(
+            "PREFIX ex: <http://example.com/>\n\
+             SELECT (COUNT(*) AS ?n) WHERE {{ ?post ex:author ex:hub . {body} }}"
+        )
+    };
+    let view = fluree.db(ledger_id).await.expect("view");
+    for (query, expected) in [
+        (count("?liker ex:likes ?post {| ex:at ?at |}"), asserted),
+        (
+            count(
+                "<< ?liker ex:likes ?post >> ex:at ?at \
+                 FILTER NOT EXISTS { ?liker ex:likes ?post }",
+            ),
+            HUB_LIKES / 10,
+        ),
+    ] {
+        let result = fluree
+            .query(&view, QueryInput::Sparql(&query))
+            .await
+            .expect("query");
+        assert_eq!(
+            result.to_jsonld(&view.snapshot).unwrap(),
+            json!([[expected]]),
+            "{query}"
+        );
+    }
+}
+
 /// A missing OPTIONAL binding must use a reusable existence lookup, while
 /// bound values still constrain the inner match and outer duplicates survive.
 #[tokio::test]
@@ -1054,7 +1170,7 @@ async fn optional_exists_reuses_partial_keys_across_batches() {
     const PEOPLE: usize = 1200;
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "negation:optional-partial-keys";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let mut graph = vec![
         json!({"@id": "ex:worker1", "ex:worksFor": {"@id": "ex:orgA"}}),
         json!({"@id": "ex:worker2", "ex:worksFor": {"@id": "ex:orgA"}}),
@@ -1117,11 +1233,13 @@ async fn optional_exists_reuses_partial_keys_across_batches() {
             normalize_rows(&result.to_jsonld(&view.snapshot).unwrap()),
             expected
         );
+        // One lookup per seeded chunk of the 1,500 outer keys, or one for an
+        // unseeded build: reused across rows either way.
         let builds = spans.find_events("semijoin partial-key lookup built");
-        assert_eq!(
-            builds.len(),
-            1,
-            "indexed={indexed}: expected one reused lookup"
+        assert!(
+            (1..=2).contains(&builds.len()),
+            "indexed={indexed}: expected a reused lookup, got {}",
+            builds.len()
         );
         let probes = spans.find_events("semijoin partial-key probes");
         let projected: usize = probes
@@ -1284,7 +1402,7 @@ async fn optional_exists_reuses_partial_keys_across_batches() {
 async fn not_exists_reads_the_default_graph_after_a_graph_block() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
-        .stage_owned(genesis_ledger(&fluree, "negation/after-graph:main"))
+        .stage_owned(genesis_ledger(&fluree, "negation/after-graph:main").await)
         .upsert_turtle(
             r#"@prefix ex: <http://example.com/> .
                ex:alice a ex:Person ; ex:knows ex:bob .
@@ -1336,7 +1454,7 @@ async fn not_exists_reads_the_default_graph_after_a_graph_block() {
 async fn a_pattern_that_reads_the_graph_variable_stays_outside_its_block() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
-        .stage_owned(genesis_ledger(&fluree, "negation/graph-var:main"))
+        .stage_owned(genesis_ledger(&fluree, "negation/graph-var:main").await)
         .upsert_turtle(
             r#"@prefix ex: <http://example.com/> .
                ex:alice ex:knows ex:note .
@@ -1400,10 +1518,7 @@ async fn a_pattern_that_reads_the_graph_variable_stays_outside_its_block() {
 async fn an_embedded_exists_over_a_graph_bound_variable_reads_the_default_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
-        .stage_owned(genesis_ledger(
-            &fluree,
-            "negation/embedded-after-graph:main",
-        ))
+        .stage_owned(genesis_ledger(&fluree, "negation/embedded-after-graph:main").await)
         .upsert_turtle(
             r#"@prefix ex: <http://example.com/> .
                ex:alice ex:knows ex:note .
@@ -1453,7 +1568,7 @@ async fn not_exists_after_a_service_block_reads_the_default_graph() {
     ] {
         fluree
             .insert(
-                genesis_ledger(&fluree, ledger),
+                genesis_ledger(&fluree, ledger).await,
                 &json!({"@context": ctx_ex(), "@graph": ranks}),
             )
             .await
@@ -1477,4 +1592,91 @@ async fn not_exists_after_a_service_block_reads_the_default_graph() {
             .expect("query");
         assert_eq!(rows, json!([["ex:b"]]), "{query}");
     }
+}
+
+/// A `[]` or `[ … ]` inside an EXISTS is a node of its own, not the one
+/// written outside it (#2496): carol knows someone and works somewhere, so
+/// only alice and dave know someone and work nowhere.
+#[tokio::test]
+async fn unlabeled_blank_nodes_inside_exists_are_their_own() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_knows_works_for(&fluree, "negation:exists-anon-bnodes").await;
+    let prefix = "PREFIX ex: <http://example.com/>\n";
+    for (body, expected) in [
+        (
+            "?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] }",
+            json!([["ex:alice"], ["ex:dave"]]),
+        ),
+        (
+            "FILTER NOT EXISTS { ?p ex:worksFor [] } ?p ex:knows []",
+            json!([["ex:alice"], ["ex:dave"]]),
+        ),
+        (
+            "?p ex:knows [] FILTER(NOT EXISTS { ?p ex:worksFor [] } \
+             && EXISTS { ?p ex:knows [ ex:worksFor [] ] })",
+            json!([["ex:alice"]]),
+        ),
+    ] {
+        let q = format!("{prefix}SELECT DISTINCT ?p WHERE {{ {body} }}");
+        assert_eq!(
+            sparql_rows(&fluree, &ledger, &q).await,
+            normalize_rows(&expected),
+            "{q}"
+        );
+    }
+}
+
+/// A SELECT expression is outside the WHERE the blank-node scope check walks,
+/// so a `[]` inside its EXISTS was lowered to the node of the first `[]` in the
+/// WHERE, and asked whether carol works for bob. It is a node of its own:
+/// carol works somewhere, alice and dave do not.
+#[tokio::test]
+async fn an_unlabeled_blank_node_in_a_select_expression_exists_is_its_own() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_knows_works_for(&fluree, "negation:exists-anon-select-expr").await;
+    let q = "PREFIX ex: <http://example.com/>\n\
+             SELECT ?p (EXISTS { ?p ex:worksFor [] } AS ?works) WHERE { ?p ex:knows [] }";
+    assert_eq!(
+        sparql_rows(&fluree, &ledger, q).await,
+        normalize_rows(&json!([
+            ["ex:alice", false],
+            ["ex:carol", true],
+            ["ex:dave", false]
+        ])),
+        "{q}"
+    );
+}
+
+/// An update's WHERE is outside the query-only scope check too, so the inner
+/// `[]` of its NOT EXISTS was the outer one's node and the update flagged
+/// carol, who works somewhere. It flags only those who work nowhere.
+#[tokio::test]
+async fn an_update_reads_an_unlabeled_blank_node_inside_not_exists_as_its_own() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:exists-anon-update";
+    fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
+    for update in [
+        "INSERT DATA { ex:alice ex:knows ex:bob . ex:bob ex:worksFor ex:acme . \
+         ex:carol ex:knows ex:bob ; ex:worksFor ex:globex . ex:dave ex:knows ex:erin . }",
+        "INSERT { ?p ex:flag \"works nowhere\" } \
+         WHERE { ?p ex:knows [] FILTER NOT EXISTS { ?p ex:worksFor [] } }",
+    ] {
+        fluree
+            .graph(ledger_id)
+            .transact()
+            .sparql_update(&format!("PREFIX ex: <http://example.com/>\n{update}"))
+            .commit()
+            .await
+            .unwrap_or_else(|e| panic!("{update}: {e}"));
+    }
+    let ledger = fluree.ledger(ledger_id).await.expect("load ledger");
+    let q = "PREFIX ex: <http://example.com/>\nSELECT ?p WHERE { ?p ex:flag ?flag }";
+    assert_eq!(
+        sparql_rows(&fluree, &ledger, q).await,
+        normalize_rows(&json!([["ex:alice"], ["ex:dave"]])),
+        "{q}"
+    );
 }

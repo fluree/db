@@ -29,7 +29,7 @@ async fn seed_time_travel_ledger(
     fluree: &MemoryFluree,
     ledger_id: &str,
 ) -> (MemoryLedger, String, std::collections::HashMap<i64, String>) {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     // Record wallclock times for ISO time-travel tests.
     // We record times AFTER each commit to ensure they're at or after the commit's actual timestamp.
@@ -41,7 +41,7 @@ async fn seed_time_travel_ledger(
         "@graph": [{"@id":"test:person1","@type":"Person","name":"Alice","age":30}]
     });
     let out1 = fluree.insert(ledger0, &tx1).await.expect("insert t=1");
-    let commit_hex_t1 = out1.receipt.commit_id.digest_hex();
+    let commit_hex_t1 = out1.receipt.commit_id.address_digest();
     let ledger1 = out1.ledger;
     let time_t1 = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     iso_by_t.insert(1, time_t1);
@@ -496,7 +496,7 @@ async fn time_travel_branch_interaction_main_at_t() {
     let base = "it/branch-time-test";
     let ledger_id = format!("{base}:main");
 
-    let ledger0 = genesis_ledger(&fluree, &ledger_id);
+    let ledger0 = genesis_ledger(&fluree, &ledger_id).await;
     let out = fluree
         .insert(
             ledger0,

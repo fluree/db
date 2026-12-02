@@ -259,6 +259,9 @@ pub fn read_commit_v3(bytes: &[u8]) -> Result<Commit, CommitCodecError> {
         graph_delta: envelope.graph_delta,
         graph_drops: envelope.graph_drops,
         ns_split_mode: envelope.ns_split_mode,
+        redaction: None,
+        // Written by a release that keyed big integers by value.
+        num_big_typing: crate::NumBigTyping::ByValue,
     })
 }
 
@@ -309,6 +312,7 @@ pub fn read_commit_envelope_v3(bytes: &[u8]) -> Result<CommitEnvelope, CommitCod
         graph_delta: std::collections::HashMap::new(),
         graph_drops: Vec::new(),
         ns_split_mode: env.ns_split_mode,
+        num_big_typing: header.num_big_typing(),
     })
 }
 
@@ -1075,7 +1079,10 @@ mod tests {
         assert_eq!(blob[4], format::VERSION_V3);
 
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage, "test/v3-probe:main");
+        let store = content_store_for(
+            storage,
+            &crate::StorageNamespace::parse_legacy("test/v3-probe:main").unwrap(),
+        );
         let cid = store
             .put(ContentKind::Commit, &blob)
             .await

@@ -8,16 +8,15 @@
 #![cfg(feature = "native")]
 
 use crate::support::start_background_indexer_local;
-use fluree_db_api::{DropMode, DropStatus, FlureeBuilder, IndexConfig, LedgerState, Novelty};
-use fluree_db_core::address_path::ledger_id_to_path_prefix;
-use fluree_db_core::LedgerSnapshot;
+use fluree_db_api::{DropMode, DropStatus, FlureeBuilder, IndexConfig};
+use fluree_db_core::{ContentKind, StorageNamespace};
 use fluree_db_transact::{CommitOpts, TxnOpts};
 use serde_json::json;
 use tokio::time::{timeout, Duration};
 
-/// Test that soft drop only retracts from nameservice and leaves files intact.
+/// A soft drop frees the name and keeps the files, for a restore or purge.
 #[tokio::test]
-async fn drop_ledger_soft_mode_retracts_only() {
+async fn drop_ledger_soft_mode_keeps_files() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let path = tmp.path().to_string_lossy().to_string();
 
@@ -25,8 +24,10 @@ async fn drop_ledger_soft_mode_retracts_only() {
 
     let ledger_id = "drop-soft-test:main";
     let ledger_name = "drop-soft-test";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
@@ -36,8 +37,9 @@ async fn drop_ledger_soft_mode_retracts_only() {
 
     let result = fluree.insert(ledger, &tx).await.expect("insert");
     assert_eq!(result.receipt.t, 1);
+    let namespace = result.ledger.storage_namespace();
 
-    // Soft drop - should only retract, not delete files
+    // Soft drop - frees the name, deletes no files
     let report = fluree
         .drop_ledger(ledger_name, DropMode::Soft)
         .await
@@ -48,20 +50,20 @@ async fn drop_ledger_soft_mode_retracts_only() {
         "Soft mode should not delete artifacts"
     );
 
-    // Verify retracted in nameservice
+    // The name is free, and the dropped ledger waits in the registry.
     let record = fluree
         .nameservice()
         .lookup(ledger_id)
         .await
         .expect("lookup");
-    assert!(record.is_some(), "Record should still exist");
-    assert!(record.unwrap().retracted, "Record should be retracted");
-
-    // Files should still exist (commit prefix uses canonical storage path, no ':')
-    let commit_prefix = format!(
-        "fluree:file://{}/commit/",
-        ledger_id_to_path_prefix(ledger_id).unwrap()
+    assert!(record.is_none(), "the name is free");
+    assert_eq!(
+        fluree.list_dropped().await.expect("list dropped")[0].instance,
+        report.instance.expect("instance")
     );
+
+    // Files should still exist
+    let commit_prefix = format!("fluree:file://{}/commit/", namespace.branch_prefix());
     let files = fluree
         .admin_storage()
         .expect("managed backend")
@@ -71,47 +73,45 @@ async fn drop_ledger_soft_mode_retracts_only() {
     assert!(!files.is_empty(), "Commit files should remain in soft mode");
 }
 
-/// The edge-annotation arenas have no storage layout of their own and land
-/// under the branch's `blob/` prefix; a hard drop must take them too.
+/// The legacy edge-annotation arenas have no storage layout of their own and
+/// sit under the branch's `blob/` prefix; a hard drop must take them too.
+/// Builds no longer write them, so the test places one where an older build
+/// left it, in a ledger rooted at its name as an older build's is: an
+/// instance root is purged whole.
 #[tokio::test]
-async fn hard_drop_removes_annotation_arenas_under_blob() {
+async fn hard_drop_removes_legacy_annotation_arenas_under_blob() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let fluree = FlureeBuilder::file(tmp.path().to_string_lossy().to_string())
         .build()
         .expect("build");
     let ledger_id = "drop-blob-test:main";
-    let ledger = LedgerState::new(LedgerSnapshot::genesis(ledger_id), Novelty::new(0));
+    fluree_db_nameservice::testing::create_at_name_root(fluree.publisher().unwrap(), ledger_id)
+        .await
+        .expect("a ledger from before name bindings");
+    let ledger = fluree.ledger(ledger_id).await.expect("load");
     fluree
         .insert(
             ledger,
             &json!({
                 "@context": {"ex": "http://example.org/"},
                 "@id": "ex:alice",
-                "ex:worksFor": {
-                    "@id": "ex:acme",
-                    "@annotation": {"@id": "ex:emp/alice-acme", "ex:role": "Engineer"}
-                }
+                "ex:name": "Alice"
             }),
         )
         .await
         .expect("insert");
-    fluree
-        .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
-        .await
-        .expect("reindex");
 
     let storage = fluree.admin_storage().expect("managed backend");
-    let blob_prefix = format!(
-        "fluree:file://{}/blob/",
-        ledger_id_to_path_prefix(ledger_id).unwrap()
-    );
+    let namespace = StorageNamespace::parse_legacy(ledger_id).unwrap();
+    let blob_prefix = format!("fluree:file://{}/blob/", namespace.branch_prefix());
+    let arena = storage
+        .content_write_bytes(ContentKind::AnnotationForwardLeaf, &namespace, b"EAFL1")
+        .await
+        .expect("write arena leaf");
     assert!(
-        !storage
-            .list_prefix(&blob_prefix)
-            .await
-            .expect("list")
-            .is_empty(),
-        "the reindex should have sealed an annotation arena under blob/"
+        arena.address.starts_with(&blob_prefix),
+        "an annotation arena leaf belongs under blob/: {}",
+        arena.address
     );
 
     fluree
@@ -135,8 +135,10 @@ async fn drop_ledger_hard_mode_deletes_files() {
 
     let ledger_id = "drop-hard-test:main";
     let ledger_name = "drop-hard-test";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
@@ -150,7 +152,7 @@ async fn drop_ledger_hard_mode_deletes_files() {
     // Verify files exist before drop
     let commit_prefix = format!(
         "fluree:file://{}/commit/",
-        ledger_id_to_path_prefix(ledger_id).unwrap()
+        result.ledger.storage_namespace().branch_prefix()
     );
     let files_before = fluree
         .admin_storage()
@@ -213,7 +215,7 @@ async fn drop_ledger_not_found() {
     assert_eq!(report.status, DropStatus::NotFound);
 }
 
-/// Test drop is idempotent - second drop returns AlreadyRetracted.
+/// A second drop finds nothing: the first freed the name.
 #[tokio::test]
 async fn drop_ledger_idempotent() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -223,8 +225,10 @@ async fn drop_ledger_idempotent() {
 
     let ledger_id = "drop-idem-test:main";
     let ledger_name = "drop-idem-test";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
@@ -240,12 +244,12 @@ async fn drop_ledger_idempotent() {
         .expect("drop1");
     assert_eq!(r1.status, DropStatus::Dropped);
 
-    // Second drop - should be idempotent
+    // Second drop - nothing holds the name now
     let r2 = fluree
         .drop_ledger(ledger_name, DropMode::Soft)
         .await
         .expect("drop2");
-    assert_eq!(r2.status, DropStatus::AlreadyRetracted);
+    assert_eq!(r2.status, DropStatus::NotFound);
 }
 
 /// Test that drop normalizes alias (adds :main if missing).
@@ -258,8 +262,10 @@ async fn drop_ledger_accepts_bare_name_and_default_suffix() {
 
     // Create ledger with full alias
     let ledger_id = "normalize-test:main";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
@@ -295,8 +301,10 @@ async fn drop_ledger_rejects_main_suffix() {
     let fluree = FlureeBuilder::file(&path).build().expect("build");
 
     let ledger_id = "suffix-test:main";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
     let tx = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:x", "ex:n": 1});
     fluree.insert(ledger, &tx).await.expect("insert");
 
@@ -481,23 +489,15 @@ async fn drop_branch_releases_dictionary_blobs_only_the_branch_referenced() {
         fluree: &fluree_db_api::Fluree,
         ledger_id: &str,
     ) -> std::collections::HashSet<fluree_db_core::ContentId> {
-        let head = fluree
+        let record = fluree
             .nameservice()
             .lookup(ledger_id)
             .await
             .unwrap()
-            .expect("record")
-            .index_head_id;
-        shared_refs_of_branches(
-            fluree.backend(),
-            &[BranchIndexHead {
-                ledger_id: fluree_db_api::LedgerId::parse(ledger_id).unwrap(),
-                index_head_id: head,
-            }],
-            None,
-        )
-        .await
-        .unwrap()
+            .expect("record");
+        shared_refs_of_branches(fluree.backend(), &[BranchIndexHead::of(&record)])
+            .await
+            .unwrap()
     }
     let main_refs = dict_refs(&fluree, "fork-dicts:main").await;
     let dev_refs = dict_refs(&fluree, "fork-dicts:dev").await;
@@ -515,7 +515,7 @@ async fn drop_branch_releases_dictionary_blobs_only_the_branch_referenced() {
     assert_eq!(report.status, DropStatus::Dropped);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
-    let store = fluree.content_store("fork-dicts:main");
+    let store = fluree.content_store(&fluree.storage_namespace("fork-dicts:main").await.unwrap());
     for cid in &main_refs {
         assert!(
             store.has(cid).await.unwrap(),
@@ -555,8 +555,10 @@ async fn drop_ledger_cancels_pending_indexing() {
         .run_until(async move {
             let ledger_id = "drop-cancel-test:main";
             let ledger_name = "drop-cancel-test";
-            let db = LedgerSnapshot::genesis(ledger_id);
-            let ledger = LedgerState::new(db, Novelty::new(0));
+            let ledger = fluree
+                .create_ledger(ledger_id)
+                .await
+                .expect("create ledger");
 
             let index_cfg = IndexConfig {
                 reindex_min_bytes: 0,
@@ -584,6 +586,8 @@ async fn drop_ledger_cancels_pending_indexing() {
                 current = result.ledger;
             }
 
+            let namespace = current.storage_namespace();
+
             // Trigger indexing but DON'T wait - immediately drop
             // This exercises the "drop while indexing is pending/in progress" scenario
             let _completion = handle
@@ -603,9 +607,7 @@ async fn drop_ledger_cancels_pending_indexing() {
             assert_eq!(report.status, DropStatus::Dropped);
 
             // Verify both commit and index files are deleted
-            // Commits use raw alias: fluree:file://drop-cancel-test:main/commit/
-            // Indexes use normalized: fluree:file://drop-cancel-test/main/index/
-            let prefix = ledger_id_to_path_prefix(ledger_id).unwrap();
+            let prefix = namespace.branch_prefix();
             let commit_prefix = format!("fluree:file://{prefix}/commit/");
             let index_prefix = format!("fluree:file://{prefix}/index/");
 
@@ -634,9 +636,9 @@ async fn drop_ledger_cancels_pending_indexing() {
         .await;
 }
 
-/// Test that hard drop still attempts deletion even when ledger is already retracted.
+/// A soft-dropped ledger's files stay until it is purged, which deletes them.
 #[tokio::test]
-async fn drop_ledger_hard_mode_deletes_even_when_retracted() {
+async fn purging_a_soft_dropped_ledger_deletes_its_files() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let path = tmp.path().to_string_lossy().to_string();
 
@@ -644,17 +646,24 @@ async fn drop_ledger_hard_mode_deletes_even_when_retracted() {
 
     let ledger_id = "drop-hard-retracted:main";
     let ledger_name = "drop-hard-retracted";
-    let db = LedgerSnapshot::genesis(ledger_id);
-    let ledger = LedgerState::new(db, Novelty::new(0));
+    let ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
         "@id": "ex:test",
         "ex:name": "Test"
     });
-    fluree.insert(ledger, &tx).await.expect("insert");
+    let namespace = fluree
+        .insert(ledger, &tx)
+        .await
+        .expect("insert")
+        .ledger
+        .storage_namespace();
 
-    // First soft drop (retract only)
+    // Soft drop keeps the files
     let r1 = fluree
         .drop_ledger(ledger_name, DropMode::Soft)
         .await
@@ -662,10 +671,7 @@ async fn drop_ledger_hard_mode_deletes_even_when_retracted() {
     assert_eq!(r1.status, DropStatus::Dropped);
 
     // Verify files still exist
-    let commit_prefix = format!(
-        "fluree:file://{}/commit/",
-        ledger_id_to_path_prefix(ledger_id).unwrap()
-    );
+    let commit_prefix = format!("fluree:file://{}/commit/", namespace.branch_prefix());
     let files_before = fluree
         .admin_storage()
         .expect("managed backend")
@@ -677,15 +683,14 @@ async fn drop_ledger_hard_mode_deletes_even_when_retracted() {
         "Files should exist after soft drop"
     );
 
-    // Second hard drop (should still delete files)
+    // Purging the dropped ledger deletes them
     let r2 = fluree
-        .drop_ledger(ledger_name, DropMode::Hard)
+        .purge_dropped(r1.instance.expect("instance").as_str())
         .await
-        .expect("hard drop");
-    assert_eq!(r2.status, DropStatus::AlreadyRetracted);
+        .expect("purge");
     assert!(
         r2.artifacts_deleted > 0,
-        "Hard drop should delete artifacts even when already retracted"
+        "purge should delete the dropped ledger's artifacts"
     );
 
     // Verify files deleted
@@ -796,21 +801,34 @@ async fn hard_drop_of_nested_name_keeps_the_parent_named_ledgers_dicts() {
     }
 
     let admin = fluree.admin_storage().expect("managed backend");
-    let parent_dicts = "fluree:file://test/@shared/dicts/";
-    let before = admin.list_prefix(parent_dicts).await.expect("list");
+    let dicts_of = |id: &'static str| {
+        let fluree = &fluree;
+        async move {
+            let root = fluree.storage_namespace(id).await.unwrap().root().clone();
+            format!("fluree:file://{}/dicts/", root.shared_prefix())
+        }
+    };
+    let parent_dicts = dicts_of("test:main").await;
+    let nested_dicts = dicts_of("test/db:main").await;
+    let before = admin.list_prefix(&parent_dicts).await.expect("list");
     assert!(!before.is_empty(), "fixture: `test` must have dict blobs");
+    assert!(
+        !admin
+            .list_prefix(&nested_dicts)
+            .await
+            .expect("list")
+            .is_empty(),
+        "fixture: `test/db` must have dict blobs"
+    );
 
     fluree
         .drop_ledger("test/db", DropMode::Hard)
         .await
         .expect("drop test/db");
 
-    let after = admin.list_prefix(parent_dicts).await.expect("list");
+    let after = admin.list_prefix(&parent_dicts).await.expect("list");
     assert_eq!(after, before, "dropping `test/db` deleted `test`'s dicts");
-    let nested = admin
-        .list_prefix("fluree:file://test/db/@shared/dicts/")
-        .await
-        .expect("list");
+    let nested = admin.list_prefix(&nested_dicts).await.expect("list");
     assert!(
         nested.is_empty(),
         "`test/db`'s own dicts must be reclaimed: {nested:?}"
@@ -822,13 +840,20 @@ async fn hard_drop_of_nested_name_keeps_the_parent_named_ledgers_dicts() {
     assert!(db.t > 0);
 }
 
-/// A legacy ledger whose name nests inside another ledger's storage
-/// (`a/main/index/child` lives under `a:main`'s `index/` directory) must
-/// survive a hard drop of `a` — its branches and its `@shared/` dictionaries.
-/// New names can no longer take a reserved layout segment, so the fixture is
-/// built the way such a ledger would already exist: without `create_ledger`.
-#[tokio::test]
-async fn hard_drop_keeps_a_nested_legacy_ledgers_files() {
+/// Two legacy ledgers from before name bindings, both rooted at their
+/// names: `a`, and `a/main/index/child`, whose files therefore sit inside
+/// `a:main`'s `index/` directory. With `child_dropped`, the child is
+/// soft-dropped: its records move to the dropped-ledger registry, and its
+/// files stay where they are. Returns the child's files and its instance
+/// when dropped.
+async fn nested_legacy_ledgers(
+    child_dropped: bool,
+) -> (
+    tempfile::TempDir,
+    fluree_db_api::Fluree,
+    Vec<String>,
+    Option<String>,
+) {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let path = tmp.path().to_string_lossy().to_string();
     let fluree = FlureeBuilder::file(&path).build().expect("build");
@@ -836,12 +861,15 @@ async fn hard_drop_keeps_a_nested_legacy_ledgers_files() {
         "@context": {"ex": "http://example.org/ns/"},
         "@graph": [{"@id": "ex:seed", "ex:val": "a string for the dicts"}]
     });
-    let parent = fluree.create_ledger("a").await.expect("create a");
-    fluree.insert(parent, &txn).await.expect("insert a");
-    let child_id = "a/main/index/child:main";
-    let child = LedgerState::new(LedgerSnapshot::genesis(child_id), Novelty::new(0));
-    fluree.insert(child, &txn).await.expect("insert child");
-    for id in ["a", "a/main/index/child"] {
+    // New names can no longer take a reserved layout segment, and new
+    // ledgers get roots of their own, so both are built the way such
+    // ledgers would already exist: without `create_ledger`.
+    for id in ["a:main", "a/main/index/child:main"] {
+        fluree_db_nameservice::testing::create_at_name_root(fluree.publisher().unwrap(), id)
+            .await
+            .expect("a ledger from before name bindings");
+        let ledger = fluree.ledger(id).await.expect("load");
+        fluree.insert(ledger, &txn).await.expect("insert");
         fluree
             .reindex(id, fluree_db_api::ReindexOptions::default())
             .await
@@ -849,26 +877,34 @@ async fn hard_drop_keeps_a_nested_legacy_ledgers_files() {
     }
 
     let admin = fluree.admin_storage().expect("managed backend");
-    let child_root = "fluree:file://a/main/index/child/";
-    let before = admin.list_prefix(child_root).await.expect("list");
-    assert!(
-        before.iter().any(|f| f.contains("/@shared/dicts/"))
-            && before.iter().any(|f| f.contains("/main/commit/")),
-        "fixture: child must have commits and shared dicts: {before:?}"
-    );
-
-    fluree
-        .drop_ledger("a", DropMode::Hard)
+    let child = admin
+        .list_prefix("fluree:file://a/main/index/child/")
         .await
-        .expect("drop a");
-
-    let after = admin.list_prefix(child_root).await.expect("list");
-    assert_eq!(
-        after, before,
-        "dropping `a` deleted the nested ledger's files"
+        .expect("list");
+    assert!(
+        child.iter().any(|f| f.contains("/@shared/dicts/"))
+            && child.iter().any(|f| f.contains("/main/commit/")),
+        "fixture: child must have commits and shared dicts: {child:?}"
     );
-    fluree.disconnect_ledger(child_id).await;
-    assert!(fluree.db(child_id).await.expect("child still loads").t > 0);
+    let instance = if child_dropped {
+        let report = fluree
+            .drop_ledger("a/main/index/child", DropMode::Soft)
+            .await
+            .expect("soft-drop child");
+        Some(report.instance.expect("instance").to_string())
+    } else {
+        None
+    };
+    (tmp, fluree, child, instance)
+}
+
+async fn files_of_child(fluree: &fluree_db_api::Fluree) -> Vec<String> {
+    fluree
+        .admin_storage()
+        .expect("managed backend")
+        .list_prefix("fluree:file://a/main/index/child/")
+        .await
+        .expect("list")
 }
 
 /// Every file under `dir`, with its bytes.
@@ -903,15 +939,16 @@ fn changed_since(
         .collect()
 }
 
-/// Give `ledger` a branch under a name an earlier release allowed and
-/// `create_branch` now refuses: a placeholder branch's files moved under the
-/// path the legacy id names, and its record rewritten to match.
+/// Give `ledger`, one from before name bindings, a branch `/old`: a name an
+/// earlier release allowed and `create_branch` now refuses. A placeholder
+/// branch's files are moved under the path the legacy id names, and its
+/// record and its listing in the ledger's binding rewritten to match, as the
+/// upgrade leaves such a branch. Returns the store reopened.
 async fn leave_a_legacy_branch(
-    fluree: &fluree_db_api::Fluree,
+    fluree: fluree_db_api::Fluree,
     root: &std::path::Path,
     ledger: &str,
-    legacy: &str,
-) {
+) -> fluree_db_api::Fluree {
     fluree
         .create_branch(ledger, "placeholder", None, None)
         .await
@@ -928,115 +965,132 @@ async fn leave_a_legacy_branch(
         )
         .await
         .expect("insert placeholder");
-    fluree.disconnect_ledger(&placeholder_id).await;
+    drop(fluree);
 
-    let on_disk = legacy.trim_start_matches('/');
     std::fs::rename(
         root.join(ledger).join("placeholder"),
-        root.join(ledger).join(on_disk),
+        root.join(ledger).join("old"),
     )
     .expect("move the branch's files");
-    let records = root.join("ns@v2").join(ledger);
-    let json = std::fs::read_to_string(records.join("placeholder.json"))
-        .expect("placeholder record")
-        .replace("placeholder", legacy);
-    std::fs::remove_file(records.join("placeholder.json")).expect("remove placeholder");
-    std::fs::write(records.join(format!("{on_disk}.json")), json)
-        .expect("write the branch's record");
+    let records = root.join("ns@v3").join(ledger);
+    for entry in std::fs::read_dir(&records).expect("records").flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if path.is_dir() || !(file.starts_with("placeholder.") || file == "@binding.json") {
+            continue;
+        }
+        let rewritten = std::fs::read_to_string(&path)
+            .expect("read")
+            .replace("placeholder", "/old");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::write(records.join(file.replace("placeholder", "old")), rewritten)
+            .expect("write the branch's record");
+    }
+    FlureeBuilder::file(root.to_string_lossy().to_string())
+        .build()
+        .expect("reopen")
 }
 
-/// A branch an earlier release let take a name the grammar now refuses (one
-/// beginning with `/`, or holding `@` or `#`) is listed under its id, though
-/// no request can name it. Dropping its ledger drops it with the rest: a soft
-/// drop retracts every record and keeps every file, and a hard drop leaves
-/// neither a record nor a file.
+/// A branch an earlier release let begin with `/` is listed under its id,
+/// though no request can name it. Dropping its ledger drops it with the rest:
+/// a soft drop keeps every file and a restore brings the branch back, and a
+/// hard drop leaves neither a record nor a file.
 #[tokio::test]
 async fn a_ledger_drop_takes_a_legacy_branch_with_it() {
-    for legacy in ["/old", "v@1", "v#1"] {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let path = tmp.path().to_string_lossy().to_string();
-        let fluree = FlureeBuilder::file(&path).build().expect("build");
-        let main = fluree.create_ledger("slashed").await.expect("create");
-        fluree
-            .insert(
-                main,
-                &json!({
-                    "@context": {"ex": "http://example.org/ns/"},
-                    "@graph": [{"@id": "ex:a", "ex:val": "a string for the dicts"}]
-                }),
-            )
-            .await
-            .expect("insert main");
-        fluree
-            .reindex("slashed", fluree_db_api::ReindexOptions::default())
-            .await
-            .expect("reindex writes dict blobs");
-        leave_a_legacy_branch(&fluree, tmp.path(), "slashed", legacy).await;
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().to_string();
+    let fluree = FlureeBuilder::file(&path).build().expect("build");
+    fluree_db_nameservice::testing::create_at_name_root(fluree.publisher().unwrap(), "slashed")
+        .await
+        .expect("a ledger from before name bindings");
+    let main = fluree.ledger("slashed").await.expect("load");
+    fluree
+        .insert(
+            main,
+            &json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "@graph": [{"@id": "ex:a", "ex:val": "a string for the dicts"}]
+            }),
+        )
+        .await
+        .expect("insert main");
+    fluree
+        .reindex("slashed", fluree_db_api::ReindexOptions::default())
+        .await
+        .expect("reindex writes dict blobs");
+    let fluree = leave_a_legacy_branch(fluree, tmp.path(), "slashed").await;
 
-        let legacy_id = format!("slashed:{legacy}");
-        let records = || async {
-            fluree
-                .nameservice()
-                .all_records()
-                .await
-                .expect("list")
-                .into_iter()
-                .map(|r| (r.ledger_id.to_string(), r.retracted))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let listed = records().await;
-        assert!(
-            listed.len() == 2 && listed.get(&legacy_id) == Some(&false),
-            "{legacy}: listed under its id: {listed:?}"
-        );
-        assert!(
-            fluree.db(&legacy_id).await.is_err(),
-            "{legacy}: a request cannot name the branch"
-        );
+    let records = || async {
+        fluree
+            .nameservice()
+            .all_records()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|r| (r.ledger_id.to_string(), r.retracted))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let listed = records().await;
+    assert!(
+        listed.len() == 2 && listed.get("slashed:/old") == Some(&false),
+        "listed under its id: {listed:?}"
+    );
+    assert!(
+        fluree.db("slashed:/old").await.is_err(),
+        "a request cannot name the branch"
+    );
 
-        let files = tmp.path().join("slashed");
-        let files_before = tree(&files);
-        let on_disk = format!("/slashed/{}/commit/", legacy.trim_start_matches('/'));
-        assert!(
-            files_before
+    let files = tmp.path().join("slashed");
+    let files_before = tree(&files);
+    assert!(
+        files_before
+            .keys()
+            .any(|f| f.to_string_lossy().contains("/slashed/old/commit/"))
+            && files_before
                 .keys()
-                .any(|f| f.to_string_lossy().contains(&on_disk))
-                && files_before
-                    .keys()
-                    .any(|f| f.to_string_lossy().contains("/@shared/dicts/")),
-            "fixture: the branch has commits and the ledger shared dictionaries"
-        );
+                .any(|f| f.to_string_lossy().contains("/@shared/dicts/")),
+        "fixture: the branch has commits and the ledger shared dictionaries"
+    );
 
-        let soft = fluree
-            .drop_ledger("slashed", DropMode::Soft)
-            .await
-            .unwrap_or_else(|e| panic!("{legacy}: soft drop: {e}"));
-        assert_eq!(soft.status, DropStatus::Dropped, "{legacy}");
-        let listed = records().await;
-        assert!(
-            listed.len() == 2 && listed.values().all(|retracted| *retracted),
-            "{legacy}: a soft drop retracts every branch: {listed:?}"
-        );
-        assert_eq!(
-            changed_since(&files_before, &files),
-            Vec::<std::path::PathBuf>::new(),
-            "{legacy}: a soft drop keeps every file"
-        );
+    let soft = fluree
+        .drop_ledger("slashed", DropMode::Soft)
+        .await
+        .expect("soft drop");
+    assert_eq!(soft.status, DropStatus::Dropped);
+    assert_eq!(soft.branch_reports.len(), 2, "{:?}", soft.branch_reports);
+    assert!(
+        records().await.is_empty(),
+        "a soft drop frees every branch's record"
+    );
+    assert_eq!(
+        changed_since(&files_before, &files),
+        Vec::<std::path::PathBuf>::new(),
+        "a soft drop keeps every file"
+    );
 
-        fluree
-            .drop_ledger("slashed", DropMode::Hard)
-            .await
-            .unwrap_or_else(|e| panic!("{legacy}: hard drop: {e}"));
-        assert!(
-            records().await.is_empty(),
-            "{legacy}: a hard drop leaves no record"
-        );
-        assert_eq!(
-            tree(&files).keys().collect::<Vec<_>>(),
-            Vec::<&std::path::PathBuf>::new(),
-            "{legacy}: a hard drop leaves no file"
-        );
-    }
+    let instance = soft.instance.expect("instance").to_string();
+    fluree
+        .restore_dropped(&instance)
+        .await
+        .expect("restore brings the legacy branch back");
+    let listed = records().await;
+    assert!(
+        listed.len() == 2 && listed.get("slashed:/old") == Some(&false),
+        "restored under its id: {listed:?}"
+    );
+
+    let hard = fluree
+        .drop_ledger("slashed", DropMode::Hard)
+        .await
+        .expect("hard drop");
+    assert_eq!(hard.status, DropStatus::Dropped);
+    assert_eq!(hard.warnings, Vec::<String>::new());
+    assert!(records().await.is_empty(), "a hard drop leaves no record");
+    assert_eq!(
+        tree(&files).keys().collect::<Vec<_>>(),
+        Vec::<&std::path::PathBuf>::new(),
+        "a hard drop leaves no file"
+    );
 }
 
 /// A nested ledger's legacy branch `/old` has the path prefix
@@ -1045,28 +1099,9 @@ async fn a_ledger_drop_takes_a_legacy_branch_with_it() {
 /// outer ledger's own.
 #[tokio::test]
 async fn a_nested_ledgers_legacy_branch_survives_a_sweep_and_a_drop_of_the_outer_ledger() {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let path = tmp.path().to_string_lossy().to_string();
-    let fluree = FlureeBuilder::file(&path).build().expect("build");
-    let txn = json!({
-        "@context": {"ex": "http://example.org/ns/"},
-        "@graph": [{"@id": "ex:seed", "ex:val": "a string for the dicts"}]
-    });
-    let outer = fluree.create_ledger("a").await.expect("create a");
-    fluree.insert(outer, &txn).await.expect("insert a");
+    let (tmp, fluree, _, _) = nested_legacy_ledgers(false).await;
     let child = "a/main/index/child";
-    let genesis = LedgerState::new(
-        LedgerSnapshot::genesis(&format!("{child}:main")),
-        Novelty::new(0),
-    );
-    fluree.insert(genesis, &txn).await.expect("insert child");
-    for id in ["a", child] {
-        fluree
-            .reindex(id, fluree_db_api::ReindexOptions::default())
-            .await
-            .expect("reindex");
-    }
-    leave_a_legacy_branch(&fluree, tmp.path(), child, "/old").await;
+    let fluree = leave_a_legacy_branch(fluree, tmp.path(), child).await;
 
     let child_files = tmp.path().join(child);
     let before = tree(&child_files);
@@ -1095,10 +1130,198 @@ async fn a_nested_ledgers_legacy_branch_survives_a_sweep_and_a_drop_of_the_outer
     );
 }
 
-/// A branch drop that cannot list ledgers must fail before touching anything:
-/// deleting the record while keeping the files would leave them unreachable.
+/// A hard drop of `a` keeps a nested legacy ledger's files, its branches'
+/// and its `@shared/` dictionaries, whether that ledger is live or
+/// soft-dropped and waiting in the registry.
 #[tokio::test]
-async fn drop_branch_fails_intact_when_ledgers_cannot_be_listed() {
+async fn hard_drop_keeps_a_nested_legacy_ledgers_files() {
+    for child_dropped in [false, true] {
+        let (_tmp, fluree, before, instance) = nested_legacy_ledgers(child_dropped).await;
+        fluree
+            .drop_ledger("a", DropMode::Hard)
+            .await
+            .expect("drop a");
+        assert_eq!(
+            files_of_child(&fluree).await,
+            before,
+            "dropping `a` deleted the nested ledger's files (dropped: {child_dropped})"
+        );
+        if let Some(instance) = instance {
+            fluree
+                .restore_dropped(&instance)
+                .await
+                .expect("restore child");
+        }
+        let child_id = "a/main/index/child:main";
+        fluree.disconnect_ledger(child_id).await;
+        assert!(fluree.db(child_id).await.expect("child loads").t > 0);
+    }
+}
+
+/// An index sweep of `a` plans none of a nested legacy ledger's files as
+/// orphans, live or soft-dropped.
+#[tokio::test]
+async fn index_sweep_keeps_a_nested_legacy_ledgers_files() {
+    for child_dropped in [false, true] {
+        let (_tmp, fluree, before, _) = nested_legacy_ledgers(child_dropped).await;
+        fluree.sweep_index_storage("a").await.expect("sweep a");
+        assert_eq!(
+            files_of_child(&fluree).await,
+            before,
+            "sweeping `a` deleted the nested ledger's files (dropped: {child_dropped})"
+        );
+    }
+}
+
+async fn files_under(tier: &fluree_db_core::MemoryStorage, root: &str) -> Vec<String> {
+    use fluree_db_core::StorageRead;
+    tier.list_prefix(&format!("fluree:memory://{root}/"))
+        .await
+        .expect("list")
+}
+
+/// Purge lists an instance root once and on both storage tiers, so it also
+/// removes files that no branch of the dropped ledger names.
+#[tokio::test]
+async fn purge_deletes_an_instance_root_from_both_storage_tiers() {
+    use fluree_db_api::{ConnectionConfig, DroppedData, Fluree, NameServiceMode, TieredStorage};
+    use fluree_db_core::MemoryStorage;
+    use std::sync::Arc;
+
+    let (commit, index) = (MemoryStorage::new(), MemoryStorage::new());
+    let fluree = Fluree::new(
+        ConnectionConfig::memory(),
+        TieredStorage::new(commit.clone(), index.clone()),
+        NameServiceMode::ReadWrite(Arc::new(
+            fluree_db_nameservice::memory::MemoryNameService::new(),
+        )),
+    );
+    let ledger = fluree.create_ledger("tiered:main").await.expect("create");
+    let tx = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "A"});
+    let ledger = fluree.insert(ledger, &tx).await.expect("insert").ledger;
+    fluree
+        .set_default_context("tiered:main", &json!({"ex": "http://example.org/"}))
+        .await
+        .expect("context");
+    let root = ledger.storage_namespace().root().to_string();
+    assert!(!files_under(&commit, &root).await.is_empty(), "commits");
+    assert!(!files_under(&index, &root).await.is_empty(), "config");
+
+    let report = fluree
+        .drop_ledger("tiered", DropMode::Soft)
+        .await
+        .expect("drop");
+    // A branch created as the ledger was dropped left files behind.
+    index.insert(
+        format!("fluree:memory://{root}/late/index/x"),
+        b"x".to_vec(),
+    );
+
+    let purged = fluree
+        .purge_dropped(report.instance.expect("instance").as_str())
+        .await
+        .expect("purge");
+    assert_eq!(purged.data, Some(DroppedData::Deleted), "{purged:?}");
+    assert_eq!(files_under(&commit, &root).await, Vec::<String>::new());
+    assert_eq!(files_under(&index, &root).await, Vec::<String>::new());
+}
+
+/// The orphan sweep deletes instance folders nothing references, such as
+/// bytes a stale writer stored after its ledger was purged, and nothing
+/// else: not live or soft-dropped ledgers, and not a name root's `@shared`.
+#[tokio::test]
+async fn orphan_sweep_deletes_only_unreferenced_instance_folders() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let fluree = FlureeBuilder::file(tmp.path().to_string_lossy().to_string())
+        .build()
+        .expect("build");
+    let admin = fluree.admin_storage().expect("managed backend");
+    let tx = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "A"});
+
+    let mut roots = std::collections::HashMap::new();
+    for name in ["live", "kept", "gone"] {
+        let ledger = fluree
+            .create_ledger(&format!("{name}:main"))
+            .await
+            .expect("create");
+        let ledger = fluree.insert(ledger, &tx).await.expect("insert").ledger;
+        roots.insert(name, ledger.storage_namespace().root().to_string());
+    }
+    let kept = fluree
+        .drop_ledger("kept", DropMode::Soft)
+        .await
+        .expect("drop kept")
+        .instance
+        .expect("instance");
+    fluree
+        .drop_ledger("gone", DropMode::Hard)
+        .await
+        .expect("drop gone");
+
+    // A writer that resolved `gone` before its drop stores a commit after
+    // the purge listed the folder; a create that never finished left one.
+    let late = format!("fluree:file://{}/main/commit/late.fcv2", roots["gone"]);
+    let abandoned = "abandoned/@01JB8ZK4X5Y6Z7A8B9C0D1E2F3";
+    let name_root = [
+        "fluree:file://legacy/main/commit/c.fcv2",
+        "fluree:file://legacy/@shared/dicts/d",
+    ];
+    for address in [
+        late.as_str(),
+        &format!("fluree:file://{abandoned}/main/txn/t"),
+    ]
+    .into_iter()
+    .chain(name_root)
+    {
+        admin.write_bytes(address, b"x").await.expect("write");
+    }
+    let everything = |prefix: &str| {
+        let prefix = format!("fluree:file://{prefix}/");
+        async move {
+            let mut files = admin.list_prefix(&prefix).await.expect("list");
+            files.sort();
+            files
+        }
+    };
+    let live_files = everything(&roots["live"]).await;
+    let kept_files = everything(&roots["kept"]).await;
+
+    let dry = fluree.sweep_orphan_instances(true).await.expect("dry run");
+    let mut found: Vec<String> = dry.orphans.iter().map(|o| o.root.to_string()).collect();
+    found.sort();
+    assert_eq!(found, vec![abandoned.to_string(), roots["gone"].clone()]);
+    assert_eq!(dry.artifacts_deleted, 0);
+    assert!(
+        admin.exists(&late).await.expect("exists"),
+        "a dry run deletes nothing"
+    );
+
+    let swept = fluree.sweep_orphan_instances(false).await.expect("sweep");
+    assert_eq!(swept.orphans.len(), 2);
+    assert_eq!(swept.artifacts_deleted, 2, "{swept:?}");
+    assert!(everything(&roots["gone"]).await.is_empty());
+    assert!(everything(abandoned).await.is_empty());
+    // Background indexing may add files meanwhile; the sweep must remove none.
+    for (root, before) in [("live", live_files), ("kept", kept_files)] {
+        let after = everything(&roots[root]).await;
+        let removed: Vec<_> = before.iter().filter(|f| !after.contains(f)).collect();
+        assert!(removed.is_empty(), "the sweep deleted {root}'s {removed:?}");
+    }
+    for address in name_root {
+        assert!(admin.exists(address).await.expect("exists"), "{address}");
+    }
+
+    fluree
+        .restore_dropped(kept.as_str())
+        .await
+        .expect("the soft-dropped ledger still restores");
+    assert!(fluree.db("kept:main").await.expect("load kept").t > 0);
+}
+
+/// A branch drop that cannot list ledgers keeps the branch's files, and its
+/// listing, so nothing is left unreachable: dropping it again finishes.
+#[tokio::test]
+async fn drop_branch_keeps_its_files_when_ledgers_cannot_be_listed() {
     use fluree_db_api::{Fluree, NameServiceMode};
     use std::sync::Arc;
 
@@ -1118,8 +1341,11 @@ async fn drop_branch_fails_intact_when_ledgers_cannot_be_listed() {
         .await
         .unwrap();
     let dev = fluree.ledger("drop-listing:dev").await.unwrap();
+    let dev_commits = tmp.path().join(format!(
+        "{}/commit",
+        dev.storage_namespace().branch_prefix()
+    ));
     fluree.insert(dev, &txn("ex:b")).await.unwrap();
-    let dev_commits = tmp.path().join("drop-listing/dev/commit");
     assert!(dev_commits.read_dir().unwrap().next().is_some());
 
     let failing = Arc::new(crate::race_nameservice::PausingNameService::new(
@@ -1131,13 +1357,120 @@ async fn drop_branch_fails_intact_when_ledgers_cannot_be_listed() {
         fluree.backend().clone(),
         NameServiceMode::ReadWrite(failing),
     );
-    assert!(dropper.drop_branch("drop-listing", "dev").await.is_err());
-
-    let record = fluree
-        .nameservice()
-        .lookup("drop-listing:dev")
+    let report = dropper
+        .drop_branch("drop-listing", "dev")
         .await
-        .unwrap();
-    assert!(record.is_some_and(|r| !r.retracted), "record must survive");
+        .expect("drop");
+    assert!(!report.warnings.is_empty(), "{report:?}");
     assert!(dev_commits.read_dir().unwrap().next().is_some());
+
+    let finished = fluree
+        .drop_branch("drop-listing", "dev")
+        .await
+        .expect("drop again");
+    assert!(finished.warnings.is_empty(), "{finished:?}");
+    assert!(
+        !dev_commits.exists() || dev_commits.read_dir().unwrap().next().is_none(),
+        "dropping again deletes the files"
+    );
+}
+
+/// Pauses the first listing of a prefix ending in `suffix`, once armed,
+/// until resumed.
+#[derive(Debug)]
+struct PauseListing {
+    suffix: &'static str,
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::support::hooked_storage::StorageHooks for PauseListing {
+    async fn before_list(&self, prefix: &str) {
+        use std::sync::atomic::Ordering;
+        if prefix.ends_with(self.suffix) && self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+/// A branch drop finished by another run while this one was still deleting
+/// leaves alone what the folder holds since: dropping the branch again
+/// finishes it, as housekeeping resuming a slow drop would, and the branch
+/// created again under its name reuses the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_drop_finished_elsewhere_spares_the_branch_created_since() {
+    use crate::support::hooked_storage::HookedStorage;
+    use fluree_db_api::{NameServiceMode, ReindexOptions};
+    use fluree_db_core::StorageRead;
+    use std::sync::Arc;
+
+    let storage = HookedStorage::new(PauseListing {
+        suffix: "/dev/txn/",
+        armed: false.into(),
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let fluree = Arc::new(FlureeBuilder::memory().build_with(
+        storage.clone(),
+        NameServiceMode::ReadWrite(Arc::new(
+            fluree_db_nameservice::memory::MemoryNameService::new(),
+        )),
+    ));
+    let main = fluree.create_ledger("pause").await.expect("create");
+    let txn = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:v": 1});
+    fluree.insert(main, &txn).await.expect("insert");
+    fluree
+        .reindex("pause", ReindexOptions::default())
+        .await
+        .expect("reindex");
+    fluree
+        .create_branch("pause", "dev", None, None)
+        .await
+        .expect("create dev");
+    let namespace = fluree.storage_namespace("pause:dev").await.unwrap();
+    let dev_index = format!("fluree:memory://{}/index/", namespace.branch_prefix());
+
+    storage
+        .hooks()
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = tokio::spawn({
+        let fluree = Arc::clone(&fluree);
+        async move { fluree.drop_branch("pause", "dev").await }
+    });
+    storage.hooks().entered.notified().await;
+
+    fluree
+        .drop_branch("pause", "dev")
+        .await
+        .expect("the second run finishes the drop");
+    fluree
+        .create_branch("pause", "dev", None, None)
+        .await
+        .expect("dev again");
+    let recreated = storage.list_prefix(&dev_index).await.unwrap();
+    assert!(
+        !recreated.is_empty(),
+        "fixture: the new dev must have an index in the folder"
+    );
+
+    storage.hooks().resume.notify_one();
+    let report = first.await.unwrap().expect("first run");
+    assert_eq!(
+        storage.list_prefix(&dev_index).await.unwrap(),
+        recreated,
+        "the first run deleted the new dev's index"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("finished elsewhere")),
+        "{report:?}"
+    );
+    fluree.disconnect_ledger("pause:dev").await;
+    assert!(fluree.db("pause:dev").await.expect("dev loads").t > 0);
 }

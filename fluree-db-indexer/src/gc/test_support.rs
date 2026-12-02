@@ -83,13 +83,18 @@ pub(crate) fn fir6_with_named_graph_for(
         prev_index,
         garbage,
         sketch_ref: None,
+        stats_store: None,
         has_annotations: false,
-        annotation_index: None,
-        had_annotation_arena: false,
+        legacy_annotation_arena: None,
+        term_dict: None,
         has_list_meta: None,
+        decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
+        num_big_typing: fluree_db_core::NumBigTyping::Declared,
         graph_drops: Vec::new(),
         o_type_table: IndexRoot::build_o_type_table(&[], &[]),
         ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode::default(),
+        pool: None,
+        class_store: None,
     };
     root.encode()
 }
@@ -101,6 +106,11 @@ pub(crate) fn cid_and_addr_for(
     data: &[u8],
 ) -> (ContentId, String) {
     let cid = ContentId::new(kind, data);
-    let addr = content_address("memory", kind, ledger_id, &cid.digest_hex());
+    let addr = content_address(
+        "memory",
+        kind,
+        &fluree_db_core::StorageNamespace::parse_legacy(ledger_id).unwrap(),
+        &cid.address_digest(),
+    );
     (cid, addr)
 }

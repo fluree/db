@@ -38,6 +38,7 @@ pub mod expand;
 pub mod graph_shape;
 pub mod iri;
 pub mod normalize;
+pub mod triple_term;
 
 // GraphSink adapter for emitting triples to fluree-graph-ir
 pub mod adapter;
@@ -48,12 +49,12 @@ pub mod splitter;
 // Newline-delimited JSON-LD (ndjson / jsonl) splitter for bulk import
 pub mod ndjson_splitter;
 
-pub use compact::ContextCompactor;
+pub use compact::{CompactIri, ContextCompactor};
 pub use context::{Container, ContextEntry, ParsedContext, TypeValue};
 pub use error::{JsonLdError, Result};
 pub use graph_shape::{
-    classify_graph_value, doc_shape, envelope_graph_key, is_envelope_graph, is_graph_key,
-    node_graph, DocShape, GraphValue, NodeGraph,
+    classify_graph_value, doc_shape, envelope_graph_key, iri_named_graph, is_envelope_graph,
+    is_graph_key, node_graph, DocShape, GraphValue, NodeGraph,
 };
 pub use iri::UnresolvedIriDisposition;
 pub use ndjson_splitter::{FirstLineContextPolicy, NdjsonChunkPayload, NdjsonReader};
@@ -87,6 +88,27 @@ pub fn is_keyword_form(key: &str) -> bool {
 /// ```
 pub fn parse_context(context: &JsonValue) -> Result<ParsedContext> {
     ParsedContext::parse(None, context)
+}
+
+/// Log, once per process, that a context object sets `@base` and no
+/// `@vocab`. Such a `@base` resolves references only, as JSON-LD defines;
+/// before 5.0 a Fluree transaction, query, datalog rule or BM25 index
+/// definition also read it as the `@vocab`, so a document written for that
+/// now names its properties and types differently.
+pub fn note_lone_base(context: &JsonValue) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    let lone = context.as_object().is_some_and(|map| {
+        map.get("@base").is_some_and(JsonValue::is_string) && !map.contains_key("@vocab")
+    });
+    if lone {
+        NOTED.call_once(|| {
+            tracing::warn!(
+                "a JSON-LD @context sets @base and no @vocab: since 5.0 @base resolves \
+                 references only, so the context's keys and types no longer join the base; \
+                 set @vocab to the same IRI to keep them there"
+            );
+        });
+    }
 }
 
 /// Parse a context with a base context.
@@ -281,6 +303,27 @@ pub fn expand_with_context_policy(
     strict: bool,
 ) -> Result<JsonValue> {
     expand::node_impl(node_map, context, strict)
+}
+
+/// Expand a document whose top-level `@context` the caller has already parsed
+/// into `root`, so that `@context` is not applied a second time. Contexts
+/// nested in the document apply as usual. Strict or permissive as
+/// [`expand_with_context_policy`].
+pub fn expand_with_root_context(
+    doc: &JsonValue,
+    root: &ParsedContext,
+    strict: bool,
+) -> Result<JsonValue> {
+    expand::root_impl(doc, root, strict)
+}
+
+/// A `@type` value's IRI, resolved as JSON-LD resolves one: a term or compact
+/// IRI, else relative to `@vocab`, else to `@base` as an `@id` is. The rule the
+/// expander applies to a node's `@type` and a value object's datatype, for a
+/// reader that resolves types itself. Strict or permissive as
+/// [`expand_with_context_policy`].
+pub fn expand_type_iri(value: &str, context: &ParsedContext, strict: bool) -> Result<String> {
+    expand::vocab_or_base(value, context, strict).map(|(iri, _)| iri)
 }
 
 /// Compact an IRI using a context.
