@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::error::{BuilderError, BuilderErrors};
-use crate::format::FormatterConfig;
+use crate::format::{ByteLimit, FormatterConfig, Render, Rendered};
 use crate::query::connection::FormatTarget;
 #[cfg(feature = "iceberg")]
 use crate::query::helpers::parse_dataset_spec;
@@ -25,10 +25,11 @@ use crate::query::result_cache::{
     jsonld_requests_result_cache, PendingInsert, Rendering, ResultCacheOutcome, ResultCacheStatus,
     ViewAnswer,
 };
+use crate::query::{TrackedAnswer, TrackedOutcome};
 use crate::view::{DataSetDb, GraphDb, QueryInput};
 use crate::{
     ApiError, Fluree, GovernanceOptions, PolicyContext, QueryExecutionOptions, QueryResult, Result,
-    TrackedErrorResponse, TrackedQueryResponse, TrackingOptions,
+    TrackedErrorResponse, TrackedJson, TrackedQueryResponse, TrackingOptions,
 };
 
 use fluree_db_core::VerifiedIdentity;
@@ -148,6 +149,12 @@ impl<'a> QueryCore<'a> {
             execution.deterministic_scans = true;
         }
         execution
+    }
+
+    /// The response-size limit the caller set (see
+    /// [`QueryExecutionOptions::with_max_response_bytes`]).
+    pub(crate) fn byte_limit(&self) -> ByteLimit {
+        self.execution.byte_limit()
     }
 
     /// The server-verified identity the caller attached, if any.
@@ -448,29 +455,35 @@ impl<'a> ViewQueryBuilder<'a> {
 
     /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
     /// for its value, written without building the value where the string
-    /// formatter writes the same bytes (see
-    /// [`crate::format::format_results_json_async`]).
+    /// formatter writes the same bytes.
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_json_bytes(mut self) -> Result<Vec<u8>> {
         let errs = self.core.validate();
         if !errs.is_empty() {
             return Err(ApiError::Builder(BuilderErrors(errs)));
         }
+        let limit = self.core.byte_limit();
         let (format_config, answer, run) = self.formatted_answer(Rendering::JsonDom).await?;
         match answer {
             ViewAnswer::Cached(bytes) => {
                 finish_cache_run(self.fluree, run, None, &[]);
+                limit.check(bytes.len())?;
                 Ok(bytes.to_vec())
             }
             ViewAnswer::Fresh { result, insert } => {
-                let bytes = crate::format::format_results_json_async(
-                    &result,
-                    &result.context,
-                    self.view.as_graph_db_ref(),
-                    &format_config,
-                    self.view.policy(),
-                )
-                .await?
-                .into_bytes();
+                let bytes = Render::Json
+                    .single(
+                        &result,
+                        self.view.as_graph_db_ref(),
+                        &format_config,
+                        self.view.policy(),
+                        limit,
+                    )
+                    .await?
+                    .into_text(limit)?
+                    .into_bytes();
                 finish_cache_run(self.fluree, run, insert, &bytes);
                 Ok(bytes)
             }
@@ -482,25 +495,31 @@ impl<'a> ViewQueryBuilder<'a> {
     /// For TSV format: produces TSV directly (fast path, no JSON intermediate).
     /// For JSON formats: produces serialized JSON string via async formatting
     /// (supports expansion-aware policies-aware queries).
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_string(mut self) -> Result<String> {
         let errs = self.core.validate();
         if !errs.is_empty() {
             return Err(ApiError::Builder(BuilderErrors(errs)));
         }
+        let limit = self.core.byte_limit();
         let (format_config, answer, run) = self.formatted_answer(Rendering::Text).await?;
         match answer {
             ViewAnswer::Cached(bytes) => {
                 finish_cache_run(self.fluree, run, None, &[]);
+                limit.check(bytes.len())?;
                 String::from_utf8(bytes.to_vec())
                     .map_err(|e| ApiError::internal(format!("cached query answer: {e}")))
             }
             ViewAnswer::Fresh { result, insert } => {
-                let text = crate::format::format_results_string_async(
+                let text = crate::format::format_results_text_async(
                     &result,
                     &result.context,
                     self.view.as_graph_db_ref(),
                     &format_config,
                     self.view.policy(),
+                    limit,
                 )
                 .await
                 .map_err(ApiError::from)?;
@@ -518,8 +537,28 @@ impl<'a> ViewQueryBuilder<'a> {
     /// Uses `.tracking()` options if set, otherwise defaults to all-enabled
     /// (SPARQL) or opts-derived (JSON-LD).
     pub async fn execute_tracked(
-        mut self,
+        self,
     ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        self.tracked(Render::Tree)
+            .await
+            .and_then(TrackedAnswer::into_response)
+    }
+
+    /// [`Self::execute_tracked`], with the answer written as the JSON text
+    /// `serde_json` writes for its `result`, without building the value where
+    /// the string formatter writes the same text. Held to the response-size
+    /// limit ([`QueryExecutionOptions::with_max_response_bytes`]) as it is
+    /// written, and an answer past it fails with that error's own type. Any
+    /// other error carries [`Self::execute_tracked`]'s status and message.
+    pub async fn execute_tracked_json(self) -> Result<TrackedJson> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Json)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_json(limit)
+    }
+
+    async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
             let msg = BuilderErrors(errs).to_string();
@@ -529,7 +568,7 @@ impl<'a> ViewQueryBuilder<'a> {
         let format_config = self.core.format.take();
         let tracking = self.core.tracking.take();
         let r2rml = self.core.r2rml.take();
-        let execution = self.core.execution();
+        let execution = self.core.execution().rendering(render);
         let input = self.core.input.take().unwrap();
         match r2rml.as_ref() {
             Some((provider, table_provider)) => {
@@ -776,20 +815,25 @@ impl<'a> DatasetQueryBuilder<'a> {
 
     /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
     /// for its value, written without building the value where the string
-    /// formatter writes the same bytes (see
-    /// [`crate::format::format_results_json_async`]).
+    /// formatter writes the same bytes.
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_json_bytes(mut self) -> Result<Vec<u8>> {
+        let limit = self.core.byte_limit();
         let (format_config, result) = self.formatted_result().await?;
         let primary = self.primary_view()?;
-        Ok(crate::format::format_results_json_async(
-            &result,
-            &result.context,
-            primary.as_graph_db_ref(),
-            &format_config,
-            primary.policy(),
-        )
-        .await?
-        .into_bytes())
+        Ok(Render::Json
+            .single(
+                &result,
+                primary.as_graph_db_ref(),
+                &format_config,
+                primary.policy(),
+                limit,
+            )
+            .await?
+            .into_text(limit)?
+            .into_bytes())
     }
 
     /// Execute and return formatted string output.
@@ -797,15 +841,20 @@ impl<'a> DatasetQueryBuilder<'a> {
     /// For TSV format: produces TSV directly (fast path, no JSON intermediate).
     /// For JSON formats: produces serialized JSON string via async formatting
     /// (supports expansion-aware policies-aware queries).
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_string(mut self) -> Result<String> {
+        let limit = self.core.byte_limit();
         let (format_config, result) = self.formatted_result().await?;
         let primary = self.primary_view()?;
-        crate::format::format_results_string_async(
+        crate::format::format_results_text_async(
             &result,
             &result.context,
             primary.as_graph_db_ref(),
             &format_config,
             primary.policy(),
+            limit,
         )
         .await
         .map_err(ApiError::from)
@@ -818,8 +867,24 @@ impl<'a> DatasetQueryBuilder<'a> {
     /// Uses `.tracking()` options if set, otherwise defaults to all-enabled
     /// (SPARQL) or opts-derived (JSON-LD).
     pub async fn execute_tracked(
-        mut self,
+        self,
     ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        self.tracked(Render::Tree)
+            .await
+            .and_then(TrackedAnswer::into_response)
+    }
+
+    /// [`Self::execute_tracked`], with the answer written as JSON text; see
+    /// [`ViewQueryBuilder::execute_tracked_json`].
+    pub async fn execute_tracked_json(self) -> Result<TrackedJson> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Json)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_json(limit)
+    }
+
+    async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
             let msg = BuilderErrors(errs).to_string();
@@ -829,7 +894,7 @@ impl<'a> DatasetQueryBuilder<'a> {
         let format_config = self.core.format.take();
         let tracking = self.core.tracking.take();
         let r2rml = self.core.r2rml.take();
-        let execution = self.core.execution();
+        let execution = self.core.execution().rendering(render);
         let input = self.core.input.take().unwrap();
         match r2rml.as_ref() {
             Some((provider, table_provider)) => {
@@ -904,101 +969,59 @@ fn providers<'s>(
     })
 }
 
-/// What a formatted terminal writes.
-#[derive(Clone, Copy)]
-enum Render {
-    /// The JSON value (`execute_formatted`).
-    Tree,
-    /// The value's compact `serde_json` text, written without the value where
-    /// the string formatter writes the same text (`execute_formatted_json_bytes`).
-    Json,
-    /// The string formatter's text (`execute_formatted_string`).
-    Text,
-}
-
-/// A result as a [`Render`] wrote it.
-enum Rendered {
-    Tree(JsonValue),
-    Text(String),
-}
-
-impl Rendered {
-    fn into_tree(self) -> JsonValue {
-        match self {
-            Self::Tree(value) => value,
-            Self::Text(_) => unreachable!("a tree terminal renders a tree"),
-        }
-    }
-
-    fn into_text(self) -> String {
-        match self {
-            Self::Text(text) => text,
-            Self::Tree(_) => unreachable!("a text terminal renders text"),
-        }
-    }
-}
-
 impl Render {
     /// A value produced before formatting (an expanded crawl).
     #[cfg(feature = "iceberg")]
-    fn tree(self, value: JsonValue) -> Result<Rendered> {
+    fn tree(self, value: JsonValue, limit: ByteLimit) -> Result<Rendered> {
         Ok(match self {
             Self::Tree => Rendered::Tree(value),
-            Self::Json | Self::Text => Rendered::Text(serde_json::to_string(&value)?),
+            Self::Json | Self::Text => {
+                Rendered::Text(crate::format::tree_text(&value, false, limit)?)
+            }
         })
     }
 
-    /// `result` formatted against one view.
+    /// `result` formatted against one view, a text form held to `limit`.
     async fn single(
         self,
         result: &QueryResult,
         db: fluree_db_core::GraphDbRef<'_>,
         config: &FormatterConfig,
         policy: Option<&PolicyContext>,
+        limit: ByteLimit,
     ) -> Result<Rendered> {
-        let context = &result.context;
-        Ok(match self {
-            Self::Tree => Rendered::Tree(
-                crate::format::format_results_async(result, context, db, config, policy, None)
-                    .await?,
-            ),
-            Self::Json => Rendered::Text(
-                crate::format::format_results_json_async(result, context, db, config, policy)
-                    .await?,
-            ),
-            Self::Text => Rendered::Text(
-                crate::format::format_results_string_async(result, context, db, config, policy)
-                    .await?,
-            ),
-        })
+        Ok(crate::format::render_async(
+            result,
+            &result.context,
+            db,
+            config,
+            policy,
+            None,
+            self,
+            limit,
+        )
+        .await?)
     }
 
-    /// `result` formatted against a multi-ledger dataset.
+    /// `result` formatted against a multi-ledger dataset, a text form held
+    /// to `limit`.
     async fn dataset(
         self,
         result: &QueryResult,
         dataset: &DataSetDb,
         config: &FormatterConfig,
+        limit: ByteLimit,
     ) -> Result<Rendered> {
-        let context = &result.context;
-        Ok(match self {
-            Self::Tree => Rendered::Tree(
-                crate::format::format_results_async_dataset(result, context, dataset, config, None)
-                    .await?,
-            ),
-            Self::Json => Rendered::Text(
-                crate::format::format_results_json_async_dataset(
-                    result, context, dataset, config, None,
-                )
-                .await?,
-            ),
-            Self::Text => Rendered::Text(
-                crate::format::format_results_string_async_dataset(
-                    result, context, dataset, config, None,
-                )
-                .await?,
-            ),
-        })
+        Ok(crate::format::render_async_dataset(
+            result,
+            &result.context,
+            dataset,
+            config,
+            None,
+            self,
+            limit,
+        )
+        .await?)
     }
 }
 
@@ -1373,16 +1396,29 @@ impl<'a> FromQueryBuilder<'a> {
         self,
     ) -> Result<(JsonValue, Vec<crate::QueryAdvisory>)> {
         let (rendered, advisories) = self.execute_rendered(Render::Tree).await?;
-        Ok((rendered.into_tree(), advisories))
+        Ok((rendered.into_tree()?, advisories))
     }
 
     /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
     /// for its value, written without building the value where the string
-    /// formatter writes the same bytes (see
-    /// [`crate::format::format_results_json_async`]).
+    /// formatter writes the same bytes.
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_json_bytes(self) -> Result<Vec<u8>> {
+        Ok(self.execute_formatted_json_text().await?.into_bytes())
+    }
+
+    /// The response-size limit the query runs under.
+    pub(crate) fn byte_limit(&self) -> ByteLimit {
+        self.core.byte_limit()
+    }
+
+    /// [`Self::execute_formatted_json_bytes`], as text.
+    pub(crate) async fn execute_formatted_json_text(self) -> Result<String> {
+        let limit = self.core.byte_limit();
         let (rendered, _) = self.execute_rendered(Render::Json).await?;
-        Ok(rendered.into_text().into_bytes())
+        Ok(rendered.into_text(limit)?)
     }
 
     /// Execute and return formatted string output.
@@ -1390,9 +1426,13 @@ impl<'a> FromQueryBuilder<'a> {
     /// For TSV format: produces TSV directly (fast path, no JSON intermediate).
     /// For JSON formats: produces serialized JSON string via async formatting
     /// (supports hydration queries).
+    ///
+    /// Held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as it is written.
     pub async fn execute_formatted_string(self) -> Result<String> {
+        let limit = self.core.byte_limit();
         let (rendered, _) = self.execute_rendered(Render::Text).await?;
-        Ok(rendered.into_text())
+        Ok(rendered.into_text(limit)?)
     }
 
     /// Run the query and write its result as `render` asks.
@@ -1408,6 +1448,7 @@ impl<'a> FromQueryBuilder<'a> {
         let authorized_json = self.prepare_authorization()?;
         let r2rml = self.core.r2rml.take();
         let execution = self.core.execution();
+        let limit = execution.byte_limit();
         let format_config = self
             .core
             .format
@@ -1429,7 +1470,7 @@ impl<'a> FromQueryBuilder<'a> {
                 .try_expand_crawl(json, r2rml_pair, None, &execution, &format_config)
                 .await?
             {
-                return Ok((render.tree(expanded)?, Vec::new()));
+                return Ok((render.tree(expanded, limit)?, Vec::new()));
             }
         }
         // SPARQL policy via connection opts (multi-query aliases) — see
@@ -1454,7 +1495,7 @@ impl<'a> FromQueryBuilder<'a> {
             {
                 let view = self.fluree.formatting_view(alias).await?;
                 let rendered = render
-                    .single(&result, view.as_graph_db_ref(), &format_config, None)
+                    .single(&result, view.as_graph_db_ref(), &format_config, None, limit)
                     .await?;
                 Ok((rendered, result.advisories.clone()))
             } else {
@@ -1478,7 +1519,9 @@ impl<'a> FromQueryBuilder<'a> {
                     // Multi-ledger: format hydration per home-ledger view so
                     // cross-graph IRIs/properties decode correctly (issue #1259).
                     FormatTarget::Dataset(dataset) => {
-                        render.dataset(&result, &dataset, &format_config).await?
+                        render
+                            .dataset(&result, &dataset, &format_config, limit)
+                            .await?
                     }
                     // Single-ledger: the view the query ran on, so hydration is
                     // filtered by the policy that filtered the rows.
@@ -1489,6 +1532,7 @@ impl<'a> FromQueryBuilder<'a> {
                                 view.as_graph_db_ref(),
                                 &format_config,
                                 view.policy(),
+                                limit,
                             )
                             .await?
                     }
@@ -1546,7 +1590,7 @@ impl<'a> FromQueryBuilder<'a> {
                 {
                     let view = self.fluree.formatting_view(alias).await?;
                     let rendered = render
-                        .single(&result, view.as_graph_db_ref(), &format_config, None)
+                        .single(&result, view.as_graph_db_ref(), &format_config, None, limit)
                         .await?;
                     Ok((rendered, result.advisories.clone()))
                 } else {
@@ -1563,8 +1607,24 @@ impl<'a> FromQueryBuilder<'a> {
     /// to its defaults (JSON-LD reads `opts.meta` / `opts.max-fuel` from the
     /// query body; SPARQL defaults to all-enabled).
     pub async fn execute_tracked(
-        mut self,
+        self,
     ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        self.tracked(Render::Tree)
+            .await
+            .and_then(TrackedAnswer::into_response)
+    }
+
+    /// [`Self::execute_tracked`], with the answer written as JSON text; see
+    /// [`ViewQueryBuilder::execute_tracked_json`].
+    pub async fn execute_tracked_json(self) -> Result<TrackedJson> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Json)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_json(limit)
+    }
+
+    async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
             let msg = BuilderErrors(errs).to_string();
@@ -1577,7 +1637,7 @@ impl<'a> FromQueryBuilder<'a> {
         let r2rml = self.core.r2rml.take();
         let format_config = self.core.format.take();
         let tracking = self.core.tracking.take();
-        let execution = self.core.execution();
+        let execution = self.core.execution().rendering(render);
         let input = self.core.input.take().unwrap();
         let input = authorized_json
             .as_ref()
@@ -1603,7 +1663,7 @@ impl<'a> FromQueryBuilder<'a> {
                 .await
             {
                 Ok(Some(expanded)) => {
-                    return Ok(TrackedQueryResponse::success(expanded, tracker.tally()));
+                    return Ok(TrackedAnswer::tree(expanded, tracker.tally()));
                 }
                 Ok(None) => {}
                 Err(e) => return Err(TrackedErrorResponse::from_api(e, tracker.tally())),
@@ -1670,23 +1730,11 @@ impl<'a> FromQueryBuilder<'a> {
             Arc<dyn R2rmlProvider + 'a>,
             Arc<dyn R2rmlTableProvider + 'a>,
         )>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = std::result::Result<TrackedQueryResponse, TrackedErrorResponse>,
-                > + Send
-                + 's,
-        >,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TrackedOutcome> + Send + 's>> {
         // `let`-bind with the trait-object type so each arm's distinct
         // `impl Future` unsize-coerces to the shared `dyn` future type.
         let dispatched: std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<TrackedQueryResponse, TrackedErrorResponse>,
-                    > + Send
-                    + 's,
-            >,
+            Box<dyn std::future::Future<Output = TrackedOutcome> + Send + 's>,
         > = match input {
             QueryInput::JsonLd(json) => match &self.policy {
                 Some(policy) => match r2rml {
@@ -1765,7 +1813,7 @@ impl<'a> FromQueryBuilder<'a> {
                 None => match r2rml {
                     Some((provider, table_provider)) => Box::pin(
                         self.fluree
-                            .query_connection_sparql_tracked_with_r2rml_options(
+                            .query_connection_sparql_tracked_with_r2rml_answer(
                                 sparql,
                                 format_config,
                                 tracking,
@@ -1774,7 +1822,7 @@ impl<'a> FromQueryBuilder<'a> {
                                 execution,
                             ),
                     ),
-                    None => Box::pin(self.fluree.query_connection_sparql_tracked_with_options(
+                    None => Box::pin(self.fluree.query_connection_sparql_tracked_answer(
                         sparql,
                         format_config,
                         tracking,

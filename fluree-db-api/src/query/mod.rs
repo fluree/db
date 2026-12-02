@@ -70,6 +70,13 @@ pub struct QueryExecutionOptions {
     /// text names, so a cap the host sets for its end users holds whatever the
     /// query says.
     max_fuel: Option<u64>,
+    /// The most bytes a buffered answer may take, set by the host (see
+    /// [`Self::with_max_response_bytes`]).
+    max_response_bytes: Option<usize>,
+    /// The form a tracked terminal writes its answer in: the value, or its
+    /// JSON text. Set by the terminal; the query paths below it read it where
+    /// they format.
+    pub(crate) render: format::Render,
     /// SPARQL parameters: variable name → JSON-LD value, substituted into the
     /// parsed query before lowering (see [`fluree_db_sparql::substitute_params`]).
     params: Option<Arc<fluree_db_sparql::ParamMap>>,
@@ -97,6 +104,8 @@ impl fmt::Debug for QueryExecutionOptions {
             .field("rdf_list_view", &self.rdf_list_view)
             .field("server_identity", &self.server_identity)
             .field("max_fuel", &self.max_fuel)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("render", &self.render)
             .field("params", &self.params)
             .field("has_sparql_parse", &self.sparql_parse.is_some())
             .field("has_lifecycle_guard", &self.lifecycle_guard.is_some())
@@ -120,6 +129,10 @@ impl QueryExecutionOptions {
             rdf_list_view,
             server_identity,
             max_fuel,
+            // Neither changes the answer: the limit decides only whether it
+            // is sent, and the form is how it is held.
+            max_response_bytes: _,
+            render: _,
             params,
             // Derived from the query text, which the cache keys on already.
             sparql_parse: _,
@@ -201,6 +214,47 @@ impl QueryExecutionOptions {
     /// own text names when that one is tighter.
     pub fn with_max_fuel(mut self, max_fuel: u64) -> Self {
         self.max_fuel = Some(max_fuel);
+        self
+    }
+
+    /// Refuse a buffered answer that grows past `max_bytes` bytes as it is
+    /// written: its formatted text, or for a tracked or multi-query response
+    /// the whole response around it. The writer stops as soon as the text
+    /// passes the limit and the terminal fails with
+    /// [`FormatError::ResponseTooLarge`](crate::format::FormatError::ResponseTooLarge)
+    /// (HTTP 400, `err:db/ResponseTooLarge`), so an answer too big to send is
+    /// never held whole. No limit by default.
+    ///
+    /// Applies to the terminals that write bytes or text
+    /// (`execute_formatted_json_bytes`, `execute_formatted_string`,
+    /// `execute_tracked_json`, a multi-query envelope). A terminal that
+    /// returns a `serde_json::Value` writes no bytes and is not limited, and
+    /// neither is a streamed answer, which is never held whole.
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
+        self
+    }
+
+    /// The response-size limit set by [`Self::with_max_response_bytes`].
+    pub fn max_response_bytes(&self) -> Option<usize> {
+        self.max_response_bytes
+    }
+
+    /// `value` as the compact text `serde_json` writes for it, stopping as
+    /// soon as the text passes the response-size limit: for an answer that is
+    /// only built as a value (a Cypher query's).
+    pub fn json_text(&self, value: &JsonValue) -> crate::Result<String> {
+        Ok(format::tree_text(value, false, self.byte_limit())?)
+    }
+
+    /// The response-size limit as the formatters take it.
+    pub(crate) fn byte_limit(&self) -> format::ByteLimit {
+        format::ByteLimit::new(self.max_response_bytes)
+    }
+
+    /// These options with tracked terminals writing their answer as `render`.
+    pub(crate) fn rendering(mut self, render: format::Render) -> Self {
+        self.render = render;
         self
     }
 
@@ -416,6 +470,118 @@ impl TrackedQueryResponse {
     }
 }
 
+/// A tracked query's answer in the form its terminal asked for (the
+/// `render` of its [`QueryExecutionOptions`]), with what the tracker counted.
+pub(crate) struct TrackedAnswer {
+    /// The answer, or the error the formatter met, for the terminal to report.
+    pub(crate) result: format::Result<format::Rendered>,
+    pub(crate) tally: Option<TrackingTally>,
+}
+
+/// What a tracked query path returns.
+pub(crate) type TrackedOutcome = std::result::Result<TrackedAnswer, TrackedErrorResponse>;
+
+impl TrackedAnswer {
+    /// An answer that is a value whatever the terminal asked for (a crawl's
+    /// expanded documents).
+    #[cfg(feature = "iceberg")]
+    pub(crate) fn tree(value: JsonValue, tally: Option<TrackingTally>) -> Self {
+        Self {
+            result: Ok(format::Rendered::Tree(value)),
+            tally,
+        }
+    }
+
+    /// The answer as [`TrackedQueryResponse`] (`execute_tracked`).
+    // The error every tracked terminal returns.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn into_response(
+        self,
+    ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        match self.result.and_then(format::Rendered::into_tree) {
+            Ok(value) => Ok(TrackedQueryResponse::success(value, self.tally)),
+            Err(e) => Err(TrackedErrorResponse::from_api(e, self.tally)),
+        }
+    }
+
+    /// The answer as JSON text under `limit` (`execute_tracked_json`).
+    ///
+    /// An answer past the limit keeps its own type, so a tracked request
+    /// reports it as an untracked one does. Any other error reports as
+    /// [`Self::into_response`]'s does over HTTP: by its status.
+    pub(crate) fn into_json(self, limit: format::ByteLimit) -> crate::Result<TrackedJson> {
+        match self.result.and_then(|r| r.into_text(limit)) {
+            Ok(result) => Ok(TrackedJson {
+                result,
+                tally: self.tally,
+                limit,
+            }),
+            Err(e @ format::FormatError::ResponseTooLarge { .. }) => Err(e.into()),
+            Err(e) => Err(TrackedErrorResponse::from_api(e, self.tally).into_api_error()),
+        }
+    }
+}
+
+/// A tracked query's answer as JSON text, with what its tracker counted: what
+/// `execute_tracked_json` returns.
+///
+/// The text is the compact text `serde_json` writes for
+/// [`TrackedQueryResponse::result`], written without building the value
+/// where the string formatter writes the same text.
+#[derive(Debug)]
+pub struct TrackedJson {
+    result: String,
+    tally: Option<TrackingTally>,
+    limit: format::ByteLimit,
+}
+
+impl TrackedJson {
+    /// What the tracker counted (time, fuel, policy).
+    pub fn tally(&self) -> Option<&TrackingTally> {
+        self.tally.as_ref()
+    }
+
+    /// The answer's JSON text.
+    pub fn result(&self) -> &str {
+        &self.result
+    }
+
+    /// The answer's JSON text alone.
+    pub fn into_result(self) -> String {
+        self.result
+    }
+
+    /// The [`TrackedQueryResponse`] around the answer, as `serde_json` writes
+    /// it, in pieces so the answer is not copied. The whole response is held
+    /// to the response size limit the query ran under.
+    pub fn into_response_parts(self) -> crate::Result<format::JsonParts> {
+        tracked_response_parts(self.result, self.tally, self.limit)
+    }
+}
+
+/// The [`TrackedQueryResponse`] around `result`, a result's JSON text, as
+/// `serde_json` writes it, in pieces so the result is not copied, held to
+/// `limit` as it is written.
+pub(crate) fn tracked_response_parts(
+    result: String,
+    tally: Option<TrackingTally>,
+    limit: format::ByteLimit,
+) -> crate::Result<format::JsonParts> {
+    // The response with a placeholder result: everything after the
+    // placeholder is the tally, as the type itself serializes it.
+    let shell = serde_json::to_string(&TrackedQueryResponse::success(JsonValue::Null, tally))?;
+    const HEAD: &str = r#"{"status":200,"result":"#;
+    let tail = shell
+        .strip_prefix(HEAD)
+        .and_then(|rest| rest.strip_prefix("null"))
+        .ok_or_else(|| crate::ApiError::internal("tracked response shape"))?;
+    let mut out = format::PartsWriter::new(limit);
+    out.push_str(HEAD)?;
+    out.push_answer(result)?;
+    out.push_str(tail)?;
+    Ok(out.finish())
+}
+
 /// Error response with optional tracking (top-level siblings).
 #[derive(Debug, serde::Serialize)]
 pub struct TrackedErrorResponse {
@@ -476,6 +642,12 @@ impl TrackedErrorResponse {
     /// Create a fuel exceeded error response
     pub fn fuel_exceeded(err: &FuelExceededError, tally: Option<TrackingTally>) -> Self {
         Self::new(400, err.to_string(), tally)
+    }
+
+    /// This error as an [`ApiError`](crate::ApiError) with its status and
+    /// message.
+    pub fn into_api_error(self) -> crate::ApiError {
+        crate::ApiError::http(self.status, self.error)
     }
 }
 
@@ -749,6 +921,19 @@ impl QueryResult {
         format::delimited::format_bytes(self, snapshot, delimiter, config)
     }
 
+    /// [`Self::to_delimited_bytes`], stopping as soon as the bytes pass the
+    /// response-size limit of `options`
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]).
+    pub fn to_delimited_bytes_within(
+        &self,
+        snapshot: &LedgerSnapshot,
+        config: &FormatterConfig,
+        options: &QueryExecutionOptions,
+    ) -> format::Result<Vec<u8>> {
+        format::delimited::format_string_capped(self, snapshot, config, options.byte_limit())
+            .map(String::into_bytes)
+    }
+
     /// Row-limited [`Self::to_delimited_bytes`], as a string. Returns
     /// `(text, total_row_count)`.
     pub fn to_delimited_limited(
@@ -870,6 +1055,29 @@ impl QueryResult {
             config,
             view.policy(),
             Some(tracker),
+        )
+        .await
+    }
+
+    /// [`Self::format_async_for_view_tracked`] in the form `render` asks for,
+    /// a text form held to `limit` as it is written.
+    pub(crate) async fn render_for_view_tracked(
+        &self,
+        view: &GraphDb,
+        config: &FormatterConfig,
+        tracker: &Tracker,
+        render: format::Render,
+        limit: format::ByteLimit,
+    ) -> format::Result<format::Rendered> {
+        format::render_async(
+            self,
+            &self.context,
+            view.as_graph_db_ref(),
+            config,
+            view.policy(),
+            Some(tracker),
+            render,
+            limit,
         )
         .await
     }

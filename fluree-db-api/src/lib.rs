@@ -201,8 +201,8 @@ pub use fluree_db_core::{
 };
 pub use fluree_db_core::{StorageNamespace, StorageRoot};
 pub use format::{
-    sparql_service_description, AgentJsonContext, FormatError, FormatterConfig, OutputFormat,
-    QueryOutput,
+    sparql_service_description, AgentJsonContext, FormatError, FormatterConfig, JsonParts,
+    OutputFormat, QueryOutput,
 };
 #[cfg(feature = "native")]
 pub use garbage::{
@@ -261,7 +261,9 @@ pub use query::nameservice_builder::NameserviceQueryBuilder;
 pub use query::result_cache::{
     jsonld_requests_result_cache, ResultCacheOutcome, ResultCacheStatus,
 };
-pub use query::{QueryExecutionOptions, QueryResult, TrackedErrorResponse, TrackedQueryResponse};
+pub use query::{
+    QueryExecutionOptions, QueryResult, TrackedErrorResponse, TrackedJson, TrackedQueryResponse,
+};
 pub use rebase::{
     ConflictStrategy, PendingReplay, RebaseConflict, RebaseFailure, RebaseReport, StagedRebase,
 };
