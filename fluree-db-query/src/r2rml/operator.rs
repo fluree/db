@@ -3462,9 +3462,10 @@ fn temporal_range_literal(
 }
 
 /// The scan filters `pattern` pushes to a scan of `triples_map`'s table: its
-/// FILTER comparisons, scalar constant objects, and a bound subject's template
-/// keys. Every one restates a condition the pattern's consumer enforces, so a
-/// provider may apply them exactly, partly, or not at all.
+/// FILTER comparisons, scalar constant objects, and the template keys of a
+/// constant IRI object and of a bound subject. Every one restates a condition
+/// the pattern's consumer enforces, so a provider may apply them exactly,
+/// partly, or not at all.
 pub(crate) fn pattern_scan_filters(
     pattern: &R2rmlPattern,
     triples_map: &TriplesMap,
@@ -3516,28 +3517,26 @@ pub(crate) fn pattern_scan_filters(
         });
     }
 
-    // A scalar constant-object equality pushes as a scan filter too
-    // (optimization; the operator enforces correctness). IRI constants are
-    // operator-enforced only — a FK-key pushdown needs template reversal.
-    if let (Some(crate::r2rml::ObjectConstant::Scalar(value)), Some(pred_iri)) = (
+    // A constant object pushes as a scan filter too (optimization; the operator
+    // enforces correctness): a scalar as its column's equality, an IRI through
+    // a reversible template.
+    if let (Some(constant), Some(pred_iri)) = (
         &pattern.object_constant,
         pattern.predicate_filter.as_deref(),
     ) {
-        push_scalar_eq_filter(&mut out, triples_map, pred_iri, value);
+        push_constant_filter(&mut out, triples_map, pred_iri, constant);
     }
 
-    // W4-1 PRIMARY: a scalar constant-object member of a same-subject star
+    // W4-1 PRIMARY: a constant-object member of a same-subject star
     // (`?ol ex:orderLineKey "1"; ?ol ex:order ?ord`) lands in `star_constraints`,
     // not the base `object_constant`, so without this it was enforced ONLY
     // residually — the whole FACT was read and filtered post-scan (the round-3b
-    // point-lookup fanned into a full 120 M-row scan). Push each scalar star
-    // constraint as a scan filter under the same soundness gate, so a constant
-    // key equality prunes the scan even alongside other predicates. IRI/decimal/
-    // double constraints stay operator-enforced only (not pushable here).
+    // point-lookup fanned into a full 120 M-row scan). Push each star constraint
+    // under the same soundness gates, so a constant key equality prunes the scan
+    // even alongside other predicates. Decimal/double constraints stay
+    // operator-enforced only (not pushable here).
     for (pred_iri, constant) in &pattern.star_constraints {
-        if let crate::r2rml::ObjectConstant::Scalar(value) = constant {
-            push_scalar_eq_filter(&mut out, triples_map, pred_iri, value);
-        }
+        push_constant_filter(&mut out, triples_map, pred_iri, constant);
     }
 
     // Bound-subject key pushdown: reverse the subject template against the
@@ -3566,6 +3565,22 @@ pub(crate) fn pattern_scan_filters(
         }
     }
     out
+}
+
+/// Push the scan filters a constant-object equality on `pred_iri` implies: none
+/// for a constant with no exact column form.
+fn push_constant_filter(
+    out: &mut Vec<crate::r2rml::ScanFilter>,
+    triples_map: &TriplesMap,
+    pred_iri: &str,
+    constant: &crate::r2rml::ObjectConstant,
+) {
+    use crate::r2rml::ObjectConstant;
+    match constant {
+        ObjectConstant::Scalar(value) => push_scalar_eq_filter(out, triples_map, pred_iri, value),
+        ObjectConstant::Iri(iri) => push_iri_template_filter(out, triples_map, pred_iri, iri),
+        ObjectConstant::Decimal(_) | ObjectConstant::Double(_) => {}
+    }
 }
 
 /// Push an `Eq` scan filter for a scalar constant-object equality on `pred_iri`,
@@ -3599,6 +3614,59 @@ fn push_scalar_eq_filter(
             value: v,
         });
     }
+}
+
+/// Push the `Eq` scan filters an IRI constant-object equality (`?s <pred> <iri>`)
+/// implies where `pred`'s one object map mints IRIs from a template: the
+/// constant reversed through it ([`reverse_subject_template`]) gives the raw
+/// text each column the template names must hold, and a row holding another
+/// value mints another IRI.
+///
+/// Sound for a constant the template does not mint, too. `.../042` reverses
+/// to `042` and an integer column reads it as 42; the rows of 42 come back,
+/// and the operator, which compares the minted IRI on every row, drops them.
+/// The scan types each `ScanValue::TemplateKey` against the table's schema, and
+/// a template that does not reverse unambiguously, or a column type with no
+/// exact reading of the text, pushes nothing, as for a bound subject's key.
+///
+/// Like [`push_scalar_eq_filter`], it pushes only for a predicate that maps to
+/// exactly one object map (a row could otherwise match through another), and not
+/// for `rdf:type`, whose objects also come from `rr:class`.
+fn push_iri_template_filter(
+    out: &mut Vec<crate::r2rml::ScanFilter>,
+    triples_map: &TriplesMap,
+    pred_iri: &str,
+    iri: &str,
+) {
+    if pred_iri == fluree_vocab::rdf::TYPE {
+        return;
+    }
+    let mut matching = triples_map
+        .predicate_object_maps
+        .iter()
+        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
+    let (Some(pom), None) = (matching.next(), matching.next()) else {
+        return;
+    };
+    let ObjectMap::Template {
+        template,
+        term_type: TermType::Iri,
+        ..
+    } = &pom.object_map
+    else {
+        return;
+    };
+    let Some(keys) = reverse_subject_template(template, iri) else {
+        return;
+    };
+    out.extend(
+        keys.into_iter()
+            .map(|(column, raw)| crate::r2rml::ScanFilter {
+                column,
+                op: crate::r2rml::ScanCmpOp::Eq,
+                value: crate::r2rml::ScanValue::TemplateKey(raw),
+            }),
+    );
 }
 
 /// The objects one predicate-object map gives a table row: none or one, or for a
@@ -8290,6 +8358,118 @@ mod tests {
             .expect("the folded key equality must now push a scan filter");
         assert!(matches!(key.op, ScanCmpOp::Eq));
         assert_eq!(key.value, ScanValue::Int(1));
+    }
+
+    /// An IRI constant on a template object pushes the template's columns: the
+    /// star member `?t ex:ofAccount <…/account/4242>` (and the same as a
+    /// standalone constant object) reads only the rows whose `ACCT_ID` is 4242.
+    /// The constant stays a residual filter, and nothing is pushed where the
+    /// template is not reversible, the constant does not match it, two object
+    /// maps supply the predicate, or the predicate is `rdf:type`.
+    #[test]
+    fn an_iri_constant_on_a_template_object_pushes_its_columns() {
+        use crate::r2rml::{ObjectConstant, ScanCmpOp, ScanValue};
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+
+        let template = |pred: &str, template: &str, columns: &[&str]| PredicateObjectMap {
+            predicate_map: PredicateMap::constant(pred),
+            object_map: ObjectMap::template(
+                template,
+                columns.iter().map(|c| (*c).to_string()).collect(),
+            ),
+        };
+        const OF: &str = "http://ex/ofAccount";
+        const ACCT: &str = "http://ex/account/{ACCT_ID}";
+        let pushed = |pom: Vec<PredicateObjectMap>, pred: &str, iri: &str, star: bool| {
+            let mut tm = TriplesMap::new("#Txn", "TXN").with_subject_template("http://ex/t/{ID}");
+            for p in pom {
+                tm = tm.with_predicate_object(p);
+            }
+            let mut pattern = R2rmlPattern::new("gs:main", VarId(0), Some(VarId(1)));
+            let constant = ObjectConstant::Iri(iri.to_string());
+            if star {
+                pattern.predicate_filter = Some("http://ex/amount".to_string());
+                pattern.star_constraints = vec![(pred.to_string(), constant)];
+            } else {
+                pattern.object_var = None;
+                pattern.predicate_filter = Some(pred.to_string());
+                pattern.object_constant = Some(constant);
+            }
+            assert!(topk_residual_filter_present(&pattern));
+            pattern_scan_filters(&pattern, &tm)
+        };
+        let key = |filters: &[crate::r2rml::ScanFilter], column: &str| {
+            filters
+                .iter()
+                .find(|f| f.column == column)
+                .map(|f| (f.op, f.value.clone()))
+        };
+        let want = |raw: &str| Some((ScanCmpOp::Eq, ScanValue::TemplateKey(raw.to_string())));
+
+        for star in [false, true] {
+            let filters = pushed(
+                vec![template(OF, ACCT, &["ACCT_ID"])],
+                OF,
+                "http://ex/account/4242",
+                star,
+            );
+            assert_eq!(key(&filters, "ACCT_ID"), want("4242"), "star={star}");
+
+            // A composite template pushes one equality per column.
+            let filters = pushed(
+                vec![template(OF, "http://ex/ca/{C}/{A}", &["C", "A"])],
+                OF,
+                "http://ex/ca/7/4242",
+                star,
+            );
+            assert_eq!(key(&filters, "C"), want("7"), "star={star}");
+            assert_eq!(key(&filters, "A"), want("4242"), "star={star}");
+
+            for (pom, pred, iri) in [
+                // The constant is not an IRI the template mints.
+                (
+                    vec![template(OF, ACCT, &["ACCT_ID"])],
+                    OF,
+                    "http://ex/other/4242",
+                ),
+                // Not unambiguously reversible: adjacent placeholders.
+                (
+                    vec![template(OF, "http://ex/a/{C}{A}", &["C", "A"])],
+                    OF,
+                    "http://ex/a/74242",
+                ),
+                // Two object maps for the predicate: a row could match either.
+                (
+                    vec![
+                        template(OF, ACCT, &["ACCT_ID"]),
+                        template(OF, "http://ex/account/alt/{ALT}", &["ALT"]),
+                    ],
+                    OF,
+                    "http://ex/account/4242",
+                ),
+                // `rdf:type` objects also come from `rr:class`.
+                (
+                    vec![template(
+                        fluree_vocab::rdf::TYPE,
+                        "http://ex/T/{ACCT_ID}",
+                        &["ACCT_ID"],
+                    )],
+                    fluree_vocab::rdf::TYPE,
+                    "http://ex/T/4242",
+                ),
+            ] {
+                let filters = pushed(pom, pred, iri, star);
+                assert!(filters.is_empty(), "star={star} {pred} {iri}: {filters:?}");
+            }
+        }
+        // A column object is not a template: nothing is pushed for an IRI constant.
+        let filters = pushed(
+            vec![pom(OF, "ACCT_ID")],
+            OF,
+            "http://ex/account/4242",
+            false,
+        );
+        assert!(filters.is_empty(), "{filters:?}");
     }
 
     #[test]
