@@ -156,6 +156,11 @@ pub struct PreparedExecution {
     /// reports the tally sets it between preparing and executing, only when
     /// a materialization ran.
     pub data_commit_id: Option<String>,
+    /// A non-root view policy governs the request
+    /// ([`ReasoningConfig::under_view_policy`](crate::ir::ReasoningConfig::under_view_policy)):
+    /// the tally leaves out what names the rules that ran
+    /// ([`fluree_db_core::ReasoningTally::for_restricted_view`]).
+    pub under_view_policy: bool,
 }
 
 /// The request a query is prepared for. Preparing a query that reasons
@@ -633,6 +638,7 @@ pub async fn prepare_execution_with_config(
             reasoning_active: reasoning.has_any_enabled(),
             rules_source: super::reasoning_prep::rules_source_tally(&query.reasoning, db),
             data_commit_id: None,
+            under_view_policy: query.reasoning.under_view_policy,
         })
     }
     .instrument(span)
@@ -940,7 +946,15 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     // rule's name and hash).
     let tracker = config.tracker.filter(|tracker| tracker.is_enabled());
     if let (Some(diag), Some(tracker)) = (&prepared.reasoning_diagnostics, tracker) {
-        tracker.record_reasoning(fluree_db_core::ReasoningTally {
+        // A caller under a non-root view policy (the request's, as settled
+        // upstream, or the enforcer this execution runs under) is shown what
+        // does not name the administrator's rules.
+        let restricted = prepared.under_view_policy
+            || config
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|enforcer| !enforcer.is_root());
+        let tally = fluree_db_core::ReasoningTally {
             capped: diag.capped,
             capped_reason: diag.capped_reason.clone(),
             derived_facts: diag.facts_derived as u64,
@@ -969,6 +983,11 @@ async fn execute_prepared_into<'a, S: BatchSink>(
                 t: db.t,
                 commit_id: prepared.data_commit_id.clone(),
             }),
+        };
+        tracker.record_reasoning(if restricted {
+            tally.for_restricted_view()
+        } else {
+            tally
         });
     }
 

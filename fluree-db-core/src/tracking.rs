@@ -706,6 +706,22 @@ pub struct ReasoningTally {
     pub data: Option<ReasoningDataTally>,
 }
 
+impl ReasoningTally {
+    /// The tally a caller under a non-root view policy is shown. The rules a
+    /// run used are the administrator's, read from graphs (and ledgers) the
+    /// policy may hide, so their names and digests (`rules`), the facts
+    /// each derived (`rules_fired`, keyed by name) and where they were read
+    /// (`rules_source`: another ledger's name, graph, `t` and commit) are
+    /// left out. `rule_set`, an opaque digest of the whole set, stays, so a
+    /// run can still be compared with another.
+    pub fn for_restricted_view(mut self) -> Self {
+        self.rules.clear();
+        self.rules_fired.clear();
+        self.rules_source = None;
+        self
+    }
+}
+
 /// The ledger state a reasoning run read ([`ReasoningTally::data`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningDataTally {

@@ -468,3 +468,136 @@ async fn a_restricted_caller_may_not_bring_an_inline_ontology() {
         );
     }
 }
+
+const RULES_GRAPH: &str = "http://example.org/rules";
+
+/// Salaries for `ex:p0` .. `ex:p9`; the ledger reads its rules from its own
+/// `f:rulesSource` graph (so `rules_source` names it), where an
+/// administrator's rule makes everyone paid over 200000 an `ex:HighEarner`.
+async fn salaries(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
+    let mut graph = Vec::new();
+    for i in 0..10 {
+        graph.push(json!({
+            "@id": format!("ex:p{i}"),
+            "ex:name": format!("P{i}"),
+            "ex:salary": 150_000 + 10_000 * i64::from(i)
+        }));
+    }
+    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = fluree
+        .insert(ledger, &json!({"@context": context(), "@graph": graph}))
+        .await
+        .expect("seed")
+        .ledger;
+    let ledger = fluree
+        .update(
+            ledger,
+            &json!({
+                "@context": {"ex": EX, "f": "https://ns.flur.ee/db#"},
+                "insert": [["graph", RULES_GRAPH, stored_rule(
+                    "ex:highEarnerRule",
+                    json!({
+                        "@context": {"ex": EX},
+                        "where": [{"@id": "?p", "ex:salary": "?s"}, ["filter", "(> ?s 200000)"]],
+                        "insert": {"@id": "?p", "@type": "ex:HighEarner"}
+                    })
+                )]]
+            }),
+        )
+        .await
+        .expect("store rule")
+        .ledger;
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:cfg:main>      rdf:type f:LedgerConfig ;
+                                    f:datalogDefaults <urn:cfg:datalog> .
+                <urn:cfg:datalog>   f:datalogEnabled true ;
+                                    f:rulesSource <urn:cfg:rules-ref> .
+                <urn:cfg:rules-ref> rdf:type f:GraphRef ;
+                                    f:graphSource <urn:cfg:rules-src> .
+                <urn:cfg:rules-src> f:graphSelector <{RULES_GRAPH}> .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("config");
+}
+
+/// `ex:name` values, and nothing else.
+fn names_only() -> Value {
+    json!({
+        "policy": [{
+            "@id": "ex:readNames",
+            "f:onProperty": [{"@id": format!("{EX}name")}],
+            "f:action": "f:view",
+            "f:allow": true
+        }],
+        "default-allow": false
+    })
+}
+
+/// The rows and tally of a tracked reasoning query for high earners' names
+/// over `ledger_id` under `opts`.
+async fn high_earners(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    opts: Value,
+) -> (Vec<Value>, fluree_db_api::ReasoningTally) {
+    let response = fluree
+        .query_from()
+        .jsonld(&json!({
+            "@context": context(),
+            "from": ledger_id,
+            "select": "?n",
+            "where": {"@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n"},
+            "reasoning": "datalog",
+            "opts": opts
+        }))
+        .track_all()
+        .execute_tracked()
+        .await
+        .expect("a tracked reasoning query");
+    (
+        normalize_rows(&response.result),
+        response.reasoning.expect("a reasoning block"),
+    )
+}
+
+/// The tracked tally of a caller under a non-root view policy leaves out
+/// what names the administrator's rules: their names and digests, the
+/// facts each derived, and where they were read. `rule_set`, an opaque
+/// digest of the set, stays, as does the data the run read. An
+/// unrestricted caller sees all of it.
+#[tokio::test]
+async fn a_restricted_caller_is_not_shown_the_rules_in_the_tally() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/policy-inputs/tally:main";
+    salaries(&fluree, ledger_id).await;
+
+    let (_, root) = high_earners(&fluree, ledger_id, json!({})).await;
+    assert_eq!(
+        root.rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [format!("{EX}highEarnerRule")]
+    );
+    assert!(!root.rules_fired.is_empty(), "{root:?}");
+    let source = root.rules_source.as_ref().expect("a rules source");
+    assert_eq!(source.graph, RULES_GRAPH);
+
+    let (rows, restricted) = high_earners(&fluree, ledger_id, names_only()).await;
+    assert_eq!(rows, Vec::<Value>::new(), "the derived class is hidden");
+    assert!(restricted.rules.is_empty(), "{restricted:?}");
+    assert!(restricted.rules_fired.is_empty(), "{restricted:?}");
+    assert!(restricted.rules_source.is_none(), "{restricted:?}");
+    assert_eq!(restricted.rule_set, root.rule_set);
+    assert_eq!(restricted.data, root.data);
+    assert!(!restricted.capped, "{restricted:?}");
+    let json = serde_json::to_string(&restricted).expect("serialize");
+    for name in ["highEarnerRule", RULES_GRAPH, "rules_fired", "rules_source"] {
+        assert!(!json.contains(name), "{name} in {json}");
+    }
+}

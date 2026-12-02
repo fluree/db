@@ -3114,6 +3114,141 @@ async fn query_missing_ledger_is_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// The tracked `reasoning` block, in the body and in the `x-fdb-reasoning`
+/// header, leaves out what names the administrator's rules for a caller
+/// under a non-root view policy: the rule names and digests, what each
+/// derived and where they were read. It keeps `rule_set`, `data`, `capped`
+/// and the run's time. An unrestricted caller's header names the rules
+/// source.
+#[tokio::test]
+async fn tracked_reasoning_names_no_rules_under_a_view_policy() {
+    let (_tmp, state) = test_state().await;
+    let app = build_router(state.clone());
+    let ledger = "test:reasoning-tally";
+    let post = |uri: String, content_type: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", content_type)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let headers = resp.headers().clone();
+            let (status, json) = json_body(resp).await;
+            (status, headers, json)
+        }
+    };
+    let (status, _, _) = post(
+        "/v1/fluree/create".into(),
+        "application/json",
+        serde_json::json!({ "ledger": ledger }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rules_graph = "http://example.org/rules";
+    let trig = format!(
+        r#"@prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        ex:p0 ex:name "P0" ; ex:salary 150000 .
+        ex:p1 ex:name "P1" ; ex:salary 250000 .
+        GRAPH <{rules_graph}> {{
+            ex:highEarnerRule f:rule """PREFIX ex: <http://example.org/>
+                CONSTRUCT {{ ?p a ex:HighEarner }} WHERE {{ ?p ex:salary ?s FILTER(?s > 200000) }}"""^^f:sparql .
+        }}
+        GRAPH <urn:fluree:{ledger}#config> {{
+            <urn:cfg:main>      rdf:type f:LedgerConfig ;
+                                f:datalogDefaults <urn:cfg:datalog> .
+            <urn:cfg:datalog>   f:datalogEnabled true ;
+                                f:rulesSource <urn:cfg:rules-ref> .
+            <urn:cfg:rules-ref> rdf:type f:GraphRef ;
+                                f:graphSource <urn:cfg:rules-src> .
+            <urn:cfg:rules-src> f:graphSelector <{rules_graph}> .
+        }}"#
+    );
+    let (status, _, body) = post(
+        format!("/v1/fluree/upsert/{ledger}"),
+        "application/trig",
+        trig,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let query = |opts: JsonValue| {
+        let mut query = serde_json::json!({
+            "@context": { "ex": "http://example.org/" },
+            "from": ledger,
+            "select": ["?n"],
+            "where": { "@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n" },
+            "reasoning": "datalog",
+            "opts": { "meta": true }
+        });
+        for (key, value) in opts.as_object().unwrap() {
+            query["opts"][key] = value.clone();
+        }
+        query
+    };
+    let run = |opts: JsonValue| {
+        post(
+            "/v1/fluree/query".into(),
+            "application/json",
+            query(opts).to_string(),
+        )
+    };
+    let reasoning_header = |headers: &http::HeaderMap| -> JsonValue {
+        let value = headers
+            .get("x-fdb-reasoning")
+            .expect("x-fdb-reasoning")
+            .to_str()
+            .expect("ascii");
+        serde_json::from_str(value).expect("json")
+    };
+
+    // Unrestricted: the body names the rules, the header their source.
+    let (status, headers, body) = run(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root = &body["reasoning"];
+    assert_eq!(
+        root["rules"][0]["id"], "http://example.org/highEarnerRule",
+        "{body}"
+    );
+    assert!(root["rules_fired"].is_object(), "{body}");
+    assert_eq!(root["rules_source"]["graph"], rules_graph, "{body}");
+    assert_eq!(
+        reasoning_header(&headers)["rules_source"]["graph"],
+        rules_graph
+    );
+
+    // Restricted to names: neither names them.
+    let (status, headers, body) = run(serde_json::json!({
+        "policy": [{
+            "@id": "ex:readNames",
+            "f:onProperty": [{"@id": "http://example.org/name"}],
+            "f:action": "f:view",
+            "f:allow": true
+        }],
+        "default-allow": false
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let restricted = &body["reasoning"];
+    let header = reasoning_header(&headers);
+    for shown in [restricted, &header] {
+        for field in ["rules", "rules_fired", "rules_source"] {
+            assert!(shown.get(field).is_none(), "{field}: {shown}");
+        }
+        assert_eq!(shown["rule_set"], root["rule_set"], "{shown}");
+        assert_eq!(shown["data"], root["data"], "{shown}");
+        assert_eq!(shown["capped"], false, "{shown}");
+    }
+}
+
 #[tokio::test]
 async fn query_with_tracking_returns_headers() {
     let (_tmp, state) = test_state().await;
