@@ -11,7 +11,7 @@ default = ["c-zstd"]
 c-zstd = ["fluree-db-redaction/c-zstd"]
 
 [dependencies]
-risc0-zkvm = { version = "=3.0.6", default-features = false, features = ["std"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
 fluree-db-redaction = { path = "../../../fluree-db-redaction", default-features = false }
 
 # The zkVM's accelerated curve25519 arithmetic for Ed25519 verification,
