@@ -19,6 +19,7 @@ use crate::var_registry::VarRegistry;
 use fluree_db_core::edge::id_datatype_sid;
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::{DatatypeConstraint, LedgerSnapshot, Sid};
+use fluree_graph_json_ld::context::Direction;
 use fluree_graph_json_ld::{parse_context, TypeValue};
 use fluree_vocab::namespaces::{RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
@@ -686,11 +687,24 @@ fn head_value_object(
     snapshot: &LedgerSnapshot,
     label: &str,
 ) -> Result<HeadTerm> {
+    // `@direction` joins the language tag, as a transaction stores it.
+    let direction = map
+        .get("@direction")
+        .map(Direction::parse)
+        .transpose()
+        .map_err(|e| invalid(label, e.to_string()))?;
+    if map.contains_key("@type") && direction.is_some_and(|d| d != Direction::Clear) {
+        return Err(invalid(
+            label,
+            "a value object with @type cannot have a base direction",
+        ));
+    }
     if let Some(lang) = map.get("@language").and_then(|l| l.as_str()) {
         let JsonValue::String(s) = inner else {
             return Err(invalid(label, "a language-tagged @value must be a string"));
         };
-        let tag: Arc<str> = Arc::from(fluree_db_core::normalize_lang_tag(lang).as_ref());
+        let lang = fluree_db_core::normalize_lang_tag(lang);
+        let tag: Arc<str> = Arc::from(Direction::language_tag(&lang, direction).as_ref());
         let datatype = DatatypeConstraint::LangTag(tag.clone()).datatype().clone();
         return coerced_literal(
             FlakeValue::String(s.clone()),

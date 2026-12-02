@@ -410,6 +410,34 @@ async fn typed_literals_in_a_rule_head_are_coerced_to_their_datatype() {
 }
 
 #[tokio::test]
+async fn a_rule_head_keeps_a_base_direction() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = claims_ledger(&fluree, "rules/head-direction").await;
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?t"],
+        "where": {"@id": "ex:alice", "ex:title": "?t"},
+        "reasoning": "datalog",
+        "rules": [{
+            "@context": {"ex": "http://example.org/"},
+            "where": {"@id": "?a", "ex:knows": {"@id": "?b"}},
+            "insert": {"@id": "?a", "ex:title": {"@value": "x", "@language": "ar", "@direction": "rtl"}}
+        }]
+    });
+    let rows = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("query over the derived title")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    let cell = rows[0].as_array().map_or(&rows[0], |r| &r[0]);
+    assert_eq!(
+        cell,
+        &json!({"@value": "x", "@language": "ar", "@direction": "rtl"}),
+        "{rows}"
+    );
+}
+
+#[tokio::test]
 async fn a_head_literal_its_datatype_rejects_fails_the_rule() {
     // Coercion is also a validity check: a value the declared datatype cannot
     // accept would otherwise be stored mislabelled.
