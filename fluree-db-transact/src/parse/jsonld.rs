@@ -3206,6 +3206,23 @@ mod tests {
     }
 
     #[test]
+    fn a_values_cell_reads_literal_aliases() {
+        let context = fluree_graph_json_ld::parse_context(&json!({"v": "@value"})).unwrap();
+        let term = parse_values_cell(
+            &json!({"v": 5}),
+            &context,
+            &mut test_registry(),
+            true,
+            &mut BlankIssuer::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(term, TemplateTerm::Value(FlakeValue::Long(5))),
+            "{term:?}"
+        );
+    }
+
+    #[test]
     fn test_parse_insert_with_context() {
         let mut ns_registry = test_registry();
         let json = json!({

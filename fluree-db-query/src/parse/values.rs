@@ -419,6 +419,26 @@ mod tests {
     }
 
     #[test]
+    fn a_values_cell_reads_literal_aliases() {
+        let context =
+            parse_context(&json!({"v": "@value", "l": "@language", "dir": "@direction"})).unwrap();
+        let ctx = test_parse_ctx(&context);
+        let values_json = json!(["?x", [{"v": "x", "l": "ar", "dir": "rtl"}]]);
+        let UnresolvedPattern::Values { rows, .. } =
+            parse_values_clause(&values_json, &ctx).unwrap()
+        else {
+            panic!("Expected Values pattern");
+        };
+        match &rows[0][0] {
+            UnresolvedValue::Literal {
+                dtc: Some(UnresolvedDatatypeConstraint::LangTag(tag)),
+                ..
+            } => assert_eq!(tag.as_ref(), "ar--rtl"),
+            other => panic!("Expected a language-tagged literal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_parse_values_with_null() {
         let context = test_context();
         let ctx = test_parse_ctx(&context);

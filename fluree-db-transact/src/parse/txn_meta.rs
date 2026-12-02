@@ -524,6 +524,22 @@ mod tests {
     }
 
     #[test]
+    fn a_txn_meta_value_reads_literal_aliases() {
+        let mut ns = test_registry();
+        let ctx =
+            fluree_graph_json_ld::parse_context(&json!({"v": "@value", "l": "@language"})).unwrap();
+        let json = json!({
+            "@graph": [{ "@id": "http://example.org/alice" }],
+            "http://example.org/note": {"v": "hi", "l": "en"}
+        });
+        let result = extract_txn_meta(&json, &ctx, &mut ns, true).unwrap();
+        assert!(
+            matches!(&result[0].value, TxnMetaValue::LangString { value, lang } if value == "hi" && lang == "en"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn test_reserved_keys_skipped() {
         let mut ns = test_registry();
         let ctx = empty_context();
