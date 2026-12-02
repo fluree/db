@@ -409,6 +409,60 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
     ]
 }
 
+/// The rules ledger's own policy governs a `rulesFrom` read of it on every
+/// surface that runs the query: a token whose scope covers `dca:pc` may not
+/// run its rules while its `f:policyDefaults` deny the caller, and may run
+/// those of `dca:pb`, which has no policy (the next test). Explaining a plan
+/// reads no rules.
+#[tokio::test]
+async fn rules_from_ledger_policy_is_applied_on_every_surface() {
+    let (_tmp, state) = data_auth_state().await;
+    let app = build_router(state);
+    create_ledger(&app, "dca:pa").await;
+    create_ledger(&app, "dca:pc").await;
+    let write = write_scoped_token(&["dca:pa", "dca:pc"], 71);
+    insert_one(&app, "dca:pa", "ex:p", "P", &write).await;
+    let trig = r#"@prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        ex:named f:rule """PREFIX ex: <http://example.org/>
+            CONSTRUCT { ?s a ex:Named } WHERE { ?s ex:name ?n }"""^^f:sparql .
+        GRAPH <urn:fluree:dca:pc#config> {
+            <urn:cfg:main> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+            <urn:cfg:policy> f:defaultAllow false .
+        }"#;
+    let stored = Probe {
+        what: "store the rule and the policy",
+        uri: "/v1/fluree/upsert/dca:pc",
+        content_type: "application/trig",
+        body: trig.to_string(),
+    };
+    let (status, body) = send(&app, &stored, &write).await;
+    assert_eq!(status, StatusCode::OK, "{}: {body}", stored.what);
+
+    let read = read_scoped_token(&["dca:pa", "dca:pc"], 72);
+    let mut ran = 0;
+    for probe in rules_from_probes("dca:pc") {
+        if probe.uri.contains("/explain") {
+            continue;
+        }
+        let (status, body) = send(&app, &probe, &read).await;
+        // An alias's failure is reported in the envelope's body.
+        let expected = if probe.uri.ends_with("multi-query") {
+            status
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(status, expected, "{}: {body}", probe.what);
+        assert!(
+            body.contains("rules named with rulesFrom need an unrestricted view"),
+            "{}: {status} {body}",
+            probe.what
+        );
+        ran += 1;
+    }
+    assert_eq!(ran, 11, "every surface that runs the query");
+}
+
 /// A token scoped to `dca:pa` must not read `dca:pb` through the rules it
 /// stores, however the request names them: a `rulesFrom` ledger outside the
 /// token's scope gets the 404 an out-of-scope `from` ledger gets, byte for

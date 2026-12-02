@@ -1337,6 +1337,11 @@ pub fn parsed_sparql_dataset_ledgers(
 // `rulesFrom` names, whose stored rules it reasons with. A key that makes a
 // request read another ledger is added to the `*_beyond_dataset` readers, and
 // so reaches every check that uses these.
+//
+// These are the ledgers the request itself names. They do not include a graph
+// source a query pattern names (a search index, a `GRAPH` over one), nor what
+// a ledger's own config reads (a cross-ledger `f:rulesSource`, policy or
+// schema source). `SERVICE <fluree:ledger:...>` reaches only the dataset.
 
 /// Every ledger a JSON-LD query reads, each once: its dataset's
 /// ([`DatasetSpec::ledgers`], the engine's own parse of `from` / `fromNamed`
