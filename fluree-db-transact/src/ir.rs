@@ -879,13 +879,27 @@ pub struct InlineValues {
     pub vars: Vec<VarId>,
 
     /// Rows of values (each row has same length as vars)
-    pub rows: Vec<Vec<TemplateTerm>>,
+    pub rows: Vec<Vec<ValuesCell>>,
 }
 
 impl InlineValues {
     /// Create new inline values
-    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<TemplateTerm>>) -> Self {
+    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<ValuesCell>>) -> Self {
         Self { vars, rows }
+    }
+}
+
+/// A VALUES cell: its term, and the datatype or language tag its value
+/// object names, which the term's value alone cannot carry.
+#[derive(Debug, Clone)]
+pub struct ValuesCell {
+    pub term: TemplateTerm,
+    pub dtc: Option<DatatypeConstraint>,
+}
+
+impl From<TemplateTerm> for ValuesCell {
+    fn from(term: TemplateTerm) -> Self {
+        Self { term, dtc: None }
     }
 }
 
@@ -938,6 +952,12 @@ pub struct TxnOpts {
     /// the transaction JSON, defaulting to `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_compact_iri: Option<bool>,
+
+    /// Require well-formed JSON-LD IRIs, resolved datatypes and language tags.
+    /// Reject unmapped properties and classes and string contexts.
+    /// Overrides the transaction body's `opts.rejectUnmappedTerms` (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reject_unmapped_terms: Option<bool>,
 
     /// LPG-style edge-annotation lifecycle: when `Some(true)`, the
     /// cascade that fires on a base-edge retract also retracts the

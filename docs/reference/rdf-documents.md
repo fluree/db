@@ -172,18 +172,30 @@ object is a triple term into a reification.
 
 ## JSON-LD limits
 
-- **Remote contexts are not fetched.** A string `@context` such as
-  `"https://schema.org/"` is taken as the vocabulary IRI: `name` expands to
-  `https://schema.org/name`. Term definitions published at that URL are never
-  loaded, so a context that maps terms elsewhere must be given inline as an
-  object.
+- **Contexts are local.** By default, `"@context": "https://schema.org"` sets
+  the vocabulary to `https://schema.org/`. Strict mode rejects a string
+  context anywhere in the document. Use `"@context": {"@vocab": "https://schema.org/"}`
+  in either mode. Fluree rejects `@import` in both modes. Supply imported
+  definitions inline.
+- **Prefix terms.** `{"ex": "https://example.org/"}` lets `ex:p` expand to
+  `https://example.org/p`. An ordinary property mapping such as
+  `{"name": "https://schema.org/name"}` maps only `name`. To declare a
+  prefix in an object definition, set `"@prefix": true` alongside `@id`.
 - **An IRI left relative after expansion is an error.** This is usually a
   property with no `@context` entry. JSON-LD processors usually drop such a
   property without telling you; Fluree's reader names it instead.
-- **`@direction` is read from a value object only.** It joins the language
-  tag (`ar` and `rtl` read as `"…"@ar--rtl`), and the writer gives it back as
-  `@language` and `@direction`. A default `@direction` in a `@context` is not
-  read, and a direction with no language is dropped.
+  For Python use `fluree.parse(doc, reject_unmapped_terms=True)` to check
+  the full syntax of expanded IRIs, resolve literal datatypes, and validate
+  language tags, including context defaults and language-map keys. An error
+  identifies the invalid term and fails the document, including when a bad
+  property holds an empty array. Rust exposes the option on `rdf::ParseOptions`.
+  The RDF reader accepts custom schemes for node IRIs. In strict mode an
+  unfamiliar datatype such as `custom:kind` needs a context mapping. Known
+  schemes such as `urn:` work directly.
+- **Base direction.** A bare string takes the term or context direction. A
+  value object takes its explicit `@direction`. With a language, the pair
+  forms one tag (`ar--rtl`), which the writer emits as `@language` and
+  `@direction`. A string with a direction alone reads as a plain string.
 - **No framing:** output is compacted only with the prefixes you pass.
 
 ## Canonicalization

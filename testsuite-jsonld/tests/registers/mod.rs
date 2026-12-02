@@ -13,14 +13,11 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc034", // Remote scoped context.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter04", // Error dereferencing a remote context
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter05", // Invalid remote context
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso02", // @import must be a string
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso03", // @import overflow
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso05", // @propagate: true on type-scoped context with @import
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso06", // @propagate: false on property-scoped context with @import
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso07", // Protect all terms in sourced context
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso10", // Protect terms in sourced context
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso12", // @import may not be used in an imported context.
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso13", // @import can only reference a single context
+    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso08", // Requires loading an @import context.
+    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso09", // Requires loading an @import context.
+    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso11", // Requires loading an @import context.
     // `@container` `@id`, `@type` and `@graph`, and a property-valued `@index`, are
     // refused. Documented: compatibility.md (JSON-LD 1.1).
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0079", // expand @graph container
@@ -120,8 +117,8 @@ pub const EXPAND: &[&str] = &[
     // Properties beside a top-level `@graph`, with no `@id`, are transaction
     // metadata. Documented: docs/transactions/overview.md.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0021", // do not remove @graph at top-level if not only property
-    // A `@direction` in a `@context`, as the default or on a term, is not read.
-    // Documented: compatibility.md (base-direction tags); #2360.
+    // Fluree folds a direction into the language tag; a direction alone
+    // yields a plain string. Documented: compatibility.md (base-direction tags).
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tdi01", // Expand string using default and term directions
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tdi02", // Expand string using default and term directions and languages
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tdi03", // expand list values with @direction
@@ -134,15 +131,12 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tep02", // processingMode json-ld-1.0 conflicts with @version: 1.1
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter42", // Keywords may not be redefined in 1.0
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tes01", // Using an array value for @context is illegal in JSON-LD 1.0
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tso01", // @import is invalid in 1.0.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ttn01", // @type: @none is illegal in 1.0.
     // A document the algorithm refuses is accepted. #2395
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0123", // Value objects including invalid literal datatype IRIs are rejected
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc030", // @propagate must be boolean valued
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc032", // Unused embedded context with error.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc033", // Unused context with an embedded context error.
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tdi08", // @direction must be one of ltr or rtl
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tdi09", // @direction is incompatible with @type
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tec01", // Invalid keyword in term definition
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tec02", // Term definition on @type with empty map
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ten05", // does not allow a keyword other than @nest for the value of @nest
@@ -151,7 +145,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter01", // Keywords cannot be aliased to other keywords
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter07", // Invalid base IRI
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter09", // Invalid default language
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter10", // Cyclic IRI mapping
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter13", // Invalid type mapping (not absolute IRI)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter14", // Invalid reverse property (contains @id)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter15", // Invalid IRI mapping (@reverse not a string)
@@ -176,10 +169,8 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter43", // Term definition with @id: @type
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter44", // Redefine terms looking like compact IRIs
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter48", // Invalid term as relative IRI
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter49", // A relative IRI cannot be used as a prefix
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter50", // Invalid reverse id
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter52", // Definition for the empty term
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter53", // Invalid prefix value
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter54", // Invalid value object, multiple values for @type.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#ter56", // Invalid redefinition of @context keyword.
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tes02", // Mapping @container: [@list, @set] is invalid
@@ -187,7 +178,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tin08", // Error if @included value is a value object
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tin09", // Error if @included value is a list object
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tpi02", // error if @container does not include @index for property-valued index
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tpr33", // Fails if trying to declare a keyword alias as prefix.
     // `@protected` is not enforced. #2395
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tpr01", // Protect a term
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tpr03", // Protect all terms in context
@@ -214,8 +204,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0048", // Terms are ignored in @id
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0056", // Use terms with @type: @vocab but not with @type: @id
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0060", // Overwrite document base with @base and reset it again
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0068", // _:suffix values are not a compact IRI
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0070", // Compact IRI as term defined using equivalent compact IRI
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0072", // Redefine term using @vocab, not itself
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0109", // IRI expansion of fragments including ':'
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0114", // Expansion allows multiple properties expanding to @type
@@ -227,10 +215,6 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0122", // Ignore some IRIs when that start with @ when expanding. (also `@ignoreMe` as an `@id`, refused)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc023", // composed type-scoped property-scoped contexts including @type:@vocab
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc024", // type-scoped + property-scoped + values evaluates against previous context
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tpr29", // Does not expand a Compact IRI using a non-prefix term.
-    // A `@json` term drops a null value, where the algorithm keeps the JSON literal
-    // `null`. #2357
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tjs18", // Expand JSON literal (null)
     // Values the algorithm drops are kept (nulls, unmapped keys, free-floating
     // nodes and values, a value object with no `@value`), and empty arrays are
     // dropped. #2395
@@ -242,19 +226,14 @@ pub const EXPAND: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0046", // Free-floating nodes
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0047", // Free-floating values in sets and free-floating lists
     // Context and keyword features: a type-scoped `null` context or `@base` is
-    // ignored; keyword aliases in term definitions; `@none` in language maps;
-    // `@type: @none`; `@reverse` and `@nest` edge cases; a nested graph object with
-    // no `@id`. #2395
+    // ignored, keyword aliases in term definitions, reverse/nest edge cases,
+    // and a nested graph object with no `@id`. #2395
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0043", // Using reverse properties inside a @reverse-container
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0051", // Expansion of keyword aliases in term definitions
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc014", // type-scoped context nullification
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc015", // type-scoped base
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc037", // property-scoped contexts which are alias of @nest
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tc038", // Bibframe example (poor-mans inferrence)
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#tin06", // json.api example
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tm009", // language map with @none
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#tm010", // language map with alias of @none
-    "https://w3c.github.io/json-ld-api/tests/expand-manifest#ttn02", // @type: @none expands strings as value objects
     // An array nested in a `@set`, which the algorithm flattens, is refused.
     // #2395
     "https://w3c.github.io/json-ld-api/tests/expand-manifest#t0004", // optimize @set, keep empty arrays
@@ -272,14 +251,11 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te128", // Two scoped context may include a shared context
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter04", // Error dereferencing a remote context
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter05", // Invalid remote context
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso02", // @import must be a string
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso03", // @import overflow
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso05", // @propagate: true on type-scoped context with @import
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso06", // @propagate: false on property-scoped context with @import
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso07", // Protect all terms in sourced context
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso10", // Protect terms in sourced context
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso12", // @import may not be used in an imported context.
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso13", // @import can only reference a single context
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso08", // Requires loading an @import context.
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso09", // Requires loading an @import context.
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso11", // Requires loading an @import context.
     // `@container` `@id`, `@type` and `@graph`, and a property-valued `@index`, are
     // refused. Documented: compatibility.md (JSON-LD 1.1).
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc013", // type maps use scoped context from type index and not scoped context from containing
@@ -380,6 +356,10 @@ pub const TO_RDF: &[&str] = &[
     // The `rdfDirection` option is not supported: a direction is kept in the
     // language tag (`"x"@en--rtl`), and dropped with no language. Documented:
     // compatibility.md (base-direction tags).
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi02", // keeps the direction on language-tagged strings
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi04", // keeps the direction on language-tagged strings
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi05", // keeps the direction on language-tagged strings
+    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi06", // keeps the direction on language-tagged strings
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi09", // rdfDirection: i18n-datatype with direction and no language
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi10", // rdfDirection: i18n-datatype with direction and language
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi11", // rdfDirection: compound-literal with direction and no language
@@ -390,13 +370,11 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te075", // @vocab as blank node identifier
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tep02", // processingMode json-ld-1.0 conflicts with @version: 1.1
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter42", // Keywords may not be redefined in 1.0
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tso01", // @import is invalid in 1.0.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ttn01", // @type: @none is illegal in 1.0.
     // A document the algorithm refuses is accepted. #2395
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc030", // @propagate must be boolean valued
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc032", // Unused embedded context with error.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc033", // Unused context with an embedded context error.
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi08", // @direction must be one of ltr or rtl
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te123", // Value objects including invalid literal datatype IRIs are rejected
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tec01", // Invalid keyword in term definition
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tec02", // Term definition on @type with empty map
@@ -406,7 +384,6 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter01", // Keywords cannot be aliased to other keywords
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter07", // Invalid base IRI
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter09", // Invalid default language
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter10", // Cyclic IRI mapping
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter13", // Invalid type mapping (not absolute IRI)
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter14", // Invalid reverse property (contains @id)
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter15", // Invalid IRI mapping (@reverse not a string)
@@ -428,10 +405,8 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter43", // Term definition with @id: @type
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter44", // Redefine terms looking like compact IRIs
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter48", // Invalid term as relative IRI
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter49", // A relative IRI cannot be used as a prefix
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter50", // Invalid reverse id
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter52", // Definition for the empty term
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter53", // Invalid prefix value
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter54", // Invalid value object, multiple values for @type.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ter56", // Invalid redefinition of @context keyword.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tpi02", // error if @container does not include @index for property-valued index
@@ -464,7 +439,6 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te056", // Use terms with @type: @vocab but not with @type: @id
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te060", // Overwrite document base with @base and reset it again
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te068", // _::sufffix not a compact IRI
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te070", // Redefine compact IRI with itself
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te072", // Redefine term using @vocab, not itself
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te109", // IRI expansion of fragments including ':'
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te114", // Expansion allows multiple properties expanding to @type
@@ -474,11 +448,6 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te120", // Ignore some values of @id with @, allow others. (also `@ignoreMe`, refused)
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te121", // Ignore some values of @reverse with @, allow others.
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te122", // Ignore some IRIs when that start with @ when expanding. (also `@ignoreMe` as an `@id`, refused)
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tpr29", // Does not expand a Compact IRI using a non-prefix term.
-    // A `@json` term drops a null value, where the algorithm keeps the JSON literal
-    // `null`. #2357
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tjs18", // Transform JSON literal (null)
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tjs22", // Transform JSON literal (null) aleady in expanded form.
     // Values the algorithm drops are kept (nulls, unmapped keys, free-floating
     // nodes and values, a value object with no `@value`), and empty arrays are
     // dropped. #2395
@@ -487,20 +456,15 @@ pub const TO_RDF: &[&str] = &[
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te046", // Free-floating nodes are removed
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te047", // Remove free-floating set values and lists
     // Context and keyword features: a type-scoped `null` context or `@base` is
-    // ignored; keyword aliases in term definitions; `@none` in language maps;
-    // `@type: @none`; `@reverse` and `@nest` edge cases; a nested graph object with
-    // no `@id`. #2395
+    // ignored, keyword aliases in term definitions, reverse/nest edge cases,
+    // and a nested graph object with no `@id`. #2395
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc014", // type-scoped context nullification
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc015", // type-scoped base
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc037", // property-scoped contexts which are alias of @nest
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tc038", // Bibframe example (poor-mans inferrence)
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te020", // do not remove @graph if not at top-level
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te043", // Using reverse properties inside a @reverse-container
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te051", // Expansion of keyword aliases in term definitions
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tin06", // json.api example
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tm009", // language map with @none
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tm010", // language map with alias of @none
-    "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#ttn02", // @type: @none expands strings as value objects
     // An array nested in a `@set`, which the algorithm flattens, is refused.
     // #2395
     "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te004", // optimize @set, keep empty arrays

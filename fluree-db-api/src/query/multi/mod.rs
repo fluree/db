@@ -849,45 +849,23 @@ pub struct SparqlContextDirectives {
 }
 
 impl SparqlContextDirectives {
-    /// Extract prefix-shaped term mappings and the optional `@base` from a
-    /// merged JSON-LD context.
-    ///
-    /// To qualify for SPARQL `PREFIX` injection, a context entry must:
-    /// - Have a key that's a valid SPARQL `PN_PREFIX` (ASCII letters/digits/
-    ///   underscore/hyphen, starting with a letter or underscore).
-    /// - Have a string value that's a **namespace IRI**: either contains a
-    ///   URI-scheme `://` separator or ends with `#` / `/` (the conventional
-    ///   namespace terminators).
-    ///
-    /// JSON-LD term *aliases* like `"name": "schema:name"` are CURIE mappings,
-    /// not absolute namespaces, and don't qualify — emitting them as
-    /// `PREFIX name: <schema:name>` would produce invalid SPARQL.
-    /// JSON-LD term *definitions* (object values with `@id`/`@type`/
-    /// `@container`) are likewise JSON-LD-only and dropped here, as is
-    /// `@vocab` (no SPARQL equivalent).
+    /// Translate eligible prefix definitions and an absolute base from the envelope.
     pub fn from_context(ctx: &JsonValue) -> Self {
-        let mut out = Self::default();
-        let Some(obj) = ctx.as_object() else {
-            return out;
+        let Some(ctx) = crate::query::helpers::parsed_saved_context(ctx, "SPARQL envelope") else {
+            return Self::default();
         };
-        for (k, v) in obj {
-            match k.as_str() {
-                "@base" => {
-                    if let Some(s) = v.as_str().filter(|s| is_absolute_iri(s)) {
-                        out.base = Some(s.to_string());
-                    }
-                }
-                // JSON-LD-only directives — silently dropped for SPARQL.
-                "@vocab" | "@version" | "@language" | "@protected" | "@import" => {}
-                _ if k.starts_with('@') => {}
-                _ => {
-                    let Some(iri) = v.as_str() else { continue };
-                    if is_valid_pn_prefix(k) && is_namespace_iri(iri) {
-                        out.prefixes.push(format!("PREFIX {k}: <{iri}>"));
-                    }
-                }
+        let mut out = Self {
+            base: ctx.base.clone().filter(|iri| is_absolute_iri(iri)),
+            prefixes: Vec::new(),
+        };
+        for (prefix, iri) in ctx.into_prefixes() {
+            if is_valid_pn_prefix(&prefix) && is_absolute_iri(&iri) {
+                let mut declaration = format!("PREFIX {prefix}: ");
+                fluree_graph_ir::syntax::push_iri_ref(&mut declaration, &iri);
+                out.prefixes.push(declaration);
             }
         }
+        out.prefixes.sort_unstable();
         out
     }
 }
@@ -907,11 +885,7 @@ fn is_valid_pn_prefix(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Absolute-IRI check: starts with a URI scheme followed by `:`, with at
-/// least one further character after the colon. Distinct from
-/// [`is_namespace_iri`] in that it does not require `#`/`/` termination —
-/// used for `@base` (which is typically a document URI without a trailing
-/// separator).
+/// Only use absolute IRIs for SPARQL prologue directives.
 fn is_absolute_iri(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once(':') else {
         return false;
@@ -927,18 +901,6 @@ fn is_absolute_iri(s: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-}
-
-/// Namespace-IRI check: an absolute IRI that either uses a hierarchical
-/// scheme (`://`) or ends with the conventional namespace terminators (`#`
-/// or `/`). This excludes JSON-LD CURIE aliases like `schema:name` while
-/// accepting both standard HTTP namespaces and URN-style ones like
-/// `urn:example:vocab#`.
-fn is_namespace_iri(s: &str) -> bool {
-    if !is_absolute_iri(s) {
-        return false;
-    }
-    s.contains("://") || s.ends_with('#') || s.ends_with('/')
 }
 
 /// Prepend envelope-derived `PREFIX` / `BASE` directives to a SPARQL query
@@ -1570,11 +1532,17 @@ mod tests {
             "ex":     "http://example.org/",
             "@base":  "http://example.org/data/",
             "@vocab": "http://example.org/",
-            "name":   { "@id": "schema:name", "@type": "xsd:string" }
+            "name":   { "@id": "schema:name", "@type": "xsd:string" },
+            "ordinary": "https://schema.org/name",
+            "block": { "@id": "urn:blocked:", "@prefix": false },
+            "field": { "@id": "urn:field", "@prefix": true }
         });
         let directives = SparqlContextDirectives::from_context(&ctx);
         assert_eq!(directives.base.as_deref(), Some("http://example.org/data/"));
-        assert_eq!(directives.prefixes.len(), 2);
+        assert_eq!(directives.prefixes.len(), 3);
+        assert!(directives
+            .prefixes
+            .contains(&"PREFIX field: <urn:field>".into()));
         // Term definitions and @vocab dropped.
         assert!(!directives
             .prefixes

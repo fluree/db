@@ -13,6 +13,7 @@ use super::ast::{
 use super::error::{ParseError, Result};
 use super::graph_name::{classify_written_graph_name, WrittenGraphName};
 use super::policy::JsonLdParseCtx;
+use fluree_graph_json_ld::context::Direction;
 use fluree_graph_json_ld::{expand_iri, ParsedContext, TypeValue};
 use fluree_vocab::search_iris;
 use serde_json::Value as JsonValue;
@@ -827,6 +828,29 @@ fn parse_property(
         return parse_path_alias_usage(path_expr, value, subject, ctx.ctx, query);
     }
 
+    // Keep JSON-typed property payloads opaque. All other object patterns use
+    // the normal literal parser after resolving any value/language aliases.
+    let canonical = if ctx.ctx.context.has_literal_aliases {
+        match value.as_object() {
+            Some(map)
+                if !ctx
+                    .ctx
+                    .context
+                    .get(key)
+                    .is_some_and(|term| term.type_ == Some(TypeValue::Json)) =>
+            {
+                ctx.ctx
+                    .context
+                    .canonical_literal_aliases(map)?
+                    .map(JsonValue::Object)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let value = canonical.as_ref().unwrap_or(value);
+
     // Check if predicate is a variable (e.g., "?p")
     let (predicate, context_entry, is_reverse) = if is_variable(key) {
         // Variable predicates must bind to references (variables or @id),
@@ -893,7 +917,6 @@ fn parse_property(
                     .iter()
                     .any(|k| obj.contains_key(*k))
             }
-            JsonValue::Null => true,
             _ => false,
         };
         if !is_pattern_syntax {
@@ -1152,8 +1175,21 @@ fn parse_property(
     // Parse the object value (non-nested case)
     let object = parse_json_value(value, string_value, ctx.ctx, ctx.object_var_parsing)?;
 
-    // Create and add the pattern
-    let pattern = build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
+    let mut pattern =
+        build_triple_pattern(subject, predicate, object, is_reverse, dt_iri.as_deref());
+    if !is_reverse
+        && matches!(term_type, None | Some(TypeValue::Uncoerced))
+        && matches!(string_value, StringValue::Literal)
+        && value
+            .as_str()
+            .is_some_and(|s| !(ctx.object_var_parsing && is_variable(s)))
+    {
+        if let Some(tag) = ctx.ctx.context.string_language(context_entry.as_ref()) {
+            pattern.dtc = Some(UnresolvedDatatypeConstraint::LangTag(Arc::from(
+                tag.as_ref(),
+            )));
+        }
+    }
     query.add_pattern(pattern);
 
     Ok(())
@@ -1696,8 +1732,7 @@ fn parse_value_object(
                 (Some(Arc::from("@id")), None)
             } else {
                 // @type is a constant IRI: the literal matches that datatype only
-                let expanded = ctx.expand_type(dt)?;
-                (Some(Arc::from(expanded.as_str())), None)
+                (Some(ctx.literal_datatype(dt)?), None)
             }
         } else {
             (None, None)
@@ -1715,16 +1750,17 @@ fn parse_value_object(
 
     // `@direction` joins the language tag, as a transaction stores it; with
     // no language it is dropped there, so it is here.
-    let constant_lang = match (constant_lang, obj.get("@direction")) {
-        (lang, None | Some(JsonValue::Null)) => lang,
-        (lang, Some(JsonValue::String(d))) if d == "ltr" || d == "rtl" => {
-            lang.map(|lang| Arc::from(format!("{lang}--{d}")))
-        }
-        (_, Some(_)) => {
+    let constant_lang = if let Some(d) = obj.get("@direction") {
+        let direction = Direction::parse(d).map_err(|e| ParseError::InvalidWhere(e.to_string()))?;
+        if explicit_dt.is_some() && direction != Direction::Clear {
             return Err(ParseError::InvalidWhere(
-                "@direction is \"ltr\" or \"rtl\"".to_string(),
-            ))
+                "a value object with @type cannot have a base direction".into(),
+            ));
         }
+        constant_lang
+            .map(|lang| Arc::from(Direction::language_tag(&lang, Some(direction)).as_ref()))
+    } else {
+        constant_lang
     };
 
     // Validate: a value object cannot have both a constant non-langString @type and
@@ -1810,34 +1846,11 @@ fn parse_value_object(
 
     // Otherwise parse @value as a literal (or a variable string like "?x")
     let term = match value_val {
-        JsonValue::String(s) => {
-            if is_variable(s) {
-                UnresolvedTerm::var(s)
-            } else {
-                UnresolvedTerm::string(s)
-            }
-        }
-        JsonValue::Number(n) => {
-            if let Some(i) = fluree_graph_ir::json_integer(n) {
-                UnresolvedTerm::long(i)
-            } else if let Some(f) = n.as_f64() {
-                UnresolvedTerm::double(f)
-            } else {
-                return Err(ParseError::InvalidWhere(format!(
-                    "Unsupported number type in @value: {n}"
-                )));
-            }
-        }
-        JsonValue::Bool(b) => UnresolvedTerm::boolean(*b),
-        JsonValue::Array(items) => UnresolvedTerm::Literal(super::values::parse_vector_literal(
-            items,
+        JsonValue::String(s) if is_variable(s) => UnresolvedTerm::var(s),
+        _ => UnresolvedTerm::Literal(super::values::parse_literal_value(
+            value_val,
             explicit_dt.as_deref(),
         )?),
-        _ => {
-            return Err(ParseError::InvalidWhere(
-                "@value must be a string, number, bool, or array (vector)".to_string(),
-            ))
-        }
     };
 
     Ok(ParsedValueObject {

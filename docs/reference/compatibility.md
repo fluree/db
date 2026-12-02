@@ -60,9 +60,11 @@ match it (`langMatches(LANG(?x), "en")` does). JSON-LD reads a value object's `@
 (`{"@value": "text", "@language": "en", "@direction": "ltr"}` is
 `"text"@en--ltr`, in a transaction, a query or `fluree.parse`) and writes the
 tag back as `@language` and `@direction`. A `@direction` with no language is
-dropped, as JSON-LD's conversion to RDF drops it; a `@direction` in a
-`@context`, as the default or on a term, is not read. First-class `rdf:dirLangString` is a future
-extension.
+dropped. Bare strings take their direction from the property's term definition
+or the context default. A null direction clears the default. Explicit value
+objects take their own language and direction. Older versions discarded
+context-derived directions at write time. Restoring them requires the original
+source document because the stored tag contains only the language. Queries are affected too: see [A context's `@language` and `@direction` narrow a JSON-LD `where` string](#a-contexts-language-and-direction-narrow-a-json-ld-where-string-breaking).
 
 **Specification:** https://www.w3.org/TR/rdf12-concepts/
 
@@ -77,8 +79,9 @@ Fluree supports JSON-LD 1.1:
 - @graph for multiple entities, and named graph objects (an object whose `@id` names the graph and whose `@graph` holds its nodes)
 - @reverse, @included and @nest
 - @value and @type for literals
-- @language for language tags
+- @language for language tags. A context can alias `@value`, `@language` and `@direction`, so `{"text": "bonjour", "lang": "fr"}` denotes `"bonjour"@fr` under `{"text": "@value", "lang": "@language"}`.
 - Term definitions that coerce values with `@type` (`@id`, `@vocab`, `@json` or a datatype) or set `@language` (`null` included), and terms defined as `null`, whose properties are dropped. A term's `@type` and `@language`, and the default `@language`, apply to a bare value; a value object (`{"@value": ...}`) takes only its own
+- A term with `"@type": "@none"` preserves native JSON numbers, booleans and strings. A bare string still takes the applicable language and direction.
 - `@container` values `@list`, `@set`, `@language` and `@index`
 - Nested objects
 - Arrays
@@ -91,11 +94,11 @@ Fluree supports JSON-LD 1.1:
 Fluree extension: a node's own `"@graph": "<graph IRI>"` writes the node, and every node nested in it, to that graph (`"default"` and `"config"` name the default graph and the ledger's config graph). `@index` is accepted and ignored.
 
 Deviations from the JSON-LD 1.1 expansion algorithm:
-- **Plain names, by design.** A key the context maps to no IRI is stored as written, as a plain name, where the algorithm drops it. A `@type` resolves as the algorithm resolves it: against `@vocab`, and otherwise against the base, as an `@id` does; with neither, it is a plain name too. So with no `@vocab` and no `@base`, `{"@type": "Person", "name": "Ann"}` writes the class `Person` and the property `name`. Fluree keeps plain names because Cypher reads and writes the same ones (as a Cypher import does by default), so a JSON-LD write and a Cypher query meet on one ledger. A term defined only in a property-scoped context, used outside it, is a plain name the same way. A misspelled key is stored under its misspelling; a SHACL shape with `sh:closed` refuses properties a class does not declare.
+- **Plain names, by design.** A key the context maps to no IRI is stored as written, as a plain name, where the algorithm drops it. A `@type` resolves as the algorithm resolves it: against `@vocab`, and otherwise against the base, as an `@id` does; with neither, it is a plain name too. So with no `@vocab` and no `@base`, `{"@type": "Person", "name": "Ann"}` writes the class `Person` and the property `name`. Fluree keeps plain names because Cypher reads and writes the same ones (as a Cypher import does by default), so a JSON-LD write and a Cypher query meet on one ledger. A term defined only in a property-scoped context, used outside it, is a plain name the same way. Transactions can reject these names with `opts.rejectUnmappedTerms`. By default a misspelled key is stored under its misspelling; a SHACL shape with `sh:closed` refuses properties a class does not declare.
 - A string starting with `?` is a variable, not a relative IRI reference, as a key, an `@id` or a `@type` (see [Relative IRIs](../concepts/iri-and-context.md#relative-iris)).
 - Other `@`-keywords on a node object are refused, by a transaction and by a bulk import alike, where the algorithm drops them with a warning. So is a key starting with `@` inside `@reverse`, and a string in keyword form that names a node (`{"@id": "@ignoreMe"}`, a value a term coerces to an `@id`, or a node's `@type`), which the algorithm ignores. A refusal names the key or the value, so the document can drop it or rename it.
 - A node with several types applies their scoped contexts in the order written rather than in lexicographic order. `@propagate` is honored on a type's scoped context only.
-- A remote context is not fetched. A string `@context` sets `@vocab` to that string, with a `/` added unless it ends in `/` or `#`, so `"@context": "https://schema.org"` reads bare terms as schema.org IRIs; inline any other definitions the document needs.
+- By default a string `@context` sets the vocabulary, with a `/` added unless it ends in `/` or `#`. For example, `"@context": "https://schema.org"` reads bare terms as schema.org IRIs. With `opts.rejectUnmappedTerms` a transaction rejects string contexts, including those in arrays and scoped definitions. Use an explicit `{"@vocab": "https://schema.org/"}` or inline term definitions. All modes reject `@import`.
 - `@container` values `@id`, `@type` and `@graph` are refused. A property-valued `@index` is refused where an index map uses it.
 - A string `@value` on a value object typed `@json` is read as a serialized JSON document: `{"@value": "{\"a\": 1}", "@type": "@json"}` is the object, not a string. A string under a term typed `@json` is the JSON string itself.
 - A top-level object with an `@graph`, other properties and no `@id` is a transaction envelope: the other properties are the commit's metadata (see [Commit metadata](../transactions/overview.md#commit-metadata)). JSON-LD reads it as a node whose `@graph` is a graph named by a blank node.
@@ -496,6 +499,45 @@ JSON-LD output from CONSTRUCT, `rdf::serialize` and the ontology writer writes a
 
 A JSON number of 16 or more significant digits can also read differently; see [A JSON number reads as the nearest double](#a-json-number-reads-as-the-nearest-double).
 
+#### Literal keyword aliases and uncoerced values
+
+An insert or query can now use the context's aliases for `@value`, `@language` and `@direction` inside a value object. Earlier versions could interpret the object as a nested node or lose its language. A property declared with `"@type": "@none"` now accepts an ordinary string, number or boolean. To correct older data that used one of these forms, compare the stored facts with the original document before replacing them.
+
+A JSON-LD update's `values` cell written as a value object binds the term it names: its language tag, joined with its `@direction`, or its datatype, through an alias too. Earlier releases bound the bare value, so `{"@value": "x", "@language": "ar"}` matched the plain string `"x"` and not `"x"@ar`, and `{"@value": "abc", "@type": "ex:dt"}` matched the plain string `"abc"`. An update that relied on that matches what its row names now.
+
+#### A context's `@language` and `@direction` narrow a JSON-LD `where` string (breaking)
+
+A bare string as a constant object in a JSON-LD `where` matches the term a write under the same context stores. With no language in scope it still matches the text under any string datatype or language tag. With a language in scope, from the context's `@language` or the property's term, it matches only that tag, joined with the `@direction` in scope. Earlier releases matched every tag:
+
+| context | earlier releases | now |
+|---|---|---|
+| none | `"bob"`, `"bob"@en`, `"bob"@fr`, `"bob"@en--rtl` | the same |
+| `"@language": "en"` | all four | `"bob"@en` |
+| `"@language": "en", "@direction": "rtl"` | all four | `"bob"@en--rtl` |
+| term `name` with `"@language": "fr"` | all four | `"bob"@fr` |
+
+The same parser reads an update's `where`, so an update narrows the same way.
+
+**Data written under a context `@direction` by an earlier release stops matching.** Earlier releases dropped a context's `@direction` on write, so `"x"` under `{"@language": "ar", "@direction": "rtl"}` was stored as `"x"@ar`, and the same context now looks for `"x"@ar--rtl`. To match both, filter on the text (`FILTER (STR(?v) = "x")`, or `(= (str ?v) "x")` in JSON-LD) or on the language (`langMatches(LANG(?v), "ar")`). To make the stored values match, rewrite them with their direction from the original documents.
+
+A `where` reads the top-level context and the property's term, but not a property-scoped context (`@context` inside a term definition) on a nested node, so a nested pattern under such a term matches with the top-level context alone. A write applies the scoped context, so query such values with an explicit value object or a variable.
+
+#### A scoped `@language`, and a context's `@direction`, apply on write (breaking)
+
+A property- or type-scoped context's `@language`, and the `@direction` of a context or term, now apply to the bare strings a document writes, as they apply to a top-level `@language`. Earlier releases ignored them: under a property whose scoped context sets `"@language": "de"`, `"x"` was stored as the plain `"x"`, and is now `"x"@de`; under `{"@language": "ar", "@direction": "rtl"}`, `"x"` was `"x"@ar`, and is now `"x"@ar--rtl`.
+
+Data already written keeps its old term. Inserting the same document again adds the new literal beside the old one, and an upsert replaces it. To keep writing the old term, give the value its own value object (`{"@value": "x"}` or `{"@value": "x", "@language": "ar"}`).
+
+#### JSON-LD prefixes are declared as JSON-LD 1.1 defines (breaking)
+
+A term is a prefix, usable in a compact IRI such as `ex:a`, only when its definition is a string IRI ending in a delimiter (`/`, `#`, `:`, `?`, `[`, `]` or `@`), or an object with `"@prefix": true`. Earlier releases read any term as a prefix, so `{"name": "http://schema.org/name"}` expanded `name:x` to `http://schema.org/namex`. Now:
+
+- `ex:a` under `{"ex": {"@id": "http://example.org/"}}` is refused: an object definition is a prefix only with `"@prefix": true`. Under `{"ex": "http://example.org/ns"}` it is refused too, as the IRI does not end in a delimiter. The error says the term is defined but is not a prefix.
+- Output compacts only under prefixes: `http://example.org/a` is written in full under the object definition of `ex` above, where it was `ex:a`, and a term whose IRI ends in `:` now compacts (`urn:x:1` is `u:1` under `{"u": "urn:x:"}`).
+- A ledger's saved default context is read by the same rule when it supplies SPARQL's default prefixes and a JSON-LD query's context, so an entry such as `{"exns": "http://example.org/ns"}` that an earlier release saved from a Turtle or SPARQL namespace no longer works as a prefix there: a SPARQL query using it fails with `Undefined prefix 'exns'`, and a JSON-LD query refuses `exns:a`. This applies only to an entry whose IRI ends in no delimiter; this release saves such a namespace with `"@prefix": true`. An entry the context cannot parse with is left out, and the rest still apply.
+
+To keep a term working as a prefix, add `"@prefix": true` to its definition (`{"ex": {"@id": "http://example.org/ns", "@prefix": true}}`), or end its IRI with `/` or `#` if the IRIs it should form allow it. Re-save a ledger's default context the same way.
+
 #### A JSON-LD value object is taken as written (breaking)
 
 A value object (`{"@value": ...}`) takes only the `@type` or `@language` it names itself, as JSON-LD 1.1 defines. Earlier releases also gave it the context's default `@language` and the datatype of the term it sits under, as they do a bare value:
@@ -604,6 +646,11 @@ A term defined in a scoped (property- or type-scoped) `@context` whose `@id` is 
 
 Related JSON-LD changes: graph names must be absolute IRIs (a relative one is resolved against `@base` and refused without one, and a graph name no longer expands through `@vocab`); `"config"` names the ledger's config graph; a graph variable in an update template writes to the graph the WHERE clause binds; a node-level `@graph` in a `where` clause is a `GRAPH` pattern, its graph name resolved as in insert and delete templates, and in a CONSTRUCT template, the `"construct": true` shorthand included, it names the graph the node's triples are written to (it was read as a property named `@graph`, and the triples went to the default graph); `@reverse`, `@included` and `@nest` are supported and other unknown `@`-keywords on a node are refused; blank node labels are scoped to the whole document; a single object with a string `@graph` has no transaction metadata; an update's `fromNamed` list that gives one name to two graphs is refused (an alias spelled `urn:default` that names another graph among them, since that name means the default graph); `"default"` in an update's `from` list reads the default graph beside the other graphs listed (it was dropped); in an update's `delete` and `insert`, a value that starts with `?` is a variable only when the `where` or `values` mentions it, and otherwise the string (it was a variable nothing bound, so the triple was silently not written), and a node, property, type or graph variable they never mention is refused; and `opts.unionDefaultGraph` is refused on an update, as a SPARQL update refuses the `union-default-graph` pragma. Bulk JSON-LD import reads all of this as a transaction does (see below).
 
+A JSON-LD update with an unknown top-level key now returns HTTP 400. Earlier
+versions ignored extra keys, so a top-level `"limit": 1` could let a delete
+affect every match. Move query modifiers into a subquery in `where` and send
+application metadata in `txn-meta`. See [JSON-LD updates](../transactions/update-where-delete-insert.md#basic-pattern).
+
 #### Bulk JSON-LD import writes graph-scoped data, and refuses what it cannot place
 
 A bulk JSON-LD import (`fluree create --from`, `.jsonld` and `.jsonl`/`.ndjson`) now writes `@graph` scoping as a transaction does: a node's graph selector puts it and the nodes nested in it in that graph, and a JSON-LD named graph puts its content there, through the same graph-name table a transaction and a TriG import use. In 4.2.4 such documents imported with their graph selectors folded into the default graph and the named graphs' content dropped. A few documents that imported before now fail, naming what they cannot place: an unknown `@`-keyword on a node (it used to be dropped), and a graph name a transaction refuses as well. `"config"` and `"txn-meta"` stay refused, as in a TriG import. Each `.jsonl` line is read as a document of its own under the shared context.
@@ -647,6 +694,8 @@ A transaction, a bulk import and a JSON-LD query now read these term definitions
 - **A property-valued `@index`** (`"@index": "<property>"`): an index map under such a term is refused. Its keys were dropped silently.
 
 A JSON-LD `where` clause reads a `@vocab` and a `@json` term the same way, so a pattern written under the context of the insert matches what the insert wrote: `"status": "Active"` looks for the IRI, and `"doc": 5` for the JSON literal `5`. A variable, and a value object (`{"@value": ...}`), keep their meaning under a `@json` term. A pattern on a term defined as `null` is refused. A map in `where` stays a node pattern under an `@index` term: to match a value written through an index map, write the value itself (`"m": "x"`, not `"m": {"a": "x"}`).
+
+On a term typed `@json`, `"doc": null` stores the JSON literal `null`, and the same `where` pattern matches it. The JSON string `"null"` is a separate value. A bare `null` on an ordinary property writes no fact. If the `@json` term also declares `"@container": "@list"`, the whole JSON document is the list's only member. For example, `"doc": []` stores a one-member list containing the JSON array `[]`.
 
 Data already stored is not rewritten; see the next section for what that means for values these terms wrote before.
 

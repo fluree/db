@@ -24,6 +24,7 @@ use fluree_db_binary_index::{BinaryIndexStore, HeadGraphNames};
 use fluree_db_core::graph_registry::{DEFAULT_GRAPH_ID, FIRST_USER_GRAPH_ID, TXN_META_GRAPH_ID};
 use fluree_db_core::ledger_config::ListStorage;
 use fluree_db_core::tracking::schedule::TXN_BASELINE_MICRO_FUEL;
+use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::OverlayProvider;
 use fluree_db_core::Tracker;
 use fluree_db_core::{
@@ -3403,9 +3404,17 @@ fn inline_values_to_pattern(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|term| match term {
-                    TemplateTerm::Sid(sid) => Ok(Binding::sid(in_ledger_encoding(sid))),
-                    other => template_term_to_binding(other),
+                .map(|cell| match (&cell.term, &cell.dtc) {
+                    (TemplateTerm::Sid(sid), _) => Ok(Binding::sid(in_ledger_encoding(sid))),
+                    // The language or datatype the value object named, which
+                    // the value alone does not carry.
+                    (TemplateTerm::Value(val), Some(DatatypeConstraint::LangTag(tag))) => {
+                        Ok(Binding::lit_lang(val.clone(), tag.clone()))
+                    }
+                    (TemplateTerm::Value(val), Some(DatatypeConstraint::Explicit(dt))) => {
+                        Ok(Binding::lit(val.clone(), in_ledger_encoding(dt)))
+                    }
+                    (other, _) => template_term_to_binding(other),
                 })
                 .collect()
         })
@@ -4505,12 +4514,12 @@ mod tests {
             vec![s_var, name_var],
             vec![
                 vec![
-                    TemplateTerm::Sid(Sid::new(1, "ex:alice")),
-                    TemplateTerm::Value(FlakeValue::String("Alice".to_string())),
+                    TemplateTerm::Sid(Sid::new(1, "ex:alice")).into(),
+                    TemplateTerm::Value(FlakeValue::String("Alice".to_string())).into(),
                 ],
                 vec![
-                    TemplateTerm::Sid(Sid::new(1, "ex:bob")),
-                    TemplateTerm::Value(FlakeValue::String("Bob".to_string())),
+                    TemplateTerm::Sid(Sid::new(1, "ex:bob")).into(),
+                    TemplateTerm::Value(FlakeValue::String("Bob".to_string())).into(),
                 ],
             ],
         );
@@ -4629,7 +4638,7 @@ mod tests {
 
         let values = InlineValues::new(
             vec![s_var],
-            vec![vec![TemplateTerm::Sid(schema_alice.clone())]],
+            vec![vec![TemplateTerm::Sid(schema_alice.clone()).into()]],
         );
 
         // WHERE pattern uses UnresolvedPattern with string variable names

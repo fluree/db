@@ -194,10 +194,22 @@ pub struct CommitDetail {
     /// Number of retractions
     pub retracts: usize,
     /// Namespace prefix table (prefix → IRI)
-    #[serde(rename = "@context")]
+    #[serde(rename = "@context", serialize_with = "serialize_prefixes")]
     pub context: HashMap<String, String>,
     /// Flakes in SPOT order, each as [s, p, o, dt, op] with resolved IRIs
     pub flakes: Vec<ResolvedFlake>,
+}
+
+fn serialize_prefixes<S: Serializer>(
+    prefixes: &HashMap<String, String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(prefixes.iter().map(|(prefix, iri)| {
+        (
+            prefix,
+            fluree_graph_json_ld::context::prefix_definition(iri),
+        )
+    }))
 }
 
 // ============================================================================

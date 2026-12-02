@@ -8068,7 +8068,10 @@ where
 
     // Overlay turtle-declared prefixes (IRI → short name)
     for (iri, short) in turtle_prefix_map {
-        context_map.insert(short.clone(), serde_json::Value::String(iri.clone()));
+        context_map.insert(
+            short.clone(),
+            fluree_graph_json_ld::context::prefix_definition(iri),
+        );
     }
 
     if context_map.is_empty() {

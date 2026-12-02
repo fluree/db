@@ -447,12 +447,8 @@ impl IriCompactor {
 
         // 1. Context term definitions that are simple prefix mappings
         for (term, entry) in &self.context.terms {
-            if let Some(ref iri) = entry.id {
-                // Only include terms that look like prefix mappings
-                // (IRI ends with / or # — otherwise it's a specific term definition)
-                if iri.ends_with('/') || iri.ends_with('#') {
-                    map.insert(term.clone(), iri.clone());
-                }
+            if let Some(iri) = entry.prefix_iri() {
+                map.insert(term.clone(), iri.to_owned());
             }
         }
 
@@ -524,7 +520,7 @@ fn build_fallback_prefixes(
     let covered_iris: HashSet<&str> = context
         .terms
         .values()
-        .filter_map(|e| e.id.as_deref())
+        .filter_map(|entry| entry.prefix_iri())
         .collect();
 
     // Also treat @vocab and @base as covered.

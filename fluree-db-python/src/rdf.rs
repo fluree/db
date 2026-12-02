@@ -35,16 +35,21 @@ type ParsedDocument<'py> = (Bound<'py, PyList>, Vec<(String, String)>);
 /// triple term a `("triple", subject, predicate, object)` cell whose parts
 /// follow the same rule.
 #[pyfunction]
-#[pyo3(signature = (text, format, base = None, blank_prefix = None))]
+#[pyo3(signature = (text, format, base = None, blank_prefix = None, reject_unmapped_terms = false))]
 pub(crate) fn parse_rdf<'py>(
     py: Python<'py>,
     text: &str,
     format: &str,
     base: Option<&str>,
     blank_prefix: Option<&str>,
+    reject_unmapped_terms: bool,
 ) -> PyResult<ParsedDocument<'py>> {
     let format: RdfFormat = format.parse().map_err(rdf_error)?;
-    let options = rdf::ParseOptions { base, blank_prefix };
+    let options = rdf::ParseOptions {
+        base,
+        blank_prefix,
+        reject_unmapped_terms,
+    };
     let document = py
         .detach(|| rdf::parse_document_with(text, format, options))
         .map_err(rdf_error)?;

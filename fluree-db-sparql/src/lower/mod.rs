@@ -770,7 +770,7 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
         for (prefix, iri) in &self.prefixes {
             obj.insert(
                 prefix.as_ref().to_string(),
-                JsonValue::String(iri.as_ref().to_string()),
+                fluree_graph_json_ld::context::prefix_definition(iri),
             );
         }
 

@@ -199,7 +199,8 @@ class Transaction:
 
 def sparql_form(sparql: str) -> str | None: ...
 def parse_rdf(
-    text: str, format: str, base: str | None = None, blank_prefix: str | None = None
+    text: str, format: str, base: str | None = None, blank_prefix: str | None = None,
+    reject_unmapped_terms: bool = False,
 ) -> tuple[
     list[tuple[IRI | BlankNode, IRI, IRI | BlankNode | Term, IRI | BlankNode | None]],
     list[tuple[str, str]],

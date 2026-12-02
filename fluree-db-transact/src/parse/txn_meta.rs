@@ -44,9 +44,10 @@
 
 use crate::error::{Result, TransactError};
 use crate::namespace::NamespaceRegistry;
-use crate::parse::jsonld::expand_datatype_iri;
+use crate::parse::jsonld::{concrete_id, expand_datatype_iri};
 use fluree_db_novelty::{TxnMetaEntry, TxnMetaValue, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES};
-use fluree_graph_json_ld::{details_with_policy, ParsedContext};
+use fluree_graph_json_ld::context::Direction;
+use fluree_graph_json_ld::{property_with_policy, ParsedContext};
 use serde_json::Value;
 
 /// Refuse a txn-meta predicate a transaction may not set.
@@ -143,11 +144,14 @@ pub fn extract_txn_meta(
 
         // The block may override @context; otherwise inherit the outer context.
         let block_context_owned = if let Some(ctx_val) = block_obj.get("@context") {
-            Some(fluree_graph_json_ld::parse_context(ctx_val).map_err(|e| {
-                TransactError::Parse(format!(
-                    "invalid @context inside '{TXN_META_SIDECAR_KEY}': {e}"
-                ))
-            })?)
+            let local =
+                ParsedContext::parse_with_term_policy(ctx_val, context.reject_unmapped_terms)
+                    .map_err(|e| {
+                        TransactError::Parse(format!(
+                            "invalid @context inside '{TXN_META_SIDECAR_KEY}': {e}"
+                        ))
+                    })?;
+            Some(local)
         } else {
             None
         };
@@ -190,7 +194,7 @@ fn extract_one_entry(
     strict: bool,
     entries: &mut Vec<TxnMetaEntry>,
 ) -> Result<()> {
-    let (expanded_iri, _) = details_with_policy(key, context, strict)?;
+    let (expanded_iri, _) = property_with_policy(key, context, strict)?;
     super::edge_annotations::refuse_reserved_predicate(&expanded_iri)?;
 
     let sid = ns_registry.sid_for_iri(&expanded_iri);
@@ -285,7 +289,7 @@ fn json_to_single_txn_meta_value(
                 let id_str = id_val.as_str().ok_or_else(|| {
                     TransactError::Parse("@id in txn-meta must be a string".to_string())
                 })?;
-                let (expanded, _) = details_with_policy(id_str, context, strict)?;
+                let expanded = concrete_id(id_str, context, strict)?;
                 let sid = ns_registry.sid_for_iri(&expanded);
                 return Ok(TxnMetaValue::Ref {
                     ns: sid.namespace_code,
@@ -293,6 +297,8 @@ fn json_to_single_txn_meta_value(
                 });
             }
 
+            let canonical = context.canonical_literal_aliases(obj)?;
+            let obj = canonical.as_ref().unwrap_or(obj);
             // @value object → literal with optional @type or @language
             if let Some(val) = obj.get("@value") {
                 return parse_value_object(val, obj, context, ns_registry, strict);
@@ -322,12 +328,29 @@ fn parse_value_object(
     ns_registry: &mut NamespaceRegistry,
     strict: bool,
 ) -> Result<TxnMetaValue> {
-    // @type present → typed literal
-    if let Some(type_val) = obj.get("@type") {
-        let type_iri = type_val.as_str().ok_or_else(|| {
-            TransactError::Parse("@type in txn-meta must be a string".to_string())
-        })?;
+    let (datatype, language) = if context.reject_unmapped_terms {
+        fluree_graph_json_ld::expand::literal_members(val, obj, context)?
+    } else {
+        let field = |key| {
+            obj.get(key)
+                .map(|v| {
+                    v.as_str().ok_or_else(|| {
+                        TransactError::Parse(format!("{key} in txn-meta must be a string"))
+                    })
+                })
+                .transpose()
+        };
+        (field("@type")?, field("@language")?)
+    };
+    // `@direction` joins the language tag, as the transaction's data stores it.
+    let direction = obj.get("@direction").map(Direction::parse).transpose()?;
+    if datatype.is_some() && direction.is_some_and(|d| d != Direction::Clear) {
+        return Err(TransactError::Parse(
+            "a value object with @type cannot have a base direction".to_string(),
+        ));
+    }
 
+    if let Some(type_iri) = datatype {
         // Expand the datatype IRI
         let expanded_type = expand_datatype_iri(type_iri, context, strict)?;
         let dt_sid = ns_registry.sid_for_iri(&expanded_type);
@@ -345,10 +368,10 @@ fn parse_value_object(
     }
 
     // @language present → language-tagged string
-    if let Some(lang_val) = obj.get("@language") {
-        let lang = lang_val.as_str().ok_or_else(|| {
-            TransactError::Parse("@language in txn-meta must be a string".to_string())
-        })?;
+    if let Some(lang) = language {
+        if !context.reject_unmapped_terms {
+            super::jsonld::check_lang_tag(lang)?;
+        }
 
         let value_str = val.as_str().ok_or_else(|| {
             TransactError::Parse("txn-meta language-tagged @value must be a string".to_string())
@@ -356,7 +379,7 @@ fn parse_value_object(
 
         return Ok(TxnMetaValue::LangString {
             value: value_str.to_string(),
-            lang: lang.to_string(),
+            lang: Direction::language_tag(lang, direction).into_owned(),
         });
     }
 
@@ -484,6 +507,36 @@ mod tests {
             .find(|e| e.predicate_name == "batchId")
             .unwrap();
         assert!(matches!(&batch.value, TxnMetaValue::Long(42)));
+    }
+
+    #[test]
+    fn a_txn_meta_value_keeps_a_base_direction() {
+        let mut ns = test_registry();
+        let json = json!({
+            "@graph": [{ "@id": "http://example.org/alice" }],
+            "http://example.org/note": {"@value": "hi", "@language": "ar", "@direction": "rtl"}
+        });
+        let result = extract_txn_meta(&json, &empty_context(), &mut ns, true).unwrap();
+        assert!(
+            matches!(&result[0].value, TxnMetaValue::LangString { lang, .. } if lang == "ar--rtl"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_txn_meta_value_reads_literal_aliases() {
+        let mut ns = test_registry();
+        let ctx =
+            fluree_graph_json_ld::parse_context(&json!({"v": "@value", "l": "@language"})).unwrap();
+        let json = json!({
+            "@graph": [{ "@id": "http://example.org/alice" }],
+            "http://example.org/note": {"v": "hi", "l": "en"}
+        });
+        let result = extract_txn_meta(&json, &ctx, &mut ns, true).unwrap();
+        assert!(
+            matches!(&result[0].value, TxnMetaValue::LangString { value, lang } if value == "hi" && lang == "en"),
+            "{result:?}"
+        );
     }
 
     #[test]

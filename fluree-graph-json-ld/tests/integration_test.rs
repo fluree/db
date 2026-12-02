@@ -1,8 +1,8 @@
 //! Integration tests for JSON-LD expansion behavior
 
 use fluree_graph_json_ld::{
-    compact_fn_with_tracking, compact_iri, expand, normalize_data, parse_context, Container,
-    TypeValue,
+    compact_fn_with_tracking, compact_iri, expand, expand_iri, normalize_data, parse_context,
+    Container, TypeValue,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -12,6 +12,90 @@ use std::sync::{Arc, Mutex};
 // ============================================================================
 // Context Parsing Tests (mirrors context_test.cljc)
 // ============================================================================
+
+#[test]
+fn prefix_eligibility_survives_compaction_and_context_round_trip() {
+    let ctx = parse_context(&json!({
+        "name": "http://schema.org/name",
+        "bare": {"@id": "urn:bare:"},
+        "off": {"@id": "urn:off:", "@prefix": false},
+        "on": {"@id": "urn:field", "@prefix": true},
+        "ns": "urn:ns:",
+        "path/term": "urn:path:",
+        "_": {"@id": "urn:reserved:", "@prefix": true},
+        "blank": "_:b"
+    }))
+    .unwrap();
+    let reparsed = parse_context(&ctx.to_json()).unwrap();
+    for context in [&ctx, &reparsed] {
+        for (term, iri) in [
+            ("on:x", "urn:fieldx"),
+            ("ns:x", "urn:ns:x"),
+            ("blank:x", "_:bx"),
+        ] {
+            assert_eq!(expand_iri(term, context), iri);
+            assert_eq!(compact_iri(iri, context), term);
+        }
+        for (term, iri) in [
+            ("name", "http://schema.org/name"),
+            ("bare", "urn:bare:"),
+            ("off", "urn:off:"),
+            ("path/term", "urn:path:"),
+            ("_", "urn:reserved:"),
+        ] {
+            assert_eq!(expand_iri(term, context), iri);
+            assert_eq!(
+                expand_iri(&format!("{term}:x"), context),
+                format!("{term}:x")
+            );
+            assert_eq!(compact_iri(&format!("{iri}x"), context), format!("{iri}x"));
+        }
+    }
+}
+
+#[test]
+fn dependent_terms_use_the_local_prefix_definition_even_when_it_comes_later() {
+    let ctx = parse_context(&json!([
+        {"off": "urn:old:", "removed": "urn:old:"},
+        {"a": "off:x", "b": "removed:x", "c": "later:x",
+         "later": "base:ns/", "base": "https://example.org/",
+         "off": {"@id": "urn:new:", "@prefix": false}, "removed": null}
+    ]))
+    .unwrap();
+    assert_eq!(expand_iri("a", &ctx), "off:x");
+    assert_eq!(expand_iri("b", &ctx), "removed:x");
+    assert_eq!(expand_iri("c", &ctx), "https://example.org/ns/x");
+}
+
+#[test]
+fn invalid_explicit_prefix_declarations_are_errors() {
+    for (term, id, flag) in [
+        ("ex", "urn:ex:", json!("true")),
+        ("ex", "urn:ex:", json!(null)),
+        ("a:b", "urn:ex:", json!(true)),
+        ("a/b", "urn:ex:", json!(false)),
+        ("id", "@id", json!(true)),
+    ] {
+        let err = parse_context(&json!({term: {"@id": id, "@prefix": flag}})).unwrap_err();
+        assert!(err.to_string().contains("@prefix"), "{err}");
+    }
+}
+
+#[test]
+fn relative_namespace_only_becomes_a_prefix_under_a_scoped_vocabulary() {
+    let ctx = parse_context(&json!({"ns": "relative/"})).unwrap();
+    assert_eq!(expand_iri("ns:x", &ctx), "ns:x");
+    let doc = json!({
+        "@context": {"@vocab": "https://example.org/", "child": {"@context": {"ns": "relative/"}}},
+        "child": {"ns:x": 1}
+    });
+    let expanded = expand(&doc).unwrap();
+    let child = &expanded["https://example.org/child"][0];
+    assert!(
+        child.get("https://example.org/relative/x").is_some(),
+        "{expanded}"
+    );
+}
 
 #[test]
 fn test_vocab_with_references() {
@@ -432,6 +516,8 @@ fn test_expand_empty_colon_prefix() {
 
     assert!(obj.contains_key("http://example.com/vocab/name"));
     assert!(obj.contains_key("http://somedomain.org/age"));
+    let ctx = parse_context(&doc["@context"]).unwrap();
+    assert_eq!(compact_iri("http://somedomain.org/age", &ctx), ":age");
 }
 
 // ============================================================================
