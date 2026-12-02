@@ -1335,36 +1335,8 @@ pub fn estimate_pattern(
             row_count: s2p.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
         },
 
-        // An IRI-named graph keeps this ledger's statistics: `properties` is the
-        // cross-graph aggregate, so for the ledger's own named graphs it is the
-        // same information the default graph is estimated from, and dropping it
-        // would rank every inner triple at the unknown-scan default and reorder
-        // native plans that mix default-graph triples with a `GRAPH <g>` block.
-        //
-        // The one verdict that does not carry over is "empty". The name may
-        // instead be another ledger or a graph source, whose contents these
-        // statistics say nothing about, and a predicate that is merely absent
-        // *here* would rank the block as empty, place it first, and never let
-        // bound outer values seed it. So an estimate that claims the block is
-        // empty is demoted to the statless one, which reads as unknown. The cost
-        // is that a native named graph whose predicate is genuinely absent
-        // ledger-wide is no longer short-circuited into first place; that shape
-        // returns nothing either way.
-        Pattern::Graph {
-            name: crate::ir::GraphName::Iri(_),
-            patterns,
-        } => {
-            let with_stats = estimate_branch_cardinality(patterns, stats);
-            PatternEstimate::Source {
-                row_count: if with_stats > HIGHLY_SELECTIVE {
-                    with_stats
-                } else {
-                    estimate_branch_cardinality(patterns, None)
-                },
-            }
-        }
-        Pattern::Graph { patterns, .. } => PatternEstimate::Source {
-            row_count: estimate_branch_cardinality(patterns, stats),
+        Pattern::Graph { name, patterns } => PatternEstimate::Source {
+            row_count: estimate_graph_block(name, patterns, stats),
         },
 
         // A bound term is one dictionary decode; a bound subject or object is
@@ -1459,6 +1431,149 @@ pub fn estimate_pattern(
 /// rather than standalone row counts.
 pub fn estimate_branch_cardinality(patterns: &[Pattern], stats: Option<&StatsView>) -> f64 {
     estimate_branch_cardinality_from(patterns, &HashSet::new(), stats)
+}
+
+/// The statistics of the graphs a `GRAPH` block named `name` reads, when the
+/// query's dataset spans ledgers and they are known
+/// ([`StatsView::graph_scopes`]): the named member's for `GRAPH <iri>`, every
+/// named member's merged for `GRAPH ?g`. `None` for any other query, or when
+/// some graph the block can read has statistics that cannot speak for it.
+fn graph_scope_stats<'a>(
+    name: &crate::ir::GraphName,
+    stats: Option<&'a StatsView>,
+) -> Option<&'a StatsView> {
+    let scopes = stats?.graph_scopes.as_deref()?;
+    match name {
+        crate::ir::GraphName::Iri(iri) => scopes.named.get(iri.as_ref()).map(Arc::as_ref),
+        crate::ir::GraphName::Var(_) => scopes.any_named.as_deref(),
+    }
+}
+
+/// The statistics to order `patterns` from. In a dataset spanning ledgers, a
+/// group is ordered from its scopes' own statistics only when its answer
+/// cannot depend on the order chosen ([`order_is_free`]); any other group is
+/// ordered from the primary's, exactly as it was before scopes had statistics.
+fn ordering_stats<'a>(patterns: &[Pattern], stats: Option<&'a StatsView>) -> Option<&'a StatsView> {
+    let stats = stats?;
+    match stats.graph_scopes.as_deref() {
+        Some(scopes) if !order_is_free(patterns) => Some(&scopes.primary),
+        _ => Some(stats),
+    }
+}
+
+/// Whether every order the planner may give `patterns` answers the same.
+///
+/// A `GRAPH` block runs correlated with the rows before it, so it commutes
+/// with them only when it binds every variable it reads on every row: a BIND
+/// or FILTER reading an outer variable, an OPTIONAL, MINUS or sub-SELECT
+/// inside the block, or a path that can match at zero length, answers by what
+/// is bound when it runs. So a block qualifies only as triples, with FILTERs
+/// over the variables those triples bind. Beside it, only what commutes with
+/// it by itself (triples, VALUES without UNDEF) or is placed by the written
+/// order or by variable readiness whatever the estimates are (FILTER, BIND,
+/// OPTIONAL, MINUS, EXISTS) qualifies.
+fn order_is_free(patterns: &[Pattern]) -> bool {
+    patterns.iter().all(|pattern| match pattern {
+        Pattern::Triple(_)
+        | Pattern::Filter(_)
+        | Pattern::Bind { .. }
+        | Pattern::Optional(_)
+        | Pattern::Minus(_)
+        | Pattern::Exists(_)
+        | Pattern::NotExists(_) => true,
+        Pattern::Values { vars, rows } => {
+            let bound: HashSet<VarId> =
+                crate::ir::pattern::values_bound_in_every_row(vars, rows).collect();
+            vars.iter().all(|v| bound.contains(v))
+        }
+        Pattern::Graph { patterns, .. } => graph_block_commutes(patterns),
+        _ => false,
+    })
+}
+
+/// [`order_is_free`] for a `GRAPH` block's own patterns.
+fn graph_block_commutes(patterns: &[Pattern]) -> bool {
+    let bound: HashSet<VarId> = patterns
+        .iter()
+        .filter(|p| matches!(p, Pattern::Triple(_)))
+        .flat_map(Pattern::produced_vars)
+        .collect();
+    patterns.iter().all(|pattern| match pattern {
+        Pattern::Triple(_) => true,
+        Pattern::Filter(expr) => {
+            let mut embeds_patterns = false;
+            expr.for_each_embedded_patterns(&mut |_| embeds_patterns = true);
+            !embeds_patterns && expr.referenced_vars().iter().all(|v| bound.contains(v))
+        }
+        _ => false,
+    })
+}
+
+/// The rows a `GRAPH` block produces on its own.
+///
+/// A dataset spanning ledgers estimates the block from the statistics of the
+/// graphs it reads ([`graph_scope_stats`]), and an "empty" verdict from them
+/// stands: those graphs hold none of the predicate.
+///
+/// Otherwise the block keeps the query's statistics. For one ledger
+/// `properties` is the cross-graph aggregate, so for the ledger's own named
+/// graphs it is the same information the default graph is estimated from, and
+/// dropping it would rank every inner triple at the unknown-scan default and
+/// reorder native plans that mix default-graph triples with a `GRAPH <g>`
+/// block.
+///
+/// The one verdict that does not carry over is "empty". The name may instead
+/// be another ledger or a graph source, whose contents these statistics say
+/// nothing about, and a predicate that is merely absent *here* would rank the
+/// block as empty, place it first, and never let bound outer values seed it.
+/// So an estimate that claims the block is empty is demoted to the statless
+/// one, which reads as unknown. The cost is that a native named graph whose
+/// predicate is genuinely absent ledger-wide is no longer short-circuited into
+/// first place; that shape returns nothing either way. A `GRAPH ?g` block
+/// takes the same demotion in a dataset spanning ledgers whose named graphs'
+/// statistics are not all known; over one ledger its graphs are that ledger's
+/// own, and "empty" is true of them.
+fn estimate_graph_block(
+    name: &crate::ir::GraphName,
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+) -> f64 {
+    if let Some(scope) = graph_scope_stats(name, stats) {
+        return estimate_branch_cardinality(patterns, Some(scope));
+    }
+    let spans_ledgers = stats.is_some_and(|s| s.graph_scopes.is_some());
+    let with_stats = estimate_branch_cardinality(patterns, stats);
+    let demote = matches!(name, crate::ir::GraphName::Iri(_)) || spans_ledgers;
+    if !demote || with_stats > HIGHLY_SELECTIVE {
+        with_stats
+    } else {
+        estimate_branch_cardinality(patterns, None)
+    }
+}
+
+/// How much more a `GRAPH` block costs per row run downstream than as the
+/// seed, in a dataset spanning ledgers. Downstream, it is a correlated
+/// operator that plans and opens its inner block once per parent row
+/// (`GraphOperator`); as the seed it runs once, and the pattern that would
+/// have driven it becomes a join probe per block row. With the block and the
+/// other candidate estimated alike (a label graph with a row per subject
+/// under an unfiltered scan), the per-row plan and open decide: measured over
+/// 500k rows (release build), the block seeding took 3.7 s and the other order 6.0 s.
+const CORRELATED_GRAPH_ROW_COST: f64 = 2.0;
+
+/// The rows a seed candidate is ranked by: its estimate, except that a
+/// `GRAPH` block whose statistics are known in a dataset spanning ledgers
+/// ([`graph_scope_stats`]) is ranked at its estimate over
+/// [`CORRELATED_GRAPH_ROW_COST`], so it seeds unless another candidate is
+/// clearly smaller. Only for the seed: once rows are bound, the block runs
+/// per row wherever it is placed.
+fn seed_rank_rows(pattern: &Pattern, row_count: f64, stats: Option<&StatsView>) -> f64 {
+    match pattern {
+        Pattern::Graph { name, .. } if graph_scope_stats(name, stats).is_some() => {
+            row_count / CORRELATED_GRAPH_ROW_COST
+        }
+        _ => row_count,
+    }
 }
 
 /// [`estimate_branch_cardinality`] with variables already bound by the
@@ -2570,6 +2685,7 @@ fn reorder_greedy(
         return patterns.to_vec();
     }
 
+    let stats = ordering_stats(patterns, stats);
     let mut bound_vars = seed.schema.clone();
     let link_pins = link_pins(patterns);
 
@@ -3186,6 +3302,14 @@ fn rank_seed_candidates(
     };
     let ci = remaining[i].estimate(bound_vars, stats);
     let cj = remaining[j].estimate(bound_vars, stats);
+    let (ri, rj) = if has_bound {
+        (ci.row_count(), cj.row_count())
+    } else {
+        (
+            seed_rank_rows(&remaining[i].pattern, ci.row_count(), stats),
+            seed_rank_rows(&remaining[j].pattern, cj.row_count(), stats),
+        )
+    };
 
     // 1. Search sources seed first — but only before anything is bound.
     let by_search = if has_bound {
@@ -3194,12 +3318,9 @@ fn rank_seed_candidates(
         search_priority(&remaining[i].pattern).cmp(&search_priority(&remaining[j].pattern))
     };
     by_search
-        // 2. Primary: estimated cardinality.
-        .then_with(|| {
-            ci.row_count()
-                .partial_cmp(&cj.row_count())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        // 2. Primary: estimated cardinality (for the seed, a `GRAPH` block's
+        //    per-row cost downstream weighs in: `seed_rank_rows`).
+        .then_with(|| ri.partial_cmp(&rj).unwrap_or(std::cmp::Ordering::Equal))
         // 3. Equal-cardinality only: let a pending FILTER run as early as possible.
         .then_with(|| {
             let fi = unlocks_deferred_filter(&remaining[i], bound_vars, deferred);
@@ -4794,6 +4915,292 @@ mod tests {
                 Some(&stats)
             ),
             0.0
+        );
+    }
+
+    const LABELS: &str = "http://example.org/labels";
+
+    /// `primary` as the statistics of a dataset spanning ledgers, whose named
+    /// graphs `named` are described by their own, and `GRAPH ?g` by
+    /// `any_named`.
+    fn spanning(
+        primary: StatsView,
+        named: Vec<(&str, StatsView)>,
+        any_named: Option<StatsView>,
+    ) -> StatsView {
+        let scopes = fluree_db_core::GraphScopeStats {
+            primary: Arc::new(primary.clone()),
+            named: named
+                .into_iter()
+                .map(|(name, stats)| (Arc::from(name), Arc::new(stats)))
+                .collect(),
+            any_named: any_named.map(Arc::new),
+        };
+        StatsView {
+            graph_scopes: Some(Arc::new(scopes)),
+            ..primary
+        }
+    }
+
+    fn label_block(name: GraphName, predicate: &str) -> Pattern {
+        Pattern::Graph {
+            name,
+            patterns: vec![triple(VarId(0), predicate, VarId(2))],
+        }
+    }
+
+    /// A `GRAPH ?g` block over another ledger's graph is estimated from that
+    /// ledger's statistics. Estimated from the primary's, its predicate read
+    /// as absent, the block ranked first and ran unseeded over the whole
+    /// named graph however selective the rest of the query was.
+    #[test]
+    fn graph_block_across_ledgers_is_estimated_from_its_graphs_statistics() {
+        let s = VarId(0);
+        let primary = stats_with(&[("flagged", 2_000, 2_000), ("status", 500_000, 500_000)]);
+        let labels = stats_with(&[("label", 500_000, 500_000)]);
+        let dataset = spanning(
+            primary.clone(),
+            vec![(LABELS, labels.clone())],
+            Some(labels),
+        );
+
+        for name in [GraphName::Var(VarId(9)), GraphName::Iri(Arc::from(LABELS))] {
+            assert_eq!(
+                estimate_pattern(
+                    &label_block(name.clone(), "label"),
+                    &HashSet::new(),
+                    Some(&dataset)
+                ),
+                PatternEstimate::Source {
+                    row_count: 500_000.0
+                },
+                "{name:?}: the block reads the named graph's statistics"
+            );
+            let ordered = reorder_patterns(
+                &[
+                    triple(s, "flagged", VarId(1)),
+                    label_block(name.clone(), "label"),
+                ],
+                Some(&dataset),
+                &HashSet::new(),
+            );
+            assert!(
+                matches!(&ordered[0], Pattern::Triple(_)),
+                "{name:?}: the 2k-row triple must seed the 500k-row block: {ordered:?}"
+            );
+        }
+
+        // One ledger's statistics keep today's estimates: `GRAPH ?g` ranges
+        // over that ledger's own graphs, so "absent" is true of them and the
+        // block that cannot match ranks first.
+        assert_eq!(
+            estimate_pattern(
+                &label_block(GraphName::Var(VarId(9)), "label"),
+                &HashSet::new(),
+                Some(&primary)
+            ),
+            PatternEstimate::Source {
+                row_count: HIGHLY_SELECTIVE
+            }
+        );
+        let ordered = reorder_patterns(
+            &[
+                triple(s, "flagged", VarId(1)),
+                label_block(GraphName::Var(VarId(9)), "label"),
+            ],
+            Some(&primary),
+            &HashSet::new(),
+        );
+        assert!(matches!(&ordered[0], Pattern::Graph { .. }), "{ordered:?}");
+    }
+
+    /// Placed after a pattern, a `GRAPH` block runs once per parent row, each
+    /// run planned and opened anew; seeding, it runs once and the other
+    /// pattern probes per row. So between two candidates estimated alike —
+    /// an unfiltered scan and a label graph with a row per subject — the
+    /// block seeds, and only a clearly smaller scan takes the seed from it.
+    #[test]
+    fn graph_block_across_ledgers_seeds_a_near_tie() {
+        let s = VarId(0);
+        let labels = stats_with(&[("label", 500_000, 500_000)]);
+        let dataset = spanning(
+            stats_with(&[("status", 500_000, 500_000), ("flagged", 200_000, 200_000)]),
+            vec![(LABELS, labels.clone())],
+            Some(labels),
+        );
+        for name in [GraphName::Var(VarId(9)), GraphName::Iri(Arc::from(LABELS))] {
+            let ordered = reorder_patterns(
+                &[
+                    triple(s, "status", VarId(1)),
+                    label_block(name.clone(), "label"),
+                ],
+                Some(&dataset),
+                &HashSet::new(),
+            );
+            assert!(
+                matches!(&ordered[0], Pattern::Graph { .. }),
+                "{name:?}: the block seeds a tie: {ordered:?}"
+            );
+            let ordered = reorder_patterns(
+                &[
+                    triple(s, "flagged", VarId(1)),
+                    label_block(name.clone(), "label"),
+                ],
+                Some(&dataset),
+                &HashSet::new(),
+            );
+            assert!(
+                matches!(&ordered[0], Pattern::Triple(_)),
+                "{name:?}: a scan under half the block's rows seeds: {ordered:?}"
+            );
+        }
+
+        // Once a row is bound the block runs per row wherever it goes, and the
+        // bound-subject probe is placed before it.
+        let ordered = reorder_patterns(
+            &[
+                triple(s, "status", VarId(1)),
+                label_block(GraphName::Var(VarId(9)), "label"),
+            ],
+            Some(&dataset),
+            &[s].into_iter().collect(),
+        );
+        assert!(matches!(&ordered[0], Pattern::Triple(_)), "{ordered:?}");
+    }
+
+    /// A block whose answer depends on what is bound when it runs is ordered
+    /// exactly as it was before scopes had statistics: from the primary's.
+    /// Its own graph's would seed it (one row against the triple's two
+    /// thousand), ahead of the variable its BIND or FILTER reads.
+    #[test]
+    fn a_graph_block_that_reads_what_is_bound_keeps_the_primarys_order() {
+        let (s, a, x, o) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let primary = stats_with(&[("flagged", 2_000, 2_000)]);
+        let dataset = spanning(
+            primary.clone(),
+            vec![(LABELS, stats_with(&[("rank", 1, 1)]))],
+            Some(stats_with(&[("rank", 1, 1)])),
+        );
+        let rank = || triple(o, "rank", VarId(4));
+        let order_from = |inner: Vec<Pattern>, stats: &StatsView| {
+            reorder_patterns(
+                &[
+                    triple(s, "flagged", a),
+                    Pattern::Graph {
+                        name: GraphName::Iri(Arc::from(LABELS)),
+                        patterns: inner,
+                    },
+                ],
+                Some(stats),
+                &HashSet::new(),
+            )
+        };
+        let order = |inner: Vec<Pattern>| order_from(inner, &dataset);
+        assert!(
+            matches!(order(vec![rank()])[0], Pattern::Graph { .. }),
+            "a block of triples commutes, and its one row seeds"
+        );
+        let not_equal = |v: VarId| {
+            Pattern::Filter(crate::ir::Expression::ne(
+                crate::ir::Expression::Var(o),
+                crate::ir::Expression::Var(v),
+            ))
+        };
+        let depends: [(&str, Vec<Pattern>); 5] = [
+            (
+                "BIND",
+                vec![
+                    Pattern::Bind {
+                        var: x,
+                        expr: crate::ir::Expression::Var(a),
+                    },
+                    rank(),
+                ],
+            ),
+            ("FILTER", vec![rank(), not_equal(a)]),
+            ("OPTIONAL", vec![rank(), optional(o, "label", a)]),
+            (
+                "MINUS",
+                vec![rank(), Pattern::Minus(vec![triple(o, "label", a)])],
+            ),
+            (
+                "UNION",
+                vec![Pattern::Union(vec![
+                    vec![rank()],
+                    vec![triple(o, "label", a)],
+                ])],
+            ),
+        ];
+        for (what, inner) in depends {
+            let ordered = order(inner.clone());
+            assert_eq!(
+                format!("{ordered:?}"),
+                format!("{:?}", order_from(inner, &primary)),
+                "{what}: the order is the primary's"
+            );
+            assert!(
+                !matches!(what, "BIND" | "FILTER") || matches!(ordered[0], Pattern::Triple(_)),
+                "{what}: the outer triple binds what the block reads"
+            );
+        }
+        // Reading only what its own triples bind, a FILTER changes nothing.
+        assert!(matches!(
+            order(vec![rank(), not_equal(VarId(4))])[0],
+            Pattern::Graph { .. }
+        ));
+    }
+
+    /// The named graphs' statistics say "empty" of a predicate none of them
+    /// holds, and that stands: the block can match nothing. Where some named
+    /// graph has no statistics that speak for it (a graph source), `GRAPH ?g`
+    /// is estimated from the primary's, demoted from "empty" to unknown as
+    /// `GRAPH <iri>` always was, since the primary's say nothing of it.
+    #[test]
+    fn graph_block_across_ledgers_without_known_statistics_reads_unknown() {
+        let labels = stats_with(&[("label", 500_000, 500_000)]);
+        let known = spanning(
+            stats_with(&[("status", 500_000, 500_000)]),
+            vec![(LABELS, labels.clone())],
+            Some(labels.clone()),
+        );
+        assert_eq!(
+            estimate_pattern(
+                &label_block(GraphName::Var(VarId(9)), "elsewhere"),
+                &HashSet::new(),
+                Some(&known)
+            ),
+            PatternEstimate::Source {
+                row_count: HIGHLY_SELECTIVE
+            }
+        );
+
+        let undecided = spanning(
+            stats_with(&[("status", 500_000, 500_000)]),
+            vec![(LABELS, labels)],
+            None,
+        );
+        assert_eq!(
+            estimate_pattern(
+                &label_block(GraphName::Var(VarId(9)), "label"),
+                &HashSet::new(),
+                Some(&undecided)
+            ),
+            PatternEstimate::Source {
+                row_count: DEFAULT_PROPERTY_SCAN_SELECTIVITY
+            }
+        );
+        assert_eq!(
+            estimate_pattern(
+                &label_block(
+                    GraphName::Iri(Arc::from("http://example.org/source")),
+                    "label"
+                ),
+                &HashSet::new(),
+                Some(&undecided)
+            ),
+            PatternEstimate::Source {
+                row_count: DEFAULT_PROPERTY_SCAN_SELECTIVITY
+            }
         );
     }
 
