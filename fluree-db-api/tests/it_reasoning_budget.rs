@@ -123,7 +123,8 @@ async fn uncapped_reasoning_reports_complete_in_tracking() {
     );
     assert!(reasoning.capped_reason.is_none());
     assert_eq!(
-        reasoning.derived_facts, 3,
+        reasoning.derived_facts,
+        Some(3),
         "a 4-node transitive chain derives exactly 3 facts"
     );
 
@@ -279,7 +280,7 @@ async fn query_budget_overrides_permissive_config_budget() {
         !reasoning.capped,
         "AllowAll lets the query raise the budget: {reasoning:?}"
     );
-    assert_eq!(reasoning.derived_facts, 3);
+    assert_eq!(reasoning.derived_facts, Some(3));
 }
 
 // ============================================================================
@@ -337,7 +338,7 @@ async fn datalog_uncapped_reports_complete_in_tracking() {
     );
     assert!(reasoning.capped_reason.is_none());
     assert!(
-        reasoning.derived_facts >= 3,
+        reasoning.derived_facts >= Some(3),
         "every seeded subject is touched: {reasoning:?}"
     );
 }
@@ -400,9 +401,9 @@ async fn fact_cap_holds_within_a_single_round() {
     );
     assert_eq!(reasoning.capped_reason.as_deref(), Some("facts"));
     assert!(
-        reasoning.derived_facts <= 100,
+        reasoning.derived_facts.is_some_and(|n| n <= 100),
         "the cap must hold within the round (at most one delta fact's fan-out \
-         past 50), got {} derived facts",
+         past 50), got {:?} derived facts",
         reasoning.derived_facts
     );
 }
@@ -476,7 +477,7 @@ async fn the_default_memory_ceiling_does_not_bind_before_the_fact_ceiling() {
     );
     // The transitive closure of a 150-node chain is 11,175 pairs, of which
     // the 149 direct edges are seed facts rather than derived ones.
-    assert_eq!(reasoning.derived_facts, 150 * 149 / 2 - 149);
+    assert_eq!(reasoning.derived_facts, Some(150 * 149 / 2 - 149));
 }
 
 #[tokio::test]
@@ -522,7 +523,7 @@ async fn memory_budget_ignores_seed_facts() {
         !reasoning.capped,
         "a 3-fact closure must not be capped by the seed it read: {reasoning:?}"
     );
-    assert_eq!(reasoning.derived_facts, 3);
+    assert_eq!(reasoning.derived_facts, Some(3));
 }
 
 #[tokio::test]
@@ -565,7 +566,8 @@ async fn already_stored_entailments_do_not_trip_the_fact_cap() {
         "re-deriving 800 already-stored facts must not trip a 100-fact cap: {reasoning:?}"
     );
     assert_eq!(
-        reasoning.derived_facts, 0,
+        reasoning.derived_facts,
+        Some(0),
         "nothing is genuinely new: {reasoning:?}"
     );
 }

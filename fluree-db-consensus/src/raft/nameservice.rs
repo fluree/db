@@ -2763,8 +2763,8 @@ mod tests {
             reasoning: Some(Box::new(ReasoningTally {
                 capped: true,
                 capped_reason: Some("budget".to_string()),
-                derived_facts: 42,
-                iterations: 3,
+                derived_facts: Some(42),
+                iterations: Some(3),
                 duration_ms: 17,
                 capped_rules: Vec::new(),
                 pending_rules: Vec::new(),
@@ -2851,8 +2851,8 @@ mod tests {
             reasoning: Some(Box::new(ReasoningTally {
                 capped: false,
                 capped_reason: None,
-                derived_facts: 10,
-                iterations: 1,
+                derived_facts: Some(10),
+                iterations: Some(1),
                 duration_ms: 5,
                 capped_rules: Vec::new(),
                 pending_rules: Vec::new(),
@@ -3122,8 +3122,8 @@ mod tests {
         let original_reasoning = ReasoningTally {
             capped: true,
             capped_reason: Some("budget".to_string()),
-            derived_facts: 42,
-            iterations: 3,
+            derived_facts: Some(42),
+            iterations: Some(3),
             duration_ms: 17,
             capped_rules: vec!["ex:rule".to_string()],
             pending_rules: vec!["ex:later".to_string()],

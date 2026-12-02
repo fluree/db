@@ -726,7 +726,7 @@ async fn datalog_materialization_is_cached_across_identical_queries() {
         .await
         .unwrap();
     let first_tally = first.reasoning.expect("first run reports reasoning");
-    assert_eq!(first_tally.derived_facts, 2);
+    assert_eq!(first_tally.derived_facts, Some(2));
     // Nothing to assert about the counter here: the first run cannot hit its
     // own key, but a parallel test's hit would show up all the same. The
     // tally below carries the real claim.
@@ -762,7 +762,8 @@ async fn datalog_materialization_is_cached_across_identical_queries() {
         .unwrap();
     let third_tally = third.reasoning.expect("third run reports reasoning");
     assert_eq!(
-        third_tally.derived_facts, 3,
+        third_tally.derived_facts,
+        Some(3),
         "the widened filter must re-materialize, not reuse the cached closure"
     );
     // `derived_facts == 3` above is what proves the miss: the cached closure
@@ -810,8 +811,8 @@ async fn fact_budget_bounds_a_single_round() {
     assert!(tally.capped, "the budget must cap the closure: {tally:?}");
     assert_eq!(tally.capped_reason.as_deref(), Some("facts"));
     assert!(
-        tally.derived_facts <= 51,
-        "the fact cap must hold within a round, got {} derived facts",
+        tally.derived_facts.is_some_and(|n| n <= 51),
+        "the fact cap must hold within a round, got {:?} derived facts",
         tally.derived_facts
     );
 }

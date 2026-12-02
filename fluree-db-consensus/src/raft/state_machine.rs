@@ -70,8 +70,10 @@ impl From<&fluree_db_core::tracking::ReasoningTally> for RecordedReasoningTally 
         Self {
             capped: r.capped,
             capped_reason: r.capped_reason.clone(),
-            derived_facts: r.derived_facts,
-            iterations: r.iterations,
+            // Absent only in a policy-restricted tally, which no recorded
+            // submission carries (a write evaluates no reasoning).
+            derived_facts: r.derived_facts.unwrap_or_default(),
+            iterations: r.iterations.unwrap_or_default(),
             duration_ms: r.duration_ms,
         }
     }
@@ -82,8 +84,8 @@ impl From<RecordedReasoningTally> for fluree_db_core::tracking::ReasoningTally {
         fluree_db_core::tracking::ReasoningTally {
             capped: r.capped,
             capped_reason: r.capped_reason,
-            derived_facts: r.derived_facts,
-            iterations: r.iterations,
+            derived_facts: Some(r.derived_facts),
+            iterations: Some(r.iterations),
             duration_ms: r.duration_ms,
             // Not carried: adding them would change the positional wire form
             // of records already in the log. A retried submission reports the

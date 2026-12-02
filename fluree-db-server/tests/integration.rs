@@ -3116,10 +3116,10 @@ async fn query_missing_ledger_is_400() {
 
 /// The tracked `reasoning` block, in the body and in the `x-fdb-reasoning`
 /// header, leaves out what names the administrator's rules for a caller
-/// under a non-root view policy: the rule names and digests, what each
-/// derived and where they were read. It keeps `rule_set`, `data`, `capped`
-/// and the run's time. An unrestricted caller's header names the rules
-/// source.
+/// under a non-root view policy (the rule names and digests, what each
+/// derived and where they were read) and the closure's size, which counts
+/// what the policy hides. It keeps `rule_set`, `data`, `capped` and the
+/// run's time. An unrestricted caller's header names the rules source.
 #[tokio::test]
 async fn tracked_reasoning_names_no_rules_under_a_view_policy() {
     let (_tmp, state) = test_state().await;
@@ -3219,6 +3219,7 @@ async fn tracked_reasoning_names_no_rules_under_a_view_policy() {
         "{body}"
     );
     assert!(root["rules_fired"].is_object(), "{body}");
+    assert_eq!(root["derived_facts"], 1, "{body}");
     assert_eq!(root["rules_source"]["graph"], rules_graph, "{body}");
     assert_eq!(
         reasoning_header(&headers)["rules_source"]["graph"],
@@ -3240,9 +3241,18 @@ async fn tracked_reasoning_names_no_rules_under_a_view_policy() {
     let restricted = &body["reasoning"];
     let header = reasoning_header(&headers);
     for shown in [restricted, &header] {
-        for field in ["rules", "rules_fired", "rules_source"] {
-            assert!(shown.get(field).is_none(), "{field}: {shown}");
-        }
+        let mut keys: Vec<&str> = shown
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["capped", "data", "duration_ms", "rule_set"],
+            "nothing else is shown: {shown}"
+        );
         assert_eq!(shown["rule_set"], root["rule_set"], "{shown}");
         assert_eq!(shown["data"], root["data"], "{shown}");
         assert_eq!(shown["capped"], false, "{shown}");

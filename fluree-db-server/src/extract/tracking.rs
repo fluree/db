@@ -142,8 +142,8 @@ mod tests {
             reasoning: Some(Box::new(ReasoningTally {
                 capped: false,
                 capped_reason: None,
-                derived_facts: 2,
-                iterations: 1,
+                derived_facts: Some(2),
+                iterations: Some(1),
                 duration_ms: 3,
                 capped_rules: Vec::new(),
                 pending_rules: Vec::new(),
@@ -206,8 +206,8 @@ mod tests {
             reasoning: Some(Box::new(ReasoningTally {
                 capped: true,
                 capped_reason: Some("facts".to_string()),
-                derived_facts: 2,
-                iterations: 1,
+                derived_facts: Some(2),
+                iterations: Some(1),
                 duration_ms: 3,
                 capped_rules: vec!["http://example.org/rè".to_string()],
                 pending_rules: Vec::new(),

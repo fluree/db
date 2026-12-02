@@ -957,8 +957,8 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         let tally = fluree_db_core::ReasoningTally {
             capped: diag.capped,
             capped_reason: diag.capped_reason.clone(),
-            derived_facts: diag.facts_derived as u64,
-            iterations: diag.iterations as u64,
+            derived_facts: Some(diag.facts_derived as u64),
+            iterations: Some(diag.iterations as u64),
             duration_ms: diag.duration.as_millis() as u64,
             capped_rules: diag.capped_rules.clone(),
             pending_rules: diag.pending_rules.clone(),

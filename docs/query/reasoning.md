@@ -477,11 +477,15 @@ just logged:
   The `x-fdb-reasoning` header carries the same block without `rules_fired`
   and `rules`, which grow with the program.
 
-- A caller under a non-root view policy is shown a tally that does not name
-  the rules: `rules`, `rules_fired` and `rules_source` are left out, in the
-  body and the header. The rules are the administrator's, stored in graphs
-  and ledgers the policy may hide; `rule_set`, an opaque digest of the whole
-  set, stays, so a run can still be compared with another.
+- A caller under a non-root view policy is shown only `capped`,
+  `duration_ms`, `rule_set` and `data`, in the body and the header. The rules
+  are the administrator's, stored in graphs and ledgers the policy may hide,
+  so nothing names them (`rules`, `rules_fired`, `rules_source`,
+  `capped_rules`, `pending_rules`) or says what their bodies do
+  (`evaluation_time`, `capped_reason`); and the closure is computed over all
+  of the data, so its size (`derived_facts`, `iterations`) would count what
+  the policy hides. `rule_set`, an opaque digest of the whole set, stays, so
+  a run can still be compared with another.
 
 - The server logs a WARN per capped materialization.
 

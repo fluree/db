@@ -1627,7 +1627,9 @@ class QueryProfile:
     ledger, its ``commit_id`` there). ``data`` names what the rules ran over:
     the queried ``ledger``, its ``t`` and the ``commit_id`` that produced it
     (left out when it cannot be named without a guess, as in a rebased
-    history with two commits at one ``t``).
+    history with two commits at one ``t``). Under a non-root view policy the
+    block keeps only ``capped``, ``duration_ms``, ``rule_set`` and ``data``:
+    the rest names the administrator's rules or counts what the policy hides.
     """
 
     result: Any

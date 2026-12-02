@@ -569,10 +569,13 @@ async fn high_earners(
 }
 
 /// The tracked tally of a caller under a non-root view policy leaves out
-/// what names the administrator's rules: their names and digests, the
-/// facts each derived, and where they were read. `rule_set`, an opaque
-/// digest of the set, stays, as does the data the run read. An
-/// unrestricted caller sees all of it.
+/// what names the administrator's rules (their names and digests, the
+/// facts each derived, and where they were read) and the size of the
+/// closure, which counts what the policy hides: `names_only` may not see a
+/// salary, and the count of high earners would say how many there are. It
+/// keeps whether the run was capped, its time, `rule_set` (an opaque digest
+/// of the set) and the data the run read. An unrestricted caller sees all
+/// of it.
 #[tokio::test]
 async fn a_restricted_caller_is_not_shown_the_rules_in_the_tally() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -587,6 +590,8 @@ async fn a_restricted_caller_is_not_shown_the_rules_in_the_tally() {
     assert!(!root.rules_fired.is_empty(), "{root:?}");
     let source = root.rules_source.as_ref().expect("a rules source");
     assert_eq!(source.graph, RULES_GRAPH);
+    assert_eq!(root.derived_facts, Some(4), "four earn over 200000");
+    assert!(root.iterations.is_some(), "{root:?}");
 
     let (rows, restricted) = high_earners(&fluree, ledger_id, names_only()).await;
     assert_eq!(rows, Vec::<Value>::new(), "the derived class is hidden");
@@ -596,8 +601,17 @@ async fn a_restricted_caller_is_not_shown_the_rules_in_the_tally() {
     assert_eq!(restricted.rule_set, root.rule_set);
     assert_eq!(restricted.data, root.data);
     assert!(!restricted.capped, "{restricted:?}");
-    let json = serde_json::to_string(&restricted).expect("serialize");
-    for name in ["highEarnerRule", RULES_GRAPH, "rules_fired", "rules_source"] {
-        assert!(!json.contains(name), "{name} in {json}");
-    }
+    let json = serde_json::to_value(&restricted).expect("serialize");
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["capped", "data", "duration_ms", "rule_set"],
+        "nothing else is shown: {json}"
+    );
 }

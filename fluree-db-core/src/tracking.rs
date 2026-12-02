@@ -660,10 +660,15 @@ pub struct ReasoningTally {
     /// Why materialization was capped (e.g. budget kind), if it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capped_reason: Option<String>,
-    /// Number of facts derived.
-    pub derived_facts: u64,
-    /// Fixpoint iterations performed.
-    pub iterations: u64,
+    /// Number of facts derived. `None` for a caller under a non-root view
+    /// policy: it counts the closure over all of the data, which the policy
+    /// hides part of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_facts: Option<u64>,
+    /// Fixpoint iterations performed. `None` for a caller under a non-root
+    /// view policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<u64>,
     /// Wall-clock materialization time in milliseconds. For a cached
     /// materialization this reports the original computation, not this
     /// request's (near-zero) cache hit.
@@ -707,16 +712,31 @@ pub struct ReasoningTally {
 }
 
 impl ReasoningTally {
-    /// The tally a caller under a non-root view policy is shown. The rules a
-    /// run used are the administrator's, read from graphs (and ledgers) the
-    /// policy may hide, so their names and digests (`rules`), the facts
-    /// each derived (`rules_fired`, keyed by name) and where they were read
-    /// (`rules_source`: another ledger's name, graph, `t` and commit) are
-    /// left out. `rule_set`, an opaque digest of the whole set, stays, so a
-    /// run can still be compared with another.
+    /// The tally a caller under a non-root view policy is shown: whether the
+    /// run was capped, its time, the rule set's opaque digest (`rule_set`)
+    /// and the data it read (`data`), and nothing else.
+    ///
+    /// The rules a run used are the administrator's, read from graphs (and
+    /// ledgers) the policy may hide, so what names them is left out: their
+    /// names and digests (`rules`), the facts each derived (`rules_fired`,
+    /// keyed by name), the rules a cap stopped or kept from running
+    /// (`capped_rules`, `pending_rules`) and where they were read
+    /// (`rules_source`: another ledger's name, graph, `t` and commit).
+    /// The closure is computed over all of the data, so its size
+    /// (`derived_facts`, `iterations`) counts what the policy hides: the
+    /// number of facts a rule derived about hidden subjects. The closure's
+    /// evaluation time and a cap's reason say what the rules' bodies do,
+    /// so they go too. `rule_set` stays, so a run can still be compared with
+    /// another.
     pub fn for_restricted_view(mut self) -> Self {
-        self.rules.clear();
+        self.capped_reason = None;
+        self.derived_facts = None;
+        self.iterations = None;
+        self.capped_rules.clear();
+        self.pending_rules.clear();
+        self.evaluation_time = None;
         self.rules_fired.clear();
+        self.rules.clear();
         self.rules_source = None;
         self
     }
