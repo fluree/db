@@ -2296,6 +2296,17 @@ pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> 
         if !query.output.is_distinct() {
             return true;
         }
+        // An OPTIONAL gathers its required rows up to its seed cap before the
+        // first probe unless a `LIMIT` budget reaches it, and DISTINCT absorbs
+        // that budget: the block's first rows cannot come out early, so it
+        // keeps the plan that drains it fastest.
+        if query
+            .patterns
+            .iter()
+            .any(|p| matches!(p, Pattern::Optional(_)))
+        {
+            return false;
+        }
         let (Some(stats), Some(vars)) = (stats, query.output.projected_vars()) else {
             return true;
         };

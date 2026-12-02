@@ -158,6 +158,101 @@ fn ctx() -> JsonValue {
     json!({"ex": "http://example.org/ns/"})
 }
 
+/// Join operators of an explained plan, outermost first.
+fn join_operators(plan: &JsonValue) -> Vec<String> {
+    fn walk(node: &JsonValue, out: &mut Vec<String>) {
+        match node {
+            JsonValue::String(name) if name.ends_with("JoinOperator") => out.push(name.clone()),
+            JsonValue::Object(map) => map.values().for_each(|v| walk(v, out)),
+            JsonValue::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&plan["plan"]["physical"], &mut out);
+    out
+}
+
+/// DISTINCT absorbs the `LIMIT` budget an OPTIONAL needs to probe a small
+/// first seed, so the OPTIONAL gathers the whole chain before any row comes
+/// out. Planning the chain for its first rows would only slow the drain: a
+/// DISTINCT over an OPTIONAL keeps the plan the unlimited query takes.
+#[tokio::test]
+async fn distinct_over_an_optional_keeps_the_full_drain_plan() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/distinct-optional-goal:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let graph: Vec<JsonValue> = (0..PEOPLE)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:p{i}"),
+                "ex:knows": {"@id": format!("ex:p{}", (i + 1) % PEOPLE)},
+                "ex:bucket": i % 3,
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed chain");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let view = fluree.db(ledger_id).await.expect("view");
+
+    let sparql = |select: &str, modifiers: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ \
+             ?p ex:knows ?f . ?f ex:knows ?fof OPTIONAL {{ ?fof ex:bucket ?b }} }} {modifiers}"
+        )
+    };
+    let explain = |query: String| {
+        let (fluree, view) = (&fluree, &view);
+        async move {
+            let plan = fluree.explain_sparql(view, &query).await.expect("explain");
+            join_operators(&plan)
+        }
+    };
+    let drain = explain(sparql("DISTINCT ?b", "")).await;
+    assert!(!drain.is_empty(), "expected joins in the plan");
+    assert_eq!(explain(sparql("DISTINCT ?b", "LIMIT 2")).await, drain);
+    // Without DISTINCT the budget reaches the OPTIONAL, and the chain is
+    // planned for its first rows.
+    let streamed = explain(sparql("?b", "LIMIT 2")).await;
+    assert_ne!(streamed, drain, "the row goal no longer changes this plan");
+
+    let jsonld = |distinct: bool, limit: Option<usize>| {
+        let mut query = json!({
+            "@context": ctx(),
+            "where": [
+                {"@id": "?p", "ex:knows": {"@id": "?f"}},
+                {"@id": "?f", "ex:knows": {"@id": "?fof"}},
+                ["optional", {"@id": "?fof", "ex:bucket": "?b"}],
+            ],
+        });
+        query[if distinct { "selectDistinct" } else { "select" }] = json!(["?b"]);
+        if let Some(limit) = limit {
+            query["limit"] = json!(limit);
+        }
+        query
+    };
+    let explain = |query: JsonValue| {
+        let (fluree, view) = (&fluree, &view);
+        async move {
+            let plan = fluree.explain(view, &query).await.expect("explain");
+            join_operators(&plan)
+        }
+    };
+    let drain = explain(jsonld(true, None)).await;
+    assert!(!drain.is_empty(), "expected joins in the plan");
+    assert_eq!(explain(jsonld(true, Some(2))).await, drain);
+    assert_ne!(explain(jsonld(false, Some(2))).await, drain);
+
+    let rows_of = rows(&fluree, &view, &sparql("DISTINCT ?b", "LIMIT 2")).await;
+    assert_eq!(rows_of.len(), 2, "{rows_of:?}");
+}
+
 fn person(i: usize) -> JsonValue {
     let mut node = json!({
         "@id": format!("ex:p{i}"),
