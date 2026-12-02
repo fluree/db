@@ -321,3 +321,95 @@ async fn multi_query_envelopes_are_held_to_their_limit() {
     let doc: JsonValue = serde_json::from_slice(&body).unwrap();
     assert_eq!(doc["errors"]["a"]["code"], "response_too_large", "{doc}");
 }
+
+/// On a socket, a response sent in pieces is framed by its `Content-Length`,
+/// not chunked, and its pieces are the whole document; a connection carries
+/// more than one of them.
+#[tokio::test]
+async fn piecewise_responses_are_framed_by_their_length() {
+    let (_tmp, app) = app(None, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let client = reqwest::Client::new();
+    let tracked = || {
+        client
+            .post(format!("{base}/v1/fluree/query/{LEDGER}"))
+            .header("content-type", "application/sparql-query")
+            .header("fluree-track-fuel", "true")
+            .body(SPARQL)
+    };
+    let multi = || {
+        client
+            .post(format!("{base}/v1/fluree/multi-query"))
+            .header("content-type", "application/json")
+            .body(envelope(&["a", "b"]))
+    };
+    for (what, request) in [
+        ("tracked", tracked()),
+        ("multi", multi()),
+        ("tracked again", tracked()),
+        ("multi again", multi()),
+    ] {
+        let response = request.send().await.expect(what);
+        assert_eq!(response.status(), 200, "{what}");
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json",
+            "{what}"
+        );
+        assert!(
+            response.headers().get("transfer-encoding").is_none(),
+            "{what}: framed by its length"
+        );
+        let length: usize = response
+            .headers()
+            .get("content-length")
+            .unwrap_or_else(|| panic!("{what}: Content-Length"))
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = response.bytes().await.expect(what);
+        assert_eq!(body.len(), length, "{what}");
+        let doc: JsonValue = serde_json::from_slice(&body).expect(what);
+        let rows = |v: &JsonValue| v["results"]["bindings"].as_array().unwrap().len();
+        if what.starts_with("tracked") {
+            assert_eq!(rows(&doc["result"]), 100, "{what}");
+        } else {
+            assert_eq!(rows(&doc["results"]["a"]), 100, "{what}");
+            assert_eq!(rows(&doc["results"]["b"]), 100, "{what}");
+        }
+    }
+    server.abort();
+}
+
+/// A Cypher answer is built as a value, and its text is held to the limit as
+/// it is written.
+#[tokio::test]
+async fn cypher_answers_are_held_to_the_limit() {
+    let uri = format!("/v1/fluree/query/{LEDGER}");
+    let cypher = "UNWIND range(1, 200) AS n RETURN n".to_string();
+    let headers = [("accept", "application/json")];
+    let (_tmp, unlimited) = app(None, None).await;
+    let (status, _, full) = send(
+        &unlimited,
+        &uri,
+        "application/cypher",
+        &headers,
+        cypher.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&full));
+    let (_tmp, fits) = app(Some(full.len()), None).await;
+    let (status, _, again) =
+        send(&fits, &uri, "application/cypher", &headers, cypher.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, full);
+    let (_tmp, tight) = app(Some(full.len() - 1), None).await;
+    let (status, _, err) = send(&tight, &uri, "application/cypher", &headers, cypher).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: JsonValue = serde_json::from_slice(&err).unwrap();
+    assert_eq!(err["@type"], "err:db/ResponseTooLarge", "{err}");
+}
