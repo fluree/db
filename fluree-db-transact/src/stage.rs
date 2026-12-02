@@ -3195,6 +3195,41 @@ impl RelationshipEdges {
     }
 }
 
+/// Refuse a `fromNamed` alias that a graph position of the ledger reads as
+/// another listed graph (`{"graph": "http://ex.org/g1", "alias":
+/// "L:main#http://ex.org/g2"}` beside `"http://ex.org/g2"`). Its text differs
+/// from every listed name, so the parser's check passes it, but
+/// `GRAPH <alias>` would read the aliased graph while every other name of the
+/// same graph reads the listed one. An alias naming its own graph, or a graph
+/// outside the list, names one graph and stays.
+fn refuse_alias_naming_another_member(
+    members: &[(String, Option<String>, GraphId)],
+    target: &TargetLedger<'_>,
+) -> Result<()> {
+    for (iri, alias, g_id) in members {
+        let Some(alias) = alias else {
+            continue;
+        };
+        let spelled = match target.graph_position(alias) {
+            GraphPosition::Default => DEFAULT_GRAPH_ID,
+            GraphPosition::Registered { g_id, .. } => g_id,
+            GraphPosition::New(_)
+            | GraphPosition::NotAGraph
+            | GraphPosition::OtherLedgersSystemGraph(_) => continue,
+        };
+        if spelled == *g_id {
+            continue;
+        }
+        if let Some((other, ..)) = members.iter().find(|(_, _, g)| *g == spelled) {
+            return Err(TransactError::Parse(format!(
+                "fromNamed alias \"{alias}\" of <{iri}> is another name of <{other}>, \
+                 which fromNamed also lists; give <{iri}> an alias that names no listed graph"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Stream the WHERE result into `acc`, projecting → materializing encoded
 /// bindings in place → instantiating DELETE templates as retraction intents
 /// → resolving them to retractions of stored facts → pushing into the
@@ -3471,14 +3506,21 @@ async fn stream_where_into_accumulator(
     // (name, g_id, enumerable, canonical IRI), first entry per name wins.
     let mut named: Vec<(Arc<str>, GraphId, bool, Arc<str>)> = Vec::new();
     if let Some(allowlist) = allowed_named_graphs {
+        let mut members: Vec<(String, Option<String>, GraphId)> = Vec::new();
+        for (iri, alias) in allowlist {
+            if let Some(g_id) = where_graph(&iri)? {
+                members.push((iri, alias, g_id));
+            }
+        }
+        refuse_alias_naming_another_member(
+            &members,
+            &TargetLedger::new(target_ledger, &graph_names),
+        )?;
         // Two names of one graph (`USING NAMED <g> USING NAMED <L#g>`) are one
         // member: `GRAPH ?g` lists it once, under the first name, and the
         // second is one more name of it.
         let mut listed: HashSet<GraphId> = HashSet::new();
-        for (iri, alias) in allowlist {
-            let Some(g_id) = where_graph(&iri)? else {
-                continue;
-            };
+        for (iri, alias, g_id) in members {
             // Explicitly listed, so enumerable even when reserved.
             let enumerable = listed.insert(g_id);
             let composite = composite_graph_key(&iri);

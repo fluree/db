@@ -4511,6 +4511,62 @@ async fn a_graph_name_two_members_claim_is_refused() {
     }
 }
 
+/// A JSON-LD alias that spells an address another member answers to is
+/// refused, however it spells it: the member's address (`"urn:fluree:sp:main"`
+/// beside `"sp"`), or a pinned member's address without its pin (`"sp"` beside
+/// `"sp@t:1"`). Every other spelling of that address reaches the member, so
+/// the alias would make two spellings of one address read two members. (An
+/// alias written exactly as a member is refused already.)
+#[tokio::test]
+async fn an_alias_spelling_another_members_address_is_refused() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_spelled_ledger(&fluree).await;
+    for (from_named, member) in [
+        (
+            json!([{"@id": "sp:dev", "alias": "urn:fluree:sp:main"}, "sp"]),
+            "sp",
+        ),
+        (
+            json!([{"@id": "sp:dev", "alias": "sp:main"}, "sp@t:1"]),
+            "sp@t:1",
+        ),
+        (
+            json!([{"@id": "sp:dev", "alias": "sp@t:1"}, "sp:main@t:1"]),
+            "sp:main@t:1",
+        ),
+    ] {
+        let query = json!({
+            "@context": {"schema": "http://schema.org/"},
+            "fromNamed": from_named,
+            "select": ["?name"],
+            "where": [["graph", "sp:main", {"@id": "?s", "schema:name": "?name"}]]
+        });
+        let err = connection_jsonld_error(&fluree, &query).await;
+        assert_eq!(err.status_code(), 400, "{query}: {err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("spells an address member '{member}' answers to")),
+            "{query}: {err}"
+        );
+    }
+
+    // An alias spelling its own member's address names one member.
+    let query = json!({
+        "@context": {"schema": "http://schema.org/"},
+        "fromNamed": {"sp": {"@id": "sp:main@t:1"}},
+        "select": ["?name"],
+        "where": [["graph", "sp", {"@id": "?s", "schema:name": "?name"}]]
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&query)
+        .execute_formatted()
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    assert_eq!(rows, json!([["Alice"]]), "{query}");
+}
+
 /// The within-ledger twin: a view's SPARQL `FROM NAMED` names graphs of its
 /// own ledger, and `GRAPH` reaches a member by any name a graph position of
 /// that ledger gives its graph: `L#<g>` in any spelling of `L` for `<g>`, and
