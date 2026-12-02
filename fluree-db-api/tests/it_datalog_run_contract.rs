@@ -302,6 +302,89 @@ async fn a_requested_time_holds_under_a_configured_default_mode() {
     );
 }
 
+/// Where the reasoning is forced on the request (the ledger's config under
+/// `f:OverrideNone`, or the application's own `Force` wrapper), the query's
+/// `reasoningTime` is refused, on both surfaces: it sets what `NOW()`
+/// returns in the forced rules, and so what they derive, which a caller that
+/// may not change the forced reasoning may not change either. It used to be
+/// carried across, so the caller set the clock of rules it could not
+/// otherwise touch. The same query without it runs.
+#[tokio::test]
+async fn a_requested_time_is_refused_where_the_reasoning_is_forced() {
+    let ledger_id = "datalog/contract-time-under-force:main";
+    let (fluree, ledger) = overdue_ledger(ledger_id).await;
+    let forced = fluree
+        .stage_owned(ledger.clone())
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:config:main> rdf:type f:LedgerConfig ;
+                                  f:reasoningDefaults <urn:config:reasoning> .
+                <urn:config:reasoning> f:reasoningModes f:datalog ;
+                                       f:overrideControl f:OverrideNone .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("config")
+        .ledger;
+    let overdue = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": "?x",
+        "where": {"@id": "?x", "@type": "ex:Overdue"}
+    });
+    let mut at_a_time = overdue.clone();
+    at_a_time["reasoningTime"] = json!("2027-06-01T00:00:00Z");
+    let sparql_at_a_time = "# PRAGMA reasoning-time: 2027-06-01T00:00:00Z\n\
+         PREFIX ex: <http://example.org/>\nSELECT ?x WHERE { ?x a ex:Overdue }";
+
+    query_jsonld(&fluree, &forced, &overdue)
+        .await
+        .expect("the forced rules run at the commit time");
+    for (result, what) in [
+        (
+            query_jsonld(&fluree, &forced, &at_a_time).await.err(),
+            "JSON-LD",
+        ),
+        (
+            query_sparql(&fluree, &forced, sparql_at_a_time).await.err(),
+            "SPARQL",
+        ),
+    ] {
+        let err = result.unwrap_or_else(|| panic!("{what}: the requested time set the clock"));
+        assert_eq!(err.status_code(), 400, "{what}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("this ledger's config sets the reasoning for this request")
+                && msg.contains("set the reasoning time (reasoningTime)"),
+            "{what}: {msg}"
+        );
+    }
+
+    // The application's own `Force` wrapper, on a ledger with no config.
+    let wrapped = fluree_db_api::GraphDb::from_ledger_state(&ledger).with_reasoning_precedence(
+        fluree_db_query::ir::ReasoningModes::default().with_datalog(),
+        fluree_db_api::ReasoningModePrecedence::Force,
+    );
+    fluree
+        .query(&wrapped, &overdue)
+        .await
+        .expect("the wrapper's rules run at the commit time");
+    let err = fluree
+        .query(&wrapped, &at_a_time)
+        .await
+        .expect_err("the requested time under the caller's Force wrapper");
+    assert_eq!(err.status_code(), 400, "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("fixed by the application serving it")
+            && msg.contains("so a query cannot set the reasoning time (reasoningTime)"),
+        "{msg}"
+    );
+}
+
 /// A body that runs far longer than the budget stops at its next checkpoint
 /// once the deadline passes, instead of running to completion first. Its
 /// FILTER rejects every pair, so the body is all work and no rows.

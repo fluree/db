@@ -1721,12 +1721,13 @@ impl Fluree {
     /// Reasoning the query asks for that the ledger's config won't run for
     /// this request is refused with a 400 rather than replaced: a mode the
     /// config's forced `f:reasoningModes` leave out, `"none"` where they turn
-    /// reasoning on, query-time rules or an inline ontology under them, and
+    /// reasoning on, query-time rules, an inline ontology or a
+    /// `reasoningTime` under them, and
     /// datalog where `f:datalogEnabled false` applies. A mode the config's
     /// own defaults supply is not the query's doing and is not refused.
     /// Under the caller's own `Force` wrapper the query's modes are overridden
-    /// without a word, but its rules, `rulesFrom` and ontology are refused
-    /// as under the config's.
+    /// without a word, but its rules, `rulesFrom`, ontology and
+    /// `reasoningTime` are refused as under the config's.
     ///
     /// `under_view_policy` is true when a non-root view policy applies —
     /// `!db.is_root()` for a single view, `dataset.any_non_root_policy()`
@@ -1805,6 +1806,12 @@ impl Fluree {
                     if executable.reasoning.modes.ontology.is_some() {
                         return Err(refuse("add an inline ontology"));
                     }
+                    // The evaluation time decides what the forced rules
+                    // derive (`NOW()` / `TODAY()` in their bodies): setting
+                    // it is changing the forced reasoning.
+                    if executable.reasoning.modes.evaluation_time.is_some() {
+                        return Err(refuse("set the reasoning time (reasoningTime)"));
+                    }
                     config_forced = from_config;
                     if !from_config {
                         // The query's modes do not count under the caller's
@@ -1825,9 +1832,11 @@ impl Fluree {
                 // without a `"reasoning"` key runs the default's modes, over
                 // its axioms (an embedder's wrapper modes keep their own
                 // ontology when the query brings none). Under `Force` it was
-                // refused above. Query-time `rules` and `rulesFrom` turn
-                // datalog on, so under a default the query's own modes run
-                // and they never reach this replacement.
+                // refused above, and so was an evaluation time: only a
+                // default the query may override takes either. Query-time
+                // `rules` and `rulesFrom` turn datalog on, so under a
+                // default the query's own modes run and they never reach
+                // this replacement.
                 let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology) = (
                     executable.reasoning.modes.max_facts,
                     executable.reasoning.modes.max_seconds,

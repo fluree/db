@@ -108,6 +108,9 @@ asked for, rather than answered with the config's reasoning:
   reasoning on;
 - query-time `rules`, a [`rulesFrom`](datalog-rules.md#3-stored-rules-named-per-query-rulesfrom)
   or an inline `ontology`, which the configured modes would replace;
+- a `reasoningTime` (`# PRAGMA reasoning-time:`), which would set what
+  `NOW()` and `TODAY()` return in the configured rules, and so what they
+  derive;
 - datalog, by name or by supplying `rules` or a `rulesFrom` (which turn it
   on), where `f:datalogEnabled false` applies.
 
@@ -121,9 +124,11 @@ An application embedding Fluree can fix a view's reasoning too, with a
 `Force` wrapper in the Rust API
 (`GraphDb::with_reasoning_precedence(modes, ReasoningModePrecedence::Force)`).
 The query's modes are then overridden without a word, but query-time
-`rules`, a `rulesFrom` or an inline `ontology` it brings are refused with a
-400 saying the application fixed the request's reasoning: dropped, a query
-reading what they derive would come back as if they had derived nothing.
+`rules`, a `rulesFrom`, an inline `ontology` or a `reasoningTime` it brings
+are refused with a 400 saying the application fixed the request's
+reasoning: dropped, a query reading what they derive would come back as if
+they had derived nothing, and a `reasoningTime` would set the clock of the
+wrapper's rules.
 Rules the wrapper itself carries run, under a view policy too.
 
 > **Behavior change**: versions prior to this release auto-enabled RDFS when a

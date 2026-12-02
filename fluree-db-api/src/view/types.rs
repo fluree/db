@@ -90,6 +90,12 @@ pub enum ReasoningModePrecedence {
     /// not judged as the caller's (a view policy or `f:allowQueryTimeRules
     /// false` refuses only rules the query brings).
     ///
+    /// A query's `reasoningTime` (`# PRAGMA reasoning-time:`) is refused
+    /// too: it sets what `NOW()` and `TODAY()` return in the rules the
+    /// wrapper runs, and so what they derive, which a caller that may not
+    /// change the wrapper's reasoning may not change either. Under the
+    /// default precedence it is carried to the wrapper's modes.
+    ///
     /// When the ledger's config sets this (its `f:reasoningDefaults` under an
     /// `f:overrideControl` that does not allow the request), a query that
     /// names other modes is refused too, instead of ignored.
