@@ -3,14 +3,18 @@
 //! This module provides APIs for creating, loading, syncing, and dropping
 //! BM25 full-text search indexes.
 
+use super::helpers::source_view;
 use crate::graph_source::config::Bm25CreateConfig;
 use crate::graph_source::helpers::{expand_ids_in_results, extract_prefix_map, latest_drop_read};
 use crate::graph_source::result::{
     Bm25CreateResult, Bm25DropResult, Bm25StalenessCheck, Bm25SyncResult, SnapshotSelection,
 };
+use crate::graph_source::source_instance::{
+    check_source_instance, instance_of, is_suspended, SOURCE_INSTANCE,
+};
 use crate::Result;
 use fluree_db_core::{
-    ledger_id::split_ledger_id, ContentId, ContentStore, OverlayProvider, Storage,
+    ledger_id::split_ledger_id, ContentBytes, ContentId, ContentStore, OverlayProvider, Storage,
 };
 use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
@@ -201,13 +205,21 @@ const BM25_IO_CONCURRENCY: usize = 32;
 /// Logs warnings on failure but does not propagate errors.
 async fn delete_old_snapshots(storage: &dyn Storage, graph_source_id: &str, cids: &[ContentId]) {
     use fluree_db_core::ContentKind;
+    let Ok(namespace) = fluree_db_core::StorageNamespace::parse_graph_source(graph_source_id)
+    else {
+        warn!(
+            graph_source_id,
+            "invalid graph source id; old BM25 snapshots not deleted"
+        );
+        return;
+    };
     let method = storage.storage_method();
     for cid in cids {
         let addr = fluree_db_core::content_address(
             method,
             ContentKind::GraphSourceSnapshot,
-            graph_source_id,
-            &cid.digest_hex(),
+            &namespace,
+            &cid.address_digest(),
         );
         if let Err(e) = storage.delete(&addr).await {
             warn!(address = %addr, error = %e, "failed to delete old BM25 snapshot");
@@ -344,8 +356,15 @@ impl crate::Fluree {
             "k1": config.k1.unwrap_or(1.2),
             "b": config.b.unwrap_or(0.75),
             "query": config.query,
+            SOURCE_INSTANCE: instance_of(ledger.storage_namespace().root()).to_string(),
         }))?;
 
+        // A source dropped under this name left its index head, which this
+        // index may sit below: over a ledger that replaced the one it
+        // indexed, its `t` starts again.
+        self.publisher()?
+            .reset_graph_source_index(&config.name, config.effective_branch())
+            .await?;
         self.publisher()?
             .publish_graph_source(
                 &config.name,
@@ -358,7 +377,12 @@ impl crate::Fluree {
 
         // 7. Publish manifest to CAS and head pointer to nameservice
         let index_id = self
-            .publish_bm25_manifest(&graph_source_id, &manifest, source_t)
+            .publish_bm25_manifest(
+                &graph_source_id,
+                &manifest,
+                source_t,
+                &[source_view(&ledger)],
+            )
             .await?;
 
         info!(
@@ -493,7 +517,7 @@ impl crate::Fluree {
         use fluree_db_query::bm25::serialize;
 
         let bytes = serialize(index)?;
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let snapshot_id = cs
             .put(fluree_db_core::ContentKind::GraphSourceSnapshot, &bytes)
             .await?;
@@ -511,7 +535,7 @@ impl crate::Fluree {
         use futures::stream::{self, StreamExt, TryStreamExt};
 
         let mut prep = prepare_chunked(index)?;
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
 
         // Drain blobs for parallel writes — finalize_chunked_root only uses
         // prep.root + prep.leaflet_infos, not leaflet_blobs.
@@ -575,12 +599,15 @@ impl crate::Fluree {
     /// the graph source head pointer in nameservice.
     ///
     /// The manifest is content-addressed (keyed by `index_t`), so each
-    /// publish creates a new immutable object in storage.
+    /// publish creates a new immutable object in storage. `sources` is the
+    /// erasure generation of each source view the index was built from; see
+    /// [`GraphSourcePublisher::publish_graph_source_index`](fluree_db_nameservice::GraphSourcePublisher::publish_graph_source_index).
     pub(crate) async fn publish_bm25_manifest(
         &self,
         graph_source_id: &str,
         manifest: &Bm25Manifest,
         index_t: i64,
+        sources: &[(String, u64)],
     ) -> Result<ContentId> {
         let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
             crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
@@ -589,16 +616,132 @@ impl crate::Fluree {
         let bytes = serde_json::to_vec(manifest)?;
 
         // Write through the content store so it's stored at the CID-mapped address
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let index_id = cs
             .put(fluree_db_core::ContentKind::IndexRoot, &bytes)
             .await?;
 
+        // Built on a head that since moved, as a purge's rebuild moves it:
+        // publishing would bring back what that head left out.
+        let _heads = self.source_heads_lock().await;
+        if let Some(loaded) = &manifest.loaded_from {
+            let head = self
+                .nameservice()
+                .lookup_graph_source(graph_source_id)
+                .await?
+                .and_then(|r| r.index_id);
+            if head.as_ref() != Some(loaded) {
+                return Err(fluree_db_nameservice::NameServiceError::conflict(format!(
+                    "{graph_source_id}'s index moved during the sync"
+                ))
+                .into());
+            }
+        }
+        let mut written: Vec<&ContentId> =
+            manifest.snapshots.iter().map(|e| &e.snapshot_id).collect();
+        written.push(&index_id);
+        self.still_stored(graph_source_id, &written).await?;
         self.publisher()?
-            .publish_graph_source_index(&name, &branch, &index_id, index_t)
+            .publish_graph_source_index(&name, &branch, &index_id, index_t, sources)
             .await?;
 
         Ok(index_id)
+    }
+
+    /// Refuse to publish a head naming a file of `ids` no longer stored. A
+    /// purge releases a search index's files no head names, as a sync's are
+    /// until it publishes; held under the heads lock, which the release
+    /// takes, so none goes between this and the publish.
+    pub(crate) async fn still_stored(
+        &self,
+        graph_source_id: &str,
+        ids: &[&ContentId],
+    ) -> Result<()> {
+        let store = self.graph_source_store(graph_source_id)?;
+        for id in ids {
+            if !store.has(id).await? {
+                return Err(fluree_db_nameservice::NameServiceError::conflict(format!(
+                    "{graph_source_id}'s file {id} was released during the sync"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::Fluree {
+    /// Rebuild full-text index `graph_source_id` from its ledger's current
+    /// state, as a purge does once that state no longer holds an erased
+    /// value: a fresh index, unlike a resync, which keeps every term it ever
+    /// held, published as the only snapshot of a new manifest and replacing
+    /// the head even at the same `t`. Returns the head it published.
+    #[cfg(feature = "native")]
+    pub(crate) async fn rebuild_full_text_index(&self, graph_source_id: &str) -> Result<ContentId> {
+        let id = crate::LedgerId::parse(graph_source_id)?;
+        let record = self.syncable_graph_source(&id).await?;
+        let config: JsonValue = serde_json::from_str(&record.config)?;
+        let query = config
+            .get("query")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let number = |key: &str, default: f64| {
+            config
+                .get(key)
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(default)
+        };
+        let bm25 = fluree_db_query::bm25::Bm25Config::new(number("k1", 1.2), number("b", 0.75));
+        let ledger_alias = record.dependencies.first().cloned().ok_or_else(|| {
+            crate::ApiError::Config(format!("{graph_source_id} has no source ledger"))
+        })?;
+
+        let ledger = self.ledger(&ledger_alias).await?;
+        let source_t = ledger.t();
+        let results = self.execute_bm25_indexing_query(&ledger, &query).await?;
+        let context = query
+            .get("@context")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let results = expand_ids_in_results(results, &extract_prefix_map(&context));
+        let mut builder = Bm25IndexBuilder::new(ledger_alias.as_str(), bm25)
+            .with_property_deps(PropertyDeps::from_indexing_query(&query))
+            .with_watermark(source_t);
+        builder.add_results(&results)?;
+        let index = builder.build();
+
+        let snapshot_id = self.write_bm25_snapshot(&id, &index).await?;
+        let mut manifest = Bm25Manifest::new(id.as_str());
+        manifest.append(Bm25SnapshotEntry::new(source_t, snapshot_id));
+        let bytes = serde_json::to_vec(&manifest)?;
+        let head = self
+            .graph_source_store(&id)?
+            .put(fluree_db_core::ContentKind::IndexRoot, &bytes)
+            .await?;
+        let (name, branch) = split_ledger_id(&id).map_err(|e| {
+            crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
+        })?;
+        let _heads = self.source_heads_lock().await;
+        self.publisher()?
+            .publish_graph_source_index_allow_equal(
+                &name,
+                &branch,
+                &head,
+                source_t,
+                &[source_view(&ledger)],
+            )
+            .await?;
+        Ok(head)
+    }
+
+    /// Held to publish a full-text or vector index's head where a purge may
+    /// rebuild it: see [`crate::retention::erasure::ErasureRuntime`].
+    pub(crate) async fn source_heads_lock(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        #[cfg(feature = "native")]
+        if let Some(runtime) = self.retention.erasure.get() {
+            return Some(runtime.source_heads.lock().await);
+        }
+        None
     }
 }
 
@@ -616,19 +759,29 @@ impl crate::Fluree {
         &self,
         graph_source_id: &str,
     ) -> Result<Bm25Manifest> {
-        match self
+        let record = self
             .nameservice()
             .lookup_graph_source(graph_source_id)
-            .await?
-        {
-            Some(record) if record.index_id.is_some() => {
-                let index_cid = record.index_id.as_ref().unwrap();
-                let cs = self.content_store(graph_source_id);
+            .await?;
+        self.bm25_manifest_of(graph_source_id, record.as_ref())
+            .await
+    }
+
+    /// [`Self::load_or_create_bm25_manifest`] for a record already in hand.
+    pub(crate) async fn bm25_manifest_of(
+        &self,
+        graph_source_id: &str,
+        record: Option<&fluree_db_nameservice::GraphSourceRecord>,
+    ) -> Result<Bm25Manifest> {
+        match record.and_then(|r| r.index_id.as_ref()) {
+            Some(index_cid) => {
+                let cs = self.graph_source_store(graph_source_id)?;
                 let bytes = cs.get(index_cid).await?;
-                let manifest: Bm25Manifest = serde_json::from_slice(&bytes)?;
+                let mut manifest: Bm25Manifest = serde_json::from_slice(&bytes)?;
+                manifest.loaded_from = Some(index_cid.clone());
                 Ok(manifest)
             }
-            _ => Ok(Bm25Manifest::new(graph_source_id)),
+            None => Ok(Bm25Manifest::new(graph_source_id)),
         }
     }
 
@@ -648,9 +801,10 @@ impl crate::Fluree {
             crate::ApiError::NotFound(format!("No index for graph source: {graph_source_id}"))
         })?;
 
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&index_cid).await?;
-        let manifest: Bm25Manifest = serde_json::from_slice(&bytes)?;
+        let mut manifest: Bm25Manifest = serde_json::from_slice(&bytes)?;
+        manifest.loaded_from = Some(index_cid);
         Ok(manifest)
     }
 }
@@ -701,7 +855,7 @@ impl crate::Fluree {
                 ))
             })?;
 
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&selection.snapshot_id).await?;
 
         let index = self.load_bm25_from_bytes(graph_source_id, &bytes).await?;
@@ -718,12 +872,22 @@ impl crate::Fluree {
         graph_source_id: &str,
     ) -> Result<Arc<fluree_db_query::bm25::Bm25Index>> {
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
-        let manifest = self.load_bm25_manifest(graph_source_id).await?;
+        let record = self
+            .nameservice()
+            .lookup_graph_source(graph_source_id)
+            .await?
+            .ok_or_else(|| {
+                crate::ApiError::NotFound(format!("Graph source not found: {graph_source_id}"))
+            })?;
+        self.check_index_query(&record).await?;
+        let manifest = self
+            .bm25_manifest_of(graph_source_id, Some(&record))
+            .await?;
         let head = manifest.head().ok_or_else(|| {
             crate::ApiError::NotFound(format!("No snapshots in manifest for: {graph_source_id}"))
         })?;
 
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&head.snapshot_id).await?;
         let index = self.load_bm25_from_bytes(graph_source_id, &bytes).await?;
         Ok(Arc::new(index))
@@ -748,7 +912,7 @@ impl crate::Fluree {
 
         if is_chunked_format(bytes) {
             let root = deserialize_chunked_root(bytes)?;
-            let cs = self.content_store(graph_source_id);
+            let cs = self.graph_source_store(graph_source_id)?;
             let cache = self.leaflet_cache();
 
             let leaflet_refs = root.leaflet_refs();
@@ -768,7 +932,7 @@ impl crate::Fluree {
             }
 
             // Fetch all misses with bounded concurrency
-            let fetched: Vec<(LeafletRef, Vec<u8>)> = stream::iter(misses)
+            let fetched: Vec<(LeafletRef, ContentBytes)> = stream::iter(misses)
                 .map(|lr| {
                     let cs = cs.clone();
                     async move {
@@ -781,9 +945,9 @@ impl crate::Fluree {
                 .try_collect()
                 .await?;
 
-            // Cache + deserialize fetched leaflets (zero-copy Vec → Arc)
+            // Cache + deserialize fetched leaflets
             for (lr, raw) in fetched {
-                let bytes: Arc<[u8]> = raw.into_boxed_slice().into();
+                let bytes = raw.into_shared();
                 let key = LeafletCache::cid_cache_key(&lr.cid_bytes);
                 cache.insert_bm25_leaflet(key, Arc::clone(&bytes));
                 let (first_idx, lists) = deserialize_posting_leaflet(&bytes)?;
@@ -883,7 +1047,7 @@ impl crate::Fluree {
         let needed_leaflets = root.leaflet_refs_for_terms(&term_idxs);
 
         // Fetch needed leaflets with caching + bounded concurrency
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let cache = self.leaflet_cache();
         let mut posting_lists = vec![PostingList::default(); root.next_term_idx() as usize];
 
@@ -901,7 +1065,7 @@ impl crate::Fluree {
         }
 
         // Fetch all misses with bounded concurrency
-        let fetched: Vec<(LeafletRef, Vec<u8>)> = stream::iter(misses)
+        let fetched: Vec<(LeafletRef, ContentBytes)> = stream::iter(misses)
             .map(|lr| {
                 let cs = cs.clone();
                 async move {
@@ -914,9 +1078,9 @@ impl crate::Fluree {
             .try_collect()
             .await?;
 
-        // Cache + deserialize fetched leaflets (zero-copy Vec → Arc)
+        // Cache + deserialize fetched leaflets
         for (lr, raw) in fetched {
-            let bytes: Arc<[u8]> = raw.into_boxed_slice().into();
+            let bytes = raw.into_shared();
             let key = LeafletCache::cid_cache_key(&lr.cid_bytes);
             cache.insert_bm25_leaflet(key, Arc::clone(&bytes));
             let (first_idx, lists) = deserialize_posting_leaflet(&bytes)?;
@@ -978,10 +1142,14 @@ impl crate::Fluree {
 
         // Check minimum head across all dependencies
         let mut ledger_t: Option<i64> = None;
+        let mut suspended = false;
         for dep in &record.dependencies {
             let ledger_record = self.nameservice().lookup(dep).await?.ok_or_else(|| {
                 crate::ApiError::NotFound(format!("Source ledger not found: {dep}"))
             })?;
+            if *dep == source_ledger {
+                suspended = is_suspended(&record, dep, &ledger_record.storage_root())?;
+            }
             ledger_t = Some(match ledger_t {
                 Some(cur) => cur.min(ledger_record.commit_t),
                 None => ledger_record.commit_t,
@@ -989,9 +1157,10 @@ impl crate::Fluree {
         }
         let ledger_t = ledger_t.unwrap_or(0);
 
+        // Another ledger's head says nothing about how far behind this index is.
         let index_t = record.index_t;
-        let is_stale = index_t < ledger_t;
-        let lag = ledger_t - index_t;
+        let is_stale = !suspended && index_t < ledger_t;
+        let lag = if suspended { 0 } else { ledger_t - index_t };
 
         Ok(Bm25StalenessCheck {
             graph_source_id: graph_source_id.to_string(),
@@ -1000,6 +1169,7 @@ impl crate::Fluree {
             ledger_t,
             is_stale,
             lag,
+            suspended,
         })
     }
 }
@@ -1035,8 +1205,22 @@ impl crate::Fluree {
     /// Sync a BM25 index to catch up with ledger updates.
     ///
     /// This operation performs incremental updates when possible,
-    /// falling back to full resync if needed.
+    /// falling back to full resync if needed. A sync whose head moved
+    /// meanwhile, as a purge's rebuild moves it, starts again from the new
+    /// head.
     pub async fn sync_bm25_index(&self, graph_source_id: &str) -> Result<Bm25SyncResult> {
+        let mut attempts = 0;
+        loop {
+            match self.sync_bm25_index_once(graph_source_id).await {
+                Err(crate::ApiError::NameService(
+                    fluree_db_nameservice::NameServiceError::Conflict(_),
+                )) if attempts < 3 => attempts += 1,
+                result => return result,
+            }
+        }
+    }
+
+    async fn sync_bm25_index_once(&self, graph_source_id: &str) -> Result<Bm25SyncResult> {
         use fluree_db_core::trace_first_parent_commits_by_id;
         use fluree_db_query::bm25::{CompiledPropertyDeps, IncrementalUpdater};
         use futures::StreamExt;
@@ -1070,6 +1254,11 @@ impl crate::Fluree {
 
         // 2. Load source ledger to get current state
         let ledger = self.ledger(&source_ledger_alias).await?;
+        check_source_instance(
+            &record,
+            &source_ledger_alias,
+            ledger.storage_namespace().root(),
+        )?;
         let ledger_t = ledger.t();
 
         // 3. Load existing index via manifest head
@@ -1077,7 +1266,7 @@ impl crate::Fluree {
         let head = manifest.head().ok_or_else(|| {
             crate::ApiError::NotFound(format!("No snapshots in manifest for: {graph_source_id}"))
         })?;
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&head.snapshot_id).await?;
         let mut index = self.load_bm25_from_bytes(graph_source_id, &bytes).await?;
         let old_watermark = index.watermark.get(&source_ledger_alias).unwrap_or(0);
@@ -1131,7 +1320,7 @@ impl crate::Fluree {
         // read off the snapshot so the verdict and the predicate set come from
         // the same analysis, and so an index built by an older extractor is
         // judged by the current one.
-        let analysis = PropertyDeps::analyze(&query);
+        let analysis = crate::graph_source::helpers::indexed_properties(&record);
         if let Some(reason) = &analysis.incomplete {
             warn!(
                 graph_source_id = %graph_source_id,
@@ -1159,7 +1348,7 @@ impl crate::Fluree {
         //    ledger is a branch.
         let mut affected_sids: HashSet<fluree_db_core::Sid> = HashSet::new();
         let store = self
-            .content_store_for_record_or_id(ledger.ns_record.as_ref(), &ledger.snapshot.ledger_id)
+            .content_store_for_record_or_id(ledger.ns_record.as_ref(), &ledger.storage_namespace())
             .await?;
         let stream = trace_first_parent_commits_by_id(store, head_commit_id.clone(), old_watermark);
         futures::pin_mut!(stream);
@@ -1206,8 +1395,13 @@ impl crate::Fluree {
             let mut manifest = manifest;
             manifest.append(Bm25SnapshotEntry::new(ledger_t, new_snapshot_id.clone()));
             let removed = manifest.trim(snapshot_retention());
-            self.publish_bm25_manifest(graph_source_id, &manifest, ledger_t)
-                .await?;
+            self.publish_bm25_manifest(
+                graph_source_id,
+                &manifest,
+                ledger_t,
+                &[source_view(&ledger)],
+            )
+            .await?;
             if let Some(storage) = self.admin_storage() {
                 delete_old_snapshots(storage, graph_source_id, &removed).await;
             }
@@ -1309,8 +1503,13 @@ impl crate::Fluree {
         let mut manifest = manifest;
         manifest.append(Bm25SnapshotEntry::new(ledger_t, new_snapshot_id.clone()));
         let removed = manifest.trim(snapshot_retention());
-        self.publish_bm25_manifest(graph_source_id, &manifest, ledger_t)
-            .await?;
+        self.publish_bm25_manifest(
+            graph_source_id,
+            &manifest,
+            ledger_t,
+            &[source_view(&ledger)],
+        )
+        .await?;
 
         // Best-effort cleanup of old snapshot blobs
         if let Some(storage) = self.admin_storage() {
@@ -1374,13 +1573,14 @@ impl crate::Fluree {
         let head = manifest.head().ok_or_else(|| {
             crate::ApiError::NotFound(format!("No snapshots in manifest for: {graph_source_id}"))
         })?;
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&head.snapshot_id).await?;
         let mut index = self.load_bm25_from_bytes(graph_source_id, &bytes).await?;
         let old_watermark = index.watermark.get(&source_ledger).unwrap_or(0);
 
         // 3. Load source ledger
         let ledger = self.ledger(&source_ledger).await?;
+        check_source_instance(&record, &source_ledger, ledger.storage_namespace().root())?;
         let ledger_t = ledger.t();
 
         // 4. Re-run indexing query
@@ -1422,8 +1622,13 @@ impl crate::Fluree {
             .map(|floor| manifest.retire_before(floor))
             .unwrap_or_default();
         removed.extend(manifest.trim(snapshot_retention()));
-        self.publish_bm25_manifest(graph_source_id, &manifest, ledger_t)
-            .await?;
+        self.publish_bm25_manifest(
+            graph_source_id,
+            &manifest,
+            ledger_t,
+            &[source_view(&ledger)],
+        )
+        .await?;
 
         // Best-effort cleanup of old snapshot blobs
         if let Some(storage) = self.admin_storage() {
@@ -1488,6 +1693,13 @@ impl crate::Fluree {
                 crate::ApiError::NotFound(format!("Source ledger not found: {source_ledger}"))
             })?;
 
+        // Not over another ledger than the one it indexed.
+        crate::graph_source::source_instance::check_source_instance(
+            &record,
+            &source_ledger,
+            &ledger_record.storage_root(),
+        )?;
+
         let index_t = record.index_t;
         let ledger_t = ledger_record.commit_t;
         let is_stale = index_t < ledger_t;
@@ -1511,7 +1723,7 @@ impl crate::Fluree {
             crate::ApiError::NotFound(format!("No snapshots in manifest for: {graph_source_id}"))
         })?;
 
-        let cs = self.content_store(graph_source_id);
+        let cs = self.graph_source_store(graph_source_id)?;
         let bytes = cs.get(&head.snapshot_id).await?;
         let index = self.load_bm25_from_bytes(graph_source_id, &bytes).await?;
 
@@ -1589,6 +1801,9 @@ impl crate::Fluree {
         // "binary-only db has no range_provider attached" once the snapshot
         // is index-backed (which it now is for any `target_t` covered by
         // `base_t..=index_t`).
+        if let Some(ledger) = self.nameservice().lookup(&source_ledger).await? {
+            check_source_instance(&record, &source_ledger, &ledger.storage_root())?;
+        }
         let view = self.load_graph_db_at_t(&source_ledger, target_t).await?;
 
         // 4. Execute indexing query at target_t
@@ -1631,8 +1846,13 @@ impl crate::Fluree {
             .unwrap_or_default();
         removed.extend(manifest.trim(snapshot_retention()));
         let effective_t = manifest.head().map(|h| h.index_t).unwrap_or(target_t);
-        self.publish_bm25_manifest(graph_source_id, &manifest, effective_t)
-            .await?;
+        self.publish_bm25_manifest(
+            graph_source_id,
+            &manifest,
+            effective_t,
+            &[(view.ledger_id.to_string(), view.erasure_generation)],
+        )
+        .await?;
 
         // Best-effort cleanup of old snapshot blobs
         if let Some(storage) = self.admin_storage() {
@@ -1771,13 +1991,18 @@ where {
         let method = storage.storage_method().to_string();
         let mut deleted = 0;
         let mut warnings = Vec::new();
+        let namespace = match fluree_db_core::StorageNamespace::parse_graph_source(graph_source_id)
+        {
+            Ok(namespace) => namespace,
+            Err(e) => return (0, vec![format!("Snapshots not deleted: {e}")]),
+        };
 
         for cid in manifest.all_snapshot_ids() {
             let addr = fluree_db_core::content_address(
                 &method,
                 fluree_db_core::ContentKind::GraphSourceSnapshot,
-                graph_source_id,
-                &cid.digest_hex(),
+                &namespace,
+                &cid.address_digest(),
             );
             match storage.delete(&addr).await {
                 Ok(()) => deleted += 1,
@@ -1926,5 +2151,86 @@ mod scope_tests {
             q[clause] = serde_json::json!({ "?x": ["@id", "ex:title"] });
             assert_declines(&q, "`selectOne`");
         }
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use crate::FlureeBuilder;
+
+    /// A manifest read before a purge's rebuild cannot be published over it:
+    /// what the rebuild left out would come back. A sync after it builds on
+    /// the rebuilt head.
+    #[tokio::test]
+    async fn a_manifest_read_before_a_rebuild_is_not_published_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .build()
+            .unwrap();
+        fluree.create_ledger("docs").await.unwrap();
+        let insert = |name: &str| serde_json::json!({"@id": format!("http://example.org/{name}"), "@type": "http://example.org/Doc", "http://example.org/title": format!("{name} report")});
+        fluree
+            .graph("docs:main")
+            .transact()
+            .insert(&insert("alpha"))
+            .commit()
+            .await
+            .unwrap();
+        fluree
+            .create_full_text_index(crate::Bm25CreateConfig::new(
+                "search",
+                "docs:main",
+                serde_json::json!({
+                    "where": [{"@id": "?x", "@type": "http://example.org/Doc", "http://example.org/title": "?t"}],
+                    "select": {"?x": ["@id", "http://example.org/title"]}
+                }),
+            ))
+            .await
+            .unwrap();
+        let stale = fluree.load_bm25_manifest("search:main").await.unwrap();
+        // Over unchanged data a rebuild may write the very manifest it
+        // replaces, leaving the head where it was; a purge's rebuild leaves
+        // values out.
+        fluree
+            .graph("docs:main")
+            .transact()
+            .insert(&insert("gamma"))
+            .commit()
+            .await
+            .unwrap();
+        let rebuilt = fluree.rebuild_full_text_index("search:main").await.unwrap();
+        assert_ne!(stale.loaded_from.as_ref(), Some(&rebuilt));
+
+        let refused = fluree
+            .publish_bm25_manifest("search:main", &stale, i64::MAX, &[])
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::ApiError::NameService(
+                    fluree_db_nameservice::NameServiceError::Conflict(_)
+                ))
+            ),
+            "{refused:?}"
+        );
+        let head = fluree
+            .nameservice()
+            .lookup_graph_source("search:main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.index_id, Some(rebuilt));
+
+        fluree
+            .graph("docs:main")
+            .transact()
+            .insert(&insert("beta"))
+            .commit()
+            .await
+            .unwrap();
+        fluree.sync_bm25_index("search:main").await.unwrap();
+        let synced = fluree.load_bm25_manifest("search:main").await.unwrap();
+        assert_eq!(synced.snapshots.len(), 2, "{synced:?}");
     }
 }

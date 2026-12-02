@@ -16,7 +16,7 @@ async fn commit_id_has_valid_sha256_format() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/hash-format:main";
 
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
 
     let tx = json!({
         "@context": {
@@ -38,7 +38,7 @@ async fn commit_id_has_valid_sha256_format() {
 
     // Verify commit ID is a valid ContentId with SHA-256 digest
     let commit_id_str = result.receipt.commit_id.to_string();
-    let digest_hex = result.receipt.commit_id.digest_hex();
+    let digest_hex = result.receipt.commit_id.address_digest();
 
     // CID string should be non-empty
     assert!(
@@ -66,7 +66,7 @@ async fn sequential_commits_produce_unique_hashes() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-hashes:main";
 
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
 
     let tx1 = json!({
         "@context": {"ex": "http://example.org/ns/"},
@@ -98,7 +98,7 @@ async fn sequential_commits_produce_unique_hashes() {
         .iter()
         .enumerate()
     {
-        let digest = id.digest_hex();
+        let digest = id.address_digest();
         assert_eq!(
             digest.len(),
             64,
@@ -114,7 +114,7 @@ async fn commit_id_consistent_within_session() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/consistent-id:main";
 
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
 
     let tx = json!({
         "@context": {"ex": "http://example.org/ns/"},
@@ -135,5 +135,5 @@ async fn commit_id_consistent_within_session() {
     );
 
     // Verify the commit ID format is still valid after reload
-    assert_eq!(commit_id.digest_hex().len(), 64);
+    assert_eq!(commit_id.address_digest().len(), 64);
 }

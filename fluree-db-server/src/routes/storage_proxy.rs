@@ -27,7 +27,7 @@ use axum::{
     Json,
 };
 use fluree_db_api::block_fetch::{self, BlockContent, EnforcementMode, LedgerBlockContext};
-use fluree_db_api::{verify_commit_blob, StorageMethod, StorageRead};
+use fluree_db_api::{StorageMethod, StorageRead};
 use fluree_db_core::flake::Flake;
 use fluree_db_core::ContentKind;
 use fluree_db_core::{ContentId, CODEC_FLUREE_COMMIT};
@@ -190,11 +190,15 @@ pub struct NsRecordResponse {
     pub commit_t: i64,
     pub index_head_id: Option<String>,
     pub index_t: i64,
+    /// How many times the index head has changed; peers order heads by it.
+    pub index_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_context: Option<String>,
     pub retracted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<i64>,
     /// Parent branch this branch was forked from. `None` for the
     /// initial branch. Peers need it to build the branched content
     /// store that walks parent ancestry for commits inherited from
@@ -206,12 +210,20 @@ pub struct NsRecordResponse {
     /// invariant.
     #[serde(skip_serializing_if = "is_zero")]
     pub branches: u32,
+    /// The folder holding the ledger's artifacts, when it is not the
+    /// ledger's name. Peers need it to form storage paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_root: Option<fluree_db_core::StorageRoot>,
     /// Serving tiers this server offers for the ledger (`"query"`,
     /// `"blocks"`), computed from the ledger's `f:servingDefaults`.
     /// Clients use this to pick between query-shipping and peer (local
     /// compute) modes. Omitted when the posture could not be resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving: Option<Vec<&'static str>>,
+    /// The ledger's retention activation and removal journal, for archives
+    /// built from this record. Omitted for a ledger without retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<serde_json::Value>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -288,6 +300,14 @@ pub async fn get_vended_credentials(
     if !serving.blocks {
         return Err(ServerError::not_found("Ledger not found"));
     }
+    // The grant reaches every branch's commits and transactions.
+    crate::routes::audit::require_audit_of_every_branch(
+        &state,
+        &axum::http::HeaderMap::new(),
+        effective_ledger.as_str(),
+        |branch| principal.can_audit(branch),
+    )
+    .await?;
 
     let grant = fluree_db_api::vended_credentials::mint_scoped_credentials_ambient(
         role_arn,
@@ -406,14 +426,14 @@ async fn resolve_block_ledger(
     fluree: &fluree_db_api::Fluree,
     kind: ContentKind,
     ledger: &str,
-) -> Result<Option<fluree_db_api::LedgerId>, ServerError> {
+) -> Result<Option<fluree_db_api::NsRecord>, ServerError> {
     let ns = fluree.nameservice();
     if let Some(record) = ns
         .lookup(ledger)
         .await
         .map_err(|e| ServerError::internal(format!("Nameservice lookup failed: {e}")))?
     {
-        return Ok(Some(record.ledger_id));
+        return Ok(Some(record));
     }
 
     if matches!(kind, ContentKind::DictBlob { .. }) {
@@ -423,7 +443,7 @@ async fn resolve_block_ledger(
                 .await
                 .map_err(|e| ServerError::internal(format!("Branch listing failed: {e}")))?;
             if let Some(record) = branches.into_iter().next() {
-                return Ok(Some(record.ledger_id));
+                return Ok(Some(record));
             }
         }
     }
@@ -434,6 +454,69 @@ async fn resolve_block_ledger(
 // ============================================================================
 // Handlers
 // ============================================================================
+
+/// GET /fluree/storage/config/{alias}: the ledger's config record, for a
+/// query peer's nameservice. Its retention journal arrives readable without
+/// this server's storage, so the peer refuses the history this ledger
+/// refuses. `null` for a ledger with no config record.
+pub async fn get_config_record(
+    State(state): State<Arc<AppState>>,
+    Path(ledger_id): Path<String>,
+    StorageProxyBearer(principal): StorageProxyBearer,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    if !principal.is_authorized_for_ledger(&crate::error::scope_id(&ledger_id)?) {
+        return Err(ServerError::not_found("Ledger not found"));
+    }
+    // Use the locally replicated journal, once locally applied erasures
+    // are installed. Revalidation makes no leader round trip.
+    state.fluree.ensure_read_ready(&ledger_id).await?;
+    let record = state
+        .fluree
+        .nameservice()
+        .lookup(&ledger_id)
+        .await
+        .map_err(|e| ServerError::internal(format!("Nameservice lookup failed: {e}")))?
+        .ok_or_else(|| ServerError::not_found("Ledger not found"))?;
+    // The record's version, and the branch's fence, which a ledger created
+    // again under the name does not share.
+    let version = state
+        .fluree
+        .nameservice()
+        .get_config(&ledger_id)
+        .await
+        .map_err(|e| ServerError::internal(format!("Config lookup failed: {e}")))?
+        .map_or(0, |config| config.v);
+    let fence = record
+        .fence
+        .map_or_else(String::new, |fence| fence.to_string());
+    let tag = format!("\"{fence}-{version}\"");
+    let tagged = |mut response: Response| {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&tag) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::ETAG, value);
+        }
+        response
+    };
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|held| held.to_str().ok())
+        == Some(tag.as_str())
+    {
+        return Ok(tagged(axum::response::IntoResponse::into_response(
+            StatusCode::NOT_MODIFIED,
+        )));
+    }
+    let config = state
+        .fluree
+        .config_for_reader(&ledger_id)
+        .await
+        .map_err(|e| ServerError::internal(format!("Config lookup failed: {e}")))?;
+    Ok(tagged(axum::response::IntoResponse::into_response(Json(
+        config,
+    ))))
+}
 
 /// GET /fluree/storage/ns/{alias}
 ///
@@ -490,11 +573,13 @@ pub async fn get_ns_record(
             .as_ref()
             .map(std::string::ToString::to_string),
         commit_t: ns_record.commit_t,
+        config_version: ns_record.config_version,
         index_head_id: ns_record
             .index_head_id
             .as_ref()
             .map(std::string::ToString::to_string),
         index_t: ns_record.index_t,
+        index_seq: ns_record.index_seq,
         default_context: ns_record
             .default_context
             .as_ref()
@@ -506,7 +591,13 @@ pub async fn get_ns_record(
             .map(std::string::ToString::to_string),
         source_branch: ns_record.source_branch.clone(),
         branches: ns_record.branches,
+        storage_root: ns_record.storage_root.clone(),
         serving,
+        retention: state
+            .fluree
+            .retention_section_for_reader(&ns_record)
+            .await
+            .map_err(ServerError::Api)?,
     };
     let body_bytes = serde_json::to_vec(&body).map_err(|e| ServerError::internal(e.to_string()))?;
 
@@ -579,7 +670,8 @@ pub async fn get_block(
     let fluree = &state.fluree;
     let effective_ledger = resolve_block_ledger(fluree, kind, &body.ledger)
         .await?
-        .ok_or_else(|| ServerError::not_found("Block not found"))?;
+        .ok_or_else(|| ServerError::not_found("Block not found"))?
+        .ledger_id;
 
     // 4. Authorize: token scope must include this ledger
     block_fetch::authorize_ledger(&principal.to_block_access_scope(), &effective_ledger)
@@ -624,6 +716,10 @@ pub async fn get_block(
     if !serving.blocks {
         return Err(ServerError::not_found("Block not found"));
     }
+    require_audit_of_kind(&state, kind, effective_ledger.as_str(), |branch| {
+        principal.can_audit(branch)
+    })
+    .await?;
     let ledger_ctx = LedgerBlockContext {
         snapshot: &snapshot.snapshot,
         to_t,
@@ -637,7 +733,7 @@ pub async fn get_block(
         .ok_or_else(|| ServerError::internal("block fetch requires a managed storage backend"))?;
     let fetched = block_fetch::fetch_and_decode_block(
         &admin_storage,
-        &effective_ledger,
+        &snapshot.storage_namespace(),
         &cid,
         Some(&ledger_ctx),
         &mode,
@@ -731,19 +827,16 @@ fn is_allowed_object_kind(kind: ContentKind) -> bool {
 /// Verify object bytes against a CID, with format-sniffing for commits.
 ///
 /// Commit blobs are sniffed by magic bytes rather than assuming a fixed format:
-/// - `FCV2` magic → commit v4 verification (SHA-256 of full blob)
-/// - Anything else → full-bytes SHA-256 (future commit formats, txn, config, etc.)
+/// - `FCV2` magic → the commit format's own hashing rules
+/// - Anything else → the full bytes (future commit formats, txn, config, etc.)
 fn verify_object_integrity(id: &ContentId, bytes: &[u8]) -> bool {
     const COMMIT_V2_MAGIC: &[u8] = b"FCV2";
 
     if id.codec() == CODEC_FLUREE_COMMIT && bytes.starts_with(COMMIT_V2_MAGIC) {
-        // Commit blob: CID = SHA-256(full blob).
-        match verify_commit_blob(bytes) {
-            Ok(derived_id) => derived_id == *id,
-            Err(_) => false,
-        }
+        fluree_db_core::commit::codec::commit_blob_matches(id, bytes)
     } else {
-        // All other kinds + future commit formats: full-bytes SHA-256.
+        // All other kinds + future commit formats: the full bytes, under the
+        // CID's own hash algorithm.
         id.verify(bytes)
     }
 }
@@ -816,9 +909,10 @@ pub async fn get_object_by_cid(
 
     // 3. Namespace guard: resolve `ledger` to a real ledger (not a graph
     //    source alias); dict-blob requests may need branch resolution.
-    let effective_ledger = resolve_block_ledger(&state.fluree, kind, &query.ledger)
+    let effective_record = resolve_block_ledger(&state.fluree, kind, &query.ledger)
         .await?
         .ok_or_else(|| ServerError::not_found("Object not found"))?;
+    let effective_ledger = effective_record.ledger_id.clone();
 
     // 3b. Authorize: principal must have access to the resolved ledger.
     if !principal.is_authorized_for_ledger(&effective_ledger) {
@@ -830,6 +924,41 @@ pub async fn get_object_by_cid(
     let serving = state.effective_serving_cached(&effective_ledger).await?;
     if !serving.blocks {
         return Err(ServerError::not_found("Object not found"));
+    }
+    require_audit_of_kind(&state, kind, effective_ledger.as_str(), |branch| {
+        principal.can_audit(branch)
+    })
+    .await?;
+
+    // 3c'. A permanently erased commit is answered with its erasure, which
+    //      can grow, so never revalidated against the CID; its transaction
+    //      document is not served.
+    match state
+        .fluree
+        .erased_object(effective_ledger.as_str(), &id)
+        .await
+        .map_err(ServerError::Api)?
+    {
+        Some(fluree_db_api::retention::erasure::ErasedObject::Chain(frames)) => {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    fluree_db_core::pack::ERASURE_CONTENT_TYPE,
+                )
+                .header(
+                    "X-Fluree-Content-Kind",
+                    fluree_db_core::pack::ERASURE_CONTENT_KIND,
+                )
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::VARY, OBJECT_VARY)
+                .body(Body::from(frames))
+                .map_err(|e| ServerError::internal(e.to_string()));
+        }
+        Some(fluree_db_api::retention::erasure::ErasedObject::Withheld) => {
+            return Err(ServerError::not_found("Object not found"));
+        }
+        None => {}
     }
 
     // 3d. Conditional GET: the CID is the entity tag (content-addressed, so
@@ -855,8 +984,12 @@ pub async fn get_object_by_cid(
         .admin_storage_cloned()
         .ok_or_else(|| ServerError::internal("object fetch requires a managed storage backend"))?;
     let method = admin_storage.storage_method();
-    let address =
-        fluree_db_core::content_address(method, kind, &effective_ledger, &id.digest_hex());
+    let address = fluree_db_core::content_address(
+        method,
+        kind,
+        &effective_record.storage_namespace(),
+        &id.address_digest(),
+    );
 
     let bytes = admin_storage
         .read_bytes(&address)
@@ -913,10 +1046,56 @@ pub async fn get_object_by_cid(
         .map_err(|e| ServerError::internal(e.to_string()))
 }
 
+/// Content that can hold what a ledger's history no longer serves:
+/// everything served but its config. Commits and transactions keep removed
+/// occurrences; an index built before a removal (its root, branch keys,
+/// leaves, history sidecars, spatial arenas and statistics) keeps removed
+/// values, and its dictionaries keep their strings until a purge.
+fn is_audit_kind(kind: ContentKind) -> bool {
+    !matches!(kind, ContentKind::LedgerConfig)
+}
+
+/// Check raw content against this node's journal and local installation gate.
+async fn require_audit_of_kind(
+    state: &AppState,
+    kind: ContentKind,
+    ledger: &str,
+    granted: impl Fn(&fluree_db_api::LedgerId) -> bool,
+) -> Result<(), ServerError> {
+    let headers = axum::http::HeaderMap::new();
+    if is_audit_kind(kind) {
+        crate::routes::audit::require_audit(state, &headers, ledger, granted).await
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fluree_db_core::DictKind;
+
+    /// On a ledger with a removal, every kind served but its config is audit
+    /// data.
+    #[test]
+    fn every_served_kind_but_config_is_audit_data() {
+        for kind in [
+            ContentKind::Commit,
+            ContentKind::Txn,
+            ContentKind::IndexRoot,
+            ContentKind::IndexBranch,
+            ContentKind::IndexLeaf,
+            ContentKind::DictBlob {
+                dict: DictKind::Graphs,
+            },
+            ContentKind::StatsSketch,
+            ContentKind::SpatialIndex,
+            ContentKind::HistorySidecar,
+        ] {
+            assert!(is_audit_kind(kind), "{kind:?}");
+        }
+        assert!(!is_audit_kind(ContentKind::LedgerConfig));
+    }
 
     /// Direct pin of the object-endpoint kind allowlist. The integration
     /// tests exercise the endpoint end-to-end, but a re-widened allowlist

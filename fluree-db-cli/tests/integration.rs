@@ -912,16 +912,125 @@ fn insert_without_active_ledger_errors() {
 }
 
 #[test]
-fn drop_without_force_errors() {
+fn hard_drop_without_force_errors() {
     let tmp = TempDir::new().unwrap();
     fluree_cmd(&tmp).arg("init").assert().success();
     fluree_cmd(&tmp).args(["create", "db"]).assert().success();
 
     fluree_cmd(&tmp)
-        .args(["drop", "db"])
+        .args(["drop", "db", "--hard"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("--force"));
+}
+
+/// The instance id `fluree drop` prints for a soft-dropped ledger.
+fn dropped_instance(drop_stdout: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(drop_stdout);
+    let rest = stdout
+        .split("fluree dropped restore ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no restore hint in: {stdout}"));
+    rest.split('`').next().unwrap().to_string()
+}
+
+#[test]
+fn drop_keeps_the_data_until_purged() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    fluree_cmd(&tmp).args(["create", "db"]).assert().success();
+    fluree_cmd(&tmp)
+        .args([
+            "insert",
+            "-e",
+            r#"{"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:name": "Alice"}"#,
+        ])
+        .assert()
+        .success();
+
+    let dropped = fluree_cmd(&tmp)
+        .args(["drop", "db"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dropped ledger 'db'"))
+        .stdout(predicate::str::contains("Its data is kept"));
+    let instance = dropped_instance(&dropped.get_output().stdout);
+
+    // The name is free, and the dropped ledger is listed under its instance.
+    fluree_cmd(&tmp)
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No ledgers found"));
+    fluree_cmd(&tmp)
+        .args(["dropped", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&instance))
+        .stdout(predicate::str::contains("db"));
+
+    fluree_cmd(&tmp)
+        .args(["dropped", "restore", &instance])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restored ledger 'db'"));
+    fluree_cmd(&tmp)
+        .args([
+            "query",
+            "--ledger",
+            "db",
+            "SELECT ?n WHERE { ?s <http://example.org/name> ?n }",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Alice"));
+
+    // Drop again and purge: nothing is left to restore.
+    let dropped = fluree_cmd(&tmp).args(["drop", "db"]).assert().success();
+    let instance = dropped_instance(&dropped.get_output().stdout);
+    fluree_cmd(&tmp)
+        .args(["dropped", "purge", &instance])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--force"));
+    fluree_cmd(&tmp)
+        .args(["dropped", "purge", &instance, "--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Purged dropped ledger 'db'"));
+    fluree_cmd(&tmp)
+        .args(["dropped", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No dropped ledgers."));
+    fluree_cmd(&tmp)
+        .args(["dropped", "restore", &instance])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn hard_drop_deletes_the_data() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    fluree_cmd(&tmp).args(["create", "db"]).assert().success();
+
+    fluree_cmd(&tmp)
+        .args(["drop", "db", "--hard", "--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dropped ledger 'db'"))
+        .stdout(predicate::str::contains("Its data is kept").not());
+    fluree_cmd(&tmp)
+        .args(["dropped", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No dropped ledgers."));
+    fluree_cmd(&tmp)
+        .args(["drop", "db"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("fluree dropped list"));
 }
 
 #[test]
@@ -1348,6 +1457,50 @@ fn graph_import_fills_a_new_graph_of_an_existing_ledger() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("already has the graph"));
+}
+
+/// A Cypher dump's relationship properties import into a graph as
+/// annotations, under the default `--edge-properties annotated`.
+#[test]
+fn graph_import_keeps_cypher_edge_properties() {
+    let tmp = TempDir::new().unwrap();
+    seed_named_people(&tmp, "peopledb");
+    let source = tmp.path().join("social.cypher");
+    std::fs::write(
+        &source,
+        r#"CREATE (:User {id: 1, name: "a"});
+CREATE (:User {id: 2, name: "b"});
+MATCH (n:User {id: 1}), (m:User {id: 2}) CREATE (n)-[:Friend {since: 2020}]->(m);
+"#,
+    )
+    .unwrap();
+    let graph = "urn:example:social";
+
+    fluree_cmd(&tmp)
+        .args([
+            "graph",
+            "import",
+            graph,
+            "--from",
+            source.to_str().unwrap(),
+            "--base-iri",
+            "http://example.org/",
+        ])
+        .assert()
+        .success();
+
+    fluree_cmd(&tmp)
+        .args([
+            "query",
+            "--sparql",
+            &format!(
+                "PREFIX ex: <http://example.org/> SELECT ?since WHERE {{ GRAPH <{graph}> \
+                 {{ ?a ex:Friend ?b {{| ex:since ?since |}} }} }}"
+            ),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2020"));
 }
 
 #[test]
@@ -2500,8 +2653,7 @@ fn a_trig_body_under_another_name_is_refused_by_one_graph_commands() {
 // ============================================================================
 
 /// One edge, two reifiers, each with properties. Built by `insert` + `index`,
-/// which leaves the annotation arena **unsealed** — so this fixture exercises
-/// the base-index scan fallback, the path a plain `fluree index` produces.
+/// the path a plain `fluree index` produces.
 fn seed_annotated_indexed(tmp: &TempDir, ledger: &str) {
     fluree_cmd(tmp).args(["create", ledger]).assert().success();
     fluree_cmd(tmp)
@@ -2521,8 +2673,7 @@ fn seed_annotated_indexed(tmp: &TempDir, ledger: &str) {
     fluree_cmd(tmp).args(["index", ledger]).assert().success();
 }
 
-/// The same data through `create --from`, which runs an auto-seal reindex —
-/// so this fixture exercises the **sealed annotation arena** instead.
+/// The same data through `create --from`, the bulk-import path.
 fn seed_annotated_sealed(tmp: &TempDir, ledger: &str) {
     let src = tmp.path().join(format!("{ledger}-src"));
     std::fs::create_dir_all(&src).unwrap();
@@ -2564,11 +2715,10 @@ fn export_turtle_emits_annotation_syntax() {
         .stdout(predicate::str::contains("ex:confidence"));
 }
 
-/// Same assertions against the arena-less ledger a plain `fluree index`
-/// leaves behind. Without this the suite would only ever see a sealed arena,
-/// and the fallback would be untested on the commoner workflow.
+/// Same assertions against a ledger built by `insert` + `index`, the commoner
+/// workflow.
 #[test]
-fn export_turtle_emits_annotation_syntax_without_a_sealed_arena() {
+fn export_turtle_emits_annotation_syntax_after_insert_and_index() {
     let tmp = TempDir::new().unwrap();
     fluree_cmd(&tmp).arg("init").assert().success();
     seed_annotated_indexed(&tmp, "annu");
@@ -2581,8 +2731,8 @@ fn export_turtle_emits_annotation_syntax_without_a_sealed_arena() {
         .stdout(predicate::str::contains("ns.flur.ee/db#reifies").not());
 }
 
-/// And against a ledger with no index at all, where the attachment overlay is
-/// the whole history.
+/// And against a ledger with no index at all, where novelty is the whole
+/// history.
 #[test]
 fn export_turtle_emits_annotation_syntax_on_a_never_indexed_ledger() {
     let tmp = TempDir::new().unwrap();
@@ -2643,9 +2793,9 @@ fn export_jsonld_emits_annotation_blocks() {
         .stdout(predicate::str::contains("ns.flur.ee/db#reifies").not());
 }
 
-/// The escape hatch: pre-4.2 bytes, for anyone consuming them.
+/// `--raw-reifies` writes each annotation as its stored link.
 #[test]
-fn export_raw_reifies_keeps_the_system_facts() {
+fn export_raw_reifies_writes_the_links() {
     let tmp = TempDir::new().unwrap();
     fluree_cmd(&tmp).arg("init").assert().success();
     seed_annotated_sealed(&tmp, "ann4");
@@ -2654,8 +2804,11 @@ fn export_raw_reifies_keeps_the_system_facts() {
         .args(["export", "ann4", "--format", "turtle", "--raw-reifies"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("reifiesSubject"))
-        .stdout(predicate::str::contains(" ~ ").not());
+        .stdout(predicate::str::contains(
+            "<<( <http://example.org/alice> <http://example.org/knows> <http://example.org/bob> )>>",
+        ))
+        .stdout(predicate::str::contains(" ~ ").not())
+        .stdout(predicate::str::contains("ns.flur.ee/db#reifies").not());
 }
 
 /// Export → re-ingest → query, per format.
@@ -2706,9 +2859,124 @@ fn export_annotations_round_trip_in_every_format() {
     }
 }
 
-/// The bundle is up to seven predicates, not the three the issue showed: a
-/// plain literal adds `reifiesDatatype`, a language-tagged one adds
-/// `reifiesLang`. Each object shape has to reach the output.
+/// A reifier of a triple the ledger does not assert has no edge to carry a
+/// `~` marker: it is written as its `rdf:reifies` link (`@reifies` in
+/// JSON-LD), and re-importing it reifies the triple without asserting it.
+/// `fluree info` says when an annotated ledger's index predates triple-term
+/// links (a ledger written and indexed by 4.2.3), so annotation reads will
+/// refuse until a reindex; a current ledger says nothing.
+#[test]
+fn info_flags_an_index_that_predates_links() {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    fluree_cmd(&dir).arg("init").assert().success();
+    copy_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fluree-db-api/tests/fixtures/prelink-annotations"),
+        &dir.path().join(".fluree/storage"),
+    );
+    fluree_cmd(&dir)
+        .args(["info", "ann"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "predates RDF 1.2 triple-term links",
+        ));
+
+    fluree_cmd(&dir)
+        .args(["create", "plain"])
+        .assert()
+        .success();
+    fluree_cmd(&dir)
+        .args([
+            "insert",
+            "plain",
+            "-e",
+            "@prefix ex: <http://example.org/> . ex:a ex:b ex:c .",
+        ])
+        .assert()
+        .success();
+    fluree_cmd(&dir).args(["index", "plain"]).assert().success();
+    fluree_cmd(&dir)
+        .args(["info", "plain"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("predates").not());
+}
+
+#[test]
+fn export_round_trips_reifications_of_unasserted_triples() {
+    let src = TempDir::new().unwrap();
+    fluree_cmd(&src).arg("init").assert().success();
+    let data = src.path().join("unasserted-src");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("a.ttl"),
+        "@prefix ex: <http://example.org/> .\n\
+         ex:alice ex:knows ex:bob ~ ex:claim1 {| ex:confidence 0.8 |} .\n\
+         << ex:alice ex:knows ex:carol ~ ex:claim2 >> ex:confidence 0.5 .\n",
+    )
+    .unwrap();
+    fluree_cmd(&src)
+        .args(["create", "unasserted", "--from"])
+        .arg(&data)
+        .assert()
+        .success();
+
+    for (fmt, ext) in [("turtle", "ttl"), ("ntriples", "nt"), ("jsonld", "jsonld")] {
+        let out = src.path().join(format!("unasserted.{ext}"));
+        fluree_cmd(&src)
+            .args(["export", "unasserted", "--format", fmt, "-o"])
+            .arg(&out)
+            .assert()
+            .success();
+
+        let dst = TempDir::new().unwrap();
+        fluree_cmd(&dst).arg("init").assert().success();
+        fluree_cmd(&dst)
+            .args(["create", "unasserted", "--from"])
+            .arg(&out)
+            .assert()
+            .success();
+        fluree_cmd(&dst)
+            .args([
+                "query",
+                "unasserted",
+                "--sparql",
+                "PREFIX ex: <http://example.org/> \
+                 SELECT ?r ?c WHERE { << ex:alice ex:knows ?o ~ ?r >> ex:confidence ?c }",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("claim1"))
+            .stdout(predicate::str::contains("claim2"));
+        fluree_cmd(&dst)
+            .args([
+                "query",
+                "unasserted",
+                "--sparql",
+                "PREFIX ex: <http://example.org/> SELECT ?o WHERE { ex:alice ex:knows ?o }",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("bob"))
+            .stdout(predicate::str::contains("carol").not());
+    }
+}
+
+/// A link's object keeps its datatype and language tag, so each object shape
+/// — a ref, a plain literal, a language-tagged one — has to reach the output.
 #[test]
 fn export_annotation_object_shapes() {
     let tmp = TempDir::new().unwrap();
@@ -2780,6 +3048,35 @@ fn export_without_annotations_is_unchanged() {
             "<http://example.org/a>\n    <http://example.org/p> \"v\" .",
         ))
         .stdout(predicate::str::contains("~").not());
+}
+
+/// An annotation written inside a named graph is exported like any other:
+/// its link lives in the edge's graph, where the export's lookup finds it.
+#[test]
+fn export_resolves_named_graph_annotations() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    let src = tmp.path().join("gann-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("a.trig"),
+        "@prefix ex: <http://example.org/> .\n\
+         GRAPH <http://example.org/g1> { \
+             ex:x ex:p ex:y ~ ex:cG {| ex:src ex:d |} . }\n",
+    )
+    .unwrap();
+    fluree_cmd(&tmp)
+        .args(["create", "gann", "--from"])
+        .arg(&src)
+        .assert()
+        .success();
+
+    fluree_cmd(&tmp)
+        .args(["export", "gann", "--format", "trig", "--all-graphs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ex:p ex:y ~ ex:cG"))
+        .stderr(predicate::str::contains("could not be resolved").not());
 }
 
 /// Two exports of the same ledger must produce the same bytes.
@@ -2917,6 +3214,41 @@ fn an_untranslated_annotation_exports_with_its_marker() {
         .stdout(predicate::str::contains("<http://example.org/src>"));
 }
 
+/// An export written before links whose `f:reifies*` bundle names a triple
+/// the file never asserts imports as a reifier of that unasserted triple. The
+/// export has no edge to hang a `~` marker on, so it writes the link itself,
+/// and nothing goes unresolved.
+#[test]
+fn an_old_bundle_naming_an_unasserted_triple_exports_as_its_link() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    let src = tmp.path().join("mf-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("a.ttl"),
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix f: <https://ns.flur.ee/db#> .\n\
+         ex:cG f:reifiesSubject ex:x ; f:reifiesPredicate ex:p ; \
+             f:reifiesObject ex:y ; ex:src ex:d .\n",
+    )
+    .unwrap();
+    fluree_cmd(&tmp)
+        .args(["create", "mf", "--from"])
+        .arg(&src)
+        .assert()
+        .success();
+
+    fluree_cmd(&tmp)
+        .args(["export", "mf", "--format", "turtle"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "rdf:reifies <<( <http://example.org/x> <http://example.org/p> \
+             <http://example.org/y> )>>",
+        ))
+        .stderr(predicate::str::contains("could not be resolved").not());
+}
+
 /// Every object shape keeps its annotation, including the big-numeric ones.
 ///
 /// `xsd:decimal` did not. The seek key `batch_reifiers` builds needs a
@@ -2924,8 +3256,8 @@ fn an_untranslated_annotation_exports_with_its_marker() {
 /// returns `None` for the `NUM_BIG_OVERFLOW` arena, because that arena holds
 /// both overflow `xsd:integer` and `xsd:decimal` and the o_type alone cannot
 /// say which. The `else { continue }` then skipped the row before it could
-/// be matched against the arena, so the marker was lost on *every* lookup
-/// path, sealed arena included, and the reifier came out as an orphan.
+/// be matched, so the marker was lost on *every* lookup path and the reifier
+/// came out as an orphan.
 ///
 /// `resolve_datatype_sid_for_value` exists for exactly that ambiguity —
 /// added for #1329, where the same gap rendered big numerics with an empty
@@ -2995,26 +3327,13 @@ fn big_numeric_objects_keep_their_annotations() {
 }
 
 /// A point-in-time export shows an annotation that was live at that time,
-/// even though it has since been retracted.
+/// even though it has since been retracted: export reads the links as of the
+/// requested `t`, not HEAD.
 ///
-/// It did not, on the arena-less path. `scan_base_index_for_attachment_events_in`
-/// computed its own upper bound as `t.max(snapshot.t)` — right for a seal
-/// pass, which wants the whole of history, and wrong for a read at a
-/// requested `t`. Raising the bound to HEAD means the range never returns a
-/// bundle retracted after the requested time, and the filter below it can
-/// only *drop* rows, never restore them. The annotation vanished from an
-/// export that should contain it, and because no edge was then known to be
-/// annotated, nothing incremented the unresolved counter either — silent.
-///
-/// The bound is now the caller's: seal callers clamp it themselves, the
-/// export passes the requested time.
-///
-/// Three things the fixture needs, or it passes without exercising the bug:
-/// the ledger must be **indexed past** the requested `t` (otherwise
-/// `snapshot.t` is 0 and the clamp is a no-op), the annotation must be
-/// **retracted after** it (otherwise it is live at HEAD too), and the scan
-/// must be the annotation source (`FLUREE_EXPORT_ANNOTATION_SCAN`), since
-/// that is the path the bound belongs to.
+/// Two things the fixture needs, or it passes without exercising the bound:
+/// the ledger must be **indexed past** the requested `t`, so the link's
+/// assert and retract both come from the index, and the annotation must be
+/// **retracted after** it (otherwise it is live at HEAD too).
 #[test]
 fn a_point_in_time_export_keeps_an_annotation_retracted_later() {
     let tmp = TempDir::new().unwrap();
@@ -3051,7 +3370,6 @@ fn a_point_in_time_export_keeps_an_annotation_retracted_later() {
     // At HEAD the annotation is gone — that is the retract working.
     fluree_cmd(&tmp)
         .args(["export", "tt", "--format", "turtle"])
-        .env("FLUREE_EXPORT_ANNOTATION_SCAN", "1")
         .assert()
         .success()
         .stdout(predicate::str::contains("~ <http://example.org/c1>").not());
@@ -3059,64 +3377,10 @@ fn a_point_in_time_export_keeps_an_annotation_retracted_later() {
     // At t=1 it was live, so it must be in the output.
     fluree_cmd(&tmp)
         .args(["export", "tt", "--format", "turtle", "--at", "1"])
-        .env("FLUREE_EXPORT_ANNOTATION_SCAN", "1")
         .assert()
         .success()
         .stdout(predicate::str::contains("~ <http://example.org/c1>"))
         .stdout(predicate::str::contains("<http://example.org/knows>"));
-}
-
-/// An annotation written inside a named graph exports like any other.
-///
-/// It did not (#1859): the seal scan reads bundles out of the base index,
-/// and the base-index reader does not put a graph on the rows it decodes —
-/// the graph rides on the query's `g_id`, not the row. The decoder
-/// cross-checks `f:reifiesGraph` against the flake-level graph and read the
-/// disagreement as a forged bundle, so every named-graph annotation was
-/// dropped with no marker emitted.
-#[test]
-fn a_named_graph_annotation_exports_with_its_marker() {
-    let tmp = TempDir::new().unwrap();
-    fluree_cmd(&tmp).arg("init").assert().success();
-    let src = tmp.path().join("gann-src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(
-        src.join("a.trig"),
-        "@prefix ex: <http://example.org/> .\n\
-         GRAPH <http://example.org/g1> { \
-             ex:x ex:p ex:y ~ ex:cG {| ex:src ex:d |} . }\n",
-    )
-    .unwrap();
-    fluree_cmd(&tmp)
-        .args(["create", "gann", "--from"])
-        .arg(&src)
-        .assert()
-        .success();
-
-    fluree_cmd(&tmp)
-        .args(["export", "gann", "--format", "trig", "--all-graphs"])
-        .assert()
-        .success()
-        // The marker, inline on the edge it annotates.
-        .stdout(predicate::str::contains("ex:p ex:y ~ ex:cG"))
-        // And the reifier's own description, so the annotation is usable.
-        .stdout(predicate::str::contains("ex:src ex:d"))
-        // Nothing was dropped, so nothing is reported.
-        .stderr(predicate::str::contains("could not be resolved").not());
-
-    // `--raw-reifies` still emits the bundle verbatim for pinned consumers.
-    fluree_cmd(&tmp)
-        .args([
-            "export",
-            "gann",
-            "--format",
-            "trig",
-            "--all-graphs",
-            "--raw-reifies",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("reifiesSubject"));
 }
 
 // ============================================================================
@@ -3430,13 +3694,18 @@ fn history_shows_changes() {
         .stdout(predicate::str::contains("ex:name"));
 
     // The pre-fix bug produced a `?` op column. comfy-table pads each cell to
-    // the column width, so the raw output is `| ?  |` (header "op" is 2 wide),
-    // never `| ? |` — asserting on the raw form would never catch a regression.
-    // Collapse whitespace first so a `?` op cell surfaces as `| ? |`.
+    // the column width, so the raw output is `│ ?  │` (header "op" is 2 wide),
+    // never `│ ? │` — asserting on the raw form would never catch a regression.
+    // Collapse whitespace first so a `?` op cell surfaces as `│ ? │`.
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    // Guard against this check going vacuous if the table style changes again.
+    assert!(
+        stdout.contains('│'),
+        "expected box-drawn table output; got:\n{stdout}"
+    );
     let normalized = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        !normalized.contains("| ? |"),
+        !normalized.contains("│ ? │"),
         "op column should render +/- not `?`; got:\n{stdout}"
     );
 }
@@ -3937,12 +4206,12 @@ fn cli_respects_custom_storage_path_in_config() {
         "custom storage directory should have been created"
     );
     assert!(
-        custom_storage.join("ns@v2").is_dir(),
+        custom_storage.join("ns@v3").is_dir(),
         "nameservice data should exist in custom storage"
     );
 
     // The default storage should NOT have the ledger data
-    let default_ns = tmp.path().join(".fluree/storage/ns@v2");
+    let default_ns = tmp.path().join(".fluree/storage/ns@v3");
     assert!(
         !default_ns.exists(),
         "default .fluree/storage should NOT contain ledger data when custom path is set"
@@ -3983,11 +4252,11 @@ fn cli_respects_custom_storage_path_via_config_flag() {
 
     // Data should be in the custom location, not in config_dir/storage
     assert!(
-        custom_storage.join("ns@v2").is_dir(),
+        custom_storage.join("ns@v3").is_dir(),
         "ledger data should be in custom storage path"
     );
     assert!(
-        !config_dir.join("storage/ns@v2").exists(),
+        !config_dir.join("storage/ns@v3").exists(),
         "config dir should NOT contain ledger data"
     );
 }

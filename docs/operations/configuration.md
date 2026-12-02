@@ -54,6 +54,7 @@ query_min_t_timeout_ms = 5000
 graphql_max_depth = 15         # GraphQL nesting depth; 0 disables
 graphql_max_complexity = 1000  # GraphQL fields per document; 0 disables
 # cache_max_mb = 4096  # global in-memory cache budget (MB); default: tiered by RAM (<4GB: 30%, 4-8GB: 40%, >=8GB: 35%)
+# cache_dictionary_max_mb = 2048  # encrypted storage: part of cache_max_mb for whole dictionary packs, given back if unusable; default: 60%
 # disk_cache_max_mb = 20480  # global on-disk cache budget (MB), shared across object storage + Iceberg; default: auto-detect; 0 disables
 # query_result_cache_max_mb = 200  # opted-in query answers (MB), in addition to cache_max_mb; default: 10% of cache_max_mb; 0 disables
 # iceberg_local_roots = "/data/warehouse:/srv/lake"  # allow catalog-less Iceberg tables under these dirs; default: unset (local-filesystem tables disabled)
@@ -176,7 +177,9 @@ A few operational knobs are environment-only (no CLI flag):
 | `FLUREE_PATH_MAX_VISITED` | 1,000,000 | Visited-node cap for path traversals (variable-length paths, `shortestPath`) — a runaway-closure backstop. Traversals that exceed it fail with a clear resource-limit error; raise for graphs whose legitimate closures are larger (the cap also bounds per-query traversal memory). Read once at startup. |
 | `FLUREE_CYPHER_AST_CACHE` | 512 | Capacity (entries) of the process-wide Cypher parsed-AST cache, keyed on statement text. Repeated statements (parameterized workloads, benchmark loops) skip re-parsing; parameters are substituted into a per-request clone. `0` disables the cache. Read once at startup. |
 | `FLUREE_STORAGE_ALLOW_UNLOCKED` | off | Open a file storage directory on a filesystem that cannot lock it (some network and FUSE mounts). Unset, such a directory fails to open; set, nothing stops a second process from opening it too. See [One process per directory](storage.md#one-process-per-directory). |
+| `FLUREE_STORAGE_LOCK_WAIT_SECS` | 30 | How long a CLI command waits for a file storage directory another process holds before failing; `0` fails at once. A directory a running server holds is refused at once regardless. See [One process per directory](storage.md#one-process-per-directory). |
 | `FLUREE_STORAGE_FSYNC` | on | Filesystem syncing is enabled by default so acknowledged commits survive power loss. Set to `0` (also `false`, `off`, or `no`) before starting Fluree to turn it off; a power loss or kernel panic can then lose acknowledged commits. Set to `1` to turn it back on. Overrides the storage node's `durability` setting. Applies only to local file storage; Raft log flushing is independent. See [Storage durability](storage.md#durability). |
+| `FLUREE_MMAP_MIN_BYTES` | 65,536 | Local blobs (file storage, the disk cache) larger than this many bytes are memory-mapped; smaller ones are read into the heap. Every mapping counts against the kernel's `vm.max_map_count` (65,530 by default) however much memory is free, and most dictionary packs are a few KiB, so mapping them all can exhaust it. `0` maps every blob. Read once at startup. |
 
 ### Precedence
 
@@ -341,7 +344,7 @@ Example connection config (`connection.jsonld`):
 
 - `--connection-config` and `--storage-path` are mutually exclusive. If both are set, `--connection-config` takes precedence (a warning is logged).
 - Server-level settings (`--cache-max-mb`, `--indexing-enabled`, `--reindex-min-bytes`, `--reindex-max-bytes`) override any equivalent values from the connection config.
-- `--indexing-enabled` defaults to `true`. Set `--indexing-enabled=false` (or `FLUREE_INDEXING_ENABLED=false`, or `[server.indexing] enabled = false`) only when a separate peer/indexer process owns index maintenance for the same storage. File storage is not shared that way: the server locks its directory ([One process per directory](storage.md#one-process-per-directory)).
+- `--indexing-enabled` defaults to `true`. Set `--indexing-enabled=false` (or `FLUREE_INDEXING_ENABLED=false`, or `[server.indexing] enabled = false`) only when a separate peer/indexer process owns index maintenance for the same storage. File storage is not shared that way: the server locks its directory ([One process per directory](storage.md#one-process-per-directory)). A Raft cluster member refuses to start with it: each member indexes the branches it owns ([Raft clusters](raft-clusters.md#indexing)).
 - AWS credentials and region are resolved via the standard AWS SDK chain (env vars, instance profile, `~/.aws/config`, etc.) — they are not part of the connection config.
 - The connection config can use `envVar` indirection for sensitive fields like S3 bucket names or encryption keys (see [ConfigurationValue](../reference/connection-config-jsonld.md#configurationvalue-env-var-indirection)).
 
@@ -504,9 +507,10 @@ Enable background indexing and configure novelty backpressure thresholds:
 
 | Flag                  | Env Var                    | Default   | Description                                     |
 | --------------------- | -------------------------- | --------- | ----------------------------------------------- |
-| `--indexing-enabled`  | `FLUREE_INDEXING_ENABLED`  | `true`    | Enable background indexing (set `false` only when an external indexer process owns this storage) |
+| `--indexing-enabled`  | `FLUREE_INDEXING_ENABLED`  | `true`    | Enable background indexing (set `false` only when an external indexer process owns this storage; refused on a Raft cluster member) |
 | `--reindex-min-bytes` | `FLUREE_REINDEX_MIN_BYTES` | `100`     | Soft threshold (triggers background indexing; default ≈ reindex every commit) |
-| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up — nothing waits or queues; clients should retry |
+| `--reindex-max-bytes` | `FLUREE_REINDEX_MAX_BYTES` | 20% of system RAM (256 MB fallback) | Hard threshold: transactions are rejected with HTTP 503 `err:db/NoveltyAtMax` (+ `Retry-After`) until the indexer catches up, and clients should retry. On a [Raft cluster](raft-clusters.md#submission-flow-writes) a transaction, revert or merge waits in its branch's queue for the indexer instead (parked up to 10 minutes; `504` after 60 s through a follower). A transaction whose own novelty reaches the threshold is refused with 413 `err:db/NoveltyDeltaTooLarge` |
+| `--index-staging-dir`  | `FLUREE_INDEX_STAGING_DIR`  | `$TMPDIR/fluree-index` | Directory index builds stage in. A full rebuild writes sorted commit runs, dictionaries and leaves here while it runs and removes them when it ends. Applies to background indexing, an admin reindex, a bulk import (unless `FLUREE_IMPORT_DIR` is set), and under Raft the leader's catch-up sweeps. On many Linux hosts `$TMPDIR` is a RAM-backed tmpfs, so set this to a disk with room for a large rebuild. Make it readable only by the server's user, and give each instance its own: crash cleanup judges sessions by process id, so a directory shared across containers or hosts is not safe. The files are not encrypted, so with [encryption at rest](../security/encryption.md#index-build-staging) put it on an encrypted volume |
 
 Index garbage-collection retention (see [Index Retention](../indexing-and-search/background-indexing.md#index-retention)). The age guard (`--gc-min-time-mins`) decides, the ceiling (`--gc-hard-max-old-indexes`) backs it up for ledgers that publish fast, and the floor (`--gc-max-old-indexes`) is optional. These settings apply only on a server that runs the indexer; a peer, or a server with indexing disabled, collects nothing:
 
@@ -523,10 +527,54 @@ Config file equivalent:
 enabled = true
 reindex_min_bytes = 100            # ≈ every commit — soft trigger
 # reindex_max_bytes = 536870912    # 512 MB — defaults to 20% of system RAM if omitted
+# index_staging_dir = "/var/lib/fluree-index-staging"  # defaults to $TMPDIR/fluree-index
 # gc_max_old_indexes = 0
 # gc_min_time_mins = 15
 # gc_hard_max_old_indexes = 10     # past 10 old versions, collect even inside the age guard
 ```
+
+### Periodic Maintenance
+
+The indexer's catch-up tick queues ledgers whose indexing has stalled, collects old index versions, and finishes lifecycle operations a crash interrupted:
+
+- a drop, restore or purge that has not moved since the previous tick is resumed, and completes as if it had not been interrupted;
+- a create, import or archive restore that stopped is rolled back: its name is freed and what it wrote is deleted. One that is still running renews its claim on the name every minute, so a create is rolled back only once its claim has gone unrenewed for ten minutes, counted from when this node first saw it. A worker of that create still writing when it is rolled back can leave files behind; only the orphan sweep reclaims them;
+- a branch create that stopped before confirming the branch is rolled back ten minutes after this node first saw it, which frees a dropped branch it was created from.
+
+Only the node that owns catch-up runs the tick: never a peer, and under Raft only the leader. It runs only where background indexing is enabled.
+
+Where the tick never runs, nothing is resumed or rolled back on its own: the CLI on a local store, an application that embeds the Rust crate without background indexing, a server with `--indexer-catchup-interval-secs 0`, and serverless functions, which keep nothing between invocations. There, finish each by hand: dropping the name finishes an interrupted drop or rolls back a create that stopped, and `fluree dropped restore` or `fluree dropped purge` resumes its own. A create that stopped leaves the name unreadable and refuses a new create under it, saying a create is in progress or was interrupted.
+
+| Flag                              | Env Var                                | Default | Description |
+| --------------------------------- | -------------------------------------- | ------- | ----------- |
+| `--indexer-catchup-interval-secs` | `FLUREE_INDEXER_CATCHUP_INTERVAL_SECS` | `300`   | Seconds between ticks. `0` turns the periodic tick off; the sweep for stalled ledgers at start-up still runs |
+| `--orphan-sweep-interval-secs`    | `FLUREE_ORPHAN_SWEEP_INTERVAL_SECS`    | `0`     | Seconds between [orphan sweeps](../cli/dropped.md), which delete storage folders that no ledger or dropped ledger owns. `0` never sweeps. Each sweep lists the whole store, which on a large object store is slow and billed per request. Checked on each tick, and first run one interval after start |
+| `--garbage-reconcile-interval-secs` | `FLUREE_GARBAGE_RECONCILE_INTERVAL_SECS` | `0` | Seconds between background reconciliations of each ledger's commit and transaction files, which record the files no branch references as garbage. `0` never reconciles in the background. A reconciliation lists the ledger's files and reads its references whole, which on a large ledger runs past the garbage pass's 30-second budget. Garbage already recorded is collected either way, and a [permanent erasure](../transactions/permanent-erasure.md)'s purge reconciles what it needs |
+| `--retention-interval-secs`       | `FLUREE_RETENTION_INTERVAL_SECS`       | `15`    | Seconds between retention passes over ledgers that use [TTL](../transactions/ttl.md). Runs on the node that owns background maintenance (the Raft leader in a cluster); ledgers that never wrote a lifetime or configured one are not visited |
+| `--reasoning-index-auto-refresh`  | `FLUREE_REASONING_INDEX_AUTO_REFRESH`  | `false` | Refresh registered [reasoning indexes](../query/materialized-reasoning.md#automatic-maintenance) after each commit. Off, an index advances only when something asks for a refresh. Runs on a standalone write server or the Raft leader, never on a peer; it lists every ledger at start-up and every 15 minutes to find registrations |
+
+Config file equivalent:
+
+```toml
+[server.indexing]
+# indexer_catchup_interval_secs = 300
+# orphan_sweep_interval_secs = 86400   # daily; unset or 0 never sweeps
+# garbage_reconcile_interval_secs = 0  # unset or 0 never reconciles in the background
+# retention_interval_secs = 15         # TTL expiration passes
+# reasoning_index_auto_refresh = false # refresh registered reasoning indexes after commits
+```
+
+### Permanent erasure
+
+[Permanent erasure](../transactions/permanent-erasure.md) needs file storage and the `fluree-prover` binary; see [Running the erasure prover](erasure-prover.md) for installing and sizing it. These settings are flags and environment variables only, with no config-file keys. A server without a prover of its release runs normally and refuses erasure requests (`501`).
+
+| Flag | Env Var | Default | Description |
+| ---- | ------- | ------- | ----------- |
+| `--erasure-prover <path>` | `FLUREE_ERASURE_PROVER` | beside the server's binary, else on the `PATH` | The `fluree-prover` binary: a path, or a command name looked up on the `PATH`. The server refuses to start with it on memory storage, a connection config, proxy storage, or a query peer |
+| `--disable-erasure` | `FLUREE_DISABLE_ERASURE` | `false` | Refuse erasure requests even where a prover is installed |
+| `--erasure-scratch-dir <dir>` | `FLUREE_ERASURE_SCRATCH_DIR` | `<temp>/fluree-erasure` | The prover's temporary files, which hold the plaintext of commits being erased. Each step's directory is removed when the step ends |
+| `--erasure-prover-threads <n>` | `FLUREE_ERASURE_PROVER_THREADS` | every core | Proving threads. Fewer leave transactions their cores |
+| `--erasure-prover-timeout-secs <n>` | `FLUREE_ERASURE_PROVER_TIMEOUT_SECS` | `14400` | A proving step still running after this long is killed and retried. A request whose steps time out three times fails |
 
 ## Server Role Configuration
 
@@ -1023,7 +1071,11 @@ fluree server run \
 | `FLUREE_GC_MIN_TIME_MINS`               | Minutes a superseded index version is kept, so a query that started on it can finish | `15`                              |
 | `FLUREE_GC_HARD_MAX_OLD_INDEXES`        | Version ceiling past which the age guard is overridden. Bounds versions, not bytes; past it GC can release artifacts a still-running query needs — see [Index Retention](../indexing-and-search/background-indexing.md#index-retention) | `10` |
 | `FLUREE_DICT_COMPACTION`                | Merge forward dictionary packs during incremental index builds. Off (`0`/`false`/`off`/`no`) appends packs without ever merging them, so a dictionary's object and mapping count grows once per build forever — see [Forward pack compaction](../design/index-format.md#forward-pack-compaction). Read once per process. | `true` |
+| `FLUREE_POOL_MAX_GRAPH_ROWS`            | Live rows past which a named graph leaves the shared tree of small graphs for trees of its own at the next index build — see [Indexing defaults](../ledger-config/setting-groups.md#indexing-defaults). Read by each index build | `4096` |
+| `FLUREE_POOL_MAX_GRAPH_HISTORY`         | History entries (assertions and retractions kept for time travel) past which a named graph leaves the shared tree for trees of its own. Read by each index build | `16384` |
 | `FLUREE_CACHE_MAX_MB`                   | Global in-memory cache budget (MB)              | Tiered by RAM: `<4GB: 30%, 4-8GB: 40%, >=8GB: 35%`                                                     |
+| `FLUREE_CACHE_DICTIONARY_MAX_MB`        | Encrypted storage: the part of the cache budget dictionary packs may hold decrypted whole. Given back to the leaflet cache when the data cannot use it (version 1 envelopes, remote reads). Capped at 90% of the cache budget | 60% of the cache budget |
+| `FLUREE_IO_STATS`                       | Diagnostic: count artifact reads and decryption work per process, for investigating storage costs. Off costs one atomic load per read; on, every count takes a process-wide lock, so timings taken with it on are not comparable to those without. Counts carry artifact kinds only, never addresses, plaintext or keys | Off |
 | `FLUREE_DISK_CACHE_MAX_MB`              | Global on-disk cache budget (MB), shared across object storage + Iceberg | Auto-detect from free disk; `0` disables |
 | `FLUREE_DISK_CACHE_BUDGET_BYTES`        | On-disk cache budget (bytes); overrides `FLUREE_DISK_CACHE_MAX_MB`        | Auto-detect from free disk; `0` disables |
 | `FLUREE_QUERY_RESULT_CACHE_MAX_MB`      | Query-result cache ceiling (MB), in addition to `FLUREE_CACHE_MAX_MB`; allocated only once a request opts in | 10% of the cache budget; `0` disables |
@@ -1189,6 +1241,10 @@ It is the `mimalloc` Cargo feature, on by default.
   R2RML/Iceberg graph-source scans, which materialize many RDF terms in
   parallel: TPC-H Q1 over a 6M-row Iceberg table took ~62s with the system
   allocator and ~31s with mimalloc.
+
+**Version:** mimalloc v2.2.4, pinned exactly in the workspace `Cargo.toml`.
+mimalloc v3 was measured in November 2026 and not adopted; see
+[mimalloc v3 evaluation](../design/mimalloc-v3-evaluation.md).
 
 **Building without it:** turn off default features and list the ones you
 want, for example

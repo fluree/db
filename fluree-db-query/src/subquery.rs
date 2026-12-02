@@ -117,51 +117,22 @@ pub struct SubqueryOperator {
 struct MaterializedSubquery {
     /// All subquery result rows (projected to the subquery SELECT list).
     rows: Vec<Vec<Binding>>,
-    _memory: MemoryCharge,
+    _memory: fluree_db_core::MemoryCharge,
     /// Correlation-variable values -> indices into `rows`. An empty key vector
     /// (no correlation) maps every row under a single bucket (broadcast).
     index: IndexMap<Vec<GroupKeyOwned>, Vec<usize>>,
 }
 
-/// Own only this operator's allocation charges. Dropping a batch or a complete
-/// materialization releases its charge; never subtract a context-wide delta
-/// across streaming yields, since downstream operators also use that counter.
-struct MemoryCharge {
-    cancellation: fluree_db_core::QueryCancellation,
-    bytes: usize,
-}
-
-impl MemoryCharge {
-    fn new(ctx: &ExecutionContext<'_>) -> Self {
-        Self {
-            cancellation: ctx.cancellation.clone(),
-            bytes: 0,
-        }
-    }
-
-    fn add(&mut self, ctx: &ExecutionContext<'_>, bytes: usize) -> Result<()> {
-        self.cancellation.record_alloc(bytes);
-        self.bytes = self.bytes.saturating_add(bytes);
-        ctx.checkpoint()
-    }
-}
-
-impl Drop for MemoryCharge {
-    fn drop(&mut self) {
-        self.cancellation.release(self.bytes);
-    }
-}
-
 struct RetainedBatch {
     batch: Batch,
-    _memory: MemoryCharge,
+    _memory: fluree_db_core::MemoryCharge,
 }
 
 impl RetainedBatch {
     fn new(batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Self> {
-        let mut memory = MemoryCharge::new(ctx);
-        memory.add(
-            ctx,
+        let mut memory = ctx.memory_charge();
+        ctx.charge(
+            &mut memory,
             batch
                 .len()
                 .saturating_mul(batch.schema().len())
@@ -513,6 +484,10 @@ impl Operator for SubqueryOperator {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut BoxedOperator> {
+        vec![&mut self.child]
+    }
+
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
     }
@@ -590,7 +565,7 @@ impl SubqueryOperator {
         // at the handoff deliberately: downstream operators do not charge the
         // batches they receive, so the counter under-reports by at most one
         // in-flight batch per subquery operator rather than leaking a charge.
-        let mut output_memory = MemoryCharge::new(ctx);
+        let mut output_memory = ctx.memory_charge();
         let mut output_capacity = 0;
         let mut row_capacity = 0;
         let mut emitted = 0;
@@ -637,7 +612,7 @@ impl SubqueryOperator {
                 // parent uses an independent empty seed and runs the body once.
                 if self.inner.is_none() {
                     let seed = self.seed_for_row(parent, self.parent_row);
-                    let mut inner = self.build_inner_plan(seed)?;
+                    let mut inner = crate::analyze::adopt(self.build_inner_plan(seed)?, 0);
                     if let Err(error) = inner.open(ctx).await {
                         inner.close();
                         return Err(error);
@@ -679,8 +654,8 @@ impl SubqueryOperator {
                 if columns.first().is_some_and(|col| col.len() > row_capacity) {
                     row_capacity = columns[0].capacity();
                     let capacity: usize = columns.iter().map(Vec::capacity).sum();
-                    output_memory.add(
-                        ctx,
+                    ctx.charge(
+                        &mut output_memory,
                         (capacity - output_capacity)
                             .saturating_mul(crate::context::BINDING_EST_BYTES),
                     )?;
@@ -861,11 +836,12 @@ impl SubqueryOperator {
     /// by their correlation-variable values, for hash-join probing in join-mode.
     /// An empty correlation set produces a single bucket (broadcast).
     async fn materialize(&self, ctx: &ExecutionContext<'_>) -> Result<MaterializedSubquery> {
-        let mut operator = self.build_inner_plan(Box::new(EmptyOperator::new()))?;
+        let mut operator =
+            crate::analyze::adopt(self.build_inner_plan(Box::new(EmptyOperator::new()))?, 0);
         let mut mat = MaterializedSubquery {
             rows: Vec::new(),
             index: IndexMap::new(),
-            _memory: MemoryCharge::new(ctx),
+            _memory: ctx.memory_charge(),
         };
         let result: Result<()> = async {
             operator.open(ctx).await?;
@@ -874,8 +850,8 @@ impl SubqueryOperator {
                 // Binding payload plus row slots; allow geometric growth
                 // of the outer row vector. Like the
                 // other query budget estimates this excludes owned value heaps.
-                mat._memory.add(
-                    ctx,
+                ctx.charge(
+                    &mut mat._memory,
                     batch.len().saturating_mul(
                         self.subquery.select.len() * crate::context::BINDING_EST_BYTES
                             + 2 * std::mem::size_of::<Vec<Binding>>(),
@@ -906,7 +882,7 @@ impl SubqueryOperator {
         let mut index_bytes = 0usize;
         for (i, row) in mat.rows.iter().enumerate() {
             if i % SUBQUERY_BATCH_SIZE == 0 {
-                mat._memory.add(ctx, index_bytes)?;
+                ctx.charge(&mut mat._memory, index_bytes)?;
                 index_bytes = 0;
             }
             let (dicts, gv) = EqualityNorm::parts(&self.norm);
@@ -933,7 +909,7 @@ impl SubqueryOperator {
             index_bytes += 2 * std::mem::size_of::<usize>();
             indices.push(i);
         }
-        mat._memory.add(ctx, index_bytes)?;
+        ctx.charge(&mut mat._memory, index_bytes)?;
         Ok(mat)
     }
 
@@ -1110,7 +1086,7 @@ mod tests {
         op.reconcile_vars.clear();
         op.materialized = Some(MaterializedSubquery {
             rows: rows.clone(),
-            _memory: MemoryCharge::new(&ctx),
+            _memory: ctx.memory_charge(),
             index,
         });
         let parent = Batch::new(
@@ -1291,7 +1267,7 @@ mod tests {
             op.materialized = Some(MaterializedSubquery {
                 rows,
                 index,
-                _memory: MemoryCharge::new(&ctx),
+                _memory: ctx.memory_charge(),
             });
             let mut result = Vec::new();
             while let Some(batch) = op.next_batch(&ctx).await.unwrap() {

@@ -40,7 +40,7 @@
 //! channel — a leak with no path to GC.
 
 use crate::raft::commit_worker::{
-    PublishingChannel, QueuePoisonPublisher, StagingContext, WorkerSupervisor,
+    PublishingChannel, QueueOutcomePublisher, StagingContext, WorkerSupervisor,
 };
 use crate::raft::eviction_scheduler::EvictionScheduler;
 use crate::raft::integration::{
@@ -48,6 +48,7 @@ use crate::raft::integration::{
 };
 use crate::raft::liveness_monitor::{LivenessConfig, LivenessMonitor};
 use crate::raft::queued_transactor::QueuedTransactor;
+use crate::raft::state_machine::RefKey;
 use crate::{CachingCommitter, SubmittingCommitter};
 use fluree_db_api::{Fluree, IndexConfig};
 use fluree_db_core::ContentId;
@@ -140,6 +141,8 @@ pub struct EmbeddedRaftNode {
     worker_supervisor: CancellableTaskHandle,
     leader_watcher: CancellableTaskHandle,
     release_task: Option<(JoinHandle<()>, CancellationToken)>,
+    erasure_installer: (JoinHandle<()>, CancellationToken),
+    collect_loader: Option<(JoinHandle<()>, CancellationToken)>,
 }
 
 impl EmbeddedRaftNode {
@@ -151,6 +154,19 @@ impl EmbeddedRaftNode {
     /// integration.nameservice()))` — one bus, one nameservice — or
     /// the engine's subscribers and the adapter's events are on
     /// different channels and followers never hear about applies.
+    ///
+    /// On file storage, also build with
+    /// `FlureeBuilder::with_storage_wal_owner(<node id>)`, as
+    /// `fluree-db-server` does with `node-{id}`. Each node then journals
+    /// the shared payload store under a log of its own, which flushes a
+    /// payload before its reference is proposed, and takes no lock on the
+    /// store. Without it the engine locks the store, and a second node on
+    /// it is refused with `ApiError::StorageInUse`.
+    /// For this member to index the branches it owns, build it with
+    /// indexing configured and
+    /// `FlureeBuilder::with_index_fence(integration.index_fence())`, and give
+    /// any other indexer worker in the process the same fence: it keeps
+    /// every member's builds and collector releases on a ledger apart.
     pub async fn attach(
         integration: Arc<RaftIntegration>,
         fluree: Arc<Fluree>,
@@ -163,6 +179,10 @@ impl EmbeddedRaftNode {
         if let Some(manager) = fluree.ledger_manager() {
             integration.attach_ledger_manager(Arc::clone(manager));
         }
+        // Its garbage is collected through the cluster, by its leader: set
+        // before releases replayed at startup reach the release task, which
+        // then deletes nothing.
+        fluree.set_collector(integration.nameservice() as _);
 
         // `QueuedTransactor` routes all five `Committer` methods
         // through `EnqueueCommand` plus the per-process waiter and
@@ -190,18 +210,65 @@ impl EmbeddedRaftNode {
             .map(|rx| spawn_release_task(Arc::clone(&fluree), rx));
 
         let nameservice = integration.nameservice();
+        // A cluster writes and admits SHA2-256 only: another hash needs
+        // every member, present and future, to read it, which membership
+        // does not yet record or enforce.
+        if fluree.configured_content_hash() != fluree_db_core::HashAlgorithm::Sha2_256 {
+            tracing::warn!(
+                configured = %fluree.configured_content_hash(),
+                "cluster nodes mint SHA2-256 content IDs; the configured content hash is not used"
+            );
+        }
+        fluree.set_content_hash_readers_confirmed(false);
+        // Historical reads confirm this replica's removal journal is
+        // current, and that it has installed the erasures it has applied.
+        fluree.set_retention_replicas(Arc::new(
+            crate::raft::nameservice::read_index::RaftReplicaSync(Arc::clone(&nameservice)),
+        ));
+        // This member's publications of erasures activate through the
+        // cluster.
+        fluree.set_erasure_activator(Arc::clone(&nameservice) as _);
+        // As leader it has steps proved on other members; as a member it
+        // proves those its leader hands it.
+        fluree.set_proving_members(Arc::clone(&nameservice) as _);
+        nameservice.prove_with(&fluree);
+        let erasure_installer = {
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(crate::raft::erasure::run_installer(
+                Arc::clone(&integration.erasure),
+                integration.shared_state.clone(),
+                Arc::new(EngineInstall(Arc::clone(&fluree))),
+                Arc::clone(&nameservice),
+                cancel.clone(),
+            ));
+            (task, cancel)
+        };
+        // This member's writes check what the cluster's collection
+        // condemned, sparing through the leader.
+        let collect_loader = fluree.condemned().map(|condemned| {
+            condemned.activate(Arc::clone(&nameservice) as _);
+            nameservice.checks_writes_from_now();
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(crate::raft::collect::run_loader(
+                Arc::clone(&fluree),
+                condemned,
+                integration.shared_state.clone(),
+                cancel.clone(),
+            ));
+            (task, cancel)
+        });
         let commits: Arc<dyn CommitPublisher> = Arc::clone(&nameservice) as _;
         // Same Arc upcast again so a follower-owned worker can ferry a
         // deterministic poison to the leader rather than spin on
         // `client_write` returning `ForwardToLeader`.
-        let poison: Arc<dyn QueuePoisonPublisher> = Arc::clone(&nameservice) as _;
+        let outcomes: Arc<dyn QueueOutcomePublisher> = Arc::clone(&nameservice) as _;
         let worker_supervisor = spawn_worker_supervisor(WorkerSupervisor::new(
             integration.id,
             Arc::clone(&integration.raft),
             integration.shared_state.clone(),
             PublishingChannel {
                 commits,
-                poison,
+                outcomes,
                 staged_receipts: Arc::clone(&integration.staged_receipts),
             },
             StagingContext {
@@ -217,11 +284,13 @@ impl EmbeddedRaftNode {
         )
         .with_config(config.liveness);
         let extra = config.extra_leader_tasks;
+        let raft_ns = integration.nameservice();
         let leader_watcher =
             spawn_leader_watcher(Arc::clone(&integration.raft), integration.id, move || {
                 let mut tasks = vec![
                     tokio::spawn(eviction.clone().run()),
                     tokio::spawn(liveness.clone().run()),
+                    tokio::spawn(migrate_nameservice(Arc::clone(&raft_ns))),
                 ];
                 if let Some(extra) = extra.as_ref() {
                     tasks.extend(extra());
@@ -235,6 +304,8 @@ impl EmbeddedRaftNode {
             worker_supervisor,
             leader_watcher,
             release_task,
+            erasure_installer,
+            collect_loader,
         }
     }
 
@@ -247,6 +318,13 @@ impl EmbeddedRaftNode {
         // Then the leader tasks. Resolves only after each in-flight one
         // has been abort-and-awaited, not merely signalled.
         self.leader_watcher.shutdown().await;
+        let (installer, cancel) = self.erasure_installer;
+        cancel.cancel();
+        let _ = installer.await;
+        if let Some((loader, cancel)) = self.collect_loader {
+            cancel.cancel();
+            let _ = loader.await;
+        }
         // Then the core, so no further apply can push releases into the
         // channel the drain below is about to close. Bounded: a wedged
         // core must not hold the drain hostage.
@@ -269,6 +347,32 @@ impl EmbeddedRaftNode {
 
 /// The per-node release loop: frees envelope blobs the state machine
 /// has finished with, then drains what is still buffered at shutdown.
+/// Installs an erasure activation into this node's engine; see
+/// [`Fluree::install_erasures`].
+struct EngineInstall(Arc<Fluree>);
+
+#[async_trait::async_trait]
+impl crate::raft::erasure::ErasureInstall for EngineInstall {
+    async fn install(
+        &self,
+        _number: u64,
+        activation: &crate::raft::state_machine::Activation,
+    ) -> Result<(), String> {
+        let holders: Vec<String> = activation.holders.iter().map(RefKey::ledger_id).collect();
+        self.0
+            .install_erasures(&activation.manifest, &holders)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn clean(&self, holders: &[String]) -> Result<(), String> {
+        self.0
+            .clean_after_purge(holders)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn spawn_release_task(
     fluree: Arc<Fluree>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(String, ContentId)>,
@@ -301,11 +405,26 @@ fn spawn_release_task(
 /// idempotent, so retrying a transient failure is safe — and without
 /// it a single blip leaks the blob permanently, since nothing
 /// re-proposes a release.
+///
+/// Where the cluster collects, the envelope is left to its collection,
+/// which alone deletes blobs there: this node may apply the release late,
+/// or again when it replays its log. Reconciliation finds it once nothing
+/// names it.
 pub async fn release_one(fluree: &Fluree, ledger_id: &str, cid: &ContentId) {
+    if fluree.collected_by_cluster().await {
+        return;
+    }
     const ATTEMPTS: u32 = 3;
     const BASE_BACKOFF: Duration = Duration::from_millis(100);
 
-    let store = fluree.content_store(ledger_id);
+    let namespace = match fluree.storage_namespace(ledger_id).await {
+        Ok(namespace) => namespace,
+        Err(e) => {
+            tracing::warn!(%ledger_id, %cid, error = %e, "no storage root; envelope not released");
+            return;
+        }
+    };
+    let store = fluree.content_store(&namespace);
     for attempt in 1..=ATTEMPTS {
         match store.release(cid).await {
             Ok(()) => return,
@@ -319,6 +438,35 @@ pub async fn release_one(fluree: &Fluree, ledger_id: &str, cid: &ContentId) {
                     "failed to release envelope from content store; blob will leak"
                 );
             }
+        }
+    }
+}
+
+/// Bind the ledgers a cluster from before name bindings left in the
+/// replicated state (see
+/// [`fluree_db_nameservice::lifecycle::migrate_legacy`]). Runs on each new
+/// leader, since only the leader can propose; once bound, a run finds
+/// nothing to do.
+async fn migrate_nameservice(nameservice: Arc<crate::raft::nameservice::RaftNameService>) {
+    match fluree_db_nameservice::lifecycle::migrate_legacy(nameservice.as_ref()).await {
+        Ok(report) if report.is_empty() => {}
+        Ok(report) => {
+            tracing::info!(
+                bound = report.bound.len(),
+                dropped = report.dropped.len(),
+                "bound the ledgers created before name bindings"
+            );
+            if !report.quarantined.is_empty() {
+                tracing::error!(
+                    ledgers = ?report.quarantined,
+                    "left unbound, and unreachable, ledgers whose ids this release does not \
+                     accept ('@' and '#' are reserved); move each to a valid name with the \
+                     release that created it"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not bind the ledgers created before name bindings");
         }
     }
 }

@@ -9,6 +9,25 @@ pub enum JsonLdError {
     #[error("Invalid IRI: {iri}")]
     InvalidIri { iri: String },
 
+    #[error("invalid language tag {tag:?}")]
+    InvalidLanguageTag { tag: String },
+
+    #[error(
+        "{value:?} has the form of a JSON-LD keyword, so it names no node; write it as an IRI"
+    )]
+    KeywordAsNodeReference { value: String },
+
+    #[error(
+        "Unmapped JSON-LD term '{term}': define it in @context, set @vocab, or use an absolute IRI"
+    )]
+    UnmappedTerm { term: String },
+
+    #[error(
+        "JSON-LD term '{term}' maps to '{iri}', which is unmapped: define '{iri}' in @context, \
+         set @vocab, or use an absolute IRI"
+    )]
+    UnmappedTermIri { term: String, iri: String },
+
     #[error("Invalid IRI mapping for term '{term}'")]
     InvalidIriMapping { term: String, context: JsonValue },
 
@@ -50,6 +69,12 @@ pub enum JsonLdError {
              or add the prefix to @context."
     )]
     UnresolvedCompactIri { value: String, prefix: String },
+
+    #[error(
+        "Unresolved compact IRI '{value}': '{prefix}' is defined in @context but is not a \
+             prefix. Add \"@prefix\": true to its definition, or end its IRI with '/' or '#'."
+    )]
+    NotAPrefix { value: String, prefix: String },
 }
 
 pub type Result<T> = std::result::Result<T, JsonLdError>;

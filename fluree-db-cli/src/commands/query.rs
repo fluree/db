@@ -310,7 +310,6 @@ pub async fn run(
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
     connection: Option<&str>,
-    direct: bool,
     tracking: TrackingFlags,
     policy: &PolicyArgs,
 ) -> CliResult<()> {
@@ -441,16 +440,22 @@ pub async fn run(
         // with `NoActiveLedger` (symmetric with the `=REMOTE` arm above). A
         // provided or active ledger still resolves normally.
         match context::resolve_query_target(explicit_ledger, dirs).await {
-            Ok(context::QueryTarget::Ledger(mode)) => context::QueryTarget::Ledger(if direct {
-                mode
-            } else {
-                context::try_server_route(mode, dirs)
-            }),
+            Ok(context::QueryTarget::Ledger(mode)) => context::QueryTarget::Ledger(mode),
             Ok(gs) => gs,
+            // The transport still follows a running server, which owns the
+            // storage, whether or not a ledger is active.
             Err(CliError::NoActiveLedger) if force_connection => {
-                context::QueryTarget::Ledger(LedgerMode::Local {
-                    fluree: Box::new(context::build_fluree(dirs).await?),
-                    alias: String::new(),
+                context::QueryTarget::Ledger(match context::local_server_client(dirs) {
+                    Some(client) => LedgerMode::Tracked {
+                        client: Box::new(client),
+                        remote_alias: String::new(),
+                        local_alias: String::new(),
+                        remote_name: context::LOCAL_SERVER_REMOTE.to_string(),
+                    },
+                    None => LedgerMode::Local {
+                        fluree: Box::new(context::build_fluree(dirs).await?),
+                        alias: String::new(),
+                    },
                 })
             }
             Err(e) => return Err(e),
@@ -1372,19 +1377,19 @@ async fn run_local_ndjson_stream(
             detect::QueryFormat::JsonLd => OwnedStreamQuery::JsonLd(serde_json::from_str(content)?),
         };
 
-        // Owned ledger state for the producer; a planning view carrying the
-        // ledger's default context so PREFIX/@context-less queries still resolve
-        // prefixes (parity with the buffered local path's db_with_default_context).
         let ledger_state = match head {
             // The head routing already loaded.
             Some(head) => head.snapshot().await.to_ledger_state(),
             None => fluree.ledger(alias).await?,
         };
+        // A view carrying the ledger's default context so PREFIX/@context-less
+        // queries still resolve prefixes (parity with the buffered local path's
+        // db_with_default_context).
         let planning_view = GraphDb::from_ledger_state(&ledger_state)
             .with_default_context(fluree.get_default_context(alias).await?);
         let plan = fluree.plan_stream_query(&planning_view, &input).await?;
 
-        let producer = fluree.run_stream_query(ledger_state, plan, tracker, exec_opts, tx);
+        let producer = fluree.run_stream_query(plan, tracker, exec_opts, tx);
         let driver = query_stream::drive_channel(rx, &mut consumer);
         let ((), drive_res) = tokio::join!(producer, driver);
         drive_res?;

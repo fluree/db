@@ -26,7 +26,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use fluree_db_nameservice::{CasResult, NameServiceError, RefKind, RefValue};
+use fluree_db_api::ApiError;
+use fluree_db_nameservice::{CasResult, RefKind, RefValue};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -130,6 +131,28 @@ pub async fn push_index_head(
     push_ref_inner(&state, &alias, RefKind::IndexHead, body).await
 }
 
+/// The answer to a ref push the nameservice refused. A cluster that
+/// collects garbage refuses a commit head no write checked, for good, so a
+/// retry gets the same answer: 501, naming the endpoint that takes commits.
+fn ref_push_error(
+    alias: &str,
+    kind: RefKind,
+    e: fluree_db_nameservice::NameServiceError,
+) -> ServerError {
+    match e {
+        fluree_db_nameservice::NameServiceError::ApplyRejected(why)
+            if kind == RefKind::CommitHead =>
+        {
+            ServerError::not_implemented(format!(
+                "setting a commit head by ref push on a cluster that collects garbage: {why}. \
+                 Push the commits with `POST /v1/fluree/push/{alias}`, which stores and \
+                 checks them in one request"
+            ))
+        }
+        e => ServerError::internal(format!("CAS operation failed: {e}")),
+    }
+}
+
 /// Shared implementation for push_commit_head and push_index_head
 async fn push_ref_inner(
     state: &AppState,
@@ -141,10 +164,18 @@ async fn push_ref_inner(
         ServerError::internal("Write operations require a read-write nameservice")
     })?;
 
-    let result = ns
-        .compare_and_set_ref(alias, kind, body.expected.as_ref(), &body.new)
+    // Remote writers carry no fence yet, so the push presents the branch's
+    // current basis: `expected` alone guards it against a concurrent writer.
+    let basis = ns
+        .lookup(alias)
         .await
-        .map_err(|e| ServerError::internal(format!("CAS operation failed: {e}")))?;
+        .map_err(|e| ServerError::internal(format!("Nameservice lookup failed: {e}")))?
+        .map(|record| record.write_basis())
+        .unwrap_or_default();
+    let result = ns
+        .compare_and_set_ref_fenced(alias, basis, kind, body.expected.as_ref(), &body.new)
+        .await
+        .map_err(|e| ref_push_error(alias, kind, e))?;
 
     match result {
         CasResult::Updated => {
@@ -168,8 +199,10 @@ async fn push_ref_inner(
 
 /// POST /fluree/nameservice/refs/:alias/init
 ///
-/// Initialize a ledger on the nameservice (create-if-absent).
-/// Returns `{ "created": true }` if new, `{ "created": false }` if already existed.
+/// Initialize a ledger on the nameservice (create-if-absent), as `/create`
+/// does. Returns `{ "created": true }` if new, `{ "created": false }` if the
+/// branch already existed. A branch of a ledger that already holds the name
+/// is not created here: it conflicts, and `/branch` creates it.
 pub async fn init_ledger(
     State(state): State<Arc<AppState>>,
     Path(alias): Path<String>,
@@ -181,14 +214,21 @@ pub async fn init_ledger(
         return Err(ServerError::not_found("Ledger not found"));
     }
 
-    let ns = state.fluree.nameservice_mode().publisher().ok_or_else(|| {
-        ServerError::internal("Write operations require a read-write nameservice")
-    })?;
-
-    match ns.init(&alias).await {
-        Ok(()) => Ok(Json(InitResponse { created: true })),
-        Err(NameServiceError::LedgerAlreadyExists(_)) => Ok(Json(InitResponse { created: false })),
-        Err(e) => Err(ServerError::internal(format!("Init failed: {e}"))),
+    match state.fluree.create_ledger(&alias).await {
+        Ok(_) => Ok(Json(InitResponse { created: true })),
+        Err(ApiError::LedgerExists(name)) => {
+            let existing = state
+                .fluree
+                .nameservice()
+                .lookup(&alias)
+                .await
+                .map_err(|e| ServerError::internal(format!("Init failed: {e}")))?;
+            match existing {
+                Some(_) => Ok(Json(InitResponse { created: false })),
+                None => Err(ServerError::Api(ApiError::LedgerExists(name))),
+            }
+        }
+        Err(e) => Err(ServerError::Api(e)),
     }
 }
 
@@ -234,5 +274,27 @@ pub async fn snapshot(
             ledgers,
             graph_sources: vec![],
         }))
+    }
+}
+
+#[cfg(test)]
+mod ref_push_error_tests {
+    use super::*;
+    use fluree_db_nameservice::NameServiceError;
+
+    #[test]
+    fn a_commit_head_a_collecting_cluster_refuses_is_501_naming_push() {
+        let refused = || NameServiceError::ApplyRejected("outside a write scope".into());
+        let e = ref_push_error("db:main", RefKind::CommitHead, refused());
+        assert_eq!(e.status_code(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            e.to_string().contains("POST /v1/fluree/push/db:main"),
+            "{e}"
+        );
+        let e = ref_push_error("db:main", RefKind::IndexHead, refused());
+        assert_eq!(
+            e.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

@@ -45,12 +45,15 @@ mod list_edits;
 pub mod lists;
 pub mod lower_cypher_update;
 pub mod lower_sparql_update;
+mod matched_lists;
 pub mod namespace;
 pub mod parse;
 pub mod raw_txn_upload;
 pub mod stage;
 pub mod staged_dicts;
 pub mod template_sink;
+#[cfg(test)]
+mod test_support;
 pub mod value_convert;
 pub mod vector_dims;
 
@@ -70,16 +73,17 @@ pub use commit::{
 };
 pub use commit_flakes::generate_commit_flakes;
 pub use current_facts::{
-    graph_id_in, resolve_same_t_pairs, CurrentFacts, FactIdentity, FactKey, FactTerm, MergeKey,
-    Origin, Retraction, SameTPair, Slot, StoredFact, DELETE_POINT_READ_SITE,
+    by_value_replaced, by_value_retractions, by_value_targets, graph_id_in, num_big_typing,
+    resolve_by_value_retractions, resolve_same_t_pairs, CurrentFacts, FactIdentity, FactKey,
+    FactTerm, MergeKey, Origin, Retraction, SameTPair, Slot, StoredFact, DELETE_POINT_READ_SITE,
 };
 pub use error::{ReportResult, Result, ShaclViolations, TransactError};
 pub use flake_sink::FlakeSink;
 pub use generate::FlakeGenerator;
 pub use ir::{
     AddressName, GraphMgmtOp, GraphName, GraphScope, GraphSel, GraphTarget, InlineValues,
-    RelationshipDelete, TemplateGraph, TemplateTerm, TripleTemplate, Txn, TxnOpts, TxnType,
-    WriteGraphs,
+    RelationshipDelete, TemplateGraph, TemplateTerm, TemplateTripleTerm, TripleTemplate, Txn,
+    TxnOpts, TxnType, ValuesCell, WriteGraphs,
 };
 pub use lower_sparql_update::{
     lower_sparql_update, lower_sparql_update_ast, lower_sparql_update_request, LowerError,
@@ -99,14 +103,15 @@ pub use parse::{
 };
 pub use raw_txn_upload::PendingRawTxnUpload;
 pub use stage::{
-    drop_needs_unrestricted_identity, generate_txn_id, stage, stage_flakes, stage_with_graph_delta,
-    StageOptions, DELETE_WITNESSED_SITE,
+    drop_needs_unrestricted_identity, enforce_modify_policy, generate_txn_id, graphs_dropped_by,
+    stage, stage_flakes, stage_with_graph_delta, StageOptions, DELETE_WITNESSED_SITE,
 };
 pub use staged_dicts::{
     attach_binary_provider, attach_staged_dicts, detach_binary_provider, graphs_to_hide,
     hide_dropped_graphs, staged_dicts, store_without_dropped_graphs, StagedDicts,
 };
 pub use template_sink::{RdfTextParts, TemplateSink};
+pub mod ttl_input;
 
 #[cfg(feature = "shacl")]
 pub use stage::{validate_view_with_shacl, ShaclGraphPolicy, ShaclValidationOutcome};

@@ -31,16 +31,19 @@
 //! [magic: 4B][leaf_count: u32][offset_table: u32 × leaf_count][leaf_entries...]
 //! ```
 
+pub mod allowance;
 pub mod branch;
 pub mod builder;
 pub mod dict_io;
 pub mod forward_pack;
 pub mod global_dict;
 pub mod incremental;
+pub mod key_scheme;
 pub mod pack_builder;
 pub mod pack_reader;
 pub mod reader;
 pub mod reverse_leaf;
+pub mod term_dict;
 pub mod varint;
 
 pub use branch::DictBranch;
@@ -49,3 +52,4 @@ pub use forward_pack::ForwardPack;
 pub use global_dict::{LanguageTagDict, PredicateDict};
 pub use pack_reader::ForwardPackReader;
 pub use reader::DictTreeReader;
+pub use term_dict::{TermDictBuilder, TermDictReader};

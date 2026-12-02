@@ -256,6 +256,25 @@ pub enum ApiError {
     #[error("Invalid configuration: {0}")]
     Config(String),
 
+    /// Policy options that would change the configured policy defaults (a
+    /// ledger's `f:policyDefaults`, or a graph source's registration) where
+    /// their `f:overrideControl` does not let this request override them. An
+    /// option may come from the caller, its credential, or the server's
+    /// default policy class, which all reach the gate as request options.
+    #[error(
+        "policy option{} {} (from the request, its credential or the server's default) \
+         refused: the configured policy {control}, so it holds for this request",
+        if .options.len() == 1 { "" } else { "s" },
+        .options.join(", ")
+    )]
+    PolicyOverrideRefused {
+        /// The refused options, by request name (`policy-class`, `policy`,
+        /// `policy-values`, `default-allow`).
+        options: Vec<&'static str>,
+        /// What the configured control is, as the reason.
+        control: &'static str,
+    },
+
     /// Faults in a ledger's stored config graph.
     ///
     /// Distinct from [`Config`](Self::Config), which covers configuration the
@@ -341,6 +360,12 @@ pub enum ApiError {
     #[error("Branch conflict: {0}")]
     BranchConflict(String),
 
+    /// A graph source indexed a ledger that has since been dropped and its
+    /// name reused. It indexes nothing from the new ledger until it is
+    /// recreated over it.
+    #[error("Graph source suspended: {0}")]
+    GraphSourceSuspended(String),
+
     /// Not found errors
     #[error("Not found: {0}")]
     NotFound(String),
@@ -361,6 +386,18 @@ pub enum ApiError {
     /// that resolves to no commit must not read as a missing ledger.
     #[error("{0}")]
     CommitNotFound(String),
+
+    /// A time-travel or history read needs history a targeted removal
+    /// suppressed — refused rather than answered from incomplete history
+    /// (410).
+    #[error("history unavailable: {0}")]
+    HistoryUnavailable(String),
+
+    /// A cluster replica cannot confirm it holds a retention-enabled
+    /// ledger's current removal journal, so it does not serve the ledger's
+    /// history (503, retryable).
+    #[error("replica not current: {0}")]
+    ReplicaNotCurrent(String),
 
     /// Ledger already exists
     #[error("Ledger already exists: {0}")]
@@ -493,6 +530,17 @@ pub enum ApiError {
     /// The nameservice was polled and any available commits were applied,
     /// but the ledger's `t` is still below the caller's `min_t` threshold.
     /// The caller should decide whether to retry (with backoff) or give up.
+    #[error(
+        "No reasoning index of {ledger_id} answers this query at t={t} yet; it was asked for \
+         with reasoningFreshness \"strict\", which never reasons at query time"
+    )]
+    ReasoningIndexNotReady {
+        /// The ledger queried.
+        ledger_id: String,
+        /// The `t` of the snapshot queried.
+        t: i64,
+    },
+
     #[error("Ledger has not reached t={requested}, current t={current}")]
     AwaitTNotReached {
         /// The `t` value the caller asked for.
@@ -563,6 +611,43 @@ impl ApiError {
             ApiError::MaterializePartial { tally, .. } => Some(*tally),
             _ => None,
         }
+    }
+
+    /// A write refused because the writer loaded the ledger before it was
+    /// dropped, restored or replaced. Retrying on the same state cannot
+    /// succeed; the writer must reload the ledger.
+    pub fn is_fenced(&self) -> bool {
+        use fluree_db_nameservice::NameServiceError::Fenced;
+        matches!(
+            self,
+            ApiError::NameService(Fenced(_))
+                | ApiError::Transact(fluree_db_transact::TransactError::Nameservice(Fenced(_)))
+        )
+    }
+
+    /// A lifecycle operation refused because another holds the name or the
+    /// dropped ledger, or took it from this one: a create, drop, restore or
+    /// purge under way. Retrying once that finishes may succeed.
+    pub fn is_lifecycle_conflict(&self) -> bool {
+        use fluree_db_nameservice::NameServiceError::Conflict;
+        matches!(
+            self,
+            ApiError::NameService(Conflict(_))
+                | ApiError::Transact(fluree_db_transact::TransactError::Nameservice(Conflict(_)))
+        )
+    }
+
+    /// Whether a commit lost to another writer: the head moved under it.
+    pub fn is_commit_conflict(&self) -> bool {
+        use fluree_db_transact::TransactError as TE;
+        matches!(
+            self,
+            ApiError::Transact(
+                TE::CommitConflict { .. }
+                    | TE::CommitIdMismatch { .. }
+                    | TE::PublishLostRace { .. }
+            )
+        )
     }
 
     /// Check if this error represents a "not found" condition.
@@ -688,11 +773,20 @@ impl ApiError {
             #[cfg(feature = "credential")]
             ApiError::Credential(_) => 401,
             ApiError::Query(e) => query_error_status(e),
+            // A stale writer must reload before retrying; a lifecycle
+            // operation under way can be retried once it finishes. Both
+            // precede the `NameService` and `Transact` arms their errors
+            // also match.
+            e if e.is_fenced() => 409,
+            e if e.is_lifecycle_conflict() => 409,
 
             ApiError::NotFound(_)
             | ApiError::GraphNotFound(_)
             | ApiError::CommitNotFound(_)
             | ApiError::Ledger(fluree_db_ledger::LedgerError::NotFound(_)) => 404,
+
+            ApiError::HistoryUnavailable(_) => 410,
+            ApiError::ReplicaNotCurrent(_) => 503,
 
             // A residency fetch failure surfaces while formatting, but it is
             // an upstream read the same request can retry, not a bad request.
@@ -700,6 +794,7 @@ impl ApiError {
             ApiError::Parse(_)
             | ApiError::Batch(_)
             | ApiError::Config(_)
+            | ApiError::PolicyOverrideRefused { .. }
             | ApiError::Sparql { .. }
             | ApiError::SparqlLower(_)
             | ApiError::Cypher { .. }
@@ -710,20 +805,24 @@ impl ApiError {
             | ApiError::Builder(_)
             | ApiError::InvalidBranch(_)
             | ApiError::InvalidLedgerId(_)
-            | ApiError::NameService(fluree_db_nameservice::NameServiceError::InvalidId(_))
+            | ApiError::NameService(
+                fluree_db_nameservice::NameServiceError::InvalidId(_)
+                | fluree_db_nameservice::NameServiceError::TooLarge(_),
+            )
             | ApiError::IndexingDisabled
             | ApiError::Ledger(fluree_db_ledger::LedgerError::FutureTime { .. }) => 400,
 
             ApiError::LedgerExists(_)
             | ApiError::BranchConflict(_)
             | ApiError::ReindexConflict { .. }
-            | ApiError::GraphSourceRetracted(_) => 409,
+            | ApiError::GraphSourceRetracted(_)
+            | ApiError::GraphSourceSuspended(_) => 409,
 
             ApiError::StorageInUse { .. } => 423,
 
             // Read-after-write: the ledger has not caught up to the `t` the
             // caller asked for.
-            ApiError::AwaitTNotReached { .. } => 408,
+            ApiError::AwaitTNotReached { .. } | ApiError::ReasoningIndexNotReady { .. } => 408,
             ApiError::IndexTimeout(_) => 504,
 
             // 503 + retryable: capacity that clears on its own (the indexer
@@ -854,6 +953,7 @@ impl ApiError {
                 // Only a tracked query flattens a 408.
                 408 => errors::QUERY_CANCELLED,
                 409 => errors::COMMIT_CONFLICT,
+                410 => errors::HISTORY_UNAVAILABLE,
                 // The HTTP body-size cap. An oversized novelty delta is the
                 // other 413, and stays typed end to end so the two carry
                 // distinct codes.
@@ -865,6 +965,8 @@ impl ApiError {
 
             ApiError::GraphNotFound(_) => errors::GRAPH_NOT_FOUND,
             ApiError::CommitNotFound(_) => errors::COMMIT_NOT_FOUND,
+            ApiError::HistoryUnavailable(_) => errors::HISTORY_UNAVAILABLE,
+            ApiError::ReplicaNotCurrent(_) => errors::REPLICA_NOT_CURRENT,
             ApiError::NotFound(msg) => {
                 if msg.contains("Graph source") || msg.contains("graph source") {
                     errors::GRAPH_SOURCE_NOT_FOUND
@@ -876,6 +978,14 @@ impl ApiError {
                 errors::LEDGER_NOT_FOUND
             }
             ApiError::GraphSourceRetracted(_) => errors::GRAPH_SOURCE_RETRACTED,
+            ApiError::GraphSourceSuspended(_) | ApiError::Query(QE::GraphSourceSuspended(_)) => {
+                errors::GRAPH_SOURCE_SUSPENDED
+            }
+            // Not retryable like the commit conflicts below: the writer must
+            // reload. Both precede the `NameService` and `Transact` arms
+            // their errors also match.
+            e if e.is_fenced() => errors::FENCED,
+            e if e.is_lifecycle_conflict() => errors::LIFECYCLE_CONFLICT,
 
             ApiError::NoveltyDeferred { .. } => errors::NOVELTY_DEFERRED,
             ApiError::MaterializePartial { tally, .. } => {
@@ -913,6 +1023,7 @@ impl ApiError {
             ApiError::CypherLower(_) | ApiError::CypherUpdateLower(_) => errors::CYPHER_LOWER,
 
             ApiError::AwaitTNotReached { .. } => errors::READ_AFTER_WRITE_TIMEOUT,
+            ApiError::ReasoningIndexNotReady { .. } => errors::REASONING_INDEX_NOT_READY,
             ApiError::StorageAccessDenied { .. } => errors::STORAGE_ACCESS_DENIED,
             ApiError::CatalogCredentialsNotVended { .. } => errors::CATALOG_CREDENTIALS_NOT_VENDED,
             ApiError::Query(e) => match e {
@@ -974,7 +1085,10 @@ impl ApiError {
 
             ApiError::InvalidLedgerId(_)
             | ApiError::InvalidBranch(_)
-            | ApiError::NameService(fluree_db_nameservice::NameServiceError::InvalidId(_))
+            | ApiError::NameService(
+                fluree_db_nameservice::NameServiceError::InvalidId(_)
+                | fluree_db_nameservice::NameServiceError::TooLarge(_),
+            )
             | ApiError::Ledger(fluree_db_ledger::LedgerError::FutureTime { .. }) => {
                 errors::BAD_REQUEST
             }
@@ -1017,6 +1131,7 @@ impl ApiError {
             ApiError::NameService(_) => errors::NAMESERVICE,
             ApiError::Bm25Builder(_) | ApiError::Bm25Serialize(_) => errors::BM25,
             ApiError::Config(_) | ApiError::LedgerConfig(_) => errors::CONFIG,
+            ApiError::PolicyOverrideRefused { .. } => errors::BAD_REQUEST,
             ApiError::Format(crate::format::FormatError::ResidencyFetch(_)) => errors::STORAGE_READ,
             ApiError::Format(_) => errors::FORMAT,
             // The specific failure stays in the message; this is the umbrella.
@@ -1082,6 +1197,9 @@ pub(crate) fn query_error_status(err: &fluree_db_query::QueryError) -> u16 {
         | QE::CatalogQuotaProjectRequired { .. }
         | QE::HostIdentityRefused { .. }
         | QE::GoogleTokenHostRefused { .. } => 403,
+        // The source indexes nothing until it is recreated over the new
+        // ledger: a state conflict, as for the `ApiError` form.
+        QE::GraphSourceSuspended(_) => 409,
         QE::GoogleTokenExchange { status, .. } => google_token_exchange_status(*status),
         // Registration-time configuration the caller supplied.
         QE::GoogleCredentialsInvalid(_) => 400,
@@ -1189,7 +1307,7 @@ mod tests {
     /// Distinct `ApiError` variants `every_variant` must cover. Adding a
     /// variant breaks the match in `every_variant`; give it a row there and
     /// count it here.
-    const VARIANTS: usize = 49
+    const VARIANTS: usize = 54
         + cfg!(feature = "vector") as usize
         + cfg!(feature = "credential") as usize
         + 2 * cfg!(feature = "iceberg") as usize;
@@ -1263,6 +1381,11 @@ mod tests {
             ),
             (
                 ApiError::NameService(NSE::InvalidId("a@b".into())),
+                400,
+                BAD_REQUEST,
+            ),
+            (
+                ApiError::NameService(NSE::TooLarge("x".into())),
                 400,
                 BAD_REQUEST,
             ),
@@ -1456,6 +1579,16 @@ mod tests {
             ),
             (ApiError::GraphNotFound("g".into()), 404, GRAPH_NOT_FOUND),
             (ApiError::CommitNotFound("c".into()), 404, COMMIT_NOT_FOUND),
+            (
+                ApiError::HistoryUnavailable("h".into()),
+                410,
+                HISTORY_UNAVAILABLE,
+            ),
+            (
+                ApiError::ReplicaNotCurrent("r".into()),
+                503,
+                REPLICA_NOT_CURRENT,
+            ),
             (ApiError::http(404, "x"), 404, NOT_FOUND),
             (
                 ApiError::Indexer(IE::LedgerNotFound("db".into())),
@@ -1474,6 +1607,14 @@ mod tests {
                 },
                 408,
                 READ_AFTER_WRITE_TIMEOUT,
+            ),
+            (
+                ApiError::ReasoningIndexNotReady {
+                    ledger_id: "db:main".into(),
+                    t: 3,
+                },
+                408,
+                REASONING_INDEX_NOT_READY,
             ),
             (conflict(), 409, COMMIT_CONFLICT),
             (
@@ -1522,6 +1663,32 @@ mod tests {
                 GRAPH_SOURCE_NOT_A_GRAPH,
             ),
             (ApiError::BranchConflict("x".into()), 409, COMMIT_CONFLICT),
+            (
+                ApiError::GraphSourceSuspended("x".into()),
+                409,
+                GRAPH_SOURCE_SUSPENDED,
+            ),
+            (
+                ApiError::Query(QE::GraphSourceSuspended("x".into())),
+                409,
+                GRAPH_SOURCE_SUSPENDED,
+            ),
+            (ApiError::NameService(NSE::fenced("db:main")), 409, FENCED),
+            (
+                ApiError::Transact(TE::Nameservice(NSE::fenced("db:main"))),
+                409,
+                FENCED,
+            ),
+            (
+                ApiError::NameService(NSE::conflict("'db' is being restored")),
+                409,
+                LIFECYCLE_CONFLICT,
+            ),
+            (
+                ApiError::Transact(TE::Nameservice(NSE::conflict("'db' is being restored"))),
+                409,
+                LIFECYCLE_CONFLICT,
+            ),
             (ApiError::ledger_exists("db"), 409, LEDGER_EXISTS),
             (
                 ApiError::StorageInUse {
@@ -1671,6 +1838,14 @@ mod tests {
             ),
             (ApiError::IndexTimeout(1), 504, INDEX_TIMEOUT),
             (
+                ApiError::PolicyOverrideRefused {
+                    options: vec!["default-allow"],
+                    control: "names no f:overrideControl",
+                },
+                400,
+                BAD_REQUEST,
+            ),
+            (
                 ApiError::Query(QE::MemoryBudgetExceeded {
                     used_bytes: 2,
                     budget_bytes: 1,
@@ -1700,6 +1875,7 @@ mod tests {
                 | ApiError::Core(_)
                 | ApiError::Json(_)
                 | ApiError::Config(_)
+                | ApiError::PolicyOverrideRefused { .. }
                 | ApiError::LedgerConfig(_)
                 | ApiError::ConfigUnavailable(_)
                 | ApiError::MaterializeMemoryBudget { .. }
@@ -1707,12 +1883,15 @@ mod tests {
                 | ApiError::Format(_)
                 | ApiError::Drop(_)
                 | ApiError::GraphSourceRetracted(_)
+                | ApiError::GraphSourceSuspended(_)
                 | ApiError::InvalidBranch(_)
                 | ApiError::InvalidLedgerId(_)
                 | ApiError::BranchConflict(_)
                 | ApiError::NotFound(_)
                 | ApiError::GraphNotFound(_)
                 | ApiError::CommitNotFound(_)
+                | ApiError::HistoryUnavailable(_)
+                | ApiError::ReplicaNotCurrent(_)
                 | ApiError::LedgerExists(_)
                 | ApiError::NoveltyDeferred { .. }
                 | ApiError::MaterializePartial { .. }
@@ -1724,6 +1903,7 @@ mod tests {
                 | ApiError::IndexingDisabled
                 | ApiError::StorageInUse { .. }
                 | ApiError::AwaitTNotReached { .. }
+                | ApiError::ReasoningIndexNotReady { .. }
                 | ApiError::CommitContention { .. }
                 | ApiError::ReindexConflict { .. }
                 | ApiError::Policy(_)
@@ -1766,6 +1946,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A create, drop, restore or purge another one got to first is a
+    /// retryable conflict, not a server fault.
+    #[test]
+    fn lifecycle_conflicts_are_409() {
+        let e = ApiError::from(fluree_db_nameservice::NameServiceError::conflict(
+            "'mydb' is being restored",
+        ));
+        assert!(e.is_lifecycle_conflict());
+        assert_eq!(e.status_code(), 409);
     }
 
     #[test]

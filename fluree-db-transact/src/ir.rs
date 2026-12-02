@@ -163,6 +163,15 @@ pub struct Txn {
     /// named graphs.
     pub update_where_names_ledger_default: bool,
 
+    /// The variables the cells of a DELETE WHERE's collections lowered to.
+    /// Staging reads the WHERE triples naming them in SPARQL's view of lists
+    /// (`fluree_db_query::list_view::rewrite_cells`), so a collection matches
+    /// a compact list as its owner edge and cells, and a list stored as its
+    /// triples as those triples. A compact list a collection matched is
+    /// deleted whole (`crate::matched_lists::MatchedLists`). Empty for every
+    /// other transaction.
+    pub collection_cells: Vec<VarId>,
+
     /// Transaction options
     pub opts: TxnOpts,
 
@@ -329,6 +338,7 @@ impl Txn {
             update_where_default_graph_iris: None,
             update_where_named_graphs: None,
             update_where_names_ledger_default: false,
+            collection_cells: Vec::new(),
             opts: TxnOpts::default(),
             vars: VarRegistry::new(),
             txn_meta: Vec::new(),
@@ -548,6 +558,10 @@ pub struct TripleTemplate {
     /// on one subject and predicate apart (see [`crate::lists`]).
     pub list_id: Option<u32>,
 
+    /// Whether the list holds lists: `list_index` is then a leaf's position
+    /// in its tree ([`fluree_db_core::list_index::Leaf`]).
+    pub list_nested: bool,
+
     /// The graph this template writes to.
     pub graph: TemplateGraph,
 }
@@ -562,6 +576,7 @@ impl TripleTemplate {
             dtc: None,
             list_index: None,
             list_id: None,
+            list_nested: false,
             graph: TemplateGraph::Default,
         }
     }
@@ -706,6 +721,7 @@ impl GraphScope {
         dtc: Option<DatatypeConstraint>,
         list_index: Option<i32>,
         list_id: Option<u32>,
+        list_nested: bool,
     ) {
         let anchor = match (&self.graph, &predicate) {
             (TemplateGraph::Default, _) => None,
@@ -724,6 +740,7 @@ impl GraphScope {
             dtc,
             list_index,
             list_id,
+            list_nested,
             graph: self.graph.clone(),
         });
         if let (Some(reifier), Some(graph)) = (anchor_subject, anchor) {
@@ -737,6 +754,7 @@ impl GraphScope {
                 dtc: None,
                 list_index: None,
                 list_id: None,
+                list_nested: false,
                 graph: self.graph.clone(),
             });
         }
@@ -809,6 +827,20 @@ pub enum TemplateTerm {
 
     /// Blank node (will be skolemized to a Sid during flake generation)
     BlankNode(String),
+
+    /// An RDF 1.2 triple term, its positions resolved per solution; only an
+    /// object position takes one.
+    TripleTerm(Box<TemplateTripleTerm>),
+}
+
+/// The positions of a [`TemplateTerm::TripleTerm`], with the object's
+/// datatype or language tag when the template declares one.
+#[derive(Debug, Clone)]
+pub struct TemplateTripleTerm {
+    pub s: TemplateTerm,
+    pub p: TemplateTerm,
+    pub o: TemplateTerm,
+    pub dtc: Option<fluree_db_core::DatatypeConstraint>,
 }
 
 impl TemplateTerm {
@@ -826,6 +858,18 @@ impl TemplateTerm {
     pub fn is_bound(&self) -> bool {
         !self.is_var()
     }
+
+    /// This term, or each position of a triple term, recursively.
+    pub fn for_each_leaf<'a>(&'a self, f: &mut impl FnMut(&'a TemplateTerm)) {
+        match self {
+            TemplateTerm::TripleTerm(t) => {
+                for term in [&t.s, &t.p, &t.o] {
+                    term.for_each_leaf(f);
+                }
+            }
+            leaf => f(leaf),
+        }
+    }
 }
 
 /// Inline VALUES bindings for initial solutions
@@ -835,13 +879,27 @@ pub struct InlineValues {
     pub vars: Vec<VarId>,
 
     /// Rows of values (each row has same length as vars)
-    pub rows: Vec<Vec<TemplateTerm>>,
+    pub rows: Vec<Vec<ValuesCell>>,
 }
 
 impl InlineValues {
     /// Create new inline values
-    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<TemplateTerm>>) -> Self {
+    pub fn new(vars: Vec<VarId>, rows: Vec<Vec<ValuesCell>>) -> Self {
         Self { vars, rows }
+    }
+}
+
+/// A VALUES cell: its term, and the datatype or language tag its value
+/// object names, which the term's value alone cannot carry.
+#[derive(Debug, Clone)]
+pub struct ValuesCell {
+    pub term: TemplateTerm,
+    pub dtc: Option<DatatypeConstraint>,
+}
+
+impl From<TemplateTerm> for ValuesCell {
+    fn from(term: TemplateTerm) -> Self {
+        Self { term, dtc: None }
     }
 }
 
@@ -894,6 +952,12 @@ pub struct TxnOpts {
     /// the transaction JSON, defaulting to `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_compact_iri: Option<bool>,
+
+    /// Require well-formed JSON-LD IRIs, resolved datatypes and language tags.
+    /// Reject unmapped properties and classes and string contexts.
+    /// Overrides the transaction body's `opts.rejectUnmappedTerms` (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reject_unmapped_terms: Option<bool>,
 
     /// LPG-style edge-annotation lifecycle: when `Some(true)`, the
     /// cascade that fires on a base-edge retract also retracts the

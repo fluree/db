@@ -8,7 +8,7 @@ pub mod inline;
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
-use crate::error::Result;
+use crate::error::{QueryError, Result};
 use crate::sort::SortSpec;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -32,8 +32,9 @@ pub struct CountGroup {
 pub struct RowFact {
     /// The matched object, when the pattern's object is a constant literal.
     pub object: Option<Binding>,
-    /// The list position, when the fact is a list item.
-    pub list_index: Option<u32>,
+    /// The list place (list and position, packed as
+    /// [`fluree_db_core::list_index::pack`]), when the fact is a list item.
+    pub list_index: Option<u64>,
 }
 
 /// Query execution operator
@@ -229,6 +230,28 @@ pub trait Operator: Send + Sync {
         Vec::new()
     }
 
+    /// The children [`Self::plan_children`] lists, in its order, for
+    /// `EXPLAIN ANALYZE` to wrap before the tree runs
+    /// ([`crate::analyze`]). An operator that lists a child it cannot hand
+    /// out here leaves it measured as part of itself. Default: none.
+    fn children_mut(&mut self) -> Vec<&mut BoxedOperator> {
+        Vec::new()
+    }
+
+    /// Attach the planner's [`StepEstimate`](crate::plan_node::StepEstimate)
+    /// for the join step this operator implements, for `EXPLAIN` to report.
+    /// Explain-only: it never changes [`Self::estimated_rows`] or any
+    /// decision. Returns whether the operator keeps it. Default: it does not.
+    fn set_step_estimate(&mut self, _estimate: crate::plan_node::StepEstimate) -> bool {
+        false
+    }
+
+    /// Whether this is an `EXPLAIN ANALYZE` wrapper, measured already.
+    #[doc(hidden)]
+    fn is_profiled(&self) -> bool {
+        false
+    }
+
     /// Render this operator (and, recursively, its children) as a [`PlanNode`].
     /// Provided — operators customize via `op_name`/`plan_details`/`plan_children`.
     fn describe(&self) -> crate::plan_node::PlanNode {
@@ -318,4 +341,25 @@ pub fn trim_batch(out_schema: &Option<Arc<[VarId]>>, batch: Batch) -> Option<Bat
         Some(schema) => Some(batch.retain(Arc::clone(schema))),
         None => Some(batch),
     }
+}
+
+/// Count an operator to exhaustion, preferring its `drain_count`
+/// (count-only, no binding materialization) and falling back to a streaming
+/// `next_batch` row count when the operator declines count-only mode.
+pub(crate) async fn count_operator(
+    op: &mut dyn Operator,
+    ctx: &ExecutionContext<'_>,
+) -> Result<u64> {
+    if let Some(n) = op.drain_count(ctx).await? {
+        return Ok(n);
+    }
+    let mut n: u64 = 0;
+    while let Some(batch) = op.next_batch(ctx).await? {
+        ctx.check_cancelled()?;
+        n = n
+            .checked_add(batch.len() as u64)
+            .ok_or_else(|| QueryError::execution("COUNT(*) overflow while counting operator"))?;
+    }
+    ctx.check_cancelled()?;
+    Ok(n)
 }

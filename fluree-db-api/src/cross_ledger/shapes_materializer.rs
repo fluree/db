@@ -196,6 +196,7 @@ pub(super) async fn materialize_shapes(
             resolved_t,
             commit_id: head.commit_id.clone(),
         },
+        model_instance: m_db.instance_bits,
         triples,
     })
 }
@@ -330,5 +331,6 @@ fn flake_value_to_lexical(
                 ),
             });
         }
+        FlakeValue::TripleTerm(_) => o.to_string(),
     })
 }

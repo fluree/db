@@ -14,7 +14,7 @@ from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal as _Literal, TypeVar, Union
 
-from fluree import _fluree
+from fluree import _fluree, _rdf
 from fluree._cypher import _table
 from fluree._frames import _rows_document
 from fluree._params import _cypher_params, _params, _sparql_params
@@ -39,7 +39,7 @@ from fluree._records import (
     _validation_report,
 )
 from fluree._results import Result, RowStream
-from fluree._terms import IRI, to_python
+from fluree._terms import IRI, to_python, trusted_iri
 from fluree._sources import (
     Auth,
     AzureServicePrincipal,
@@ -79,6 +79,7 @@ Language = _Literal["sparql", "cypher", "jsonld"]
 SelectLanguage = _Literal["sparql", "cypher"]
 SqlDialect = _Literal["trino", "postgres", "mysql", "sqlite"]
 MergeStrategy = _Literal["take-both", "abort", "take-source", "take-branch"]
+ListStorage = _Literal["compact", "rdf"]
 RebaseStrategy = _Literal["take-both", "abort", "take-source", "take-branch", "skip"]
 RevertStrategy = _Literal["abort", "take-source", "take-branch"]
 CommitRef = Union[int, str, Commit]
@@ -165,14 +166,25 @@ class Connection:
         nothing."""
         self._native.close()
 
-    def create(self, ledger: str, *, source: str | os.PathLike[str] | None = None) -> Ledger:
+    def create(
+        self,
+        ledger: str,
+        *,
+        source: str | os.PathLike[str] | None = None,
+        lists: ListStorage = "compact",
+    ) -> Ledger:
         """Create a ledger, optionally bulk-loading RDF files into it.
 
         ``source`` is a file or a directory of Turtle, TriG, N-Triples,
         N-Quads, or JSON-LD files.
+
+        ``lists`` is how the ledger stores lists, fixed for its life:
+        ``"compact"`` (the default) or ``"rdf"``, each list as its
+        ``rdf:first``/``rdf:rest`` triples. A bulk load cannot create a
+        ledger of RDF lists yet.
         """
         src = None if source is None else Path(source)
-        return Ledger(self, self._native.create(ledger, src))
+        return Ledger(self, self._native.create(ledger, src, lists))
 
     def ledger(self, ledger: str) -> Ledger:
         """An existing ledger. Raises :class:`NotFoundError` if there is none."""
@@ -1160,7 +1172,7 @@ class Ledger:
         self._require_unrestricted("graphs")
         system = {"urn:default", f"urn:fluree:{self._id}#txn-meta", self._config_graph}
         named = self.info()["ledger"]["named-graphs"]
-        return [IRI(g["iri"]) for g in named if g["iri"] not in system]
+        return [trusted_iri(g["iri"]) for g in named if g["iri"] not in system]
 
     def drop_graph(self, graph: str) -> Commit:
         """Drop named graph ``graph`` (its full IRI) in one commit, as SPARQL
@@ -1830,6 +1842,10 @@ def _json_query(query: Query) -> Any:
 
 
 def _rdf_payload(data: Data, format: Format | None) -> tuple[str, Any]:
+    if _rdf.is_quads(data):
+        if format is not None:
+            raise InvalidRequestError(f"a list of quads is RDF, not {format}")
+        return "turtle", _rdf.ledger_trig(data)
     if isinstance(data, os.PathLike):
         path = Path(data)
         if format is None:

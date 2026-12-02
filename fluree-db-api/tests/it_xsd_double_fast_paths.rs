@@ -71,7 +71,7 @@ async fn reindex(fluree: &Fluree, ledger_id: &str) {
 
 /// Every value indexed.
 async fn indexed(fluree: &Fluree) -> &'static str {
-    let ledger_id = "double-fast-paths:indexed";
+    let ledger_id = "double-fast-paths-indexed:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     insert(fluree, ledger_id, FINITE).await;
     insert(fluree, ledger_id, SPECIAL).await;
@@ -84,7 +84,7 @@ async fn indexed(fluree: &Fluree) -> &'static str {
 
 /// The finite values indexed, the special values in novelty over the index.
 async fn overlay(fluree: &Fluree) -> &'static str {
-    let ledger_id = "double-fast-paths:overlay";
+    let ledger_id = "double-fast-paths-overlay:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     insert(fluree, ledger_id, FINITE).await;
     reindex(fluree, ledger_id).await;

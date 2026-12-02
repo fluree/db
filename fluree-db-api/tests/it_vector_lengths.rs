@@ -471,10 +471,12 @@ async fn unloaded(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
         .await
         .unwrap()
         .expect("ledger record");
-    let ledger =
-        fluree_db_api::LedgerState::load_with_store(fluree.content_store(ledger_id), record)
-            .await
-            .expect("load without the store");
+    let ledger = fluree_db_api::LedgerState::load_with_store(
+        fluree.content_store(&record.storage_namespace()),
+        record,
+    )
+    .await
+    .expect("load without the store");
     assert!(ledger.index_t() > 0 && ledger.snapshot.range_provider.is_none());
     ledger
 }
@@ -750,10 +752,13 @@ async fn line_commits(fluree: &MemoryFluree, ledger_id: &str) -> Vec<PushedCommi
     for cid in &plan.lineage {
         let bytes = store.get(cid).await.unwrap();
         let txn_blob = match read_commit(&bytes).unwrap().txn {
-            Some(txn) => Some((txn.to_string(), store.get(&txn).await.unwrap())),
+            Some(txn) => Some((txn.to_string(), store.get(&txn).await.unwrap().into())),
             None => None,
         };
-        out.push(PushedCommit { bytes, txn_blob });
+        out.push(PushedCommit {
+            bytes: bytes.into(),
+            txn_blob,
+        });
     }
     out
 }
@@ -775,6 +780,7 @@ async fn push(
             .collect::<HashMap<_, _>>(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        ..Default::default()
     };
     let index_config = IndexConfig {
         reindex_min_bytes: 100_000,
@@ -936,14 +942,13 @@ async fn bulk_import_keeps_one_length() {
         msg,
         "<http://example.org/embedding>: vector dims mismatch: expected 3, got 2"
     );
-    // A refused import publishes nothing: the ledger has no commits.
-    assert_eq!(
-        fluree
-            .ledger("vector-lengths-import-two:main")
+    // A refused import publishes nothing: the ledger never becomes visible.
+    assert!(
+        !fluree
+            .ledger_exists("vector-lengths-import-two:main")
             .await
-            .unwrap()
-            .t(),
-        0
+            .unwrap(),
+        "a refused import must not leave a ledger behind"
     );
 
     let msg = import_refused(

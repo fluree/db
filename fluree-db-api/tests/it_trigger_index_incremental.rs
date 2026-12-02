@@ -25,7 +25,7 @@ async fn trigger_index_second_run_uses_incremental_not_full_rebuild() {
     // Use tiny leaflets/leaves so we can get multi-leaf indexes with small data.
     let indexer_cfg = IndexerConfig::small()
         .with_leaflet_rows(10)
-        .with_leaflets_per_leaf(2)
+        .with_leaf_rows(20)
         .with_incremental_enabled(true)
         .with_incremental_max_commits(10_000);
 
@@ -39,7 +39,7 @@ async fn trigger_index_second_run_uses_incremental_not_full_rebuild() {
     local
         .run_until(async move {
             let ledger_id = "it/trigger-index-incremental:main";
-            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id);
+            let mut ledger = support::genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
             // Seed enough facts to force multiple leaf files under the tiny leaf sizing.
             // 120 subjects × 1 property => 120 facts => ~6 leaves per order (20 rows per leaf).
@@ -119,7 +119,7 @@ async fn trigger_index_second_run_uses_incremental_not_full_rebuild() {
             assert_ne!(root1, root2, "root CID should change after update");
 
             // Sanity: both roots decode as IndexRoot and the second root remains queryable.
-            let cs = fluree.content_store(ledger_id);
+            let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
             let bytes1 = cs.get(&root1).await.expect("root1 bytes");
             let bytes2 = cs.get(&root2).await.expect("root2 bytes");
             let v1 = fluree_db_binary_index::format::index_root::IndexRoot::decode(&bytes1)
@@ -156,9 +156,9 @@ async fn trigger_index_second_run_uses_incremental_not_full_rebuild() {
             let p_amount_b = find_p_id(&v1, amount_b_iri);
 
             let numbig_cid = |root: &fluree_db_binary_index::format::index_root::IndexRoot,
-                              g_id: u16,
+                              g_id: fluree_db_core::GraphId,
                               p_id: u32|
-             -> fluree_db_core::ContentId {
+             -> Vec<fluree_db_core::ContentId> {
                 let ga = root
                     .graph_arenas
                     .iter()
@@ -166,8 +166,8 @@ async fn trigger_index_second_run_uses_incremental_not_full_rebuild() {
                     .unwrap_or_else(|| panic!("missing graph_arenas entry for g_id={g_id}"));
                 ga.numbig
                     .iter()
-                    .find(|(pid, _)| *pid == p_id)
-                    .map(|(_, cid)| cid.clone())
+                    .find(|nb| nb.p_id == p_id)
+                    .map(|nb| nb.cids().cloned().collect())
                     .unwrap_or_else(|| {
                         panic!("missing numbig arena for g_id={g_id}, p_id={p_id} (predicate likely not parsed as BigInt/Decimal)")
                     })

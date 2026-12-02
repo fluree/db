@@ -3,7 +3,6 @@
 //! `StatsView` provides O(1) lookups of property and class statistics,
 //! built from `IndexStats` at query time.
 
-use crate::annotation_index::AnnotationStats;
 use crate::db::LedgerSnapshot;
 use crate::ids::{GraphId, RuntimePredicateId};
 use crate::index_stats::{ClassStatEntry, IndexStats};
@@ -13,7 +12,8 @@ use crate::value_id::ValueTypeTag;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Resolves a query-side IRI to the `Sid` that `IndexStats` is keyed by.
+/// Resolves an IRI to the `Sid` that `IndexStats` is keyed by: the indexer
+/// keys the stats with it and the planner reads them with it.
 ///
 /// Must stay equivalent to [`LedgerSnapshot::encode_iri`], including its
 /// fallbacks for an IRI whose prefix has no code.
@@ -37,6 +37,30 @@ impl StatsIriEncoder {
             split_mode: snapshot.ns_split_mode(),
             table_full: table_full(snapshot.namespaces()),
         }
+    }
+
+    /// Build an encoder from a namespace table (code -> prefix) and the
+    /// ledger's split mode.
+    pub fn from_namespace_codes<'a>(
+        codes: impl IntoIterator<Item = (&'a u16, &'a String)>,
+        split_mode: NsSplitMode,
+    ) -> Self {
+        Self {
+            reverse: Arc::new(
+                codes
+                    .into_iter()
+                    .map(|(&code, prefix)| (prefix.clone(), code))
+                    .collect(),
+            ),
+            split_mode,
+            table_full: false,
+        }
+    }
+
+    /// [`Self::encode`] as the `(namespace code, name)` pair a root stores.
+    pub fn encode_parts(&self, iri: &str) -> (u16, String) {
+        let sid = self.encode(iri);
+        (sid.namespace_code, sid.name.to_string())
     }
 
     /// Encode an IRI to the SID the stats tables are keyed by.
@@ -108,7 +132,23 @@ pub struct StatsView {
     /// query stats-cache builder; defaults `false` so any caller that does not
     /// explicitly vouch for current-state exactness never triggers elision.
     pub class_coverage_trustworthy: bool,
+    /// Inner predicate SID -> live `rdf:reifies` links whose triple term has
+    /// it. `None` when the stats carry no link counts.
+    pub links: Option<HashMap<Sid, u64>>,
+    /// Predicate SID -> live rows per object value, ledger-wide, for the
+    /// predicates every graph of which holds a value table. Estimates only:
+    /// the tables are the published index's, and novelty is not netted
+    /// against them. Values that decode equal (`"1"^^xsd:int` and
+    /// `"1"^^xsd:integer`) share one count.
+    pub value_counts: Option<Arc<ValueCountsByPredicate>>,
+    /// Property SID -> the `rdf:type` facts per fact of the property
+    /// ([`TypesPerSubjectEdge`]). Empty unless the builder attaches the class
+    /// tables it is derived from; derived on first read.
+    pub types_per_subject_edge: TypesPerSubjectEdge,
 }
+
+/// See [`StatsView::value_counts`].
+pub type ValueCountsByPredicate = HashMap<Sid, HashMap<crate::value::FlakeValue, u64>>;
 
 /// Per-property statistics within a graph, keyed by numeric IDs.
 #[derive(Debug, Clone)]
@@ -142,6 +182,199 @@ pub struct PropertyStatData {
     pub ndv_values: u64,
     /// Estimated number of distinct subjects using this property (from HLL)
     pub ndv_subjects: u64,
+}
+
+/// A property's `rdf:type` facts per fact: its flakes counted once for each
+/// class their subject is an instance of, over its flakes. The average number
+/// of types of a subject reached through one of its edges, untyped subjects
+/// counting zero ([`derive_types_per_subject_edge`]). Read through whatever
+/// source the view's builder attaches; empty when none is.
+#[derive(Clone, Default)]
+pub struct TypesPerSubjectEdge(Option<Arc<dyn TypesPerSubjectEdgeSource>>);
+
+/// Where a [`TypesPerSubjectEdge`] reads its ratios: the live index root's,
+/// derived once there, or ratios already known.
+pub trait TypesPerSubjectEdgeSource: Send + Sync {
+    /// `property`'s ratio; `None` where it is unknown.
+    fn ratio(&self, property: &Sid) -> Option<f64>;
+}
+
+impl TypesPerSubjectEdgeSource for HashMap<Sid, f64> {
+    fn ratio(&self, property: &Sid) -> Option<f64> {
+        self.get(property).copied()
+    }
+}
+
+impl TypesPerSubjectEdge {
+    /// Ratios read from `source`.
+    pub fn from_source(source: Arc<dyn TypesPerSubjectEdgeSource>) -> Self {
+        Self(Some(source))
+    }
+
+    /// Ratios already known.
+    pub fn from_ratios(ratios: HashMap<Sid, f64>) -> Self {
+        Self(Some(Arc::new(ratios)))
+    }
+
+    /// `property`'s ratio; `None` where it is unknown.
+    pub fn get(&self, property: &Sid) -> Option<f64> {
+        self.0.as_deref()?.ratio(property)
+    }
+}
+
+impl std::fmt::Debug for TypesPerSubjectEdge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TypesPerSubjectEdge")
+            .field(&self.0.as_ref().map(|_| "attached"))
+            .finish()
+    }
+}
+
+/// [`TypesPerSubjectEdge`]'s ratios for `stats`, with `predicate_sids` naming
+/// each predicate id. A property with facts in a graph without a class table
+/// (class tracking off there, or a system graph whose classes a build leaves
+/// out) has no ratio: its subjects' types there are unknown. A graph without
+/// facts of the property changes nothing.
+///
+/// Read from the published ledger-wide tables, the union of every graph's
+/// class table over the property totals, so only graphs without a class table
+/// are visited; [`derive_types_per_subject_edge_by_graph`] when those tables
+/// are missing.
+pub fn derive_types_per_subject_edge(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    let (Some(classes), Some(properties), Some(graphs)) = (
+        stats.classes.as_deref(),
+        stats.properties.as_deref(),
+        stats.graphs.as_deref(),
+    ) else {
+        return derive_types_per_subject_edge_by_graph(stats, predicate_sids);
+    };
+    let untabled = if stats.class_placement.detail_in_store() {
+        // The statistics store holds a table for every graph but the system
+        // graphs, empty or not, and none of them is here.
+        properties_in(
+            graphs
+                .iter()
+                .filter(|g| !crate::graph_registry::drop_may_take(g.g_id)),
+            predicate_sids,
+        )
+    } else {
+        untabled_properties(graphs, predicate_sids)
+    };
+    let mut typed: HashMap<&Sid, u64> = HashMap::new();
+    for usage in classes.iter().flat_map(|c| &c.properties) {
+        *typed.entry(&usage.property_sid).or_insert(0) +=
+            usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+    }
+    properties
+        .iter()
+        .filter(|p| p.count > 0)
+        .map(|p| (Sid::new(p.sid.0, &p.sid.1), p.count))
+        .filter(|(sid, _)| !untabled.contains(sid))
+        .map(|(sid, count)| {
+            let typed = typed.get(&sid).copied().unwrap_or(0);
+            (sid, typed as f64 / count as f64)
+        })
+        .collect()
+}
+
+/// [`derive_types_per_subject_edge`] graph by graph: each graph's class table
+/// against that graph's own count of the property, then pooled.
+pub fn derive_types_per_subject_edge_by_graph(
+    stats: &IndexStats,
+    predicate_sids: &[Sid],
+) -> HashMap<Sid, f64> {
+    types_per_subject_edge(stats, predicate_sids)
+}
+
+/// The properties with facts in a graph that has no class table.
+fn untabled_properties<'a>(
+    graphs: &[crate::index_stats::GraphStatsEntry],
+    predicate_sids: &'a [Sid],
+) -> std::collections::HashSet<&'a Sid> {
+    properties_in(
+        graphs.iter().filter(|g| g.classes.is_none()),
+        predicate_sids,
+    )
+}
+
+/// The properties with facts in `graphs`.
+fn properties_in<'a, 'g>(
+    graphs: impl Iterator<Item = &'g crate::index_stats::GraphStatsEntry>,
+    predicate_sids: &'a [Sid],
+) -> std::collections::HashSet<&'a Sid> {
+    graphs
+        .flat_map(|g| g.properties.iter())
+        .filter(|p| p.count > 0)
+        .filter_map(|p| predicate_sids.get(p.p_id as usize))
+        .collect()
+}
+
+/// See [`derive_types_per_subject_edge_by_graph`].
+fn types_per_subject_edge(stats: &IndexStats, predicate_sids: &[Sid]) -> HashMap<Sid, f64> {
+    let mut typed: HashMap<&Sid, u64> = HashMap::new();
+    let mut facts: HashMap<&Sid, u64> = HashMap::new();
+    let graphs = stats.graphs.as_deref().unwrap_or_default();
+    // Per-graph tables in the statistics store, none here: the union, which
+    // forgetting a graph takes its table out of, over the graphs left.
+    if let Some(union) = stats
+        .classes
+        .as_deref()
+        .filter(|_| stats.class_placement.detail_in_store())
+    {
+        let untabled = properties_in(
+            graphs
+                .iter()
+                .filter(|g| !crate::graph_registry::drop_may_take(g.g_id)),
+            predicate_sids,
+        );
+        for p in graphs
+            .iter()
+            .flat_map(|g| g.properties.iter())
+            .filter(|p| p.count > 0)
+        {
+            if let Some(sid) = predicate_sids.get(p.p_id as usize) {
+                *facts.entry(sid).or_insert(0) += p.count;
+            }
+        }
+        for usage in union.iter().flat_map(|c| &c.properties) {
+            *typed.entry(&usage.property_sid).or_insert(0) +=
+                usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+        }
+        return facts
+            .into_iter()
+            .filter(|(sid, _)| !untabled.contains(sid))
+            .map(|(sid, count)| {
+                let typed = typed.get(sid).copied().unwrap_or(0);
+                (sid.clone(), typed as f64 / count as f64)
+            })
+            .collect();
+    }
+    let untabled = untabled_properties(graphs, predicate_sids);
+    for graph in graphs {
+        let Some(classes) = graph.classes.as_deref() else {
+            continue;
+        };
+        for p in graph.properties.iter().filter(|p| p.count > 0) {
+            if let Some(sid) = predicate_sids.get(p.p_id as usize) {
+                *facts.entry(sid).or_insert(0) += p.count;
+            }
+        }
+        for usage in classes.iter().flat_map(|c| &c.properties) {
+            *typed.entry(&usage.property_sid).or_insert(0) +=
+                usage.datatypes.iter().map(|&(_, n)| n).sum::<u64>();
+        }
+    }
+    facts
+        .into_iter()
+        .filter(|(sid, _)| !untabled.contains(sid))
+        .map(|(sid, count)| {
+            let typed = typed.get(sid).copied().unwrap_or(0);
+            (sid.clone(), typed as f64 / count as f64)
+        })
+        .collect()
 }
 
 impl StatsView {
@@ -245,6 +478,13 @@ impl StatsView {
             }
         }
 
+        view.links = stats.links.as_ref().map(|links| {
+            links
+                .iter()
+                .map(|l| (Sid::new(l.sid.0, &l.sid.1), l.count))
+                .collect()
+        });
+
         if let Some(ref graphs) = stats.graphs {
             for g_entry in graphs {
                 let mut prop_map = HashMap::new();
@@ -312,6 +552,37 @@ impl StatsView {
         view.source = Some(Arc::clone(stats));
         view.iri_encoder = Some(StatsIriEncoder::from_snapshot(snapshot));
         view
+    }
+
+    /// Live rows of `p` whose object is `value`, when `p` has value tables
+    /// ([`Self::value_counts_of`]): zero for a value they do not hold. `None`
+    /// when `p` has none.
+    pub fn value_count(&self, p: &Sid, value: &crate::value::FlakeValue) -> Option<u64> {
+        let counts = self.value_counts_of(p)?;
+        Some(counts.get(value).copied().unwrap_or(0))
+    }
+
+    /// `p`'s value tables, unless novelty has grown `p` well past the rows
+    /// they count. The tables are the published index's, so a value written
+    /// in bulk since would read as no rows: past a quarter more rows than
+    /// they count, `p` is estimated without them.
+    pub fn value_counts_of(&self, p: &Sid) -> Option<&HashMap<crate::value::FlakeValue, u64>> {
+        let counts = self.value_counts.as_deref()?.get(p)?;
+        if let Some(property) = self.get_property(p) {
+            let tabled: u64 = counts.values().sum();
+            if property.count > tabled.saturating_add(tabled / 4) {
+                return None;
+            }
+        }
+        Some(counts)
+    }
+
+    /// Live `rdf:reifies` links whose triple term has inner predicate `p`;
+    /// `None` when the stats carry no link counts.
+    pub fn link_count(&self, p: &Sid) -> Option<u64> {
+        self.links
+            .as_ref()
+            .map(|links| links.get(p).copied().unwrap_or(0))
     }
 
     /// The per-class stats entry for `class_sid`, by binary search over the
@@ -443,176 +714,6 @@ impl StatsView {
     pub fn has_graph_stats(&self) -> bool {
         !self.graph_properties.is_empty()
     }
-
-    /// Overlay arena-derived statistics for the seven `f:reifies*`
-    /// system predicates onto this view, using the per-slot NDV
-    /// counters tracked by the arena builder.
-    ///
-    /// When a snapshot's `annotation_index` is present, the arena's
-    /// live counters are a more accurate source for `f:reifies*`
-    /// predicate cardinality than the generic `IndexStats.properties`
-    /// HLL, because:
-    ///
-    /// - `IndexStats.count` mixes asserts and retracts; the arena
-    ///   counters are live-only.
-    /// - On freshly-indexed ledgers the property stats may be stale
-    ///   or absent, but the arena counters are always current.
-    ///
-    /// **Required slots** (`f:reifiesSubject`, `f:reifiesPredicate`,
-    /// `f:reifiesObject`): every live `(edge, ann)` pair contributes
-    /// exactly one row, so `count = live_attachment_pairs`. Under
-    /// the v1 single-target-per-ann invariant
-    /// `live_attachment_pairs == distinct_annotations`, but a legacy
-    /// or replayed-from-corrupt-history ledger can have one ann SID
-    /// attached to multiple edges, in which case the pair count is
-    /// the right denominator. `ndv_subjects = distinct_annotations`
-    /// (the row's subject is the ann SID; even with multi-target
-    /// the distinct subject set is still the ann SIDs).
-    /// `ndv_values` uses the per-slot NDV
-    /// (`distinct_reified_subjects`, `_predicates`, `_objects`)
-    /// when available. Older arena roots were written before
-    /// per-slot NDVs were tracked and report `0` for those fields;
-    /// in that case we fall back to `ndv_values = 1` (the safe
-    /// upper bound — the planner sees every `BoundObject` probe as
-    /// a scan, which is conservative but not wrong).
-    ///
-    /// **Optional slots** (`f:reifiesGraph`, `f:reifiesLang`,
-    /// `f:reifiesListIndex`): synthesized **only when their per-slot
-    /// row count is non-zero**. The row count (e.g.
-    /// `reifies_graph_rows`) is the number of live `(edge, ann)`
-    /// pairs whose edge carries that slot — usually strictly less
-    /// than `live_attachment_pairs`, and equal to the per-slot
-    /// distinct ann SID count under the v1 single-target
-    /// invariant. The multi-target anomaly can push it above
-    /// `distinct_annotations` (one ann SID with many graph edges).
-    /// `ndv_subjects` uses the per-slot ann-SID count
-    /// (`distinct_<slot>_anns`) when available, falling back to
-    /// `min(rows, distinct_annotations)` for older arena roots that
-    /// predate the per-slot counters. When the row count is zero
-    /// (older arenas with default-zeroed fields, or workloads that
-    /// never use that slot), we leave the entry to the regular
-    /// `IndexStats.properties` HLL.
-    ///
-    /// **`f:reifiesDatatype` is intentionally not synthesized.** The
-    /// arena reconstructs `EdgeKey.dt` from the flake-level dt of
-    /// `f:reifiesObject` and cannot tell whether the on-wire bundle
-    /// actually emitted a separate `f:reifiesDatatype` flake. The
-    /// arena builder reports zero for the datatype row count;
-    /// `merge_annotation_stats` ignores datatype entirely and lets
-    /// the regular HLL handle it.
-    ///
-    /// **Why per-slot NDV matters.** Without it (the original M3.1
-    /// shipped state), `BoundObject` selectivity for
-    /// `?ann f:reifiesObject ex:acme` was `count / 1 =
-    /// distinct_annotations` — the same as a scan, so the planner
-    /// got nothing from arena stats beyond the row total. With it,
-    /// the estimate becomes `distinct_annotations /
-    /// distinct_reified_objects` which can drop selectivity by
-    /// orders of magnitude when objects are diverse.
-    ///
-    /// Existing entries for the seven `f:reifies*` predicates are
-    /// overwritten — the arena is authoritative for live attachment
-    /// counts.
-    pub fn merge_annotation_stats(
-        &mut self,
-        ann: &AnnotationStats,
-        namespace_codes: &HashMap<u16, String>,
-    ) {
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        if ann.distinct_annotations == 0 {
-            return;
-        }
-
-        // Required slots: `count` is the number of live `(edge, ann)`
-        // pairs (one row per pair per required slot). Older arena
-        // roots predate `live_attachment_pairs` and report it as 0;
-        // the v1 stage-time invariant says one ann SID has one live
-        // target, so falling back to `distinct_annotations` is safe
-        // for those. A multi-target anomaly on a current-format
-        // arena will report a `live_attachment_pairs` strictly
-        // greater than `distinct_annotations`, and the planner sees
-        // the larger row count.
-        let row_count = if ann.live_attachment_pairs > 0 {
-            ann.live_attachment_pairs
-        } else {
-            ann.distinct_annotations
-        };
-        let req = |ndv: u64| PropertyStatData {
-            count: row_count,
-            ndv_values: ndv.max(1),
-            ndv_subjects: ann.distinct_annotations,
-        };
-
-        let prefix = namespace_codes.get(&FLUREE_DB);
-        let mut insert = |name: &str, data: PropertyStatData| {
-            self.properties.insert(Sid::new(FLUREE_DB, name), data);
-            if let Some(prefix) = prefix {
-                let iri: Arc<str> = Arc::from(format!("{prefix}{name}"));
-                self.properties_by_iri.insert(iri, data);
-            }
-        };
-
-        insert(p::REIFIES_SUBJECT, req(ann.distinct_reified_subjects));
-        insert(p::REIFIES_PREDICATE, req(ann.distinct_reified_predicates));
-        insert(p::REIFIES_OBJECT, req(ann.distinct_reified_objects));
-
-        // Optional slots: synth only when the arena observed non-zero
-        // rows. `count = rows`, `ndv_values = distinct values`,
-        // `ndv_subjects = per-slot ann-SID count` when available.
-        //
-        // Older arena roots predate the per-slot ann-SID counters
-        // and report `0` for them. In that case we fall back to
-        // `min(rows, distinct_annotations).max(1)` — a heuristic
-        // that's exact under the v1 single-target invariant (rows
-        // == distinct slot anns) but is wrong in either direction
-        // when one ann SID has many slot rows: a sparse slot where
-        // one anomaly ann holds most rows ends up with
-        // `ndv_subjects == rows` (the cap doesn't bind) and
-        // `BoundSubject` undercounts. The principled fix when this
-        // matters is to reindex with the per-slot counters
-        // populated — current builders always emit them.
-        let cap_subjects = ann.distinct_annotations;
-        let mut opt = |name: &str, rows: u64, ndv: u64, slot_anns: u64| {
-            if rows == 0 {
-                return;
-            }
-            let subjects = if slot_anns > 0 {
-                slot_anns
-            } else {
-                rows.min(cap_subjects).max(1)
-            };
-            insert(
-                name,
-                PropertyStatData {
-                    count: rows,
-                    ndv_values: ndv.max(1),
-                    ndv_subjects: subjects.max(1),
-                },
-            );
-        };
-        opt(
-            p::REIFIES_GRAPH,
-            ann.reifies_graph_rows,
-            ann.distinct_reified_graphs,
-            ann.distinct_graph_anns,
-        );
-        // `f:reifiesDatatype` is intentionally skipped — arena
-        // builder reports zeros (see `AnnotationStats::reifies_datatype_rows`).
-        opt(
-            p::REIFIES_LANG,
-            ann.reifies_lang_rows,
-            ann.distinct_reified_langs,
-            ann.distinct_lang_anns,
-        );
-        opt(
-            p::REIFIES_LIST_INDEX,
-            ann.reifies_list_index_rows,
-            ann.distinct_reified_list_indices,
-            ann.distinct_list_index_anns,
-        );
-    }
 }
 
 #[cfg(test)]
@@ -622,6 +723,7 @@ mod tests {
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {
+            graph_classes: None,
             flakes: 1,
             size: 10,
             properties: Some(vec![PropertyStatEntry {
@@ -637,7 +739,186 @@ mod tests {
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         }
+    }
+
+    /// A property's flakes count once per class of their subject, graph by
+    /// graph against that graph's own count, an untyped subject's facts in the
+    /// denominator only. A graph without a class table leaves a property with
+    /// facts there unknown, and every other property as it was.
+    #[test]
+    fn types_per_subject_edge_reads_each_graphs_class_table() {
+        use crate::index_stats::{ClassPropertyUsage, GraphPropertyStatEntry, GraphStatsEntry};
+        let (p, q) = (Sid::new(1, "p"), Sid::new(1, "q"));
+        let usage = |property: &Sid, flakes: u64| ClassPropertyUsage {
+            property_sid: property.clone(),
+            datatypes: vec![(ValueTypeTag::JSON_LD_ID.as_u8(), flakes)],
+            langs: vec![],
+            ref_classes: vec![],
+        };
+        let class = |name: &str, usages: Vec<ClassPropertyUsage>| ClassStatEntry {
+            class_sid: Sid::new(1, name),
+            count: 1,
+            properties: usages,
+        };
+        let held = |p_id: u32, count: u64| GraphPropertyStatEntry {
+            p_id,
+            count,
+            ndv_values: 1,
+            ndv_subjects: 1,
+            last_modified_t: 1,
+            datatypes: vec![],
+            observed_datatypes: vec![],
+            historical_datatypes: vec![],
+            integers: None,
+            values: None,
+        };
+        let graph =
+            |g_id, props: Vec<GraphPropertyStatEntry>, classes: Option<Vec<ClassStatEntry>>| {
+                GraphStatsEntry {
+                    g_id,
+                    flakes: 1,
+                    size: 0,
+                    properties: props.into(),
+                    classes: classes.map(Into::into),
+                }
+            };
+        let sids: Arc<[Sid]> = Arc::from(vec![p.clone(), q.clone(), Sid::new(1, "r")]);
+        // Both derivations, the ledger-wide tables built as an index build
+        // does: the union of the class tables, the property counts summed.
+        let ratios = |graphs: Vec<GraphStatsEntry>| {
+            let mut totals: HashMap<u32, u64> = HashMap::new();
+            for prop in graphs.iter().flat_map(|g| g.properties.iter()) {
+                *totals.entry(prop.p_id).or_insert(0) += prop.count;
+            }
+            let mut stats = entry_with(vec![], vec![]);
+            stats.properties = Some(
+                totals
+                    .into_iter()
+                    .map(|(p_id, count)| {
+                        let sid = &sids[p_id as usize];
+                        PropertyStatEntry {
+                            sid: (sid.namespace_code, sid.name.to_string()),
+                            count,
+                            ndv_values: 1,
+                            ndv_subjects: 1,
+                            last_modified_t: 1,
+                            datatypes: vec![],
+                            observed_datatypes: vec![],
+                            historical_datatypes: vec![],
+                        }
+                    })
+                    .collect(),
+            );
+            stats.classes = crate::index_stats::union_per_graph_classes(&graphs);
+            stats.graphs = Some(graphs);
+            let wide = derive_types_per_subject_edge(&stats, &sids);
+            let by_graph = derive_types_per_subject_edge_by_graph(&stats, &sids);
+            assert_eq!(wide, by_graph, "the two derivations agree");
+            (wide.get(&p).copied(), wide.get(&q).copied())
+        };
+        // Graph 0: three `p` facts on a subject of A and B, one untyped, and
+        // one `q` fact on a B; graph 1: one `p` fact on an A.
+        let tabled = || {
+            vec![
+                graph(
+                    0,
+                    vec![held(0, 4), held(1, 1)],
+                    Some(vec![
+                        class("A", vec![usage(&p, 3)]),
+                        class("B", vec![usage(&p, 3), usage(&q, 1)]),
+                    ]),
+                ),
+                graph(
+                    1,
+                    vec![held(0, 1)],
+                    Some(vec![class("A", vec![usage(&p, 1)])]),
+                ),
+            ]
+        };
+        assert_eq!(ratios(tabled()), (Some(7.0 / 5.0), Some(1.0)));
+        let mut untabled_p = tabled();
+        untabled_p.push(graph(2, vec![held(0, 1)], None));
+        assert_eq!(
+            ratios(untabled_p),
+            (None, Some(1.0)),
+            "p has facts in an untabled graph"
+        );
+        let mut untabled_other = tabled();
+        untabled_other.push(graph(2, vec![held(2, 5)], None));
+        assert_eq!(
+            ratios(untabled_other),
+            (Some(7.0 / 5.0), Some(1.0)),
+            "only r has facts there"
+        );
+        assert_eq!(
+            TypesPerSubjectEdge::default().get(&p),
+            None,
+            "nothing attached"
+        );
+
+        // Per-graph tables in the statistics store, none here: the union
+        // stands for every graph but the system graphs, which have none.
+        let stored = |graphs: Vec<GraphStatsEntry>| {
+            let mut totals: HashMap<u32, u64> = HashMap::new();
+            for prop in graphs.iter().flat_map(|g| g.properties.iter()) {
+                *totals.entry(prop.p_id).or_insert(0) += prop.count;
+            }
+            let mut stats = entry_with(vec![], vec![]);
+            stats.properties = Some(
+                totals
+                    .into_iter()
+                    .map(|(p_id, count)| {
+                        let sid = &sids[p_id as usize];
+                        PropertyStatEntry {
+                            sid: (sid.namespace_code, sid.name.to_string()),
+                            count,
+                            ndv_values: 1,
+                            ndv_subjects: 1,
+                            last_modified_t: 1,
+                            datatypes: vec![],
+                            observed_datatypes: vec![],
+                            historical_datatypes: vec![],
+                        }
+                    })
+                    .collect(),
+            );
+            stats.classes = crate::index_stats::union_per_graph_classes(&graphs);
+            stats.graphs = Some(
+                graphs
+                    .into_iter()
+                    .map(|mut g| {
+                        g.classes = None;
+                        g
+                    })
+                    .collect(),
+            );
+            stats.class_placement = crate::index_stats::ClassPlacement::DetailInStore;
+            let wide = derive_types_per_subject_edge(&stats, &sids);
+            let by_graph = derive_types_per_subject_edge_by_graph(&stats, &sids);
+            assert_eq!(wide, by_graph, "the two derivations agree");
+            (wide.get(&p).copied(), wide.get(&q).copied())
+        };
+        let user_graphs = || {
+            let mut graphs = tabled();
+            graphs[1].g_id = crate::graph_registry::FIRST_USER_GRAPH_ID;
+            graphs
+        };
+        assert_eq!(ratios(user_graphs()), (Some(7.0 / 5.0), Some(1.0)));
+        assert_eq!(stored(user_graphs()), (Some(7.0 / 5.0), Some(1.0)));
+        let mut in_txn_meta = user_graphs();
+        in_txn_meta.push(graph(
+            crate::graph_registry::TXN_META_GRAPH_ID,
+            vec![held(0, 1)],
+            None,
+        ));
+        assert_eq!(
+            stored(in_txn_meta),
+            (None, Some(1.0)),
+            "p has facts in a system graph, which has no table"
+        );
     }
 
     /// The ref-only flag is a soundness licence for the equijoin-filter fold, so
@@ -676,12 +957,15 @@ mod tests {
     #[test]
     fn test_empty_stats() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(!view.has_property_stats());
@@ -691,6 +975,7 @@ mod tests {
     #[test]
     fn test_property_lookup() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: Some(vec![PropertyStatEntry {
@@ -706,6 +991,8 @@ mod tests {
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(view.has_property_stats());
@@ -718,327 +1005,10 @@ mod tests {
     }
 
     #[test]
-    fn merge_annotation_stats_uses_per_slot_ndv_for_required() {
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        // 800 annotations across 200 edges (one target per ann
-        // under the v1 invariant, so live_attachment_pairs == 800):
-        // 50 distinct subjects, 4 distinct predicates, 200 distinct
-        // objects. The planner's BoundObject formula
-        // `count / ndv_values` should give:
-        //   reifiesSubject:   800 /  50 = 16 annotations per subject
-        //   reifiesPredicate: 800 /   4 = 200 annotations per predicate
-        //   reifiesObject:    800 / 200 = 4 annotations per object
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            forward_rows: 1_000,
-            reverse_rows: 1_000,
-            distinct_edges: 200,
-            distinct_annotations: 800,
-            live_attachment_pairs: 800,
-            distinct_reified_subjects: 50,
-            distinct_reified_predicates: 4,
-            distinct_reified_objects: 200,
-            ..Default::default()
-        };
-        let mut ns = HashMap::new();
-        ns.insert(FLUREE_DB, "https://ns.flur.ee/db#".to_string());
-
-        view.merge_annotation_stats(&ann, &ns);
-
-        let subj = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_SUBJECT))
-            .expect("reifiesSubject synth missing");
-        assert_eq!(subj.count, 800);
-        assert_eq!(subj.ndv_subjects, 800);
-        assert_eq!(
-            subj.ndv_values, 50,
-            "reifiesSubject ndv = distinct subjects"
-        );
-
-        let pred = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_PREDICATE))
-            .expect("reifiesPredicate synth missing");
-        assert_eq!(
-            pred.ndv_values, 4,
-            "reifiesPredicate ndv = distinct predicates"
-        );
-
-        let obj = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_OBJECT))
-            .expect("reifiesObject synth missing");
-        assert_eq!(obj.ndv_values, 200, "reifiesObject ndv = distinct objects");
-
-        // Optional slots: zero rows in this fixture → not synthesized,
-        // falls through to whatever IndexStats.properties holds.
-        for name in [
-            p::REIFIES_GRAPH,
-            p::REIFIES_DATATYPE,
-            p::REIFIES_LANG,
-            p::REIFIES_LIST_INDEX,
-        ] {
-            assert!(
-                view.get_property(&Sid::new(FLUREE_DB, name)).is_none(),
-                "optional slot {name} must not be synth'd when row count is zero"
-            );
-        }
-    }
-
-    #[test]
-    fn merge_annotation_stats_uses_pair_count_when_multi_target_anomaly() {
-        // Anomalous shape: 100 distinct annotation SIDs, but one of
-        // them is attached to 3 different edges (legacy / replayed-
-        // from-corrupt-history — the v1 stage-time invariant should
-        // prevent this on healthy ledgers). live_attachment_pairs
-        // is 102, which is the correct row count for the required
-        // slots. The planner should see count = 102, not 100, so
-        // BoundObject estimates don't undercount.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_edges: 100,
-            distinct_annotations: 100,
-            live_attachment_pairs: 102,
-            distinct_reified_subjects: 100,
-            distinct_reified_predicates: 5,
-            distinct_reified_objects: 100,
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-
-        let subj = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_SUBJECT))
-            .expect("reifiesSubject synth missing");
-        assert_eq!(
-            subj.count, 102,
-            "row count must follow live_attachment_pairs, not distinct_annotations"
-        );
-        assert_eq!(
-            subj.ndv_subjects, 100,
-            "ndv_subjects = distinct ann SIDs (subject of each row)"
-        );
-    }
-
-    #[test]
-    fn merge_annotation_stats_falls_back_to_distinct_annotations_for_old_arenas() {
-        // Older arena roots predate `live_attachment_pairs` and
-        // deserialize as 0. Under the v1 invariant the pair count
-        // equals distinct_annotations, so the merge falls back to
-        // distinct_annotations as the row count.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_annotations: 50,
-            // live_attachment_pairs missing (== 0)
-            distinct_reified_subjects: 10,
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-        let subj = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_SUBJECT))
-            .expect("reifiesSubject synth missing");
-        assert_eq!(
-            subj.count, 50,
-            "older arena: count falls back to distinct_annotations"
-        );
-    }
-
-    #[test]
-    fn merge_annotation_stats_uses_per_slot_ann_count_for_sparse_anomaly() {
-        // Reviewer's case: 1000 annotations total, but only one of
-        // them carries a graph slot — and that one is attached to
-        // 21 distinct named-graph edges (the multi-target anomaly).
-        // So `reifies_graph_rows = 21`, `distinct_graph_anns = 1`.
-        // Without the per-slot ann counter, the cap fallback
-        // `min(rows, distinct_annotations) = min(21, 1000) = 21`
-        // would set ndv_subjects = 21, making BoundSubject estimate
-        // `21 / 21 = 1` row when the true answer for the anomalous
-        // ann is 21 rows. With the per-slot counter, ndv_subjects
-        // = 1 → BoundSubject = 21 / 1 = 21. Exact.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_edges: 1020,
-            distinct_annotations: 1000,
-            live_attachment_pairs: 1020,
-            distinct_reified_subjects: 1000,
-            distinct_reified_predicates: 5,
-            distinct_reified_objects: 1020,
-            reifies_graph_rows: 21,
-            distinct_reified_graphs: 1,
-            distinct_graph_anns: 1,
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-
-        let graph = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_GRAPH))
-            .expect("reifiesGraph synth missing");
-        assert_eq!(graph.count, 21);
-        assert_eq!(
-            graph.ndv_subjects, 1,
-            "ndv_subjects must use distinct_graph_anns, not the row count"
-        );
-    }
-
-    #[test]
-    fn merge_annotation_stats_caps_optional_slot_subjects_under_multi_target() {
-        // Multi-target anomaly: 50 distinct annotation SIDs but
-        // 70 live `(edge, ann)` pairs (one ann is attached to 21
-        // distinct named-graph edges = 21 rows from a single
-        // subject). All 70 pairs are in named graphs across 3
-        // distinct graph SIDs, so reifies_graph_rows = 70.
-        // Under the old `ndv_subjects = rows` rule, the planner
-        // would compute `BoundSubject` selectivity as
-        // `70 / 70 = 1` row per known annotation, when the actual
-        // number of rows per known annotation can be 21. With the
-        // cap, ndv_subjects = min(70, 50) = 50, giving
-        // `70 / 50 ≈ 2` per known annotation — closer to the
-        // truth, never an undercount.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_edges: 70,
-            distinct_annotations: 50,
-            live_attachment_pairs: 70,
-            distinct_reified_subjects: 50,
-            distinct_reified_predicates: 5,
-            distinct_reified_objects: 70,
-            reifies_graph_rows: 70,
-            distinct_reified_graphs: 3,
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-
-        let graph = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_GRAPH))
-            .expect("reifiesGraph synth missing");
-        assert_eq!(graph.count, 70);
-        assert_eq!(graph.ndv_values, 3);
-        assert_eq!(
-            graph.ndv_subjects, 50,
-            "ndv_subjects must be capped by distinct_annotations under multi-target"
-        );
-    }
-
-    #[test]
-    fn merge_annotation_stats_falls_back_when_per_slot_ndv_absent() {
-        // Older arena roots written before per-slot NDV tracking
-        // landed deserialize with zeroed `distinct_reified_*`. The
-        // merge must treat zero as "no information" and fall back to
-        // the safe `ndv_values = 1` upper bound rather than producing
-        // a degenerate `count / 0` estimate.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_edges: 200,
-            distinct_annotations: 800,
-            // distinct_reified_* all default to 0
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-
-        for name in [p::REIFIES_SUBJECT, p::REIFIES_PREDICATE, p::REIFIES_OBJECT] {
-            let entry = view
-                .get_property(&Sid::new(FLUREE_DB, name))
-                .unwrap_or_else(|| panic!("{name} synth missing"));
-            assert_eq!(entry.count, 800);
-            assert_eq!(
-                entry.ndv_values, 1,
-                "{name} ndv_values must fall back to 1 when arena reports zero"
-            );
-        }
-    }
-
-    #[test]
-    fn merge_annotation_stats_synthesizes_optional_slots_when_present() {
-        // 100 annotations, 20 of them in named graphs across 3
-        // distinct graph SIDs, 10 with langString objects across 2
-        // distinct languages. The optional-slot synth uses (rows,
-        // ndv) directly rather than `distinct_annotations`.
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut view = StatsView::default();
-        let ann = AnnotationStats {
-            distinct_edges: 100,
-            distinct_annotations: 100,
-            distinct_reified_subjects: 100,
-            distinct_reified_predicates: 5,
-            distinct_reified_objects: 100,
-            reifies_graph_rows: 20,
-            distinct_reified_graphs: 3,
-            reifies_lang_rows: 10,
-            distinct_reified_langs: 2,
-            // datatype + listIndex omitted → stays 0
-            ..Default::default()
-        };
-        view.merge_annotation_stats(&ann, &HashMap::new());
-
-        let graph = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_GRAPH))
-            .expect("reifiesGraph synth missing");
-        assert_eq!(graph.count, 20, "reifiesGraph count = rows in live state");
-        assert_eq!(graph.ndv_subjects, 20);
-        assert_eq!(graph.ndv_values, 3);
-
-        let lang = view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_LANG))
-            .expect("reifiesLang synth missing");
-        assert_eq!(lang.count, 10);
-        assert_eq!(lang.ndv_values, 2);
-
-        // listIndex still zero rows → not synthesized.
-        assert!(view
-            .get_property(&Sid::new(FLUREE_DB, p::REIFIES_LIST_INDEX))
-            .is_none());
-
-        // f:reifiesDatatype is never synthesized from the arena even
-        // when the caller hands non-zero counts — the arena builder
-        // emits zero by contract because it cannot reliably observe
-        // the on-wire flake count. Pin that the synth path skips it
-        // unconditionally.
-        let mut view2 = StatsView::default();
-        let ann_with_dt = AnnotationStats {
-            distinct_annotations: 100,
-            reifies_datatype_rows: 100, // hypothetical — builder never sets this
-            distinct_reified_datatypes: 4,
-            ..Default::default()
-        };
-        view2.merge_annotation_stats(&ann_with_dt, &HashMap::new());
-        assert!(
-            view2
-                .get_property(&Sid::new(FLUREE_DB, p::REIFIES_DATATYPE))
-                .is_none(),
-            "reifiesDatatype must never be synthesized from arena stats"
-        );
-    }
-
-    #[test]
-    fn merge_annotation_stats_zero_annotations_is_noop() {
-        let mut view = StatsView::default();
-        let ann = AnnotationStats::default();
-        let ns = HashMap::new();
-        view.merge_annotation_stats(&ann, &ns);
-        assert!(view.properties.is_empty());
-        assert!(view.properties_by_iri.is_empty());
-    }
-
-    #[test]
     fn test_class_lookup() {
         let class_sid = Sid::new(2, "Person");
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 1000,
             properties: None,
@@ -1049,6 +1019,8 @@ mod tests {
             }]),
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         let view = StatsView::from_db_stats(&stats);
         assert!(view.has_class_stats());

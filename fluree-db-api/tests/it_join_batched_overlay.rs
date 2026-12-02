@@ -31,7 +31,7 @@ fn ctx() -> serde_json::Value {
 async fn batched_subject_join_merges_novelty() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-overlay:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     // t=1 (indexed): knows edges + ages + names. `lonely` must never join.
     let base = json!({
@@ -228,7 +228,7 @@ async fn run_input(
 async fn probe_helpers_merge_novelty() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/probe-helpers-overlay:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let base = json!({
         "@context": ctx(),
@@ -482,7 +482,7 @@ async fn probe_helpers_merge_novelty() {
 async fn batched_object_join_merges_novelty() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-object-overlay:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let base = json!({
         "@context": ctx(),
@@ -517,15 +517,21 @@ async fn batched_object_join_merges_novelty() {
     let receipt = fluree
         .update(
             receipt.ledger,
-            // A delete naming a list position retracts that entry alone;
-            // naming the value would retract every entry holding it.
+            // Writing the list again with its head replaced retracts that
+            // entry alone: the second entry is restated at its place, so its
+            // retraction and assertion cancel (`ex:carol` is in none of the
+            // queries below). Naming the value would retract every entry
+            // holding it.
             &json!({
                 "@context": ctx(),
-                "delete": {"@id": "ex:b5", "ex:authors": {"@list": [{"@id": "ex:bob"}]}}
+                "delete": {"@id": "ex:b5", "ex:authors": {"@list": [{"@id": "ex:bob"}, {"@id": "ex:bob"}]}},
+                "insert": {"@id": "ex:b5", "ex:authors": {"@list": [{"@id": "ex:carol"}, {"@id": "ex:bob"}]}}
             }),
         )
         .await
         .expect("retract one b5 author entry");
+    let counts = (receipt.receipt.retract_count, receipt.receipt.assert_count);
+    assert_eq!(counts, (1, 1), "one entry out, carol in");
     let _receipt = fluree
         .insert(
             receipt.ledger,
@@ -650,7 +656,7 @@ async fn batched_object_join_reads_refs_among_literals_across_small_leaflets() {
         ReindexOptions::default().with_indexer_config(
             IndexerConfig::default()
                 .with_leaflet_rows(2)
-                .with_leaflets_per_leaf(2),
+                .with_leaf_rows(4),
         )
     })
     .await;
@@ -658,7 +664,7 @@ async fn batched_object_join_reads_refs_among_literals_across_small_leaflets() {
 
 async fn refs_among_literals(ledger_id: &str, reindex_opts: fn() -> ReindexOptions) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let lang = |value: &str, language: &str| json!({"@value": value, "@language": language});
     let base = json!({
@@ -787,7 +793,7 @@ async fn refs_among_literals(ledger_id: &str, reindex_opts: fn() -> ReindexOptio
 async fn batched_object_join_reads_string_terms() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-object-strings:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     let context = json!({
         "ex": "http://example.org/ns/",
@@ -997,7 +1003,7 @@ async fn batched_object_join_reads_string_terms() {
 async fn batched_object_join_merges_only_the_probed_types_novelty() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-object-typed-novelty:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     // Enough `ex:topic` rows that the planner drives from `ex:alice`.
     let many_refs: Vec<_> = (1..=14)
@@ -1156,7 +1162,7 @@ async fn batched_object_join_merges_only_the_probed_types_novelty() {
 async fn batched_join_decimal_novelty() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-decimal:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
 
     fn dec(v: &str) -> serde_json::Value {
         json!({"@value": v, "@type": "http://www.w3.org/2001/XMLSchema#decimal"})
@@ -1335,7 +1341,7 @@ async fn batched_subject_join_loads_only_leaflets_holding_probed_subjects() {
     const LANE: &str = "join batched binary scan complete";
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-leaflet-skip:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let small_leaflets = || {
         ReindexOptions::default().with_indexer_config(IndexerConfig::default().with_leaflet_rows(4))
     };
@@ -1450,7 +1456,7 @@ async fn batched_subject_join_loads_only_leaflets_holding_probed_subjects() {
 async fn subject_probes_open_only_leaves_holding_probed_subjects() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/join-batched-leaf-skip:main";
-    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
     let probed = [0, 5, 60, 115];
     let graph: Vec<serde_json::Value> = (0..120)
         .map(|i| {
@@ -1495,7 +1501,7 @@ async fn subject_probes_open_only_leaves_holding_probed_subjects() {
             ReindexOptions::default().with_indexer_config(
                 IndexerConfig::default()
                     .with_leaflet_rows(4)
-                    .with_leaflets_per_leaf(2),
+                    .with_leaf_rows(8),
             ),
         )
         .await

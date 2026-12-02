@@ -116,12 +116,20 @@ async fn test_encryption_envelope_format() {
 
     encrypted.write_bytes("test/data", b"hello").await.unwrap();
 
-    // Check envelope format: magic bytes "FLU\0"
+    // Check envelope format: magic bytes "FLU\0", then a segmented envelope:
+    // a 64-byte header and one segment of 5 bytes plus its tag.
     let raw_bytes = storage.read_bytes("test/data").await.unwrap();
-    assert!(raw_bytes.len() >= 22 + 16, "Should have header + tag");
+    assert_eq!(
+        raw_bytes.len(),
+        64 + 5 + 16,
+        "Should have header + segment + tag"
+    );
     assert_eq!(&raw_bytes[0..4], b"FLU\x00", "Should have magic bytes");
-    assert_eq!(raw_bytes[4], 0x01, "Version should be 1");
-    assert_eq!(raw_bytes[5], 0x01, "Algorithm should be AES-256-GCM (1)");
+    assert_eq!(raw_bytes[4], 0x02, "Version should be 2 (segmented)");
+    assert_eq!(
+        raw_bytes[5], 0x02,
+        "Algorithm should be AES-256-GCM with an HKDF object key (2)"
+    );
 }
 
 /// Test that different keys produce different ciphertext
@@ -271,7 +279,7 @@ async fn seed_index_and_query(
         .expect("lookup")
         .expect("record");
     let result = fluree_db_indexer::build_index_for_record(
-        fluree.content_store(&ledger_id),
+        fluree.content_store(&fluree.storage_namespace(&ledger_id).await.unwrap()),
         &record,
         fluree_db_indexer::IndexerConfig::default().with_data_dir(data_dir),
     )
@@ -295,9 +303,9 @@ async fn seed_index_and_query(
 }
 
 /// `build_client()` on file storage with `AES256Key` in JSON-LD: every
-/// commit and index blob at rest carries the encryption envelope, and
-/// neither the reader's nor the indexer's disk cache holds a plaintext
-/// copy of any of them.
+/// commit and index blob at rest carries the encryption envelope, and the
+/// disk cache the reader and the indexer share holds no plaintext copy of
+/// any of them.
 #[tokio::test]
 async fn build_client_file_honours_key_and_spills_no_plaintext() {
     let data = tempfile::TempDir::new().expect("tempdir");
@@ -317,7 +325,6 @@ async fn build_client_file_honours_key_and_spills_no_plaintext() {
 
     seed_index_and_query(&fluree, "enc-file", data.path()).await;
 
-    let indexer_cache = data.path().join("binary_artifact_cache");
     let mut blobs = 0;
     for path in regular_files_under(data.path()) {
         let rel = path.strip_prefix(data.path()).unwrap();
@@ -327,9 +334,9 @@ async fn build_client_file_honours_key_and_spills_no_plaintext() {
             .unwrap()
             .as_os_str()
             .to_string_lossy();
-        // The file nameservice is documented plaintext; the WAL and the
-        // indexer's cache are not content blobs.
-        if first.starts_with("ns@") || first.starts_with('.') || path.starts_with(&indexer_cache) {
+        // The file nameservice is documented plaintext; the WAL is not a
+        // content blob.
+        if first.starts_with("ns@") || first.starts_with('.') {
             continue;
         }
         let bytes = std::fs::read(&path).unwrap();
@@ -344,14 +351,122 @@ async fn build_client_file_honours_key_and_spills_no_plaintext() {
 
     assert!(
         regular_files_under(cache.path()).is_empty(),
-        "reader disk cache holds artifacts: {:?}",
+        "disk cache holds artifacts: {:?}",
         regular_files_under(cache.path())
     );
+}
+
+/// Over encrypted file storage, indexed reads decrypt what they use: leaves
+/// and dictionary packs are read by range, and what they decrypt is kept as
+/// segments in the leaflet cache — never a leaf decrypted whole, never a
+/// dictionary page assembled. Results match plain storage.
+#[tokio::test]
+async fn encrypted_file_reads_leaves_and_packs_by_range() {
+    async fn names(encrypted: bool) -> (Vec<(String, String)>, Vec<(&'static str, u64, u64)>) {
+        let data = tempfile::TempDir::new().expect("tempdir");
+        let cache = tempfile::TempDir::new().expect("tempdir");
+        let mut storage = json!({"@type": "Storage", "filePath": data.path().to_string_lossy()});
+        if encrypted {
+            storage["AES256Key"] = json!(KEY_B64);
+        }
+        let fluree = FlureeBuilder::from_json_ld(&jsonld_storage_config(storage))
+            .expect("config")
+            .with_ledger_cache_config(cache_config(cache.path()))
+            .build_client()
+            .await
+            .expect("build_client");
+        seed_index_and_query(&fluree, "enc-ranged", data.path()).await;
+        if encrypted {
+            let leaf = regular_files_under(data.path())
+                .into_iter()
+                .find(|p| p.extension().is_some_and(|e| e == "fli"))
+                .expect("a leaf at rest");
+            assert_eq!(std::fs::read(leaf).unwrap()[4], 2, "leaves are segmented");
+        }
+
+        let ledger = fluree.ledger("enc-ranged:main").await.expect("reload");
+        let query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": ["?s", "?name"],
+            "where": {"@id": "?s", "ex:name": "?name"}
+        });
+        let result = support::query_jsonld(&fluree, &ledger, &query)
+            .await
+            .expect("query");
+        let memo_hits = fluree_db_binary_index::unit_memo_hits();
+        let rows = result
+            .to_jsonld_async(ledger.as_graph_db_ref(0))
+            .await
+            .expect("to_jsonld");
+        if encrypted {
+            assert!(
+                fluree_db_binary_index::unit_memo_hits() > memo_hits,
+                "formatting rows in order reuses the dictionary units it reads"
+            );
+        }
+        let mut rows: Vec<(String, String)> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap().to_string(),
+                    row[1].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        (rows, fluree.leaflet_cache().occupancy())
+    }
+
+    let (plain, _) = names(false).await;
+    let (encrypted, occupancy) = names(true).await;
+    assert_eq!(plain.len(), 120);
+    assert_eq!(encrypted, plain);
+    let held = |kind: &str| occupancy.iter().any(|(k, n, _)| *k == kind && *n > 0);
+    assert!(held("ranged-leaf"), "{occupancy:?}");
+    assert!(held("source-unit"), "{occupancy:?}");
     assert!(
-        regular_files_under(&indexer_cache).is_empty(),
-        "indexer artifact cache holds artifacts: {:?}",
-        regular_files_under(&indexer_cache)
+        !held("leaf-bytes-heap"),
+        "a leaf decrypted whole: {occupancy:?}"
     );
+}
+
+/// An index build with no `data_dir` stages plaintext runs in the system temp
+/// directory. Over encrypted storage, `Fluree::build_index` (the path
+/// `fluree index` takes) says so; over plain storage it stays quiet.
+#[tokio::test(flavor = "current_thread")]
+async fn build_index_warns_when_encrypted_storage_stages_in_temp() {
+    async fn warned(key: Option<&str>) -> bool {
+        let data = tempfile::TempDir::new().expect("tempdir");
+        let cache = tempfile::TempDir::new().expect("tempdir");
+        let mut storage = json!({"@type": "Storage", "filePath": data.path().to_string_lossy()});
+        if let Some(key) = key {
+            storage["AES256Key"] = json!(key);
+        }
+        let fluree = FlureeBuilder::from_json_ld(&jsonld_storage_config(storage))
+            .expect("config")
+            .with_ledger_cache_config(cache_config(cache.path()))
+            .build_client()
+            .await
+            .expect("build_client");
+        let ledger = fluree.create_ledger("enc-warn").await.expect("create");
+        let tx = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:p": 1});
+        fluree.insert(ledger, &tx).await.expect("insert");
+
+        let (store, _guard) = support::span_capture::init_test_tracing();
+        fluree
+            .build_index("enc-warn:main")
+            .await
+            .expect("index build");
+        store.all_events().iter().any(|e| {
+            e.message()
+                .starts_with("encrypted storage: index build staging")
+        })
+    }
+
+    assert!(warned(Some(KEY_B64)).await, "encrypted storage must warn");
+    assert!(!warned(None).await, "plain storage must not warn");
 }
 
 /// Memory storage is never disk-cached, encrypted or not, and the key is still
@@ -375,11 +490,7 @@ async fn build_client_memory_honours_key_and_writes_no_disk_cache() {
             .await
             .expect("build_client");
         seed_index_and_query(&fluree, "enc-mem", data.path()).await;
-        let mut files = regular_files_under(cache.path());
-        files.extend(regular_files_under(
-            &data.path().join("binary_artifact_cache"),
-        ));
-        files
+        regular_files_under(cache.path())
     }
 
     for key in [None, Some(KEY_B64)] {

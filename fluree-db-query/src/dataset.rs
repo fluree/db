@@ -345,6 +345,11 @@ impl<'a> DataSet<'a> {
         self.named_graphs.keys().cloned().collect()
     }
 
+    /// How many named graphs the dataset has (aliases not counted).
+    pub fn named_graph_count(&self) -> usize {
+        self.named_graphs.len()
+    }
+
     /// Check if a named graph exists
     pub fn has_named_graph(&self, iri: &str) -> bool {
         self.named_graph(iri).is_some()

@@ -975,7 +975,9 @@ impl<'a> FromQueryBuilder<'a> {
                 .apply_source_or_global_policy(view, alias, &opts)
                 .await?
         };
-        crate::graph_source::crawl::maybe_expand_crawl(
+        // Boxed: the expansion runs a query of its own, so inlined, every
+        // query's future would hold a second one.
+        Box::pin(crate::graph_source::crawl::maybe_expand_crawl(
             self.fluree,
             &view,
             Some(json),
@@ -983,7 +985,7 @@ impl<'a> FromQueryBuilder<'a> {
             tracker,
             execution.clone(),
             format_config,
-        )
+        ))
         .await
     }
 
@@ -1317,14 +1319,14 @@ impl<'a> FromQueryBuilder<'a> {
                     execution.clone(),
                 )
                 .await?;
-            let ast = crate::query::helpers::parse_and_validate_sparql(sparql, None)?;
+            let ast = execution.parse_sparql(sparql, None)?;
             let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
             return if let Some(alias) = spec
                 .default_graphs
                 .first()
                 .or_else(|| spec.named_graphs.first())
             {
-                let view = self.fluree.db_or_graph_source_for(alias).await?;
+                let view = self.fluree.formatting_view(alias).await?;
                 Ok((
                     result
                         .format_async(view.as_graph_db_ref(), &format_config)
@@ -1420,14 +1422,14 @@ impl<'a> FromQueryBuilder<'a> {
                         }
                     },
                 };
-                let ast = crate::query::helpers::parse_and_validate_sparql(sparql, None)?;
+                let ast = execution.parse_sparql(sparql, None)?;
                 let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
                 if let Some(alias) = spec
                     .default_graphs
                     .first()
                     .or_else(|| spec.named_graphs.first())
                 {
-                    let view = self.fluree.db_or_graph_source_for(alias).await?;
+                    let view = self.fluree.formatting_view(alias).await?;
                     Ok((
                         result
                             .format_async(view.as_graph_db_ref(), &format_config)
@@ -1491,14 +1493,14 @@ impl<'a> FromQueryBuilder<'a> {
                     execution.clone(),
                 )
                 .await?;
-            let ast = crate::query::helpers::parse_and_validate_sparql(sparql, None)?;
+            let ast = execution.parse_sparql(sparql, None)?;
             let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
             return if let Some(alias) = spec
                 .default_graphs
                 .first()
                 .or_else(|| spec.named_graphs.first())
             {
-                let view = self.fluree.db_or_graph_source_for(alias).await?;
+                let view = self.fluree.formatting_view(alias).await?;
                 crate::format::format_results_string_async(
                     &result,
                     &result.context,
@@ -1593,14 +1595,14 @@ impl<'a> FromQueryBuilder<'a> {
                         }
                     },
                 };
-                let ast = crate::query::helpers::parse_and_validate_sparql(sparql, None)?;
+                let ast = execution.parse_sparql(sparql, None)?;
                 let spec = crate::query::helpers::connection_sparql_dataset_spec(&ast, &execution)?;
                 if let Some(alias) = spec
                     .default_graphs
                     .first()
                     .or_else(|| spec.named_graphs.first())
                 {
-                    let view = self.fluree.db_or_graph_source_for(alias).await?;
+                    let view = self.fluree.formatting_view(alias).await?;
                     crate::format::format_results_string_async(
                         &result,
                         &result.context,

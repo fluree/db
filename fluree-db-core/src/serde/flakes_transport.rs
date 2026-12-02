@@ -20,7 +20,7 @@
 use crate::flake::{Flake, FlakeMeta};
 use crate::sid::{Sid, SidInterner};
 use crate::temporal::{Date, DateTime, Time};
-use crate::value::FlakeValue;
+use crate::value::{FlakeValue, TripleTermValue};
 use bigdecimal::BigDecimal;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,14 @@ pub struct TransportFlake {
     /// List index (from FlakeMeta, if present)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub i: Option<i32>,
+    /// Which list of its owner a list item is in (from FlakeMeta; 0 when
+    /// absent)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub list: u32,
+}
+
+fn is_zero(list: &u32) -> bool {
+    *list == 0
 }
 
 /// Serializable SID for transport
@@ -125,9 +133,24 @@ pub enum TransportValue {
     /// JSON value as string
     #[serde(rename = "json")]
     Json(String),
+    /// RDF 1.2 triple term
+    #[serde(rename = "triple")]
+    TripleTerm(Box<TransportTripleTerm>),
     /// Null value
     #[serde(rename = "null")]
     Null,
+}
+
+/// Transport form of [`TripleTermValue`]: SIDs and the object value in their
+/// transport encodings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TransportTripleTerm {
+    pub s: TransportSid,
+    pub p: TransportSid,
+    pub o: TransportValue,
+    pub dt: TransportSid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 impl From<&FlakeValue> for TransportValue {
@@ -154,6 +177,15 @@ impl From<&FlakeValue> for TransportValue {
             FlakeValue::Vector(v) => TransportValue::Vector(v.to_vec()),
             FlakeValue::Json(s) => TransportValue::Json(s.clone()),
             FlakeValue::GeoPoint(bits) => TransportValue::String(bits.to_string()),
+            FlakeValue::TripleTerm(t) => {
+                TransportValue::TripleTerm(Box::new(TransportTripleTerm {
+                    s: TransportSid::from(&t.s),
+                    p: TransportSid::from(&t.p),
+                    o: TransportValue::from(&t.o),
+                    dt: TransportSid::from(&t.dt),
+                    lang: t.lang.clone(),
+                }))
+            }
             FlakeValue::Null => TransportValue::Null,
         }
     }
@@ -170,7 +202,7 @@ impl TransportValue {
         match self {
             TransportValue::String(s) => Ok(FlakeValue::String(s.clone())),
             TransportValue::Long(n) => Ok(FlakeValue::Long(*n)),
-            TransportValue::Double(d) => Ok(FlakeValue::Double(*d)),
+            TransportValue::Double(d) => Ok(FlakeValue::double(*d)),
             TransportValue::Bool(b) => Ok(FlakeValue::Boolean(*b)),
             TransportValue::Ref(sid) => Ok(FlakeValue::Ref(sid.to_sid(interner))),
             TransportValue::BigInt(s) => {
@@ -183,7 +215,7 @@ impl TransportValue {
                 let bd: BigDecimal = s
                     .parse()
                     .map_err(|e| FlakesTransportError::ParseError(format!("BigDecimal: {e}")))?;
-                Ok(FlakeValue::Decimal(Box::new(bd)))
+                Ok(FlakeValue::decimal(bd))
             }
             TransportValue::DateTime(s) => {
                 let dt = DateTime::parse(s)
@@ -202,6 +234,15 @@ impl TransportValue {
             }
             TransportValue::Vector(v) => Ok(FlakeValue::Vector(v.as_slice().into())),
             TransportValue::Json(s) => Ok(FlakeValue::Json(s.clone())),
+            TransportValue::TripleTerm(t) => {
+                Ok(FlakeValue::TripleTerm(Box::new(TripleTermValue {
+                    s: t.s.to_sid(interner),
+                    p: t.p.to_sid(interner),
+                    o: t.o.to_flake_value(interner)?,
+                    dt: t.dt.to_sid(interner),
+                    lang: t.lang.clone(),
+                })))
+            }
             TransportValue::Null => Ok(FlakeValue::Null),
         }
     }
@@ -218,6 +259,7 @@ impl From<&Flake> for TransportFlake {
             op: f.op,
             lang: f.m.as_ref().and_then(|m| m.lang.clone()),
             i: f.m.as_ref().and_then(|m| m.i),
+            list: f.m.as_ref().map_or(0, |m| m.list),
         }
     }
 }
@@ -228,15 +270,12 @@ impl TransportFlake {
     /// Returns an error if value reconstruction fails.
     pub fn to_flake(&self, interner: &SidInterner) -> Result<Flake, FlakesTransportError> {
         let m = match (&self.lang, &self.i) {
-            (Some(lang), i) => Some(FlakeMeta {
-                lang: Some(lang.clone()),
-                i: *i,
-            }),
-            (None, Some(i)) => Some(FlakeMeta {
-                lang: None,
-                i: Some(*i),
-            }),
             (None, None) => None,
+            (lang, i) => Some(FlakeMeta {
+                lang: lang.clone(),
+                i: *i,
+                list: if i.is_some() { self.list } else { 0 },
+            }),
         };
 
         Ok(Flake {
@@ -439,6 +478,7 @@ mod tests {
         flake.m = Some(FlakeMeta {
             lang: Some("en".to_string()),
             i: Some(5),
+            list: 0,
         });
 
         let transport = TransportFlake::from(&flake);
@@ -573,6 +613,7 @@ mod tests {
             op: true,
             lang: None,
             i: None,
+            list: 0,
         };
 
         // Should return error, not panic
@@ -602,6 +643,7 @@ mod tests {
             op: true,
             lang: Some("en".to_string()),
             i: Some(5),
+            list: 0,
         };
 
         let flake = tf.to_flake(&interner).unwrap();

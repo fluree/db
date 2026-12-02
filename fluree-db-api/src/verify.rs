@@ -172,7 +172,10 @@ pub async fn verify_commit_chain<C: ContentStore + ?Sized>(
             }
         };
 
-        if let Some(txn_id) = &env.txn {
+        // An erased commit reads as its replacement, and its transaction
+        // document is deleted with its purge.
+        let erased = fluree_db_core::commit::codec::replacement::is_replacement(&bytes);
+        if let Some(txn_id) = env.txn.as_ref().filter(|_| !erased) {
             txn_refs_checked += 1;
             if !store.has(txn_id).await? {
                 problems.push(VerifyProblem::MissingTxnBlob {
@@ -213,7 +216,9 @@ impl crate::Fluree {
     /// Verify a ledger's commit chain and referenced objects.
     ///
     /// Read-only. Uses a branch-aware content store so the walk crosses
-    /// fork points. `max_commits` bounds the walk for very long chains.
+    /// fork points, and reads the storage itself: a disk-cache copy would
+    /// hide an object the storage has lost. `max_commits` bounds the walk
+    /// for very long chains.
     pub async fn verify_ledger(
         &self,
         ledger_id: &str,
@@ -226,7 +231,7 @@ impl crate::Fluree {
             .ok_or_else(|| ApiError::NotFound(ledger_id.to_string()))?;
 
         let store = fluree_db_nameservice::branched_content_store_for_record(
-            self.backend(),
+            &self.backend().without_disk_cache(),
             self.nameservice(),
             &record,
         )

@@ -3,7 +3,6 @@
 //! The `ExecutionContext` provides access to database state and configuration
 //! needed by operators during execution.
 
-use crate::annotation_edge_probe::AnnotationSidecarCache;
 use crate::bm25::{Bm25IndexProvider, Bm25SearchProvider};
 use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, MemberKind};
 use crate::error::QueryError;
@@ -54,6 +53,34 @@ pub fn query_memory_budget_bytes() -> usize {
             None => FALLBACK,
         }
     })
+}
+
+/// [`ExecutionContext::checkpoint`] for code that holds only the query's
+/// cancellation handle, such as a table provider decoding files before its
+/// scan hands on a first batch: a cancellation first, then the memory budget.
+pub fn checkpoint_handle(cancellation: &QueryCancellation) -> Result<(), QueryError> {
+    if let Some(reason) = cancellation.reason() {
+        return Err(QueryError::Cancelled { reason });
+    }
+    check_memory_budget(cancellation)
+}
+
+/// The memory-budget half of a checkpoint: the handle's pinned ceiling when
+/// set, else the process default ([`query_memory_budget_bytes`]); 0 disables it.
+fn check_memory_budget(cancellation: &QueryCancellation) -> Result<(), QueryError> {
+    let budget = cancellation
+        .memory_limit()
+        .unwrap_or_else(query_memory_budget_bytes);
+    if budget != 0 {
+        let used = cancellation.allocated_bytes();
+        if used > budget {
+            return Err(QueryError::MemoryBudgetExceeded {
+                used_bytes: used,
+                budget_bytes: budget,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// R3-B: per-binding byte estimate for the approximate memory-budget accounting.
@@ -289,6 +316,18 @@ pub type TranslatedOverlayCache = Arc<
 /// The store and dictionary novelty a [`TermView`] was built from, by address.
 type TermViewKey = (Option<usize>, Option<usize>);
 
+/// The memo behind [`ExecutionContext::term_view_once`]. A clone starts it
+/// empty, as a builder that changes the view's inputs does: a clone whose
+/// graph or dataset is then set directly must not read its source's view.
+#[derive(Default)]
+struct TermViewMemo(std::sync::OnceLock<(TermViewKey, Option<TermView>)>);
+
+impl Clone for TermViewMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Execution context providing access to database and query state.
 ///
 /// # Dataset Support
@@ -300,6 +339,7 @@ type TermViewKey = (Option<usize>, Option<usize>);
 ///
 /// When `dataset` is `None`, this is single-db mode and operators use `active_snapshot`/`overlay()`/`to_t`.
 ///
+#[derive(Clone)]
 pub struct ExecutionContext<'a> {
     /// The snapshot used for data access in the current execution scope.
     ///
@@ -523,17 +563,6 @@ pub struct ExecutionContext<'a> {
     /// as the multi-ledger dataset lane does. `None` everywhere else: the
     /// common paths pay one `Option` check per scan open.
     pub scan_provenance_ledger: Option<Arc<str>>,
-    /// Per-query memo: drained `f:reifies*` sidecar maps, shared by every
-    /// edge-annotation probe operator in the run whose drain would return the
-    /// same thing (see
-    /// [`AnnotationSidecarCache`]).
-    ///
-    /// A drain is O(#annotations in the ledger) and independent of the result
-    /// size, and a bounded variable-length Cypher range emits one probe
-    /// operator per hop of per chain — `*1..3` six, `*1..5` fifteen. Caching
-    /// per operator therefore multiplies the whole sidecar by the hop count;
-    /// caching per run costs what one hop costs.
-    pub annotation_sidecar_cache: AnnotationSidecarCache,
     /// Per-query memo: constant filter operands → internal subject id, so a
     /// `<const> != ?var` FILTER resolves the constant once, not per row.
     pub const_sid_cache: ConstSidCache,
@@ -548,7 +577,7 @@ pub struct ExecutionContext<'a> {
     /// novelty it was built from, which a context can drop after it is built
     /// (the range fallback does); the builders that change its other inputs
     /// reset it.
-    term_view_once: std::sync::OnceLock<(TermViewKey, Option<TermView>)>,
+    term_view_once: TermViewMemo,
     /// Per-query parent-lookup memo (PR-8b): the cross-operator-rebuild extension
     /// of PR-4's per-operator parent cache, so an inner join that rebuilds its
     /// R2RML operator per driving batch (an interposed non-pushable FILTER + LIMIT)
@@ -616,6 +645,88 @@ pub(crate) fn namespace_code_is_shared(ns_code: u16) -> bool {
     ns_code != fluree_vocab::namespaces::EMPTY && ns_code < fluree_vocab::namespaces::USER_START
 }
 
+/// What `GRAPH <iri>` reads in a view of one ledger with no dataset, as of
+/// `t` ([`single_ledger_graph`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleLedgerGraph {
+    /// The ledger's default graph: its own address, in any spelling.
+    Default,
+    /// A user named graph that is there as of `t`.
+    User(GraphId),
+    /// A graph a commit after `t` dropped. What it held as of `t` is gone, so
+    /// a read naming it fails
+    /// ([`QueryError::GraphDropped`](crate::error::QueryError::GraphDropped))
+    /// rather than reading it as empty.
+    DroppedAfter { g_id: GraphId, floor: i64 },
+    /// Nothing the graph operator reads as a graph of this ledger. It reads
+    /// the name as empty, unless the name is a graph source it can read.
+    Unread(UnreadGraph),
+}
+
+/// Why a name reads no graph of a ledger ([`SingleLedgerGraph::Unread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadGraph {
+    /// A reserved system graph (config, txn-meta), which only a dataset
+    /// naming it reads.
+    System(GraphId),
+    /// A user named graph dropped by `t` and not written since.
+    Dropped(GraphId),
+    /// A name the ledger has no graph under
+    /// ([`GraphPosition::New`](fluree_db_core::GraphPosition::New)).
+    New,
+    /// The ledger's own address with a time, or `L#<g>` where `<g>` is
+    /// itself one of its addresses
+    /// ([`GraphPosition::NotAGraph`](fluree_db_core::GraphPosition::NotAGraph)).
+    NotAGraph,
+    /// The system graph IRI of another ledger, or of another branch of this
+    /// one.
+    OtherLedgersSystemGraph,
+}
+
+/// What `GRAPH <iri>` reads in a view of `snapshot`'s ledger with no dataset,
+/// as of `t`, through the table every graph position of a ledger shares
+/// ([`TargetLedger::graph_position`](fluree_db_core::TargetLedger::graph_position)):
+/// the ledger's own address in any spelling is its default graph, `L#<g>` the
+/// graph `<g>`, and any other IRI the graph registered by it.
+///
+/// The graph operator reads by this, through
+/// [`ExecutionContext::single_db_user_graph_id`],
+/// [`ExecutionContext::single_db_names_default_graph`] and
+/// [`ExecutionContext::refuse_dropped_graph`], and so does the check that
+/// refuses a datalog rule body naming a graph its rules cannot read, so the
+/// two cannot disagree about which names read a graph.
+pub fn single_ledger_graph(snapshot: &LedgerSnapshot, t: i64, iri: &str) -> SingleLedgerGraph {
+    use fluree_db_core::GraphPosition;
+    let registry = &snapshot.graph_registry;
+    let unread = SingleLedgerGraph::Unread;
+    let g_id = match fluree_db_core::TargetLedger::new(&snapshot.ledger_id, registry)
+        .graph_position(iri)
+    {
+        GraphPosition::Default => return SingleLedgerGraph::Default,
+        GraphPosition::Registered { g_id, .. } => g_id,
+        GraphPosition::New(_) => return unread(UnreadGraph::New),
+        GraphPosition::NotAGraph => return unread(UnreadGraph::NotAGraph),
+        GraphPosition::OtherLedgersSystemGraph(_) => {
+            return unread(UnreadGraph::OtherLedgersSystemGraph)
+        }
+    };
+    // The graph operator asks once per row: a ledger that never dropped a
+    // graph (the common case) skips the drop lookup.
+    if let Some(floor) = registry
+        .has_drops()
+        .then(|| registry.drop_after(g_id, t))
+        .flatten()
+    {
+        SingleLedgerGraph::DroppedAfter { g_id, floor }
+    } else if g_id < FIRST_USER_GRAPH_ID {
+        unread(UnreadGraph::System(g_id))
+    } else if registry.visible_at(g_id, t) {
+        SingleLedgerGraph::User(g_id)
+    } else {
+        unread(UnreadGraph::Dropped(g_id))
+    }
+}
+
 impl<'a> ExecutionContext<'a> {
     /// Create a new execution context
     pub fn new(snapshot: &'a LedgerSnapshot, vars: &'a VarRegistry) -> Self {
@@ -663,11 +774,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -732,11 +842,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: db.snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -805,11 +914,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: db.snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -867,11 +975,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -928,11 +1035,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -991,11 +1097,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: None,
             original_snapshot: snapshot,
             scan_provenance_ledger: None,
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
@@ -1075,7 +1180,7 @@ impl<'a> ExecutionContext<'a> {
     /// Attach an execution tracker to this context.
     pub fn with_tracker(mut self, tracker: Tracker) -> Self {
         self.tracker = tracker;
-        self.term_view_once = std::sync::OnceLock::new();
+        self.term_view_once = TermViewMemo::default();
         self
     }
 
@@ -1126,6 +1231,25 @@ impl<'a> ExecutionContext<'a> {
         self.cancellation.release(bytes);
     }
 
+    /// An empty charge on this query's memory counter, released when dropped
+    /// (see [`MemoryCharge`](fluree_db_core::MemoryCharge)). For memory with a
+    /// drop point the owner holds: keep the charge beside it.
+    #[inline]
+    pub fn memory_charge(&self) -> fluree_db_core::MemoryCharge {
+        fluree_db_core::MemoryCharge::new(&self.cancellation)
+    }
+
+    /// Record `bytes` more on `charge`, then [`checkpoint`](Self::checkpoint).
+    #[inline]
+    pub fn charge(
+        &self,
+        charge: &mut fluree_db_core::MemoryCharge,
+        bytes: usize,
+    ) -> Result<(), QueryError> {
+        charge.record(bytes);
+        self.checkpoint()
+    }
+
     /// Retained query memory recorded so far via [`record_alloc`](Self::record_alloc).
     #[inline]
     pub fn mem_used(&self) -> usize {
@@ -1148,20 +1272,7 @@ impl<'a> ExecutionContext<'a> {
     pub fn checkpoint(&self) -> Result<(), QueryError> {
         self.check_cancelled()?;
         self.check_key_reads()?;
-        let budget = self
-            .cancellation
-            .memory_limit()
-            .unwrap_or_else(query_memory_budget_bytes);
-        if budget != 0 {
-            let used = self.cancellation.allocated_bytes();
-            if used > budget {
-                return Err(QueryError::MemoryBudgetExceeded {
-                    used_bytes: used,
-                    budget_bytes: budget,
-                });
-            }
-        }
-        Ok(())
+        check_memory_budget(&self.cancellation)
     }
 
     /// Enable strict bind error handling.
@@ -1371,7 +1482,7 @@ impl<'a> ExecutionContext<'a> {
     pub fn with_dataset(mut self, dataset: &'a DataSet<'a>) -> Self {
         self.multi_ledger = Self::compute_multi_ledger(Some(dataset), &self.active_graph);
         self.dataset = Some(dataset);
-        self.term_view_once = std::sync::OnceLock::new();
+        self.term_view_once = TermViewMemo::default();
         self
     }
 
@@ -1445,8 +1556,8 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// True when the active scope resolves to exactly one graph and that
-    /// graph carries no novelty overlay (never had one, or drained by an
-    /// index swap).
+    /// graph carries no novelty overlay (never had one, drained by an index
+    /// swap, or holding rows only for other graphs).
     ///
     /// The batched join/probe helpers (`flush_batched_*_binary`,
     /// `batched_subject_probe_binary`, `batched_subject_star_spot`) read base
@@ -1455,15 +1566,19 @@ impl<'a> ExecutionContext<'a> {
     /// leaflet-probe path must check this and fall back to the per-row scan
     /// (whose binary cursor merges the overlay) when it returns `false`.
     pub fn overlay_free_single_graph(&self) -> bool {
-        fn overlay_free(overlay: &dyn OverlayProvider) -> bool {
-            overlay.epoch() == 0 || overlay.is_effectively_empty()
+        fn overlay_free(overlay: &dyn OverlayProvider, g_id: GraphId) -> bool {
+            overlay.epoch() == 0
+                || overlay.is_effectively_empty()
+                || overlay.overlay_flake_count(g_id) == Some(0)
         }
         if !self.reads_exactly_one_graph() {
             return false;
         }
         match self.active_graphs() {
-            ActiveGraphs::Single => overlay_free(self.overlay()),
-            ActiveGraphs::Many(graphs) => graphs.first().is_some_and(|g| overlay_free(g.overlay)),
+            ActiveGraphs::Single => overlay_free(self.overlay(), self.binary_g_id),
+            ActiveGraphs::Many(graphs) => graphs
+                .first()
+                .is_some_and(|g| overlay_free(g.overlay, g.g_id)),
         }
     }
 
@@ -1506,7 +1621,7 @@ impl<'a> ExecutionContext<'a> {
     /// where no index lane may run: no store attached, a dataset that spans
     /// ledgers, a history range, a view policy that filters, or a default
     /// graph whose members are not all read through this context's store and
-    /// dictionary novelty.
+    /// dictionary novelty, or not all in trees of their own (pooled).
     ///
     /// - [`IndexScope::One`]: the graph `binary_g_id` names, at this
     ///   context's overlay and `t`, as every single-graph lane has read it.
@@ -1547,6 +1662,8 @@ impl<'a> ExecutionContext<'a> {
             // The members' ids are comparable only if every member reads this
             // store's dictionaries and this dictionary novelty; a dataset
             // shares them per ledger and time (`LedgerLoads`, fluree-db-api).
+            // The union lanes read each member's own tree, which a pooled
+            // graph does not have: they would read one as empty.
             ScopeKind::Union => {
                 let dict_novelty = self.dict_novelty.as_ref()?;
                 let members = self
@@ -1556,7 +1673,8 @@ impl<'a> ExecutionContext<'a> {
                     .map(|g| {
                         let provider = Self::binary_range_provider(g.snapshot)?;
                         (Arc::ptr_eq(provider.store(), store)
-                            && Arc::ptr_eq(provider.dict_novelty(), dict_novelty))
+                            && Arc::ptr_eq(provider.dict_novelty(), dict_novelty)
+                            && !store.is_pooled(g.g_id))
                         .then(|| IndexMember::new(store, g.g_id, g.overlay, g.to_t))
                     })
                     .collect::<Option<_>>()?;
@@ -1626,7 +1744,10 @@ impl<'a> ExecutionContext<'a> {
     /// where [`Self::term_view`] is.
     pub fn with_term_view<R>(&self, f: impl FnOnce(&TermView) -> R) -> Option<R> {
         let key = self.term_view_key();
-        let (built_for, terms) = self.term_view_once.get_or_init(|| (key, self.term_view()));
+        let (built_for, terms) = self
+            .term_view_once
+            .0
+            .get_or_init(|| (key, self.term_view()));
         if *built_for == key {
             return terms.as_ref().map(f);
         }
@@ -1708,7 +1829,7 @@ impl<'a> ExecutionContext<'a> {
         let resolved: Option<Arc<str>> = self
             .binary_store
             .as_deref()
-            .and_then(|s| s.decode_meta(lang_id, i32::MIN))
+            .and_then(|s| s.decode_meta(lang_id, fluree_db_core::list_index::NONE))
             .and_then(|m| m.lang)
             .map(Arc::from);
         self.lang_tag_cache
@@ -1773,27 +1894,15 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// What `GRAPH <iri>` names in this single-ledger view, through the table
-    /// every graph position of a ledger shares
-    /// ([`TargetLedger::graph_position`](fluree_db_core::TargetLedger::graph_position)):
-    /// the ledger's own address in any spelling is its default graph, `L#<g>`
-    /// the graph `<g>`, and any other IRI the graph registered by it. `None`
-    /// when the query names a dataset, whose members are the named graphs (a
-    /// union default graph names graphs as no dataset does).
-    fn single_db_graph_position<'i>(
-        &self,
-        iri: &'i str,
-    ) -> Option<fluree_db_core::GraphPosition<'i>> {
+    /// What `GRAPH <iri>` reads in this single-ledger view
+    /// ([`single_ledger_graph`]). `None` when the query names a dataset, whose
+    /// members are the named graphs (a union default graph names graphs as no
+    /// dataset does).
+    fn single_db_graph(&self, iri: &str) -> Option<SingleLedgerGraph> {
         if self.explicit_dataset().is_some() {
             return None;
         }
-        Some(
-            fluree_db_core::TargetLedger::new(
-                &self.active_snapshot.ledger_id,
-                &self.active_snapshot.graph_registry,
-            )
-            .graph_position(iri),
-        )
+        Some(single_ledger_graph(self.active_snapshot, self.to_t, iri))
     }
 
     /// Resolve a `GRAPH <iri>` to a user-registered named graph's `g_id`, or
@@ -1804,16 +1913,8 @@ impl<'a> ExecutionContext<'a> {
     /// A graph dropped as of `to_t` names no graph here either, as one that
     /// was never written does not.
     pub fn single_db_user_graph_id(&self, iri: &str) -> Option<GraphId> {
-        match self.single_db_graph_position(iri)? {
-            fluree_db_core::GraphPosition::Registered { g_id, .. }
-                if g_id >= FIRST_USER_GRAPH_ID
-                    && self
-                        .active_snapshot
-                        .graph_registry
-                        .visible_at(g_id, self.to_t) =>
-            {
-                Some(g_id)
-            }
+        match self.single_db_graph(iri)? {
+            SingleLedgerGraph::User(g_id) => Some(g_id),
             _ => None,
         }
     }
@@ -1825,31 +1926,22 @@ impl<'a> ExecutionContext<'a> {
         if !self.active_snapshot.graph_registry.has_drops() {
             return Ok(());
         }
-        if let Some(fluree_db_core::GraphPosition::Registered { g_id, .. }) =
-            self.single_db_graph_position(iri)
-        {
-            if let Some(floor) = self
-                .active_snapshot
-                .graph_registry
-                .drop_after(g_id, self.to_t)
-            {
-                return Err(crate::error::QueryError::GraphDropped {
+        match self.single_db_graph(iri) {
+            Some(SingleLedgerGraph::DroppedAfter { floor, .. }) => {
+                Err(crate::error::QueryError::GraphDropped {
                     graph: iri.to_string(),
                     floor,
                     t: self.to_t,
-                });
+                })
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether `GRAPH <iri>` names this single-ledger view's default graph:
     /// the ledger's own address, in any spelling.
     pub fn single_db_names_default_graph(&self, iri: &str) -> bool {
-        matches!(
-            self.single_db_graph_position(iri),
-            Some(fluree_db_core::GraphPosition::Default)
-        )
+        matches!(self.single_db_graph(iri), Some(SingleLedgerGraph::Default))
     }
 
     /// User-registered named graphs of the active snapshot, for `GRAPH ?g`
@@ -1934,11 +2026,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: self.reasoning_ops.clone(),
             original_snapshot: self.original_snapshot,
             scan_provenance_ledger: self.scan_provenance_ledger.clone(),
-            annotation_sidecar_cache: self.annotation_sidecar_cache.clone(),
             const_sid_cache: self.const_sid_cache.clone(),
             lang_tag_cache: self.lang_tag_cache.clone(),
             subject_iri_cache: self.subject_iri_cache.clone(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
             translated_overlay_cache: self.translated_overlay_cache.clone(),
@@ -2006,11 +2097,10 @@ impl<'a> ExecutionContext<'a> {
             reasoning_ops: self.reasoning_ops.clone(),
             original_snapshot: self.original_snapshot,
             scan_provenance_ledger: self.scan_provenance_ledger.clone(),
-            annotation_sidecar_cache: self.annotation_sidecar_cache.clone(),
             const_sid_cache: self.const_sid_cache.clone(),
             lang_tag_cache: self.lang_tag_cache.clone(),
             subject_iri_cache: self.subject_iri_cache.clone(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
             translated_overlay_cache: self.translated_overlay_cache.clone(),
@@ -2090,11 +2180,10 @@ impl<'a> ExecutionContext<'a> {
             // `const_sid_cache` is mandatory: its key is the const IRI ALONE
             // (store-implicit), so sharing the parent's would alias an s_id
             // resolved in one graph/store into another.
-            annotation_sidecar_cache: AnnotationSidecarCache::default(),
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
-            term_view_once: std::sync::OnceLock::new(),
+            term_view_once: TermViewMemo::default(),
             // The R2RML parent-lookup memo, by contrast, is SAFE to share here
             // (F19): its key carries `graph_source_id` + `as_of_t`
             // (`R2rmlParentMemoKey`, r2rml/operator.rs), so a lookup cached under
@@ -2158,7 +2247,7 @@ impl<'a> ExecutionContext<'a> {
     /// the `range_with_overlay` fallback for reading from binary columnar indexes.
     pub fn with_binary_store(mut self, store: Arc<BinaryIndexStore>, g_id: GraphId) -> Self {
         self.binary_store = Some(store);
-        self.term_view_once = std::sync::OnceLock::new();
+        self.term_view_once = TermViewMemo::default();
         self.binary_g_id = g_id;
         // Store identity is part of the overlay-ops cache binding.
         self.overlay_ops_cache = SharedOverlayOpsCache::default();
@@ -2169,7 +2258,7 @@ impl<'a> ExecutionContext<'a> {
     /// Attach a dictionary novelty layer for binary scan subject/string lookups.
     pub fn with_dict_novelty(mut self, dict_novelty: Arc<DictNovelty>) -> Self {
         self.dict_novelty = Some(dict_novelty);
-        self.term_view_once = std::sync::OnceLock::new();
+        self.term_view_once = TermViewMemo::default();
         // Dict-novelty identity is part of the overlay-ops cache binding.
         self.overlay_ops_cache = SharedOverlayOpsCache::default();
         self.translated_overlay_cache = TranslatedOverlayCache::default();
@@ -2602,7 +2691,7 @@ mod term_view_once_tests {
     fn a_context_keeps_its_decoder_until_its_store_changes() {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let vars = VarRegistry::new();
-        let store = Arc::new(BinaryIndexStore::empty(std::env::temp_dir()));
+        let store = Arc::new(BinaryIndexStore::empty());
         let first_novelty = Arc::new(DictNovelty::new_uninitialized());
         let mut ctx = ExecutionContext::new(&snapshot, &vars)
             .with_binary_store(Arc::clone(&store), 0)
@@ -2613,14 +2702,14 @@ mod term_view_once_tests {
         let first = built(&ctx).expect("a decoder");
         assert_eq!(built(&ctx), Some(first), "built once");
         assert_eq!(
-            ctx.term_view_once.get().map(|(key, _)| *key),
+            ctx.term_view_once.0.get().map(|(key, _)| *key),
             Some(ctx.term_view_key())
         );
 
         // A dictionary novelty set after the decoder was built.
         ctx.dict_novelty = Some(Arc::new(DictNovelty::new_uninitialized()));
         let key = ctx.term_view_key();
-        assert_ne!(ctx.term_view_once.get().map(|(k, _)| *k), Some(key));
+        assert_ne!(ctx.term_view_once.0.get().map(|(k, _)| *k), Some(key));
         assert!(
             ctx.with_term_view(|terms| {
                 terms

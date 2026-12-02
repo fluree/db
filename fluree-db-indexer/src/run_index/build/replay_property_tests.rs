@@ -220,9 +220,12 @@ struct LeafView {
 
 impl LeafView {
     fn decode(leaf_bytes: &[u8], sidecar_bytes: Option<&[u8]>) -> Self {
-        let handle =
-            FullBlobLeafHandle::new(leaf_bytes.to_vec(), sidecar_bytes.map(<[u8]>::to_vec), 0)
-                .expect("leaf handle");
+        let handle = FullBlobLeafHandle::new(
+            leaf_bytes.to_vec(),
+            sidecar_bytes.map(|b| b.to_vec().into()),
+            0,
+        )
+        .expect("leaf handle");
         assert_eq!(handle.dir().entries.len(), 1, "cases fit one leaflet");
         let batch = handle
             .load_columns(0, &ColumnProjection::all(), RunSortOrder::Spot)
@@ -285,6 +288,7 @@ fn build_leaf_via_rebuild(
         g_id: 0,
         progress: None,
         fan_in_cap: usize::MAX,
+        history_drop: None,
     };
     let result = build_index(&config).unwrap();
     let leaf = &result.graphs[0].leaf_infos[0];
@@ -346,12 +350,14 @@ fn run_incremental(case: &Case, case_id: usize) -> (LeafView, Option<(u32, u8)>)
     let winner = winners.first().map(|w| (w.t, w.op));
 
     let config = BranchUpdateConfig {
+        pool: Default::default(),
         order: RunSortOrder::Spot,
         g_id: 0,
         zstd_level: 1,
         leaflet_target_rows: 100,
         leaf_target_rows: 1000,
         collect_matched: false,
+        history_drop: None,
     };
     let result = update_branch(
         &branch_bytes,

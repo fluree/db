@@ -1387,8 +1387,27 @@ anonymous request carrying `default-allow` applies the baseline
 `f:AccessPolicy` rules. A request with no policy inputs at all is governed by
 the model's own rules, as a native ledger's configured `f:policyDefaults`
 govern a bare read of it; a source registered without `--default-allow` is
-fail-closed, so such a request sees nothing. Inline `opts.policy` works with
-or without a model.
+fail-closed, so such a request sees nothing. Inline `opts.policy` is a
+request policy option like the others: it applies on a source with no model
+and no `--default-allow`, and on a governed source whose override control lets
+the request replace its policy defaults (below).
+
+A governed source takes its override control from the model ledger's config:
+the `f:overrideControl` on the model's `f:policyDefaults` (see [Override
+control](../ledger-config/override-control.md)) decides whether a request may
+replace the source's policy defaults, exactly as a native ledger's own does,
+and a server-verified identity it lists is permitted as on that ledger. With
+`f:OverrideNone`, or policy defaults that name no control, a request's
+`policy-class`, inline `policy` or `default-allow: true` is refused with a 400
+naming it; its `identity` still selects the class the model assigns it. This matters
+because a request identity the model assigns no `f:policyClass` selects no
+rules, and `default-allow` alone then decides what it reads, on a native
+ledger and a source alike. A model with no policy defaults at all leaves a
+source registered without `--default-allow` to the request, as a native ledger
+with none is ([details](../ledger-config/override-control.md#policy-fpolicydefaults)).
+No other setting of the model's config is taken: the
+source's `default_allow` and the policy source and schema source described
+above still come from the source's registration.
 
 The model is validated when the source is registered: it must be an existing
 native ledger (not a graph source), so a mistyped name fails at `map` time
@@ -1397,6 +1416,16 @@ policy in the model that uses `f:query` — in the CLI output, and as
 `model_warnings` in the HTTP response — since the source will deny their
 targets.
 
+The source records which ledger the model was when it was registered, not
+just its name (`model_instance` in the stored config). If that ledger is
+dropped and another ledger is later created under the same name, the source
+is **suspended**: queries against it fail with `409`
+(`err:db/GraphSourceSuspended`) rather than apply whatever policies the new
+ledger holds. Restoring the dropped ledger (`fluree dropped restore`) lifts
+the suspension. To govern the source by the new ledger, drop the source and
+register it again. While the model is dropped and its name unused, governed
+queries fail with `ModelLedgerMissing`.
+
 ### Sources without a model under authentication
 
 On a server with data auth enabled every request carries an identity, which is
@@ -1404,8 +1433,13 @@ a policy input, so a source with **no** model and no matching policy resolves
 to nothing: `default-allow` is fail-closed when unset. To keep such a source
 readable without attaching a model, register it with `--default-allow true`
 (`default_allow` in the HTTP body and stored config). It plays the same role as
-a native ledger's `f:defaultAllow` config: it fills a request that left
-`default-allow` unset, and an explicit request value still wins.
+a native ledger's `f:defaultAllow` config with no override control named: it
+holds against requests. A request may send a `default-allow` that matches it,
+or `default-allow: false`. Any other request policy option (`policy-class`,
+inline `policy`, `policy-values`, or `default-allow: true` on a source
+registered `false`) is refused with a 400. To let requests choose, register the
+source without `--default-allow`, so each request sends its own, or with a
+model whose policy defaults name an override control.
 
 ### Seeing what policy did
 

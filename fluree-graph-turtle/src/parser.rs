@@ -1,6 +1,8 @@
 //! Turtle parser that emits to GraphSink.
 //!
 //! Parses Turtle syntax and emits triple events to a GraphSink implementation.
+//! TriG is a [`Dialect`] of the same parser: its graph blocks route every
+//! Turtle production inside them to the block's graph.
 //! Uses span-based token access: most tokens carry no data, and the parser
 //! extracts content from the source input via byte offsets.
 
@@ -13,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::{Result, TurtleError};
 use crate::lex::{StreamingLexer, Token, TokenKind};
-use crate::options::{CollectionStyle, NumericStyle, ParserOptions, RelativeIris};
+use crate::options::{CollectionStyle, Dialect, NumericStyle, ParserOptions, RelativeIris};
 
 /// RDF well-known IRIs (imported from vocab crate)
 const RDF_TYPE: &str = rdf::TYPE;
@@ -97,6 +99,12 @@ pub struct Parser<'a, 'input, S, L = StreamingLexer<'input>> {
     /// `r rdf:reifies <<( s p o )>>` spelling by `TermId` equality without
     /// interning `rdf:reifies` into documents that never use it.
     reifies_term: Option<TermId>,
+    /// The named graph of the TriG graph block being parsed; `None` is the
+    /// default graph, and every Turtle document. Every emission goes through
+    /// the `sink_emit_*` helpers, so this one field is what puts all of a
+    /// block's productions — object lists, collections, property lists,
+    /// annotations — in its graph.
+    current_graph: Option<TermId>,
     /// Nesting depth of `{| … |}` annotation bodies currently being parsed.
     /// Non-zero means we are inside an annotation body, where further star
     /// constructs (annotation-of-annotation, reified triples) are the
@@ -184,6 +192,7 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
             prefixes: FxHashMap::default(),
             base: None,
             reifies_term: None,
+            current_graph: None,
             annotation_depth: 0,
             nesting_depth: 0,
             options,
@@ -381,7 +390,10 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
         predicate: TermId,
         object: TermId,
     ) -> Result<()> {
-        self.sink.emit_triple(subject, predicate, object)?;
+        match self.current_graph {
+            None => self.sink.emit_triple(subject, predicate, object)?,
+            Some(graph) => self.sink.emit_quad(subject, predicate, object, graph)?,
+        }
         self.emit_count += 1;
         Ok(())
     }
@@ -394,8 +406,14 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
         object: TermId,
         index: i32,
     ) -> Result<()> {
-        self.sink
-            .emit_list_item(subject, predicate, object, index)?;
+        match self.current_graph {
+            None => self
+                .sink
+                .emit_list_item(subject, predicate, object, index)?,
+            Some(graph) => self
+                .sink
+                .emit_quad_list_item(subject, predicate, object, graph, index)?,
+        }
         self.emit_count += 1;
         Ok(())
     }
@@ -408,8 +426,14 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
         object: TermId,
         reifier: TermId,
     ) -> Result<()> {
-        self.sink
-            .emit_reified_triple(subject, predicate, object, reifier)?;
+        match self.current_graph {
+            None => self
+                .sink
+                .emit_reified_triple(subject, predicate, object, reifier)?,
+            Some(graph) => self
+                .sink
+                .emit_quad_reified_triple(subject, predicate, object, reifier, graph)?,
+        }
         self.emit_count += 1;
         Ok(())
     }
@@ -579,7 +603,125 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
             TokenKind::KwBase | TokenKind::KwSparqlBase => self.parse_base_directive(),
             TokenKind::KwVersion | TokenKind::KwSparqlVersion => self.parse_version_directive(),
             TokenKind::Eof => Ok(()),
+            // TriG's graph blocks; in Turtle these fall through to
+            // `parse_triples`, which rejects them.
+            TokenKind::KwGraph if self.options.dialect == Dialect::TriG => {
+                self.parse_graph_keyword_block()
+            }
+            // A bare `{ … }` is the default graph.
+            TokenKind::LBrace if self.options.dialect == Dialect::TriG => {
+                self.parse_wrapped_graph(None)
+            }
             _ => self.parse_triples(),
+        }
+    }
+
+    /// Whether the current token can name a graph: an IRI or a blank node.
+    /// Narrower than a subject on purpose — a `[ … ]` property list or a
+    /// collection has emitted its triples by the time a `{` could follow,
+    /// and neither can name a graph.
+    fn at_graph_label(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Iri
+                | TokenKind::IriEscaped(_)
+                | TokenKind::PrefixedName
+                | TokenKind::PrefixedNameNs
+                | TokenKind::BlankNodeLabel
+                | TokenKind::Anon
+        )
+    }
+
+    /// `GRAPH label { … }`.
+    fn parse_graph_keyword_block(&mut self) -> Result<()> {
+        self.advance()?; // consume GRAPH
+        if !self.at_graph_label() {
+            return Err(TurtleError::parse(
+                self.current().start as usize,
+                format!(
+                    "expected a graph name (an IRI or a blank node) after GRAPH, found {}",
+                    self.current().kind
+                ),
+            ));
+        }
+        let label = self.parse_subject()?;
+        if !self.check(&TokenKind::LBrace) {
+            return Err(TurtleError::parse(
+                self.current().start as usize,
+                format!(
+                    "expected '{{' to open the graph block, found {}",
+                    self.current().kind
+                ),
+            ));
+        }
+        self.parse_wrapped_graph(Some(label))
+    }
+
+    /// `{ … }` with `graph` in scope for everything inside it. The block is
+    /// one statement to the sink, so its triples commit together.
+    fn parse_wrapped_graph(&mut self, graph: Option<TermId>) -> Result<()> {
+        // Once per block rather than per triple: a sink that cannot hold a
+        // named graph would otherwise have taken triples before the refusal.
+        if graph.is_some() && !self.sink.supports_quads() {
+            return Err(TurtleError::parse(
+                self.current().start as usize,
+                "the document has a named graph, which this parse's output cannot \
+                 represent without dropping the graph's name",
+            ));
+        }
+        self.advance()?; // consume `{`
+        let outer = std::mem::replace(&mut self.current_graph, graph);
+        let body = self.parse_graph_body();
+        self.current_graph = outer;
+        body?;
+        if !self.check(&TokenKind::RBrace) {
+            return Err(TurtleError::parse(
+                self.current().start as usize,
+                format!(
+                    "expected '}}' to close the graph block, found {}",
+                    self.current().kind
+                ),
+            ));
+        }
+        // Commit before stepping past `}`, as `end_statement_at_dot` does
+        // before a `.`: the lookahead lexes the next statement.
+        self.sink.end_statement();
+        self.committed_current = true;
+        self.advance()
+    }
+
+    /// The statements of a graph block, whose last `.` may be left out.
+    fn parse_graph_body(&mut self) -> Result<()> {
+        loop {
+            if matches!(self.current().kind, TokenKind::RBrace | TokenKind::Eof) {
+                return Ok(());
+            }
+            // As in `parse_triples`: only a property list or a reified triple
+            // may stand without a predicate-object list, having emitted its
+            // own triples.
+            let optional_predicates = matches!(
+                self.current().kind,
+                TokenKind::LBracket | TokenKind::ReifiedTripleStart
+            );
+            let subject = self.parse_subject()?;
+            if !(optional_predicates
+                && matches!(self.current().kind, TokenKind::Dot | TokenKind::RBrace))
+            {
+                self.parse_predicate_object_list(subject)?;
+            }
+            match self.current().kind {
+                TokenKind::Dot => self.advance()?,
+                TokenKind::RBrace => return Ok(()),
+                _ => {
+                    return Err(TurtleError::parse(
+                        self.current().start as usize,
+                        format!(
+                            "expected '.' or '}}' in a graph block, found {}",
+                            self.current().kind
+                        ),
+                    ))
+                }
+            }
         }
     }
 
@@ -812,11 +954,18 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
 
     /// Parse a triple statement.
     fn parse_triples(&mut self) -> Result<()> {
+        // TriG: a graph name followed by `{` opens a graph block. Only the
+        // token after the name tells, so it is parsed as a subject and then
+        // taken as the graph's name.
+        let graph_label = self.options.dialect == Dialect::TriG && self.at_graph_label();
         let optional_predicates = matches!(
             self.current().kind,
             TokenKind::LBracket | TokenKind::ReifiedTripleStart
         );
         let subject = self.parse_subject()?;
+        if graph_label && self.check(&TokenKind::LBrace) {
+            return self.parse_wrapped_graph(Some(subject));
+        }
         // Turtle grammar: `blankNodePropertyList predicateObjectList? '.'` and
         // (RDF 1.2) `reifiedTriple predicateObjectList? '.'` — the
         // predicate-object list is optional when the subject already emitted
@@ -892,6 +1041,8 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
                         | TokenKind::RBracket
                         | TokenKind::Eof
                         | TokenKind::AnnotationClose
+                        // TriG: a block's last statement may end at `}`.
+                        | TokenKind::RBrace
                 ) {
                     break;
                 }
@@ -1077,7 +1228,7 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
             | TokenKind::Double(_) => self.parse_literal(),
             TokenKind::KwTrue | TokenKind::KwFalse => self.parse_literal(),
             TokenKind::ReifiedTripleStart => self.parse_reified_triple(),
-            TokenKind::TripleTermStart => Err(self.triple_term_deferred_error()),
+            TokenKind::TripleTermStart => self.parse_triple_term_value(),
             _ => Err(TurtleError::parse(
                 self.current().start as usize,
                 format!("expected object, found {}", self.current().kind),
@@ -1334,8 +1485,6 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
     // annotation blocks `s p o {| … |}` / `s p o ~ reifier {| … |}`.
     //
     // Deliberately rejected with specific deferred errors:
-    // - `<<( … )>>` triple terms as values (no Fluree representation yet;
-    //   the triple-term-as-value epic owns this),
     // - star constructs nested inside an annotation body
     //   (annotation-of-annotation — mirrors the JSON-LD `@annotation`
     //   lowering's v1 deferral),
@@ -1346,23 +1495,38 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
     fn triple_term_deferred_error(&self) -> TurtleError {
         TurtleError::parse(
             self.current().start as usize,
-            "RDF 1.2 triple terms as values ('<<( … )>>') are deferred in Turtle \
-             ingest except as the object of rdf:reifies; the supported forms are \
-             'r rdf:reifies <<( s p o )>>', reified triples '<< s p o >>' with \
-             optional '~ reifier', and annotation blocks '{| … |}'",
+            "a triple term ('<<( … )>>') is a value and cannot be a subject",
         )
     }
 
-    /// `r rdf:reifies <<( s p o )>>` — the RDF 1.2 spelling every asserting
+    /// `<<( ttSubject predicate ttObject )>>` as a value; the `<<(` token is
+    /// current.
+    fn parse_triple_term_value(&mut self) -> Result<TermId> {
+        if !self.sink.supports_triple_terms() {
+            return Err(TurtleError::parse(
+                self.current().start as usize,
+                "triple terms ('<<( … )>>') as values are not supported on this ingest path",
+            ));
+        }
+        self.with_nesting(|p| {
+            p.expect(&TokenKind::TripleTermStart)?;
+            let subject = p.parse_tt_subject()?;
+            let predicate = p.parse_predicate()?;
+            let object = p.parse_tt_object()?;
+            p.expect(&TokenKind::TripleTermEnd)?;
+            Ok(p.sink.term_triple(subject, predicate, object)?)
+        })
+    }
+
+    /// `r rdf:reifies <<( s p o )>>` — the RDF 1.2 spelling every reifying
     /// form desugars to, and the only star construct N-Triples/N-Quads have.
     /// The `<<(` token is current and `subject` is the reifier. Emits exactly
-    /// what `<< s p o ~ r >>` emits (base triple asserted, then the reifier
-    /// attachment), so both spellings produce one on-disk shape.
+    /// what `<< s p o ~ r >>` emits: the reifier attachment, without
+    /// asserting `s p o`.
     ///
     /// Grammar: `tripleTerm ::= '<<(' ttSubject predicate ttObject ')>>'`,
     /// `ttSubject ::= iri | BlankNode`, `ttObject ::= iri | BlankNode |
-    /// literal | tripleTerm`. A nested triple term in object position is a
-    /// value with no Fluree representation and keeps the deferred error.
+    /// literal | tripleTerm`.
     fn parse_reifies_triple_term(&mut self, reifier: TermId) -> Result<()> {
         self.with_nesting(|p| {
             p.check_star_allowed("triple term ('<<( … )>>')")?;
@@ -1371,7 +1535,6 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
             let predicate = p.parse_predicate()?;
             let object = p.parse_tt_object()?;
             p.expect(&TokenKind::TripleTermEnd)?;
-            p.sink_emit_triple(subject, predicate, object)?;
             p.sink_emit_reified_triple(subject, predicate, object, reifier)
         })?;
         // An annotation tail here would reify the `rdf:reifies` triple
@@ -1424,7 +1587,6 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
                     self.current().kind
                 ),
             )),
-            TokenKind::TripleTermStart => Err(self.triple_term_deferred_error()),
             _ => self.parse_object(),
         }
     }
@@ -1503,11 +1665,8 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
 
             p.expect(&TokenKind::ReifiedTripleEnd)?;
 
-            // Fluree's edge-annotation model reifies an asserted edge: emit the
-            // base triple, then the reifier attachment (documented divergence
-            // from RDF 1.2's non-asserting `<< >>`; see the roadmap's construct
-            // inventory).
-            p.sink_emit_triple(subject, predicate, object)?;
+            // A reified triple does not assert `s p o` (RDF 1.2); only the
+            // annotation syntax does.
             p.sink_emit_reified_triple(subject, predicate, object, reifier)?;
 
             Ok(reifier)
@@ -1571,7 +1730,6 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
                     self.current().kind
                 ),
             )),
-            TokenKind::TripleTermStart => Err(self.triple_term_deferred_error()),
             TokenKind::ReifiedTripleStart => self.parse_reified_triple(),
             _ => self.parse_object(),
         }
@@ -1671,12 +1829,18 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
                             r
                         }
                     };
-                    if !matches!(self.current().kind, TokenKind::AnnotationClose) {
-                        self.annotation_depth += 1;
-                        let body = self.parse_predicate_object_list(reifier);
-                        self.annotation_depth -= 1;
-                        body?;
+                    // `annotationBlock ::= '{|' predicateObjectList '|}'`.
+                    if self.check(&TokenKind::AnnotationClose) {
+                        return Err(TurtleError::parse(
+                            self.current().start as usize,
+                            "an annotation block '{| … |}' needs at least one predicate \
+                             and object",
+                        ));
                     }
+                    self.annotation_depth += 1;
+                    let body = self.parse_predicate_object_list(reifier);
+                    self.annotation_depth -= 1;
+                    body?;
                     self.expect(&TokenKind::AnnotationClose)?;
                 }
                 _ => break,
@@ -1729,7 +1893,7 @@ impl<'a, 'input, S: GraphSink, L: TokenStream> Parser<'a, 'input, S, L> {
 /// Unescape local name escape sequences (`\x` → `x`).
 ///
 /// Only called when `\` is detected in the local part (extremely rare).
-fn unescape_pn_local(local: &str) -> String {
+pub fn unescape_pn_local(local: &str) -> String {
     let mut result = String::with_capacity(local.len());
     let mut chars = local.chars();
     while let Some(c) = chars.next() {
@@ -1748,6 +1912,20 @@ fn unescape_pn_local(local: &str) -> String {
 /// [`ParserOptions::default`].
 pub fn parse<S: GraphSink>(input: &str, sink: &mut S) -> Result<()> {
     Parser::new(input, sink)?.parse()
+}
+
+/// Parse a TriG document into GraphSink events: [`parse`] with
+/// [`Dialect::TriG`]. A named graph needs a sink that
+/// [supports quads](GraphSink::supports_quads); against one that does not,
+/// the parse fails rather than fold the graph into the default graph. For
+/// the faithful-RDF shape, use [`parse_with_options`] with
+/// `ParserOptions::conformant().with_dialect(Dialect::TriG)`.
+pub fn parse_trig<S: GraphSink>(input: &str, sink: &mut S) -> Result<()> {
+    parse_with_options(
+        input,
+        sink,
+        ParserOptions::default().with_dialect(Dialect::TriG),
+    )
 }
 
 /// Parse a Turtle document into GraphSink events under explicit
@@ -2514,16 +2692,14 @@ mod tests {
 
     #[test]
     fn star_reified_triple_subject_position() {
-        // data-1 shape: assert base, mint anon reifier, reifier gets props.
+        // data-1 shape: mint anon reifier, reifier gets props; the reified
+        // triple is not asserted.
         let sink = parse_star(&format!("{P}<<:a :b :c>> :q :z ."));
         assert_eq!(sink.reified.len(), 1);
         let (s, p, o, r) = &sink.reified[0];
         assert_eq!((s, p, o), (&iri("a"), &iri("b"), &iri("c")));
         assert!(matches!(r, RecTerm::Blank(_)), "anon reifier: {r:?}");
-        // Base triple asserted + reifier property triple.
-        assert!(sink.triples.contains(&(iri("a"), iri("b"), iri("c"))));
-        assert!(sink.triples.contains(&(r.clone(), iri("q"), iri("z"))));
-        assert_eq!(sink.triples.len(), 2);
+        assert_eq!(sink.triples, vec![(r.clone(), iri("q"), iri("z"))]);
     }
 
     #[test]
@@ -2638,8 +2814,8 @@ mod tests {
         let (s, p, o, r) = &sink.reified[0];
         assert_eq!((s, p, o), (&iri("a"), &iri("b"), &iri("c")));
         assert_eq!(r, &iri("r"));
-        // Base triple asserted; no ordinary `rdf:reifies` triple emitted.
-        assert_eq!(sink.triples, vec![(iri("a"), iri("b"), iri("c"))]);
+        // Neither the triple nor an ordinary `rdf:reifies` triple emitted.
+        assert!(sink.triples.is_empty(), "{:?}", sink.triples);
     }
 
     #[test]
@@ -2662,23 +2838,36 @@ mod tests {
     fn star_rdf_reifies_matches_tilde_spelling() {
         let prefix = format!("{P}PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n");
         let a = parse_star(&format!("{prefix}:r rdf:reifies <<( :a :b :c )>> ."));
-        let b = parse_star(&format!("{prefix}:a :b :c ~ :r ."));
+        let b = parse_star(&format!("{prefix}<< :a :b :c ~ :r >> ."));
+        let annotated = parse_star(&format!("{prefix}:a :b :c ~ :r ."));
         assert_eq!(a.reified, b.reified);
         assert_eq!(a.triples, b.triples);
+        assert_eq!(a.reified, annotated.reified);
+        // Only the annotation syntax asserts the triple.
+        assert!(a.triples.is_empty());
+        assert_eq!(annotated.triples, vec![(iri("a"), iri("b"), iri("c"))]);
     }
 
     #[test]
-    fn star_rdf_reifies_nested_triple_term_still_deferred() {
-        let mut sink = StarSink::default();
-        let err = parse(
+    fn nested_triple_terms_parse() {
+        let mut sink = GraphCollectorSink::new();
+        parse(
             &format!(
                 "{P}PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
-                 :r rdf:reifies <<( :s :p <<( :x :y 1 )>> )>> ."
+                 :r rdf:reifies <<( :s :p <<( :x :y 1 )>> )>> .\n\
+                 :d :q <<( :s :p <<( :x :y :z )>> )>> ."
             ),
             &mut sink,
         )
-        .expect_err("nested triple term is a value with no representation");
-        assert!(err.to_string().contains("deferred"), "{err}");
+        .expect("nested triple terms parse");
+        let graph = sink.into_graph();
+        let reified = &graph.reifications()[0].triple;
+        // `:s :p <<( :x :y 1 )>>` is the reified triple.
+        assert!(matches!(&reified.o, Term::TripleTerm(_)));
+        assert!(graph.triples().iter().any(|t| matches!(
+            &t.o,
+            Term::TripleTerm(outer) if matches!(&outer[2], Term::TripleTerm(_))
+        )));
     }
 
     #[test]
@@ -2722,34 +2911,36 @@ mod tests {
     }
 
     #[test]
-    fn star_triple_term_under_other_predicate_still_deferred() {
-        // `<<( )>>` is only a value under rdf:reifies; `:q <<( … )>>` (the
-        // W3C data-0-tripleterms shape) keeps the deferred error.
-        let mut sink = StarSink::default();
-        let err = parse(&format!("{P}:a :q <<( :a :b :c )>> ."), &mut sink)
-            .expect_err("triple term under a non-reifies predicate");
-        assert!(err.to_string().contains("triple terms as values"), "{err}");
-    }
-
-    #[test]
-    fn star_triple_term_rejected_with_deferred_error() {
-        let mut sink = StarSink::default();
-        let err = parse(&format!("{P}:x1 :left <<( :a :b 123 )>> ."), &mut sink)
-            .expect_err("triple terms as values must be rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("triple terms as values"), "{msg}");
-        assert!(msg.contains("deferred"), "{msg}");
-    }
-
-    #[test]
-    fn star_triple_term_in_reified_triple_rejected() {
-        let mut sink = StarSink::default();
-        let err = parse(
-            &format!("{P}:f :g << :s :p <<(:x2 :y3 123 )>> >> ."),
+    fn triple_term_value_parses_as_an_object() {
+        // The W3C data-0-tripleterms shape: `<<( )>>` as an ordinary value,
+        // here and as a reified triple's object.
+        let mut sink = GraphCollectorSink::new();
+        parse(
+            &format!("{P}:a :q <<( :a :b :c )>> .\n:f :g << :s :p <<( :x :y 123 )>> >> ."),
             &mut sink,
         )
-        .expect_err("nested triple term must be rejected");
-        assert!(err.to_string().contains("triple terms as values"));
+        .expect("triple-term values parse");
+        let graph = sink.into_graph();
+        let iri_term = |suffix: &str| Term::iri(format!("http://example/{suffix}"));
+        let term = |s: &str, p: &str, o: Term| Term::triple(iri_term(s), iri_term(p), o);
+        assert!(graph
+            .triples()
+            .iter()
+            .any(|t| t.o == term("a", "b", iri_term("c"))));
+        let reified = &graph.reifications()[0].triple;
+        assert!(matches!(&reified.o, Term::TripleTerm(t) if t[0] == iri_term("x")));
+    }
+
+    #[test]
+    fn triple_term_value_needs_a_sink_that_holds_one() {
+        let mut sink = StarSink::default();
+        let err = parse(&format!("{P}:a :q <<( :a :b :c )>> ."), &mut sink)
+            .expect_err("this sink holds no triple terms");
+        assert!(
+            err.to_string()
+                .contains("not supported on this ingest path"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2832,19 +3023,19 @@ mod tests {
 
     #[test]
     fn star_bare_reified_triple_statement() {
-        // `<< s p o >> .` with no predicate-object list: asserts the base
-        // triple and attaches a fresh anonymous reifier, nothing more.
-        let sink = parse_star(&format!("{P}:s :p :o .\n<<:s :p :o>> ."));
+        // `<< s p o >> .` with no predicate-object list attaches a fresh
+        // anonymous reifier, nothing more.
+        let sink = parse_star(&format!("{P}<<:s :p :o>> ."));
         assert_eq!(sink.reified.len(), 1);
         assert!(matches!(sink.reified[0].3, RecTerm::Blank(_)));
-        assert_eq!(sink.triples.len(), 2, "{:?}", sink.triples);
+        assert!(sink.triples.is_empty(), "{:?}", sink.triples);
     }
 
     #[test]
     fn star_collector_sink_records_reifications() {
         // The collector (the Turtle→JSON-LD path behind upsert, graph sync
-        // and memory import) accepts every asserting star form and keeps
-        // the reifier attachments alongside the triples.
+        // and memory import) accepts every star form and keeps the reifier
+        // attachments alongside the triples.
         let mut sink = GraphCollectorSink::new();
         parse(
             &format!(
@@ -2875,9 +3066,9 @@ mod tests {
             anon.iter().all(|t| matches!(t, Term::BlankNode(_))),
             "{anon:?}"
         );
-        // Every base triple is asserted exactly once; body triples about
-        // the reifiers are ordinary triples.
-        assert_eq!(graph.len(), 5, "{:?}", graph.triples());
+        // The two annotated triples are asserted, the reified one is not;
+        // body triples about the reifiers are ordinary triples.
+        assert_eq!(graph.len(), 4, "{:?}", graph.triples());
     }
 
     #[test]

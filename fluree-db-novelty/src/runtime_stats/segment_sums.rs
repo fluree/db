@@ -161,10 +161,13 @@ pub(super) fn planner_stats(
     to_t: i64,
     lookup: Option<&dyn StatsLookup>,
 ) -> Option<IndexStats> {
+    // The sums carry no `rdf:reifies` link deltas, which only the walk counts.
+    if novelty.has_annotations() {
+        return None;
+    }
     let segments: Vec<&Segment> = novelty
         .graphs
-        .iter()
-        .flatten()
+        .lists()
         .flat_map(|segments| segments.iter().map(AsRef::as_ref))
         .collect();
     if segments.iter().any(|segment| segment.max_t > to_t) {
@@ -296,14 +299,18 @@ pub(super) fn planner_stats(
         properties: finalize_properties(indexed, property_deltas, &novelty_ndv),
         classes: None,
         graphs: None,
+        graph_classes: None,
         historical_since_t: indexed.historical_since_t,
+        links: super::finalize_links(indexed, snapshot, HashMap::new()),
+        class_placement: indexed.class_placement,
     };
-    if graphs.is_empty() {
+    if graphs.is_empty() || indexed.graphs_unfilled() {
         stats.graphs = indexed.graphs.clone();
+        stats.graph_classes = indexed.graph_classes.clone();
     } else {
         graphs.sort_by_key(|entry| entry.g_id);
         for graph in &mut graphs {
-            graph.properties.sort_by_key(|entry| entry.p_id);
+            graph.properties.sort_by_p_id();
         }
         stats.graphs = Some(graphs);
     }

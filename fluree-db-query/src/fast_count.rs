@@ -7,13 +7,14 @@
 
 use crate::binary_scan::{compile_encoded_pre_filters_and_prune_inline_ops, EncodedPreFilter};
 use crate::error::{QueryError, Result};
+use crate::fast_lead_walk::{distinct_lead_walk, LeadWalk, Role};
 use crate::fast_path_common::{
     build_count_batch, count_predicate_overlay_delta, count_rows_for_predicate_psot, count_to_i64,
     cursor_fast_path_for_predicate, fast_path_store, fast_path_store_policy_cleared,
     leaf_entries_for_predicate, normalize_pred_sid, parallel_leaf_chunk_count,
-    parallel_leaf_chunk_reduce, parallel_overlay_psot_filter_count, projection_okey_only,
-    projection_otype_okey, projection_otype_only, projection_sid_only, projection_sid_otype_okey,
-    FastPathOperator, PredicateFastPath,
+    parallel_leaf_chunk_reduce, parallel_overlay_psot_filter_count, projection_otype_okey,
+    projection_otype_only, projection_sid_only, projection_sid_otype_okey, FastPathOperator,
+    PredicateFastPath,
 };
 use crate::ir::triple::{Ref, TriplePattern};
 use crate::operator::inline::InlineOperator;
@@ -21,11 +22,17 @@ use crate::operator::BoxedOperator;
 use crate::var_registry::VarId;
 use fluree_db_binary_index::arena::numbig::{NumBigArena, NumBigRepr, StoredBigValue};
 use fluree_db_binary_index::format::branch::LeafEntry;
+use fluree_db_binary_index::format::column_block::ColumnId;
+use fluree_db_binary_index::format::leaf::{LeafletDirEntryV3, LiveEdges};
+use fluree_db_binary_index::format::leaflet::LiveGroup;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::{
     cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
 };
+use fluree_db_binary_index::read::types::{overlay_window_for_range, OverlayOp};
 use fluree_db_binary_index::BinaryIndexStore;
+use fluree_db_binary_index::{ColumnProjection, ColumnSet};
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::value_id::{ObjKey, ValueTypeTag};
@@ -128,6 +135,7 @@ pub fn class_property_count_operator(
     out_var: VarId,
     fallback: Option<BoxedOperator>,
 ) -> FastPathOperator {
+    let gate_type_pred = type_pred.clone();
     FastPathOperator::new(
         out_var,
         move |ctx| {
@@ -142,16 +150,8 @@ pub fn class_property_count_operator(
             let class_sid = normalize_pred_sid(store, &class_obj)?;
             let property_sid = normalize_pred_sid(store, &property)?;
 
-            let Some(stats) = ctx.active_snapshot.stats.as_ref() else {
-                return Ok(None);
-            };
-            let Some(graphs) = stats.graphs.as_ref() else {
-                return Ok(None);
-            };
-            let Some(graph) = graphs.iter().find(|g| g.g_id == ctx.binary_g_id) else {
-                return Ok(None);
-            };
-            let Some(classes) = graph.classes.as_ref() else {
+            let Some(classes) = crate::fast_path_common::graph_class_table(ctx, ctx.binary_g_id)
+            else {
                 return Ok(None);
             };
             let total: u64 = classes
@@ -172,6 +172,12 @@ pub fn class_property_count_operator(
         fallback,
         "COUNT class-property",
     )
+    .reading_class_table_when(move |ctx| {
+        fast_path_store(ctx).is_some_and(|store| {
+            normalize_pred_sid(store, &gate_type_pred)
+                .is_ok_and(|sid| fluree_db_core::is_rdf_type(&sid))
+        })
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -205,27 +211,24 @@ pub fn count_rows_numeric_compare_operator(
                     PredicateFastPath::Allow => {}
                 }
             }
-            // HEAD lane: directory shortcut + binary-search over base POST leaflets.
-            if let Some(store) = fast_path_store_policy_cleared(ctx) {
-                let pred_sid = normalize_pred_sid(store, &predicate)?;
-                let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
-                    return Ok(Some(build_count_batch(out_var, 0)?));
-                };
-                let count = count_rows_for_predicate_numeric_compare_post(
-                    store,
-                    ctx.binary_g_id,
-                    p_id,
-                    compare,
-                    &threshold,
-                    &ctx.tracker,
-                )?;
-                return match count {
-                    Some(count) => Ok(Some(build_count_batch(
-                        out_var,
-                        count_to_i64(count, "COUNT rows numeric compare")?,
-                    )?)),
-                    None => Ok(None),
-                };
+            if let Some(store) = ctx.binary_store.as_ref() {
+                if ctx.has_binary_store() && ctx.to_t >= store.max_t() {
+                    let pred_sid = normalize_pred_sid(store, &predicate)?;
+                    if let Some(count) = count_rows_for_predicate_numeric_compare_post(
+                        ctx, store, &pred_sid, compare, &threshold,
+                    )? {
+                        return Ok(Some(build_count_batch(
+                            out_var,
+                            count_to_i64(count, "COUNT rows numeric compare")?,
+                        )?));
+                    }
+                    // The merged lane cannot add anything to an unchanged
+                    // index. Preserve the direct fallback for unsupported
+                    // numeric representations instead of scanning twice.
+                    if fast_path_store_policy_cleared(ctx).is_some() {
+                        return Ok(None);
+                    }
+                }
             }
             // Overlay / time-travel lane: per-row compare over the merged cursor.
             // The O1 gate above already cleared single-ledger / no-from_t / policy.
@@ -267,10 +270,8 @@ pub fn count_rows_numeric_compare_operator(
 /// SEMANTICS: `SUM` over an empty multiset is the identity `"0"^^xsd:integer`
 /// (SPARQL 1.1 §18.5.1.3) — the same value `COUNT` yields — so `SUM(?o cmp K)`
 /// equals `COUNT(rows where ?o cmp K)` for *every* input, including the empty and
-/// no-match cases. The empty / absent-predicate branches below still return
-/// `Ok(None)` to defer to the general aggregate pipeline; that is now a
-/// conservative choice (the fallback yields the same `0`), not a correctness
-/// requirement.
+/// no-match cases. Unsupported representations and historical scans retain
+/// the merged-cursor/general-pipeline fallback.
 pub fn sum_compare_as_count_operator(
     predicate: Ref,
     compare: NumericCompareOp,
@@ -292,33 +293,21 @@ pub fn sum_compare_as_count_operator(
                     PredicateFastPath::Allow => {}
                 }
             }
-            // HEAD lane.
-            if let Some(store) = fast_path_store_policy_cleared(ctx) {
-                let pred_sid = normalize_pred_sid(store, &predicate)?;
-                let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
-                    // Absent predicate => empty input => SUM is identity 0; defer.
-                    return Ok(None);
-                };
-                // Empty input (all rows retracted) => SUM is identity 0; defer.
-                let total = count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)?;
-                if total == 0 {
-                    return Ok(None);
+            if let Some(store) = ctx.binary_store.as_ref() {
+                if ctx.has_binary_store() && ctx.to_t >= store.max_t() {
+                    let pred_sid = normalize_pred_sid(store, &predicate)?;
+                    if let Some(count) = count_rows_for_predicate_numeric_compare_post(
+                        ctx, store, &pred_sid, compare, &threshold,
+                    )? {
+                        return Ok(Some(build_count_batch(
+                            out_var,
+                            count_to_i64(count, "SUM(compare) as count")?,
+                        )?));
+                    }
+                    if fast_path_store_policy_cleared(ctx).is_some() {
+                        return Ok(None);
+                    }
                 }
-                let count = count_rows_for_predicate_numeric_compare_post(
-                    store,
-                    ctx.binary_g_id,
-                    p_id,
-                    compare,
-                    &threshold,
-                    &ctx.tracker,
-                )?;
-                return match count {
-                    Some(count) => Ok(Some(build_count_batch(
-                        out_var,
-                        count_to_i64(count, "SUM(compare) as count")?,
-                    )?)),
-                    None => Ok(None),
-                };
             }
             // Overlay / time-travel lane: the merged cursor count gives both the
             // matches and the total rows. The O1 gate above already cleared
@@ -356,65 +345,233 @@ pub fn sum_compare_as_count_operator(
     )
 }
 
+/// Current indexed rows plus resolved novelty. Only supported, order-preserving
+/// numeric families use encoded intervals; unsupported numeric values defer.
 fn count_rows_for_predicate_numeric_compare_post(
+    ctx: &crate::context::ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    pred_sid: &fluree_db_core::Sid,
+    compare: NumericCompareOp,
+    threshold: &FlakeValue,
+) -> Result<Option<u64>> {
+    use crate::fast_path_common::{cached_overlay_ops, overlay_has_novelty};
+    let mut ops = Vec::new();
+    if overlay_has_novelty(ctx) {
+        let Some(resolved) =
+            cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Post, pred_sid)?
+        else {
+            return Ok(None);
+        };
+        let mut previous = None;
+        let mut interval = None;
+        for op in resolved.iter() {
+            if previous != Some(op.o_type) {
+                let Some(keys) = numeric_filter_interval(op.o_type, compare, threshold) else {
+                    return Ok(None);
+                };
+                interval = keys;
+                previous = Some(op.o_type);
+            }
+            if okey_matches(op.o_key, interval) {
+                ops.push(*op);
+            }
+        }
+    }
+    let asserted = ops.iter().filter(|op| op.op).count() as u64;
+    let Some(p_id) = store.sid_to_p_id(pred_sid) else {
+        return Ok(Some(asserted));
+    };
+    if store
+        .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let leaves = leaf_entries_for_predicate(store, ctx.binary_g_id, RunSortOrder::Post, p_id);
+
+    // Keep the constant-time whole-predicate proof for an unchanged count.
+    // Routing bounds are conservative, so all/none is safe. Unsupported or
+    // mixed history at an edge is not evidence of unsupported *live* rows:
+    // let the directory walk below decide instead of declining here.
+    if ops.is_empty() {
+        if let Some((min_ot, min_ok, max_ot, max_ok)) =
+            predicate_post_global_extent(store, p_id, leaves)?
+        {
+            if min_ot == max_ot {
+                if let Some(interval) = numeric_filter_interval(min_ot, compare, threshold) {
+                    let result = if leaflet_fully_excluded(min_ok, max_ok, interval) {
+                        Some(0)
+                    } else if leaflet_fully_matches(min_ok, max_ok, interval) {
+                        Some(count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)?)
+                    } else {
+                        None
+                    };
+                    if let Some(count) = result {
+                        tracing::debug!("numeric range manifest count");
+                        return Ok(Some(count));
+                    }
+                }
+            }
+        }
+    }
+    let total_rows = count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)?;
+    // The parallel workers read base rows only. Each counts overlaps in its
+    // own blocks; novelty assertions are added once, after the reduction.
+    let Some(counted) = parallel_leaf_chunk_reduce(
+        leaves,
+        total_rows >= crate::fast_path_common::PARALLEL_LEAF_SCAN_MIN_ROWS,
+        |chunk| {
+            count_numeric_compare_in_leaf_slice(
+                store,
+                p_id,
+                compare,
+                threshold,
+                chunk,
+                &ops,
+                &ctx.tracker,
+                &ctx.cancellation,
+            )
+        },
+        NumericRows::combine,
+    )?
+    else {
+        return Ok(None);
+    };
+    let total = counted
+        .rows
+        .checked_sub(counted.overlap)
+        .and_then(|n| n.checked_add(asserted))
+        .ok_or_else(|| QueryError::execution("numeric COUNT overflow"))?;
+    tracing::debug!(
+        metadata_leaflets = counted.metadata_leaflets,
+        scanned_leaflets = counted.scanned_leaflets,
+        novelty_ops = ops.len(),
+        "numeric range block count"
+    );
+    Ok(Some(total))
+}
+
+/// `None` means a numeric representation cannot be compared by key. A
+/// non-number (or a NaN threshold) instead has a supported empty interval.
+fn numeric_filter_interval(
+    ot: u16,
+    compare: NumericCompareOp,
+    threshold: &FlakeValue,
+) -> Option<KeyInterval> {
+    let ot = OType::from_u16(ot);
+    if otype_okey_order_comparable(ot) {
+        threshold_key_interval(ot, compare, threshold)
+    } else if ot.is_numeric() || ot.is_num_big() {
+        None
+    } else {
+        Some(None)
+    }
+}
+
+#[derive(Default)]
+struct NumericRows {
+    rows: u64,
+    overlap: u64,
+    metadata_leaflets: u64,
+    scanned_leaflets: u64,
+}
+
+impl NumericRows {
+    fn combine(self, rhs: Self) -> Self {
+        Self {
+            rows: self.rows + rhs.rows,
+            overlap: self.overlap + rhs.overlap,
+            metadata_leaflets: self.metadata_leaflets + rhs.metadata_leaflets,
+            scanned_leaflets: self.scanned_leaflets + rhs.scanned_leaflets,
+        }
+    }
+}
+
+/// Bounds on this leaflet's live objects. Legacy routing keys are usable
+/// only when both belong to this predicate; otherwise read the rows.
+fn numeric_post_bounds(entry: &LeafletDirEntryV3, p_id: u32) -> Option<((u16, u64), (u16, u64))> {
+    match entry.live_edges {
+        LiveEdges::Exact { first, last } => Some((
+            crate::fast_lead_walk::post_group_object(&first),
+            crate::fast_lead_walk::post_group_object(&last),
+        )),
+        LiveEdges::Empty => None,
+        LiveEdges::Legacy => {
+            let first = read_ordered_key_v2(RunSortOrder::Post, &entry.first_key);
+            let last = read_ordered_key_v2(RunSortOrder::Post, &entry.last_key);
+            (first.p_id == p_id && last.p_id == p_id)
+                .then_some(((first.o_type, first.o_key), (last.o_type, last.o_key)))
+        }
+    }
+}
+
+/// o_types whose `o_key` order equals numeric order, so a `?o <cmp> K` scan can
+/// compare encoded keys directly:
+/// - **all inline integer subtypes** (`is_integer`): every inline integer is
+///   `encode_i64`-ordered; values that overflow `i64` carry a NumBig arena
+///   o_type instead, so an integer-subtype o_type guarantees an inline,
+///   order-preserving key.
+/// - **`xsd:double`**: `encode_f64` is total-order.
+/// - **inline decimals** (`XSD_DECIMAL_INLINE`): order-preserving base-10 float.
+///
+/// The NumBig o_types ([`OType::is_num_big`]) are numeric but equality-only,
+/// so they are excluded.
+///
+/// Not `xsd:float`: its key orders the double nearest its shortest decimal
+/// form, while a FILTER compares the float widened from single precision,
+/// and the two differ (`"0.1"^^xsd:float` stores 0.1, FILTER compares
+/// 0.100000001…). Reading float keys again needs the bound mapped into the
+/// float domain first: the first float whose widened value passes, then that
+/// float's stored double as the key.
+pub(crate) fn otype_okey_order_comparable(ot: OType) -> bool {
+    ot.is_integer() || ot == OType::XSD_DOUBLE || ot == OType::XSD_DECIMAL_INLINE
+}
+
+/// True if this o_type is numeric but NOT o_key-order-comparable, so rows of it
+/// force the numeric-COUNT lanes to defer. With all inline integer subtypes,
+/// `xsd:double` and inline decimals comparable
+/// ([`otype_okey_order_comparable`]), this is `xsd:float`, the NumBig arena
+/// lanes (equality-only) and the dormant lossy-f64 `XSD_DECIMAL` lane.
+fn otype_unsupported_numeric(raw: u16) -> bool {
+    let ot = OType::from_u16(raw);
+    (ot.is_numeric() || ot.is_num_big()) && !otype_okey_order_comparable(ot)
+}
+
+/// The single `o_type` shared by every row of `p_id` in POST order, or `None`
+/// if the predicate is empty or has mixed o_types. Read from the leaf manifest
+/// (plus ≤2 boundary leaves) — cheap, no full scan. A uniform result in an
+/// order-preserving numeric type (any inline integer subtype, double/float, or
+/// inline decimal — see [`otype_okey_order_comparable`]) means every value
+/// shares that type with no arena spill and no other types, which is the base
+/// precondition for narrowing a numeric range scan by `o_key`.
+///
+/// `replay_to` is the read's `t` when it is below the index's. The extent
+/// describes live rows, and history newer than the read can restore a type
+/// they no longer hold, so a leaflet the read replays declines. The caller
+/// must still require no overlay, since novelty can add a cross-type value.
+pub(crate) fn predicate_uniform_o_type(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
-    compare: NumericCompareOp,
-    threshold: &FlakeValue,
-    tracker: &fluree_db_core::Tracker,
-) -> Result<Option<u64>> {
+    replay_to: Option<i64>,
+) -> Option<u16> {
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
-
-    // Global metadata shortcut: POST sorts by (p_id, o_type, o_key), so the
-    // predicate's whole o_key extent is [global_min, global_max]. If that extent
-    // lies entirely on one side of the threshold, the answer is `total` (all match)
-    // or `0` (all excluded) with no per-leaflet scan — opening at most the ≤2
-    // boundary leaves whose manifest key belongs to an adjacent predicate. For
-    // `?o > 0` over an all-positive predicate this collapses the whole scan to a
-    // manifest read.
-    if let Some((min_ot, min_ok, max_ot, max_ok)) =
-        predicate_post_global_extent(store, p_id, leaves)?
-    {
-        // Same o_type at both ends ⇒ uniform o_type (POST sorts o_type before o_key).
-        if min_ot == max_ot {
-            let otype = OType::from_u16(min_ot);
-            if !matches!(otype, OType::XSD_INTEGER | OType::XSD_DOUBLE) {
-                // Uniformly unsupported (e.g. all-decimal predicate): the leaf
-                // scan below would bail on its first leaflet anyway — defer
-                // now without opening any leaves.
-                return Ok(None);
+    if replay_to.is_some() {
+        for leaf in leaves {
+            let dir = store.open_leaf_dir(&leaf.leaf_cid).ok()?;
+            if dir
+                .entries
+                .iter()
+                .any(|e| e.p_const == Some(p_id) && e.replays_history(replay_to))
+            {
+                return None;
             }
-            let Some(interval) = threshold_key_interval(otype, compare, threshold) else {
-                // Threshold not encodable for the uniform o_type (e.g. a
-                // decimal constant over integer rows): same doomed scan.
-                return Ok(None);
-            };
-            if leaflet_fully_excluded(min_ok, max_ok, interval) {
-                return Ok(Some(0));
-            }
-            if leaflet_fully_matches(min_ok, max_ok, interval) {
-                return Ok(Some(count_rows_for_predicate_psot(store, g_id, p_id)?));
-            }
-        } else if otype_unsupported_numeric(min_ot) || otype_unsupported_numeric(max_ot) {
-            // Mixed-type predicate whose extent BOUNDARY is an unsupported
-            // numeric (e.g. integer rows + decimals: NUM_BIG sorts last among
-            // the numerics, so it lands on the max boundary): those rows are
-            // guaranteed present and the scan below is doomed — defer now.
-            // An unsupported numeric strictly interior to the extent still
-            // falls through and is caught by the per-leaflet bail.
-            return Ok(None);
         }
     }
-
-    // Partial overlap (or mixed/non-numeric o_type): each POST leaflet is
-    // type-homogeneous and counted independently, so the leaf slice is split across
-    // cores (the per-leaflet reducer is stateless). The partition decision uses the
-    // predicate's total row count.
-    let total_rows = count_rows_for_predicate_psot(store, g_id, p_id)?;
-    parallel_leaf_chunk_count(leaves, total_rows, |chunk| {
-        count_numeric_compare_in_leaf_slice(store, p_id, compare, threshold, chunk, tracker)
-    })
+    match predicate_post_global_extent(store, p_id, leaves).ok()? {
+        Some((min_ot, _, max_ot, _)) if min_ot == max_ot => Some(min_ot),
+        _ => None,
+    }
 }
 
 /// The predicate's global `(min_o_type, min_o_key, max_o_type, max_o_key)` in POST
@@ -424,15 +581,6 @@ fn count_rows_for_predicate_numeric_compare_post(
 /// per-leaflet directory must be consulted for this predicate's first/last key).
 /// Returns `None` if there are no leaves (an empty predicate — the caller's total is
 /// 0) or, defensively, if a boundary leaf yields no matching leaflet.
-/// True if this o_type is numeric but cannot be compared by encoded o_key in
-/// the numeric-COUNT lanes (non-canonical integer widths, floats, decimals,
-/// arena-keyed NUM_BIG): rows of these kinds force the count to defer.
-fn otype_unsupported_numeric(raw: u16) -> bool {
-    let ot = OType::from_u16(raw);
-    (ot.is_numeric() || ot == OType::NUM_BIG_OVERFLOW)
-        && !matches!(ot, OType::XSD_INTEGER | OType::XSD_DOUBLE)
-}
-
 fn predicate_post_global_extent(
     store: &BinaryIndexStore,
     p_id: u32,
@@ -495,81 +643,168 @@ fn boundary_leaf_pid_extent(
             &entry.first_key
         };
         let key = read_ordered_key_v2(RunSortOrder::Post, raw);
-        return Ok(Some((key.o_type, key.o_key)));
+        return Ok((key.p_id == p_id).then_some((key.o_type, key.o_key)));
     }
     Ok(None)
 }
 
-/// Count rows of `p_id` matching `?o <compare> threshold` over one contiguous slice
-/// of POST leaves. Each leaflet is type-homogeneous (`o_type_const`), so the
-/// threshold is encoded per-leaflet for that leaflet's numeric otype — this both
-/// removes the cross-leaflet shared state (making the slice safe to run on its own
-/// thread) and correctly handles a predicate carrying both XSD_INTEGER and
-/// XSD_DOUBLE objects (POST sorts by o_type, so int and double leaflets are
-/// disjoint and each is counted against its own encoded threshold). Returns
-/// `Ok(None)` if any leaflet is non-numeric or the threshold can't be encoded for
-/// its otype — deferring the whole count to the general aggregate pipeline.
+/// Count untouched, covered blocks from their directories. Boundary blocks
+/// use binary search; touched blocks also compare full fact identities to
+/// remove replaced base copies. Mixed-type blocks use a per-type interval.
+#[allow(clippy::too_many_arguments)]
 fn count_numeric_compare_in_leaf_slice(
     store: &BinaryIndexStore,
     p_id: u32,
     compare: NumericCompareOp,
     threshold: &FlakeValue,
     leaves: &[LeafEntry],
+    ops: &[OverlayOp],
     tracker: &fluree_db_core::Tracker,
-) -> Result<Option<u64>> {
-    let projection = projection_okey_only();
-    let mut total: u64 = 0;
-
-    for leaf_entry in leaves {
-        let handle = store
-            .open_leaf_handle(&leaf_entry.leaf_cid, leaf_entry.sidecar_cid.as_ref(), false)
-            .map_err(|e| QueryError::from_io("leaf open", e))?;
-        let dir = handle.dir();
-
-        for (leaflet_idx, entry) in dir.entries.iter().enumerate() {
+    cancellation: &fluree_db_core::QueryCancellation,
+) -> Result<Option<NumericRows>> {
+    use crate::fast_path_common::{bail_if_cancelled, charge_leaflet, load_leaflet_projection};
+    let order = RunSortOrder::Post;
+    let mut counted = NumericRows::default();
+    for leaf in leaves {
+        bail_if_cancelled(cancellation)?;
+        let dir = store
+            .open_leaf_dir(&leaf.leaf_cid)
+            .map_err(|e| QueryError::from_io("numeric leaf dir", e))?;
+        let mut handle = None;
+        for (idx, entry) in dir.entries.iter().enumerate() {
             if entry.row_count == 0 || entry.p_const != Some(p_id) {
                 continue;
             }
-
-            let Some(raw_otype) = entry.o_type_const else {
-                return Ok(None);
+            let bounds = numeric_post_bounds(entry, p_id);
+            let homogeneous = entry.o_type_const.or_else(|| {
+                bounds.and_then(|(first, last)| (first.0 == last.0).then_some(first.0))
+            });
+            let interval = if let Some(ot) = homogeneous {
+                let Some(interval) = numeric_filter_interval(ot, compare, threshold) else {
+                    return Ok(None);
+                };
+                if interval.is_none() {
+                    continue;
+                }
+                Some(interval)
+            } else {
+                None
             };
-            let otype = OType::from_u16(raw_otype);
-            if !matches!(otype, OType::XSD_INTEGER | OType::XSD_DOUBLE) {
-                return Ok(None);
+            let keys = bounds.and_then(|(first, last)| {
+                (Some(first.0) == homogeneous && Some(last.0) == homogeneous)
+                    .then_some((first.1, last.1))
+            });
+            if let (Some((first, last)), Some(interval)) = (keys, interval) {
+                if leaflet_fully_excluded(first, last, interval) {
+                    continue;
+                }
             }
-            let Some(interval) = threshold_key_interval(otype, compare, threshold) else {
-                return Ok(None);
+            let whole = match (keys, interval) {
+                (Some((first, last)), Some(interval)) => {
+                    leaflet_fully_matches(first, last, interval)
+                }
+                _ => false,
             };
-
-            let first = read_ordered_key_v2(RunSortOrder::Post, &entry.first_key);
-            let last = read_ordered_key_v2(RunSortOrder::Post, &entry.last_key);
-
-            if first.o_type != raw_otype || last.o_type != raw_otype {
-                return Ok(None);
+            let touched = if ops.is_empty() {
+                ops
+            } else {
+                let first = read_ordered_key_v2(order, &entry.first_key);
+                let last = read_ordered_key_v2(order, &entry.last_key);
+                let (start, end) = overlay_window_for_range(ops, &first, &last, order);
+                &ops[start..end]
+            };
+            if whole {
+                counted.rows += u64::from(entry.row_count);
+                counted.metadata_leaflets += 1;
+                if touched.is_empty() {
+                    charge_leaflet(tracker)?;
+                    continue;
+                }
             }
-
-            if leaflet_fully_matches(first.o_key, last.o_key, interval) {
-                total = total.saturating_add(entry.row_count as u64);
-                continue;
+            if handle.is_none() {
+                handle = Some(
+                    store
+                        .open_leaf_handle(&leaf.leaf_cid, leaf.sidecar_cid.as_ref(), false)
+                        .map_err(|e| QueryError::from_io("numeric leaf", e))?,
+                );
             }
-            if leaflet_fully_excluded(first.o_key, last.o_key, interval) {
-                continue;
+            let mut columns = ColumnSet::single(ColumnId::OKey);
+            if homogeneous.is_none() {
+                columns.insert(ColumnId::OType);
             }
-
-            let batch = crate::fast_path_common::load_leaflet_columns_charged(
-                &*handle,
-                leaflet_idx,
-                &projection,
-                RunSortOrder::Post,
+            if !touched.is_empty() {
+                columns.insert(ColumnId::SId);
+                columns.insert(ColumnId::OI);
+            }
+            let batch = load_leaflet_projection(
+                store,
+                handle.as_deref().expect("opened above"),
+                idx,
+                &ColumnProjection {
+                    output: columns,
+                    internal: ColumnSet::EMPTY,
+                },
+                order,
                 tracker,
             )?;
-            total =
-                total.saturating_add(count_matching_rows_in_sorted_batch(&batch, interval) as u64);
+            counted.scanned_leaflets += 1;
+            counted.overlap +=
+                crate::fast_path_common::count_post_overlay_overlap(&batch, homogeneous, touched);
+            if whole {
+                continue;
+            }
+            // A homogeneous boundary needs only two binary searches. For a
+            // mixed block, compare each type in its own encoded interval.
+            if let Some(interval) = interval {
+                counted.rows += count_matching_rows_in_sorted_batch(&batch, interval) as u64;
+                continue;
+            }
+            let mut previous = None;
+            let mut row_interval = None;
+            for row in 0..batch.row_count {
+                let ot = batch.o_type.get(row);
+                if previous != Some(ot) {
+                    let Some(interval) = numeric_filter_interval(ot, compare, threshold) else {
+                        return Ok(None);
+                    };
+                    row_interval = interval;
+                    previous = Some(ot);
+                }
+                if okey_matches(batch.o_key.get(row), row_interval) {
+                    counted.rows += 1;
+                }
+            }
         }
     }
+    Ok(Some(counted))
+}
 
-    Ok(Some(total))
+/// `threshold`'s key in `otype`'s order-preserving `o_key` space, or `None`
+/// when it has none there. All inline integer subtypes share `encode_i64`'s
+/// order, doubles `encode_f64`'s, and inline decimals their own
+/// codec, so an integer or decimal threshold and a numerically equal stored
+/// decimal encode identically. A threshold that doesn't fit inline, or a double
+/// threshold against decimal rows, has no key.
+pub(crate) fn encode_numeric_threshold_for_otype(
+    otype: OType,
+    threshold: &FlakeValue,
+) -> Option<u64> {
+    use bigdecimal::BigDecimal;
+    match (otype, threshold) {
+        (ot, FlakeValue::Long(n)) if ot.is_integer() => Some(ObjKey::encode_i64(*n).as_u64()),
+        (OType::XSD_DOUBLE, FlakeValue::Long(n)) => Some(ObjKey::encode_f64(*n as f64).as_u64()),
+        (OType::XSD_DOUBLE, FlakeValue::Double(d)) => Some(ObjKey::encode_f64(*d).as_u64()),
+        (OType::XSD_DECIMAL_INLINE, FlakeValue::Decimal(d)) => {
+            ObjKey::encode_decimal(d).map(ObjKey::as_u64)
+        }
+        (OType::XSD_DECIMAL_INLINE, FlakeValue::Long(n)) => {
+            ObjKey::encode_decimal(&BigDecimal::from(*n)).map(ObjKey::as_u64)
+        }
+        (OType::XSD_DECIMAL_INLINE, FlakeValue::BigInt(b)) => {
+            ObjKey::encode_decimal(&BigDecimal::from(b.as_ref().clone())).map(ObjKey::as_u64)
+        }
+        _ => None,
+    }
 }
 
 /// The rows of one o_type that `?o <compare> threshold` selects, as an
@@ -590,9 +825,8 @@ pub(crate) fn threshold_key_interval(
     threshold: &FlakeValue,
 ) -> Option<KeyInterval> {
     let (compare, key, max) = match (otype, threshold) {
-        (OType::XSD_INTEGER, FlakeValue::Long(n)) => {
-            (compare, ObjKey::encode_i64(*n).as_u64(), u64::MAX)
-        }
+        // A float has no comparable key ([`otype_okey_order_comparable`]).
+        (OType::XSD_FLOAT, _) => return None,
         (OType::XSD_DOUBLE, FlakeValue::Long(n)) => {
             let (compare, d) = long_threshold_as_double(compare, *n);
             (
@@ -611,7 +845,11 @@ pub(crate) fn threshold_key_interval(
                 ObjKey::F64_COMPARABLE_MAX.as_u64(),
             )
         }
-        _ => return None,
+        _ => (
+            compare,
+            encode_numeric_threshold_for_otype(otype, threshold)?,
+            u64::MAX,
+        ),
     };
     let interval = match compare {
         NumericCompareOp::Gt => key.checked_add(1).map(|lo| (lo, max)),
@@ -723,37 +961,57 @@ fn count_numeric_compare_overlay_parallel(
     compare: NumericCompareOp,
     threshold: &FlakeValue,
 ) -> Result<Option<u64>> {
+    // One interval per order-preserving family: all integer subtypes share the
+    // integer order, doubles the double order, inline decimals their own.
+    // `None` means the threshold has no key in that family. A float has none
+    // ([`otype_okey_order_comparable`]).
     let tk_int = threshold_key_interval(OType::XSD_INTEGER, compare, threshold);
     let tk_dbl = threshold_key_interval(OType::XSD_DOUBLE, compare, threshold);
+    let tk_dec = threshold_key_interval(OType::XSD_DECIMAL_INLINE, compare, threshold);
 
-    // Pre-check the base predicate's POST extent: if the base rows are
-    // uniformly an unsupported o_type (e.g. all-decimal), or the threshold
-    // can't encode for the uniform supported type, the full scan below is
+    // Map a row o_type to its family's interval: `Some(tk)` if the type is
+    // o_key-comparable (tk may itself be `None` if the threshold has no key in
+    // that family), `None` if the type isn't comparable at all.
+    let tk_for = |ot: OType| -> Option<Option<KeyInterval>> {
+        if ot.is_integer() {
+            Some(tk_int)
+        } else if ot == OType::XSD_DOUBLE {
+            Some(tk_dbl)
+        } else if ot == OType::XSD_DECIMAL_INLINE {
+            Some(tk_dec)
+        } else {
+            None
+        }
+    };
+
+    // Pre-check the base predicate's POST extent: if the base rows are uniformly
+    // an o_type we can't compare by o_key (e.g. arena NUM_BIG), or the threshold
+    // can't encode for the uniform supported family, the full scan below is
     // doomed — defer immediately instead of scanning every partition first.
     // (Unsupported values arriving only via novelty are still caught by the
     // per-row flag; novelty is small, so that residual pass is bounded.)
     let post_leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
     if let Some((min_ot, _, max_ot, _)) = predicate_post_global_extent(store, p_id, post_leaves)? {
         if min_ot == max_ot {
-            match OType::from_u16(min_ot) {
-                OType::XSD_INTEGER if tk_int.is_none() => return Ok(None),
-                OType::XSD_DOUBLE if tk_dbl.is_none() => return Ok(None),
-                OType::XSD_INTEGER | OType::XSD_DOUBLE => {}
-                ot if ot.is_numeric() || ot == OType::NUM_BIG_OVERFLOW => return Ok(None),
-                _ => {}
+            let ot = OType::from_u16(min_ot);
+            match tk_for(ot) {
+                Some(Some(_)) => {}            // comparable, threshold encodes → proceed
+                Some(None) => return Ok(None), // comparable family but threshold didn't encode
+                None if ot.is_numeric() || ot.is_num_big() => return Ok(None),
+                None => {} // non-numeric uniform → every row a non-match, fine
             }
         } else if otype_unsupported_numeric(min_ot) || otype_unsupported_numeric(max_ot) {
             // Mixed base with an unsupported-numeric boundary (e.g. integer
-            // rows + decimals): doomed regardless of novelty — defer before
-            // scanning any partition.
+            // rows + arena NUM_BIG): doomed regardless of novelty — defer.
             return Ok(None);
         }
     }
 
-    // Numeric o_types this lane can't compare by o_key (other integer-family
-    // widths, floats, decimals — arena-keyed NUM_BIG has no value order at
-    // all) must defer the whole count: treating them as non-matches would
-    // silently undercount. Mirrors the base lane's per-leaflet Ok(None) bail.
+    // Numeric o_types this lane can't compare by o_key (arena-keyed NUM_BIG,
+    // which has no value order) must defer the whole count: treating them as
+    // non-matches would silently undercount. All inline integer subtypes,
+    // doubles/floats, and inline decimals ARE comparable. Mirrors the base
+    // lane's per-leaflet Ok(None) bail.
     let saw_unsupported_numeric = std::sync::atomic::AtomicBool::new(false);
     let count = parallel_overlay_psot_filter_count(
         ctx,
@@ -763,26 +1021,20 @@ fn count_numeric_compare_overlay_parallel(
         p_id,
         |_s, o_type, o_key| {
             let ot = OType::from_u16(o_type);
-            let tk = match ot {
-                OType::XSD_INTEGER => tk_int,
-                OType::XSD_DOUBLE => tk_dbl,
-                _ if ot.is_numeric() || ot == OType::NUM_BIG_OVERFLOW => {
-                    saw_unsupported_numeric.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return false;
-                }
-                // Genuinely non-numeric object: comparison errors => not a match
-                _ => return false,
-            };
-            match tk {
-                Some(interval) => okey_matches(o_key, interval),
-                None => {
-                    // Threshold not encodable for this row's o_type (e.g. a
-                    // decimal threshold against integer rows): the comparison
-                    // is still numerically valid, so defer rather than
-                    // undercount — mirrors the base lane.
+            match tk_for(ot) {
+                Some(Some(interval)) => okey_matches(o_key, interval),
+                Some(None) => {
+                    // Comparable family but the threshold has no key in it
+                    // (e.g. a decimal threshold against integer rows): defer.
                     saw_unsupported_numeric.store(true, std::sync::atomic::Ordering::Relaxed);
                     false
                 }
+                None if ot.is_numeric() || ot.is_num_big() => {
+                    saw_unsupported_numeric.store(true, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
+                // Genuinely non-numeric object: comparison errors => not a match.
+                None => false,
             }
         },
     )?;
@@ -1077,8 +1329,9 @@ fn count_rows_for_predicate_lang_psot(
 
 /// Fast-path: count total triples across all patterns. With `lists`, the
 /// count is of SPARQL's view of RDF lists (`crate::list_view`): each list's
-/// members give way to its owner edge and two triples per cell, so the
-/// stored count gains the members and lists of the index's list census.
+/// members give way to its owner edge and two triples per cell, a cell per
+/// member and per inner list, so the stored count gains the lists, members
+/// and inner lists of the index's list census twice over the inner ones.
 pub fn count_triples_operator(
     out_var: VarId,
     lists: bool,
@@ -1090,12 +1343,20 @@ pub fn count_triples_operator(
             let Some(store) = fast_path_store(ctx) else {
                 return Ok(None);
             };
+            // Leaf row counts include the legacy `f:reifies*` rows the
+            // variable-predicate scan hides.
+            if crate::fast_whole_graph_agg::graph_has_scan_hidden_predicates(ctx, store)? {
+                return Ok(None);
+            }
             let mut count = count_triples_from_branch_manifest(store, ctx.binary_g_id)?;
             if lists {
                 let census = store
                     .list_census(ctx.binary_g_id)
                     .map_err(|e| QueryError::from_io("list census", e))?;
-                count += census.values().map(|c| c.lists + c.members).sum::<u64>();
+                count += census
+                    .values()
+                    .map(|c| c.lists + c.members + 2 * c.inner)
+                    .sum::<u64>();
             }
             let count_i64 = count_to_i64(count, "COUNT triples")?;
             Ok(Some(build_count_batch(out_var, count_i64)?))
@@ -1115,7 +1376,7 @@ fn count_triples_from_branch_manifest(store: &BinaryIndexStore, g_id: GraphId) -
         RunSortOrder::Opst,
     ];
     for order in order_preference {
-        if let Some(branch) = store.branch_for_order(g_id, order) {
+        if let Some(branch) = store.dedicated_branch(g_id, order) {
             return Ok(branch.leaves.iter().map(|l| l.row_count).sum());
         }
     }
@@ -1153,22 +1414,26 @@ pub fn count_distinct_position_operator(
             let Some(store) = fast_path_store(ctx) else {
                 return Ok(None);
             };
-            // The variable-predicate scan hides `f:reifies*` (and default-graph
-            // `f:`) facts, but the SPOT/PSOT/OPST directories these folds read
-            // include them — a graph with a reified edge would over-count in
-            // every position (its reifier subject, the reifies predicates, and
-            // the annotation objects are all pipeline-invisible). Decline to
-            // the general pipeline when any such predicate exists.
+            // The variable-predicate scan hides legacy `f:reifies*` facts, but
+            // the SPOT/PSOT/OPST directories these folds read include them — a
+            // graph holding a legacy bundle would over-count in every position.
+            // Decline to the general pipeline when any such predicate has rows.
             if crate::fast_whole_graph_agg::graph_has_scan_hidden_predicates(ctx, store)? {
                 return Ok(None);
             }
             let (count, overflow_label) = match position {
-                // SPOT key layout: s_id(8) + p_id(4) + o_type(2) + o_key(8) + o_i(4).
-                // Distinct subjects = lead bytes [0..8].
-                DistinctPosition::Subjects => (
-                    count_distinct_lead_groups(store, ctx.binary_g_id, RunSortOrder::Spot, 8)?,
-                    "COUNT(DISTINCT) subjects",
-                ),
+                DistinctPosition::Subjects => {
+                    let Some(count) = count_distinct_lead_groups(
+                        store,
+                        ctx.binary_g_id,
+                        RunSortOrder::Spot,
+                        &ctx.tracker,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    (count, "COUNT(DISTINCT) subjects")
+                }
                 DistinctPosition::Predicates => (
                     // Prefer the O(#predicates) in-memory stats count; fall back
                     // to the PSOT `p_const` directory scan when stats are absent
@@ -1183,13 +1448,17 @@ pub fn count_distinct_position_operator(
                 ),
                 // OPST key layout: o_type(2) + o_key(8) + o_i(4) + p_id(4) + s_id(8).
                 // Distinct objects = lead bytes [0..10] — which excludes p_id,
-                // and so is not an object identity for a NumBig arena handle.
-                // Those terms are counted exactly from the in-memory arenas
-                // (see `count_distinct_numbig_objects`); declining is reserved
-                // for a graph holding vectors, an inconsistent index or the
-                // explicit kill switch.
+                // and so is not an object identity for a NumBig or vector arena
+                // handle. Those terms are counted exactly from their arenas
+                // (see `count_distinct_objects`); declining is reserved for an
+                // inconsistent index or the explicit kill switch.
                 DistinctPosition::Objects => {
-                    let Some(count) = count_distinct_objects(store, ctx.binary_g_id, &ctx.tracker)?
+                    let Some(count) = count_distinct_objects(
+                        store,
+                        ctx.binary_g_id,
+                        &ctx.tracker,
+                        &ctx.cancellation,
+                    )?
                     else {
                         return Ok(None);
                     };
@@ -1222,48 +1491,29 @@ fn distinct_predicates_from_graph_stats(ctx: &crate::context::ExecutionContext<'
     Some(g.properties.iter().filter(|p| p.count > 0).count() as u64)
 }
 
-/// Per-chunk partial for the distinct-lead count: groups counted within the
-/// chunk (internal leaflet seams already deduplicated) plus the lead key
-/// prefixes of the chunk's first and last non-empty leaflets, so adjacent
-/// chunks can dedup a lead group spanning their seam. Empty leads ⇔ the chunk
-/// had no non-empty leaflets (identity for the combine).
-struct LeadGroupPartial {
-    count: u64,
-    first_lead: Vec<u8>,
-    last_lead: Vec<u8>,
-    /// Rows in leaflets excluded from `count` because their key range can hold
-    /// an object key that is not a graph-wide identity. Only ever non-zero for
-    /// the OPST object walk.
-    skipped_rows: u64,
-}
-
-/// Count distinct lead groups across all leaflets in a given sort order.
+/// Distinct groups of `order` across the graph's dedicated tree, from leaflet
+/// directories alone (see [`crate::fast_lead_walk`]): distinct subjects in
+/// SPOT, distinct `(o_type, o_key)` in OPST.
 ///
-/// Uses `lead_group_count` from leaflet directory entries, deduplicating groups
-/// that span leaflet boundaries by comparing lead key prefixes. Reads only leaf
-/// directories (no column payload) and parallelizes over contiguous leaf chunks
-/// via [`parallel_leaf_chunk_reduce`], stitching chunk seams exactly like the
-/// internal leaflet seams.
-///
-/// `lead_len` is the number of leading key bytes that define the grouping:
-/// - SPOT distinct subjects: 8 bytes (s_id)
-/// - OPST distinct objects: 10 bytes (o_type + o_key)
+/// `None` when a leaflet with rows predates `lead_group_count`: the caller
+/// falls back to the general pipeline.
 pub(crate) fn count_distinct_lead_groups(
     store: &BinaryIndexStore,
     g_id: GraphId,
     order: RunSortOrder,
-    lead_len: usize,
-) -> Result<u64> {
-    Ok(
-        count_distinct_lead_groups_inner(store, g_id, order, lead_len, false)?
-            .map_or(0, |w| w.count),
-    )
+    tracker: &fluree_db_core::Tracker,
+) -> Result<Option<u64>> {
+    Ok(count_distinct_lead_groups_inner(store, g_id, order, false, tracker)?.map(|w| w.count))
 }
 
 /// `fast-path outcome` site for the exact NumBig branch, distinct from the
 /// operator's own label so span capture can tell "counted from metadata alone"
 /// from "counted the arena slice exactly".
 const NUMBIG_EXACT_SITE: &str = "distinct object COUNT (numbig exact)";
+
+/// `fast-path outcome` site the whole-graph distinct-object count stamps when
+/// it counts the graph's vectors from their arenas' identity tables.
+const VECTOR_EXACT_SITE: &str = "distinct object COUNT (vector exact)";
 
 /// Kill switch for the exact NumBig branch: when set, a graph whose NumBig
 /// arenas hold more entries than this in total declines the whole count to
@@ -1286,8 +1536,8 @@ fn numbig_exact_max_entries() -> Option<u64> {
 /// when the count cannot be established without the general pipeline.
 ///
 /// The 10-byte OPST lead is `o_type(2) + o_key(8)` and stops immediately before
-/// `p_id` (bytes `[14..18]`). For a `NUM_BIG_OVERFLOW` row that lead is a
-/// per-predicate arena handle, so the first big value under one predicate and
+/// `p_id` (bytes `[14..18]`). For a NumBig row that lead is a per-predicate
+/// arena handle, so the first big value under one predicate and
 /// the first under another share a lead and collapse into one group — see
 /// [`OType::o_key_is_globally_identifying`]. Because handles are allocated from
 /// 0 within each predicate, the result would be the *max* over predicates of
@@ -1299,10 +1549,13 @@ fn numbig_exact_max_entries() -> Option<u64> {
 /// its distinct terms come from [`count_distinct_numbig_objects`], which reads
 /// the arenas rather than the rows.
 ///
-/// A graph that holds vectors declines: a vector's `o_key` is a handle into a
+/// Vectors are left out of the walk too: a vector's `o_key` is a handle into a
 /// per-predicate arena that does not deduplicate, so neither the lead nor the
 /// arena's size counts its distinct values
-/// ([`OType::o_key_is_predicate_identifying`]).
+/// ([`OType::o_key_is_predicate_identifying`]). They are counted from the
+/// arenas' identity tables ([`count_distinct_vector_objects`]). Rows the walk
+/// leaves out that no arena accounts for decline the count
+/// ([`distinct_objects_of_walk`]).
 ///
 /// The per-predicate distinct-object count stays on its fast path for every
 /// other predicate: its 14-byte POST lead starts with `p_id`, which scopes a
@@ -1312,58 +1565,210 @@ pub(crate) fn count_distinct_objects(
     store: &BinaryIndexStore,
     g_id: GraphId,
     tracker: &fluree_db_core::Tracker,
+    cancellation: &fluree_db_core::QueryCancellation,
 ) -> Result<Option<u64>> {
-    if store.graph_holds_vectors(g_id) {
-        return Ok(None);
-    }
-    let Some(walk) = count_distinct_lead_groups_inner(store, g_id, RunSortOrder::Opst, 10, true)?
+    let Some(walk) =
+        count_distinct_lead_groups_inner(store, g_id, RunSortOrder::Opst, true, tracker)?
     else {
         return Ok(None);
     };
-    if walk.skipped_non_identifying_rows == 0 {
-        return Ok(Some(walk.count));
-    }
-    let Some(exact) = count_distinct_numbig_objects(store, g_id, tracker)? else {
-        return Ok(None);
-    };
-    crate::fast_path_outcome::stamp_fast_path(
-        NUMBIG_EXACT_SITE,
-        crate::fast_path_outcome::FastPathOutcome::Proceed,
-    );
-    Ok(Some(walk.count.saturating_add(exact)))
+    distinct_objects_of_walk(
+        &walk,
+        || {
+            let exact = count_distinct_numbig_objects(store, g_id, tracker)?;
+            if exact.is_some() {
+                crate::fast_path_outcome::stamp_fast_path(
+                    NUMBIG_EXACT_SITE,
+                    crate::fast_path_outcome::FastPathOutcome::Proceed,
+                );
+            }
+            Ok(exact)
+        },
+        || {
+            if !store.graph_holds_vectors(g_id) {
+                return Ok(None);
+            }
+            let exact = count_distinct_vector_objects(store, g_id, tracker, cancellation)?;
+            if exact.is_some() {
+                crate::fast_path_outcome::stamp_fast_path(
+                    VECTOR_EXACT_SITE,
+                    crate::fast_path_outcome::FastPathOutcome::Proceed,
+                );
+            }
+            Ok(exact)
+        },
+    )
 }
 
-/// Exact distinct-term count over the graph's `NUM_BIG_OVERFLOW` objects,
-/// answered from the arenas rather than the rows.
+/// The whole-graph distinct-object count from a directory walk and exact
+/// counts of what it left out, the arena-keyed objects, whose keys are not
+/// graph-wide identities. Each kind it skipped counts from its own arenas
+/// (`numbig`, `vectors`; no value of one equals a value of the other); one
+/// that cannot (`None`: no arena to count its rows, as in an inconsistent
+/// index, or a count that declines) declines the whole count rather than
+/// leaving its rows out of it. A kind the walk skipped no rows of is not
+/// counted.
+fn distinct_objects_of_walk(
+    walk: &LeadGroupWalk,
+    numbig: impl FnOnce() -> Result<Option<u64>>,
+    vectors: impl FnOnce() -> Result<Option<u64>>,
+) -> Result<Option<u64>> {
+    let numbig = if walk.skipped_non_identifying_rows > 0 {
+        let Some(exact) = numbig()? else {
+            return Ok(None);
+        };
+        exact
+    } else {
+        0
+    };
+    let vectors = if walk.skipped_vector_rows > 0 {
+        let Some(exact) = vectors()? else {
+            return Ok(None);
+        };
+        exact
+    } else {
+        0
+    };
+    Ok(Some(
+        walk.count.saturating_add(numbig).saturating_add(vectors),
+    ))
+}
+
+/// Exact distinct-value count over the graph's vector objects, from the
+/// arenas' identity tables rather than the rows.
+///
+/// A vector arena gives each stored fact its own handle, so its handles are
+/// not values; its identity table gives each handle its value's hash and its
+/// canonical handle (the lowest handle holding an equal vector), so the
+/// distinct canonical handles of an arena's live handles are its distinct
+/// values. Liveness is proved per predicate from POST directories, as for
+/// big numbers ([`count_live_arena_handles`]): an arena keeps the handles of
+/// retracted facts, and only a predicate that holds some pays to read which
+/// handles are live. Across predicates, equal vectors hash alike, so only a
+/// hash that two arenas share needs their components compared, bitwise as
+/// every other vector equality is.
+///
+/// Builds each vector predicate's identity table on first use (once per
+/// store, stopping on `cancellation`; see
+/// [`BinaryIndexStore::vector_identity`]).
+fn count_distinct_vector_objects(
+    store: &BinaryIndexStore,
+    g_id: GraphId,
+    tracker: &fluree_db_core::Tracker,
+    cancellation: &fluree_db_core::QueryCancellation,
+) -> Result<Option<u64>> {
+    let vector = ArenaRange::of_o_type(OType::VECTOR);
+    // (value hash, predicate, canonical handle): one per distinct value of an
+    // arena once deduplicated.
+    let mut keys: Vec<(u64, u32, u32)> = Vec::new();
+    for p_id in store.vector_predicates(g_id) {
+        let Some(table) = store
+            .vector_identity(g_id, p_id, cancellation)
+            .map_err(|e| QueryError::from_io("vector identity table", e))?
+        else {
+            continue;
+        };
+        let (live, _) = count_live_arena_handles(store, g_id, p_id, vector, tracker)?;
+        if live == 0 {
+            continue;
+        }
+        if live == table.len() as u64 {
+            // Every handle is live, so each canonical handle is one value.
+            keys.extend((0..table.len() as u32).filter_map(|h| {
+                let (hash, canonical) = table.of(h)?;
+                (canonical == h).then_some((hash, p_id, canonical))
+            }));
+            continue;
+        }
+        for (_, h) in live_arena_handles(store, g_id, p_id, vector, tracker)? {
+            let (hash, canonical) = table.of(h).ok_or_else(|| {
+                QueryError::Internal(format!(
+                    "vector handle {h} beyond the identity table for g_id={g_id}, p_id={p_id}"
+                ))
+            })?;
+            keys.push((hash, p_id, canonical));
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    // A hash two arenas share (or a collision within one) compares its
+    // vectors. On a residency host, record every shard those reads need that
+    // the resident tier lacks before the first of them, so one fetch round
+    // brings them all, rather than one round per shard read in hash order.
+    store.register_missing_vector_shards(
+        g_id,
+        keys.chunk_by(|a, b| a.0 == b.0)
+            .filter(|run| run.len() > 1)
+            .flatten()
+            .map(|&(_, p_id, canonical)| (p_id, canonical)),
+    );
+    let mut count = 0u64;
+    for run in keys.chunk_by(|a, b| a.0 == b.0) {
+        if run.len() == 1 {
+            count += 1;
+            continue;
+        }
+        // One hash in several arenas (or a collision within one): compare.
+        let mut values: Vec<fluree_db_binary_index::arena::vector::VectorSlice> = Vec::new();
+        for &(_, p_id, canonical) in run {
+            let slice = store
+                .vector_slice(g_id, p_id, canonical)
+                .map_err(|e| QueryError::from_io("vector read", e))?
+                .ok_or_else(|| {
+                    QueryError::Internal(format!(
+                        "vector handle {canonical} missing for g_id={g_id}, p_id={p_id}"
+                    ))
+                })?;
+            let same = |held: &fluree_db_binary_index::arena::vector::VectorSlice| {
+                fluree_db_core::value::vector_eq_f32(held.as_f32(), slice.as_f32())
+            };
+            if !values.iter().any(same) {
+                values.push(slice);
+            }
+        }
+        count += values.len() as u64;
+    }
+    Ok(Some(count))
+}
+
+/// Exact distinct-term count over the graph's NumBig objects, answered from
+/// the arenas rather than the rows.
+///
+/// A NumBig term is its o_type and its value: the o_type names the datatype
+/// (`xsd:unsignedLong` and `xsd:integer` of one value are two terms), and the
+/// value is an arena entry. A `main` root's by-value o_type holds both kinds;
+/// there the value's own kind (BigInt or BigDecimal) is its datatype.
 ///
 /// Every NumBig arena is resident in memory from store open and keyed on a
-/// normalized value repr, so the union of the arenas' entries *is* the set of
-/// distinct big-numeric terms the index has ever held — with one catch: an
-/// arena keeps a handle for a value whose rows have since been retracted (a
-/// full rebuild replays retractions through the same insert path), so arena
-/// membership alone over-counts. Liveness is proved per predicate from POST
-/// directory metadata: the number of distinct live handles under `p` is the
-/// predicate's lead-group count over its NumBig leaflets, and when that equals
-/// the arena's size every entry is live and nothing is read beyond directories.
-/// Only a predicate with stale handles pays for a column read, and only over
-/// its own NumBig rows, to learn *which* handles survive.
+/// normalized value repr, so the union of the arenas' entries holds every
+/// value the index has ever held — with two catches. An arena keeps a handle
+/// for a value whose rows have since been retracted (a full rebuild replays
+/// retractions through the same insert path), and one handle can be live
+/// under several o_types. Liveness is proved per predicate from POST directory
+/// metadata: the number of distinct live `(o_type, handle)` pairs under `p` is
+/// the predicate's lead-group count over its NumBig leaflets. When those pairs
+/// share one o_type and their count equals the arena's size, every entry is
+/// live under that o_type and nothing is read beyond directories. Any other
+/// predicate pays for a column read over its own NumBig rows, to learn which
+/// pairs survive.
 ///
-/// Dedup keys on the normalized repr, exactly as the general pipeline keys
-/// these rows (normalized decimal lexical, BigInt separate from BigDecimal), so
-/// the same value under two predicates — two handles in two arenas — and a
-/// legacy arena's scale-variant duplicates each count once. A BigInt entry that
-/// happens to fit `i64` is keyed as a big value here and as `Long` by the
-/// general pipeline; the resolver never routes such a value to the arena, so
-/// this cannot arise on a written index.
+/// Dedup keys on the o_type and the normalized repr, exactly as the general
+/// pipeline keys these rows (normalized decimal lexical, BigInt separate from
+/// BigDecimal), so the same value under two predicates — two handles in two
+/// arenas — and a legacy arena's scale-variant duplicates each count once. A
+/// BigInt entry that happens to fit `i64` is keyed as a big value here and as
+/// `Long` by the general pipeline; the resolver never routes such a value to
+/// the arena, so this cannot arise on a written index.
 ///
 /// Returns `None` when the index is inconsistent (NumBig rows with no arena to
 /// decode them) or when [`numbig_exact_max_entries`] is set and exceeded.
 ///
 /// Keys are built and sorted on every execution; the count is not cached.
 /// Before cross-predicate dedup, the vector holds one key per live arena
-/// entry, including repeated values across predicates. On typical 64-bit targets
-/// each key occupies 48 bytes, plus allocations for wide values and temporary
-/// buffers. Legacy arenas also pay for normalization during key construction.
+/// entry and o_type, including repeated values across predicates. On typical
+/// 64-bit targets each key occupies 56 bytes, plus allocations for wide values
+/// and temporary buffers. Legacy arenas also pay for normalization during key
+/// construction.
 fn count_distinct_numbig_objects(
     store: &BinaryIndexStore,
     g_id: GraphId,
@@ -1383,29 +1788,31 @@ fn count_distinct_numbig_objects(
         return Ok(None);
     }
 
-    let mut keys: Vec<NumBigDistinctKey> = Vec::new();
+    let range = ArenaRange::numbig(store);
+    let mut keys: Vec<(u16, NumBigDistinctKey)> = Vec::new();
     for (p_id, arena) in arenas {
         let normalized = arena.values_are_normalized();
-        let live = count_live_numbig_handles(store, g_id, p_id, tracker)?;
+        let (live, types) = count_live_arena_handles(store, g_id, p_id, range, tracker)?;
         if live == 0 {
             continue;
         }
-        if live == arena.len() as u64 {
+        if types.count_ones() == 1 && live == arena.len() as u64 {
+            let o_type = range.lo + types.trailing_zeros() as u16;
             keys.par_extend(
                 arena
                     .values()
                     .par_iter()
-                    .map(|v| NumBigDistinctKey::from_stored(v, normalized)),
+                    .map(|v| (o_type, NumBigDistinctKey::from_stored(v, normalized))),
             );
             continue;
         }
-        let handles = live_numbig_handles(store, g_id, p_id, tracker)?;
-        let mapped: Result<Vec<NumBigDistinctKey>> = handles
+        let pairs = live_arena_handles(store, g_id, p_id, range, tracker)?;
+        let mapped: Result<Vec<(u16, NumBigDistinctKey)>> = pairs
             .par_iter()
-            .map(|&h| {
+            .map(|&(o_type, h)| {
                 arena
                     .get_by_handle(h)
-                    .map(|v| NumBigDistinctKey::from_stored(v, normalized))
+                    .map(|v| (o_type, NumBigDistinctKey::from_stored(v, normalized)))
                     .ok_or_else(|| {
                         QueryError::Internal(format!(
                             "NumBig handle {h} beyond arena for g_id={g_id}, p_id={p_id}"
@@ -1477,93 +1884,116 @@ fn i128_from_signed_le(bytes: &[u8]) -> Option<i128> {
     Some(i128::from_le_bytes(buf))
 }
 
-/// How one predicate's POST leaflet relates to the `NUM_BIG_OVERFLOW` range.
-enum NumBigLeaflet {
-    /// Holds no NumBig row, or belongs to another predicate.
+/// The o_types of one kind of arena handle, as an inclusive o_type range: a
+/// store typing's NumBig o_types, or the vector o_type alone. Every o_type in
+/// it keys that arena, so a row's o_type alone says whether it holds one of
+/// its handles.
+#[derive(Clone, Copy)]
+struct ArenaRange {
+    lo: u16,
+    hi: u16,
+}
+
+impl ArenaRange {
+    fn numbig(store: &BinaryIndexStore) -> Self {
+        let (lo, hi) = store.num_big_typing().o_type_range();
+        Self {
+            lo: lo.as_u16(),
+            hi: hi.as_u16(),
+        }
+    }
+
+    fn of_o_type(o_type: OType) -> Self {
+        Self {
+            lo: o_type.as_u16(),
+            hi: o_type.as_u16(),
+        }
+    }
+
+    fn contains(self, o_type: u16) -> bool {
+        (self.lo..=self.hi).contains(&o_type)
+    }
+
+    /// `o_type`'s bit in a set of this range's o_types.
+    fn bit(self, o_type: u16) -> u16 {
+        1 << (o_type - self.lo)
+    }
+}
+
+/// How one predicate's POST leaflet relates to an [`ArenaRange`].
+enum ArenaLeaflet {
+    /// Holds no row of the range, or belongs to another predicate.
     Outside,
-    /// Every row is NumBig: `lead_group_count` is its distinct-handle count.
-    Pure,
-    /// Straddles the NumBig range (or predates `lead_group_count`): rows
-    /// must be decoded to find its NumBig handles.
+    /// Every row has this o_type of the range: `lead_group_count` is its
+    /// distinct-handle count.
+    Pure(u16),
+    /// Straddles the range (or predates `lead_group_count`): rows must be
+    /// decoded to find its handles.
     Decode,
 }
 
-fn classify_numbig_leaflet(
+fn classify_arena_leaflet(
     entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
     p_id: u32,
-) -> NumBigLeaflet {
+    range: ArenaRange,
+) -> ArenaLeaflet {
     if entry.row_count == 0 || entry.p_const != Some(p_id) {
-        return NumBigLeaflet::Outside;
+        return ArenaLeaflet::Outside;
     }
-    let numbig = OType::NUM_BIG_OVERFLOW.as_u16();
-    if entry.o_type_const == Some(numbig) {
-        return if entry.lead_group_count > 0 {
-            NumBigLeaflet::Pure
-        } else {
-            NumBigLeaflet::Decode
-        };
+    match entry.o_type_const {
+        Some(o_type) if range.contains(o_type) => {
+            return if entry.lead_group_count > 0 {
+                ArenaLeaflet::Pure(o_type)
+            } else {
+                ArenaLeaflet::Decode
+            };
+        }
+        Some(_) => return ArenaLeaflet::Outside,
+        None => {}
     }
-    // POST keys sort by `(p_id, o_type, o_key, …)`, so the entry's own key
-    // interval bounds every o_type it holds.
+    // POST keys sort by `(p_id, o_type, o_key, …)`, so the entry's routing
+    // interval bounds every o_type its rows hold.
     let lo = read_ordered_key_v2(RunSortOrder::Post, &entry.first_key).o_type;
     let hi = read_ordered_key_v2(RunSortOrder::Post, &entry.last_key).o_type;
-    if lo <= numbig && numbig <= hi {
-        NumBigLeaflet::Decode
+    if lo <= range.hi && range.lo <= hi {
+        ArenaLeaflet::Decode
     } else {
-        NumBigLeaflet::Outside
+        ArenaLeaflet::Outside
     }
 }
 
-/// Per-chunk partial for a run of NumBig handles under one predicate: distinct
-/// handles seen, plus the first and last handle for seam dedup.
-#[derive(Default)]
-struct NumBigHandlePartial {
-    count: u64,
-    first: Option<u64>,
-    last: Option<u64>,
+/// The POST group of arena handle `handle` under `p_id` and `o_type`.
+fn arena_group(p_id: u32, o_type: u16, handle: u64) -> LiveGroup {
+    let rec = RunRecordV2 {
+        s_id: SubjectId(0),
+        o_key: handle,
+        p_id,
+        t: 0,
+        o_i: LIST_INDEX_NONE,
+        o_type,
+        g_id: 0,
+    };
+    let mut key = [0u8; fluree_db_binary_index::format::run_record_v2::ORDERED_KEY_V2_SIZE];
+    fluree_db_binary_index::format::run_record_v2::write_ordered_key_v2(
+        RunSortOrder::Post,
+        &rec,
+        &mut key,
+    );
+    LiveGroup::of_key(RunSortOrder::Post, &key)
 }
 
-impl NumBigHandlePartial {
-    fn push_run(&mut self, count: u64, first: u64, last: u64) {
-        self.count = self.count.saturating_add(count);
-        if self.last == Some(first) {
-            self.count = self.count.saturating_sub(1);
-        }
-        if self.first.is_none() {
-            self.first = Some(first);
-        }
-        self.last = Some(last);
-    }
-
-    fn combine(left: Self, right: Self) -> Self {
-        if right.first.is_none() {
-            return left;
-        }
-        if left.first.is_none() {
-            return right;
-        }
-        let seam_dedup = u64::from(left.last == right.first);
-        Self {
-            count: left
-                .count
-                .saturating_add(right.count)
-                .saturating_sub(seam_dedup),
-            first: left.first,
-            last: right.last,
-        }
-    }
-}
-
-/// Distinct NumBig handles in one decoded POST leaflet: `(count, first, last)`
-/// over its NumBig rows only, or `None` when it holds none. Rows are sorted by
-/// `(o_type, o_key, …)` within the predicate, so equal handles are adjacent.
-fn decode_numbig_handle_run(
+/// The distinct `(o_type, handle)` pairs of `range` in one decoded POST leaflet:
+/// their count, the first and last, and the set of o_types among them, or
+/// `None` when it holds none. Rows are sorted by `(o_type, o_key, …)` within
+/// the predicate, so equal pairs are adjacent.
+#[allow(clippy::type_complexity)]
+fn decode_arena_handle_run(
     handle: &dyn fluree_db_binary_index::read::leaf_access::LeafHandle,
     leaflet_idx: usize,
     o_type_const: Option<u16>,
+    range: ArenaRange,
     tracker: &fluree_db_core::Tracker,
-) -> Result<Option<(u64, u64, u64)>> {
-    let numbig = OType::NUM_BIG_OVERFLOW.as_u16();
+) -> Result<Option<(u64, (u16, u64), (u16, u64), u16)>> {
     let batch = crate::fast_path_common::load_leaflet_columns_charged(
         handle,
         leaflet_idx,
@@ -1573,106 +2003,104 @@ fn decode_numbig_handle_run(
     )?;
     let o_type_default = o_type_const.unwrap_or(0);
     let mut count = 0u64;
+    let mut types = 0u16;
     let mut first = None;
     let mut prev = None;
     for row in 0..batch.row_count {
-        if batch.o_type.get_or(row, o_type_default) != numbig {
+        let o_type = batch.o_type.get_or(row, o_type_default);
+        if !range.contains(o_type) {
             continue;
         }
-        let k = batch.o_key.get(row);
-        if prev != Some(k) {
+        let pair = (o_type, batch.o_key.get(row));
+        if prev != Some(pair) {
             count += 1;
-            prev = Some(k);
-            first.get_or_insert(k);
+            types |= range.bit(o_type);
+            prev = Some(pair);
+            first.get_or_insert(pair);
         }
     }
-    Ok(first.zip(prev).map(|(f, l)| (count, f, l)))
+    Ok(first.zip(prev).map(|(f, l)| (count, f, l, types)))
 }
 
-/// Number of distinct NumBig handles with a live row under `p_id`, from POST
-/// leaflet directories: `lead_group_count` over type-pure NumBig leaflets with
-/// seam dedup on the handle, decoding only a leaflet that straddles the NumBig
-/// range or predates `lead_group_count`. Compared against the arena's size, this
-/// says whether every arena entry is still live without reading a row.
-fn count_live_numbig_handles(
+/// Number of distinct `(o_type, handle)` pairs of `range` (big numbers,
+/// vectors) with a live row under `p_id`, and the set of o_types among them,
+/// from POST leaflet directories: `lead_group_count` over type-pure leaflets
+/// with seam dedup on the pair, decoding only a leaflet that straddles the
+/// range or predates `lead_group_count`. When the pairs share one o_type, comparing the count
+/// with the arena's size says whether every arena entry is still live without
+/// reading a row.
+fn count_live_arena_handles(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    range: ArenaRange,
     tracker: &fluree_db_core::Tracker,
-) -> Result<u64> {
+) -> Result<(u64, u16)> {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    let types = AtomicU16::new(0);
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
-    if leaves.is_empty() {
-        return Ok(0);
-    }
-
-    let map = |chunk: &[LeafEntry]| -> Result<Option<NumBigHandlePartial>> {
-        let mut partial = NumBigHandlePartial::default();
-        for leaf_entry in chunk {
-            let dir = store
-                .open_leaf_dir(&leaf_entry.leaf_cid)
-                .map_err(|e| QueryError::Internal(format!("leaf dir open: {e}")))?;
-            let mut handle = None;
-            for (idx, entry) in dir.entries.iter().enumerate() {
-                match classify_numbig_leaflet(entry, p_id) {
-                    NumBigLeaflet::Outside => {}
-                    NumBigLeaflet::Pure => {
-                        let first = read_ordered_key_v2(RunSortOrder::Post, &entry.first_key).o_key;
-                        let last = read_ordered_key_v2(RunSortOrder::Post, &entry.last_key).o_key;
-                        partial.push_run(u64::from(entry.lead_group_count), first, last);
-                    }
-                    NumBigLeaflet::Decode => {
-                        let handle = match &handle {
-                            Some(h) => h,
-                            None => handle.insert(
-                                store
-                                    .open_leaf_handle(
-                                        &leaf_entry.leaf_cid,
-                                        leaf_entry.sidecar_cid.as_ref(),
-                                        false,
-                                    )
-                                    .map_err(|e| QueryError::from_io("leaf open", e))?,
-                            ),
-                        };
-                        if let Some((count, first, last)) = decode_numbig_handle_run(
-                            handle.as_ref(),
-                            idx,
-                            entry.o_type_const,
-                            tracker,
-                        )? {
-                            partial.push_run(count, first, last);
+    let walk = distinct_lead_walk(
+        store,
+        RunSortOrder::Post,
+        leaves,
+        tracker,
+        |leaf, idx, entry| {
+            Ok(match classify_arena_leaflet(entry, p_id, range) {
+                ArenaLeaflet::Outside => Role::Skip,
+                ArenaLeaflet::Pure(o_type) => {
+                    types.fetch_or(range.bit(o_type), Ordering::Relaxed);
+                    Role::Groups
+                }
+                ArenaLeaflet::Decode => {
+                    let handle = store
+                        .open_leaf_handle(&leaf.leaf_cid, leaf.sidecar_cid.as_ref(), false)
+                        .map_err(|e| QueryError::from_io("leaf open", e))?;
+                    match decode_arena_handle_run(
+                        handle.as_ref(),
+                        idx,
+                        entry.o_type_const,
+                        range,
+                        tracker,
+                    )? {
+                        Some((count, first, last, run_types)) => {
+                            types.fetch_or(run_types, Ordering::Relaxed);
+                            Role::Run {
+                                count,
+                                first: arena_group(p_id, first.0, first.1),
+                                last: arena_group(p_id, last.0, last.1),
+                            }
                         }
+                        None => Role::Skip,
                     }
                 }
-            }
-        }
-        Ok(Some(partial))
-    };
-
-    let parallel = leaves.len() >= crate::fast_path_common::parallel_dir_walk_min_leaves();
-    Ok(
-        parallel_leaf_chunk_reduce(leaves, parallel, map, NumBigHandlePartial::combine)?
-            .map_or(0, |p| p.count),
-    )
+            })
+        },
+    )?;
+    // A leaflet without `lead_group_count` is decoded, so the walk never
+    // declines. Were it to, a zero count with no o_type sends the caller past
+    // the predicate, and any other mismatch to the exact column read.
+    Ok((walk.map_or(0, |w| w.count), types.into_inner()))
 }
 
-/// The set of NumBig handles with a live row under `p_id`, sorted and
-/// deduplicated. Reads the `o_key` column (plus `o_type` for a straddling
-/// leaflet) over the predicate's NumBig leaflets only — the fallback for a
-/// predicate whose arena holds retracted values.
-fn live_numbig_handles(
+/// The set of `(o_type, handle)` pairs of `range` with a live row under
+/// `p_id`, sorted and deduplicated. Reads the `o_type` and `o_key` columns over
+/// the predicate's leaflets of the range only — the fallback for a predicate
+/// whose arena holds retracted values, or whose handles are live under several
+/// o_types.
+fn live_arena_handles(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    range: ArenaRange,
     tracker: &fluree_db_core::Tracker,
-) -> Result<Vec<u32>> {
+) -> Result<Vec<(u16, u32)>> {
     let leaves = leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id);
     if leaves.is_empty() {
         return Ok(Vec::new());
     }
-    let numbig = OType::NUM_BIG_OVERFLOW.as_u16();
 
-    let map = |chunk: &[LeafEntry]| -> Result<Option<Vec<u32>>> {
-        let mut handles: Vec<u32> = Vec::new();
+    let map = |chunk: &[LeafEntry]| -> Result<Option<Vec<(u16, u32)>>> {
+        let mut pairs: Vec<(u16, u32)> = Vec::new();
         for leaf_entry in chunk {
             let dir = store
                 .open_leaf_dir(&leaf_entry.leaf_cid)
@@ -1682,7 +2110,10 @@ fn live_numbig_handles(
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| {
-                    !matches!(classify_numbig_leaflet(e, p_id), NumBigLeaflet::Outside)
+                    !matches!(
+                        classify_arena_leaflet(e, p_id, range),
+                        ArenaLeaflet::Outside
+                    )
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1703,160 +2134,97 @@ fn live_numbig_handles(
                 )?;
                 let o_type_default = entry.o_type_const.unwrap_or(0);
                 for row in 0..batch.row_count {
-                    if batch.o_type.get_or(row, o_type_default) != numbig {
+                    let o_type = batch.o_type.get_or(row, o_type_default);
+                    if !range.contains(o_type) {
                         continue;
                     }
-                    let h = batch.o_key.get(row) as u32;
-                    if handles.last() != Some(&h) {
-                        handles.push(h);
+                    let pair = (o_type, batch.o_key.get(row) as u32);
+                    if pairs.last() != Some(&pair) {
+                        pairs.push(pair);
                     }
                 }
             }
         }
-        Ok(Some(handles))
+        Ok(Some(pairs))
     };
 
     let parallel = leaves.len() >= crate::fast_path_common::parallel_dir_walk_min_leaves();
-    let mut handles = parallel_leaf_chunk_reduce(leaves, parallel, map, |mut l, r| {
+    let mut pairs = parallel_leaf_chunk_reduce(leaves, parallel, map, |mut l, r| {
         l.extend(r);
         l
     })?
     .unwrap_or_default();
-    handles.sort_unstable();
-    handles.dedup();
-    Ok(handles)
+    pairs.sort_unstable();
+    pairs.dedup();
+    Ok(pairs)
 }
 
-/// Outcome of a lead-group walk: distinct groups over the leaflets that were
-/// counted, plus how many rows were skipped because their `(o_type, o_key)`
-/// lead is not a graph-wide identity.
+/// A directory walk's distinct lead groups, and the rows of leaflets it left
+/// out because their lead is not a graph-wide identity.
 struct LeadGroupWalk {
     count: u64,
+    /// Skipped rows other than vectors': big numbers, and any leaflet whose
+    /// o_types its keys do not pin to vectors alone.
     skipped_non_identifying_rows: u64,
+    skipped_vector_rows: u64,
 }
 
-/// Walks leaflet directories only. With `require_identifying_o_key`, leaflets
-/// whose key range can hold a non-identifying `o_key` are excluded from the
-/// count and their rows tallied instead — they cannot participate in seam
-/// dedup either, which is sound because a NumBig lead can never equal a
-/// non-NumBig one (the o_type differs in the leading two bytes).
+/// Distinct groups of `order` over the graph's dedicated tree. With
+/// `require_identifying_o_key`, leaflets that can hold a non-identifying
+/// `o_key` are left out of the count and their rows tallied instead, vector
+/// leaflets apart from the rest. They take no part in boundary dedup either,
+/// which is sound because an arena group can never equal a group of another
+/// o_type (the o_type differs in its leading two bytes).
 fn count_distinct_lead_groups_inner(
     store: &BinaryIndexStore,
     g_id: GraphId,
     order: RunSortOrder,
-    lead_len: usize,
     require_identifying_o_key: bool,
+    tracker: &fluree_db_core::Tracker,
 ) -> Result<Option<LeadGroupWalk>> {
-    let Some(branch) = store.branch_for_order(g_id, order) else {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(branch) = store.dedicated_branch(g_id, order) else {
         return Ok(Some(LeadGroupWalk {
             count: 0,
             skipped_non_identifying_rows: 0,
+            skipped_vector_rows: 0,
         }));
     };
-
-    let map = |chunk: &[LeafEntry]| -> Result<Option<LeadGroupPartial>> {
-        let mut partial = LeadGroupPartial {
-            count: 0,
-            first_lead: Vec::new(),
-            last_lead: Vec::new(),
-            skipped_rows: 0,
-        };
-        for leaf_entry in chunk {
-            let dir = store
-                .open_leaf_dir(&leaf_entry.leaf_cid)
-                .map_err(|e| QueryError::Internal(format!("leaf dir open: {e}")))?;
-
-            for entry in &dir.entries {
-                if entry.row_count == 0 || entry.lead_group_count == 0 {
-                    continue;
-                }
-
-                let lead_first = entry.first_key.get(..lead_len).ok_or_else(|| {
-                    QueryError::execution("leaflet key shorter than expected lead_len")
-                })?;
-                let lead_last = entry.last_key.get(..lead_len).ok_or_else(|| {
-                    QueryError::execution("leaflet key shorter than expected lead_len")
-                })?;
-
-                // `o_type` is the leading big-endian u16 of an OPST key, so the
-                // entry's own `[first, last]` interval says whether the leaflet
-                // can hold a non-identifying object key — no payload read.
-                if require_identifying_o_key && leaflet_may_hold_non_identifying_o_key(entry) {
-                    partial.skipped_rows += u64::from(entry.row_count);
-                    continue;
-                }
-
-                partial.count += u64::from(entry.lead_group_count);
-                if !partial.last_lead.is_empty() && partial.last_lead == lead_first {
-                    partial.count = partial.count.saturating_sub(1);
-                }
-                if partial.first_lead.is_empty() {
-                    partial.first_lead.extend_from_slice(lead_first);
-                }
-                partial.last_lead.clear();
-                partial.last_lead.extend_from_slice(lead_last);
+    let vector_rows = AtomicU64::new(0);
+    let walk = distinct_lead_walk(store, order, &branch.leaves, tracker, |_, _, entry| {
+        Ok(if entry.row_count == 0 {
+            Role::Skip
+        } else if require_identifying_o_key && leaflet_may_hold_non_identifying_o_key(entry) {
+            if leaflet_holds_only_vectors(entry) {
+                vector_rows.fetch_add(u64::from(entry.row_count), Ordering::Relaxed);
             }
-        }
-        Ok(Some(partial))
-    };
-
-    let combine = |left: LeadGroupPartial, right: LeadGroupPartial| -> LeadGroupPartial {
-        // Fold the tally before the empty-side short-circuits: a chunk with no
-        // counted leaflets may still have skipped some.
-        let skipped_rows = left.skipped_rows.saturating_add(right.skipped_rows);
-        if right.first_lead.is_empty() {
-            return LeadGroupPartial {
-                skipped_rows,
-                ..left
-            };
-        }
-        if left.first_lead.is_empty() {
-            return LeadGroupPartial {
-                skipped_rows,
-                ..right
-            };
-        }
-        let seam_dedup = u64::from(left.last_lead == right.first_lead);
-        LeadGroupPartial {
-            count: left
-                .count
-                .saturating_add(right.count)
-                .saturating_sub(seam_dedup),
-            first_lead: left.first_lead,
-            last_lead: right.last_lead,
-            skipped_rows,
-        }
-    };
-
-    let parallel = branch.leaves.len() >= crate::fast_path_common::parallel_dir_walk_min_leaves();
-    let result = parallel_leaf_chunk_reduce(&branch.leaves, parallel, map, combine)?;
-    Ok(Some(match result {
-        Some(p) => LeadGroupWalk {
-            count: p.count,
-            skipped_non_identifying_rows: p.skipped_rows,
-        },
-        None => LeadGroupWalk {
-            count: 0,
-            skipped_non_identifying_rows: 0,
-        },
+            Role::Tally(u64::from(entry.row_count))
+        } else {
+            Role::Groups
+        })
+    })?;
+    let skipped_vector_rows = vector_rows.into_inner();
+    Ok(walk.map(|LeadWalk { count, tally }| LeadGroupWalk {
+        count,
+        skipped_non_identifying_rows: tally.saturating_sub(skipped_vector_rows),
+        skipped_vector_rows,
     }))
 }
 
-/// Whether an OPST leaflet's key range can cover an object key that is not a
-/// graph-wide identity.
+/// Whether an OPST leaflet can hold an object key that is not a graph-wide
+/// identity.
 ///
-/// OPST keys lead with a big-endian `o_type`, so the directory entry's
-/// `[first_key[0..2], last_key[0..2]]` interval bounds every `o_type` in the
-/// leaflet without opening a column. Which o_types are the exceptions is the
-/// `OType` vocabulary's business, not this walk's — both branches below defer
-/// to it, so a new non-identifying o_type needs no edit here.
-///
-/// Leaflets are segmented type-homogeneously today (`leaflet.rs` asserts it),
-/// so the point branch is the live one; the range branch costs nothing extra
-/// and stays correct if that ever changes.
+/// An OPST leaflet's `o_type_const`, taken over its rows, says so without
+/// opening a column. Without one, the routing keys' `o_type` interval bounds
+/// every row's `o_type` (they bound the rows, widened or not). Which o_types
+/// are the exceptions is the `OType` vocabulary's business, not this walk's,
+/// so a new non-identifying o_type needs no edit here.
 fn leaflet_may_hold_non_identifying_o_key(
     entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
 ) -> bool {
+    if let Some(o_type) = entry.o_type_const {
+        return !OType::from_u16(o_type).o_key_is_globally_identifying();
+    }
     let o_type_at = |k: &[u8]| -> OType {
         OType::from_u16(u16::from_be_bytes([
             k.first().copied().unwrap_or(0),
@@ -1871,22 +2239,16 @@ fn leaflet_may_hold_non_identifying_o_key(
     OType::range_holds_non_globally_identifying(lo, hi)
 }
 
-/// Per-chunk partial for the per-predicate distinct-object count: the same
-/// seam stitching as [`LeadGroupPartial`], plus an `unsupported` flag for
-/// non-empty leaflets that predate `lead_group_count`.
-struct PredicateLeadPartial {
-    count: u64,
-    first_lead: Vec<u8>,
-    last_lead: Vec<u8>,
-    unsupported: bool,
+/// Whether an OPST leaflet's keys pin every row to the vector o_type.
+fn leaflet_holds_only_vectors(
+    entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
+) -> bool {
+    let vector = OType::VECTOR.as_u16().to_be_bytes();
+    entry.first_key.get(..2) == Some(&vector[..]) && entry.last_key.get(..2) == Some(&vector[..])
 }
 
 /// Count distinct objects `(o_type, o_key)` for one predicate from POST
-/// leaflet directories only.
-///
-/// POST keys are `p_id(4) + o_type(2) + o_key(8) + o_i(4) + s_id(8)` and POST
-/// `lead_group_count` counts distinct `(o_type, o_key)` per leaflet (`o_i`
-/// excluded), so the 14-byte `p+o` prefix defines a group.
+/// leaflet directories only: a POST group is the predicate and the object.
 ///
 /// `None` where one value can sit under several keys
 /// ([`BinaryIndexStore::objects_keyed_by_value`]): a vector arena gives every
@@ -1897,130 +2259,58 @@ pub(crate) fn count_distinct_objects_for_predicate(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    tracker: &fluree_db_core::Tracker,
+    cancellation: &fluree_db_core::QueryCancellation,
 ) -> Result<Option<u64>> {
     if !store
-        .objects_keyed_by_value(g_id, p_id)
+        .objects_keyed_by_value(g_id, p_id, cancellation)
         .map_err(|e| QueryError::from_io("vector arena proof", e))?
     {
         return Ok(None);
     }
-    count_lead_groups_for_predicate(store, g_id, p_id, RunSortOrder::Post, 14)
+    count_lead_groups_for_predicate(store, g_id, p_id, RunSortOrder::Post, tracker)
 }
 
 /// Count distinct subjects for one predicate from PSOT leaflet directories
-/// only.
-///
-/// PSOT keys are `p_id(4) + s_id(8) + …` and PSOT `lead_group_count` counts
-/// distinct `s_id` per leaflet, so the 12-byte `p+s` prefix defines a group.
+/// only: a PSOT group is the predicate and the subject.
 pub(crate) fn count_distinct_subjects_for_predicate(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
+    tracker: &fluree_db_core::Tracker,
 ) -> Result<Option<u64>> {
-    count_lead_groups_for_predicate(store, g_id, p_id, RunSortOrder::Psot, 12)
+    count_lead_groups_for_predicate(store, g_id, p_id, RunSortOrder::Psot, tracker)
 }
 
-/// Count distinct lead groups for one predicate's leaf range (cached
-/// header+directory prefix reads — no payload, columns, or dictionary access).
+/// Count distinct groups for one predicate's leaf range, reading only the
+/// leaflet directories (see [`crate::fast_lead_walk`]). Distinctness is
+/// order-independent, so no `lex_sorted_string_ids` gate is needed and every
+/// object type is supported.
 ///
-/// Sums `lead_group_count` over the predicate's leaflets and deduplicates
-/// groups that span leaflet/chunk seams by the `lead_len`-byte key prefix.
-/// Distinctness is order-independent, so no `lex_sorted_string_ids` gate is
-/// needed and every object type is supported.
-///
-/// Returns `Ok(None)` when a non-empty leaflet has no `lead_group_count`
-/// (pre-§3.2 leaves) — the caller must fall back to a row scan.
+/// Returns `Ok(None)` when a leaflet with rows has no `lead_group_count`
+/// (pre-§3.2 leaves): the caller must fall back to a row scan.
 fn count_lead_groups_for_predicate(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: u32,
     order: RunSortOrder,
-    lead_len: usize,
+    tracker: &fluree_db_core::Tracker,
 ) -> Result<Option<u64>> {
     let leaves = leaf_entries_for_predicate(store, g_id, order, p_id);
-    if leaves.is_empty() {
-        return Ok(Some(0));
-    }
-
-    let map = |chunk: &[LeafEntry]| -> Result<Option<PredicateLeadPartial>> {
-        let mut partial = PredicateLeadPartial {
-            count: 0,
-            first_lead: Vec::new(),
-            last_lead: Vec::new(),
-            unsupported: false,
-        };
-        for leaf_entry in chunk {
-            let dir = store
-                .open_leaf_dir(&leaf_entry.leaf_cid)
-                .map_err(|e| QueryError::Internal(format!("leaf dir open: {e}")))?;
-
-            for entry in &dir.entries {
-                if entry.row_count == 0 || entry.p_const != Some(p_id) {
-                    continue;
-                }
-                if entry.lead_group_count == 0 {
-                    partial.unsupported = true;
-                    return Ok(Some(partial));
-                }
-
-                let lead_first = &entry.first_key[..lead_len];
-                let lead_last = &entry.last_key[..lead_len];
-
-                partial.count += u64::from(entry.lead_group_count);
-                if !partial.last_lead.is_empty() && partial.last_lead == lead_first {
-                    partial.count = partial.count.saturating_sub(1);
-                }
-                if partial.first_lead.is_empty() {
-                    partial.first_lead.extend_from_slice(lead_first);
-                }
-                partial.last_lead.clear();
-                partial.last_lead.extend_from_slice(lead_last);
-            }
-        }
-        Ok(Some(partial))
-    };
-
-    let combine =
-        |left: PredicateLeadPartial, right: PredicateLeadPartial| -> PredicateLeadPartial {
-            if left.unsupported || right.unsupported {
-                return PredicateLeadPartial {
-                    count: 0,
-                    first_lead: Vec::new(),
-                    last_lead: Vec::new(),
-                    unsupported: true,
-                };
-            }
-            if right.first_lead.is_empty() {
-                return left;
-            }
-            if left.first_lead.is_empty() {
-                return right;
-            }
-            let seam_dedup = u64::from(left.last_lead == right.first_lead);
-            PredicateLeadPartial {
-                count: left
-                    .count
-                    .saturating_add(right.count)
-                    .saturating_sub(seam_dedup),
-                first_lead: left.first_lead,
-                last_lead: right.last_lead,
-                unsupported: false,
-            }
-        };
-
-    let parallel = leaves.len() >= crate::fast_path_common::parallel_dir_walk_min_leaves();
-    let result = parallel_leaf_chunk_reduce(leaves, parallel, map, combine)?;
-    Ok(match result {
-        Some(p) if p.unsupported => None,
-        Some(p) => Some(p.count),
-        None => Some(0),
-    })
+    let walk = distinct_lead_walk(store, order, leaves, tracker, |_, _, entry| {
+        Ok(if entry.row_count == 0 || entry.p_const != Some(p_id) {
+            Role::Skip
+        } else {
+            Role::Groups
+        })
+    })?;
+    Ok(walk.map(|w| w.count))
 }
 
 /// Distinct predicates uses p_const metadata rather than lead_group_count,
 /// since PSOT leaflets are predicate-homogeneous.
 fn count_distinct_predicates_psot(store: &BinaryIndexStore, g_id: GraphId) -> Result<u64> {
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Psot) else {
+    let Some(branch) = store.dedicated_branch(g_id, RunSortOrder::Psot) else {
         return Ok(0);
     };
 
@@ -2107,9 +2397,9 @@ pub fn count_literal_objects_operator(
 ///
 /// Returns `None` (caller falls back to the leaflet walk) unless the stats
 /// provably attribute every row in the graph:
-/// - an `UNKNOWN` bucket means unattributable rows — the index-build mapping
-///   sends both blank-node objects (not literals) and NumBig overflow values
-///   (literals) to `UNKNOWN`;
+/// - an `UNKNOWN` bucket means unattributable rows — the index build sends a
+///   `main` root's by-value NumBig values, geo points, triple terms and
+///   custom datatypes there;
 /// - each property's datatype counts must sum to its row count, and property
 ///   counts must sum to the graph's flake total (guards stale/partial stats);
 /// - a zero result defers so the leaflet walk (cheap when empty) confirms it.
@@ -2142,9 +2432,10 @@ fn count_literal_rows_from_stats(stats: &fluree_db_core::IndexStats, g_id: Graph
     (literals > 0).then_some(literals)
 }
 
+/// A triple term is neither a node reference nor a literal.
 fn is_literal_otype(ot_u16: u16) -> bool {
     let ot = OType::from_u16(ot_u16);
-    !ot.is_node_ref()
+    !ot.is_node_ref() && ot != OType::TRIPLE_TERM
 }
 
 fn count_literal_rows_psot(
@@ -2152,7 +2443,7 @@ fn count_literal_rows_psot(
     g_id: GraphId,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<u64> {
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Psot) else {
+    let Some(branch) = store.dedicated_branch(g_id, RunSortOrder::Psot) else {
         return Ok(0);
     };
     let projection = projection_otype_only();
@@ -2225,7 +2516,7 @@ fn count_blank_subject_rows_spot(
     g_id: GraphId,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<u64> {
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Spot) else {
+    let Some(branch) = store.dedicated_branch(g_id, RunSortOrder::Spot) else {
         return Ok(0);
     };
     let (s_min, s_max) = blank_subject_range();
@@ -2244,7 +2535,7 @@ fn count_blank_subject_rows_spot(
         o_key: u64::MAX,
         p_id: u32::MAX,
         t: u32::MAX,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: u16::MAX,
         g_id,
     };
@@ -2309,6 +2600,37 @@ mod tests {
     use super::*;
     use fluree_db_core::index_stats::{GraphPropertyStatEntry, GraphStatsEntry};
     use fluree_db_core::IndexStats;
+
+    /// Each kind of row the walk leaves out counts from its own arenas, and
+    /// a kind with rows that no arena counts (an inconsistent index: big
+    /// numbers with no arena, vectors with none) declines the whole count
+    /// rather than leave those rows out of it. A kind with no rows left out
+    /// is not counted, so a graph of vectors does not consult big numbers.
+    #[test]
+    fn rows_the_walk_leaves_out_are_counted_or_decline() {
+        let walk = |numbig, vectors| LeadGroupWalk {
+            count: 10,
+            skipped_non_identifying_rows: numbig,
+            skipped_vector_rows: vectors,
+        };
+        let unused =
+            || -> Result<Option<u64>> { panic!("a kind with no rows left out is not counted") };
+        let count = |n: Option<u64>| move || -> Result<Option<u64>> { Ok(n) };
+
+        let all = distinct_objects_of_walk(&walk(0, 0), unused, unused).unwrap();
+        assert_eq!(all, Some(10), "nothing left out");
+        let both = distinct_objects_of_walk(&walk(4, 3), count(Some(2)), count(Some(1))).unwrap();
+        assert_eq!(both, Some(13));
+        let vectors_only = distinct_objects_of_walk(&walk(0, 3), unused, count(Some(1))).unwrap();
+        assert_eq!(vectors_only, Some(11));
+
+        for (numbig, vectors) in [(None, Some(1)), (Some(2), None)] {
+            let declined = distinct_objects_of_walk(&walk(4, 3), count(numbig), count(vectors));
+            assert_eq!(declined.unwrap(), None, "{numbig:?} {vectors:?}");
+        }
+        let numbig_only = distinct_objects_of_walk(&walk(4, 0), count(None), unused).unwrap();
+        assert_eq!(numbig_only, None, "big-number rows with no arena");
+    }
 
     /// An integer threshold selects exactly the doubles the generic lane's
     /// exact comparison does, around and beyond 2^53 where an `i64` has no
@@ -2446,30 +2768,6 @@ mod tests {
         assert_ne!(NumBigDistinctKey::Dec(15, 1), NumBigDistinctKey::Int(15));
     }
 
-    #[test]
-    fn numbig_handle_partials_dedup_seams_and_preserve_empty_chunks() {
-        let mut left = NumBigHandlePartial::default();
-        left.push_run(2, 0, 1);
-        left.push_run(2, 1, 2);
-        assert_eq!((left.count, left.first, left.last), (3, Some(0), Some(2)));
-        let left = NumBigHandlePartial::combine(NumBigHandlePartial::default(), left);
-        let left = NumBigHandlePartial::combine(left, NumBigHandlePartial::default());
-        let mut right = NumBigHandlePartial::default();
-        right.push_run(2, 2, 3);
-        let merged = NumBigHandlePartial::combine(left, right);
-        assert_eq!(
-            (merged.count, merged.first, merged.last),
-            (4, Some(0), Some(3))
-        );
-        let mut disjoint = NumBigHandlePartial::default();
-        disjoint.push_run(2, 5, 6);
-        let merged = NumBigHandlePartial::combine(merged, disjoint);
-        assert_eq!(
-            (merged.count, merged.first, merged.last),
-            (6, Some(0), Some(6))
-        );
-    }
-
     fn prop(p_id: u32, datatypes: Vec<(u8, u64)>) -> GraphPropertyStatEntry {
         let count = datatypes.iter().map(|&(_, c)| c).sum();
         GraphPropertyStatEntry {
@@ -2480,6 +2778,8 @@ mod tests {
             last_modified_t: 1,
             observed_datatypes: fluree_db_core::PropertyStatEntry::tags_of(&datatypes),
             historical_datatypes: vec![],
+            integers: None,
+            values: None,
             datatypes,
         }
     }
@@ -2487,6 +2787,7 @@ mod tests {
     fn stats_with_graph(g_id: GraphId, properties: Vec<GraphPropertyStatEntry>) -> IndexStats {
         let flakes = properties.iter().map(|p| p.count).sum();
         IndexStats {
+            graph_classes: None,
             flakes,
             size: 0,
             properties: None,
@@ -2495,10 +2796,12 @@ mod tests {
                 g_id,
                 flakes,
                 size: 0,
-                properties,
+                properties: properties.into(),
                 classes: None,
             }]),
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -2568,7 +2871,7 @@ mod tests {
     #[test]
     fn literal_fold_declines_on_datatype_count_mismatch() {
         let mut stats = stats_with_graph(0, vec![prop(1, vec![(STRING, 5)])]);
-        stats.graphs.as_mut().unwrap()[0].properties[0].count = 6;
+        stats.graphs.as_mut().unwrap()[0].properties.make_mut()[0].count = 6;
         stats.graphs.as_mut().unwrap()[0].flakes = 6;
         assert_eq!(count_literal_rows_from_stats(&stats, 0), None);
     }
@@ -2589,12 +2892,15 @@ mod tests {
         assert_eq!(count_literal_rows_from_stats(&stats, 2), None);
 
         let no_graphs = IndexStats {
+            graph_classes: None,
             flakes: 5,
             size: 0,
             properties: None,
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         };
         assert_eq!(count_literal_rows_from_stats(&no_graphs, 0), None);
     }

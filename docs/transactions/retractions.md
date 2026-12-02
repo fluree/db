@@ -197,25 +197,15 @@ Deletes order and all its items.
 
 ## Edge-Annotation Cascade
 
-When a transaction retracts a base edge that has annotations attached (see [Insert: Edge Annotations](insert.md#edge-annotations)), the transactor automatically retracts the link that attaches each annotation to that edge. Without this cascade, retracted edges would still surface their annotations through `@reifies` queries.
+A transaction retracts the triples it names and nothing else (see [Insert: Edge Annotations](insert.md#edge-annotations)). As RDF 1.2 defines it, deleting a triple does not delete the statements of a reifier that reifies it: the reifier's `rdf:reifies` link and its body outlive the edge. The annotation syntax (`{| |}`, `~`, JSON-LD `@annotation`, Cypher relationships) joins the edge, so it stops matching those claims; the reified-triple form (`<< s p o ~ ?r >>`, `@reifies`) still finds them.
 
-**Base-edge retract** — fires on every annotated retract:
+Because the link names the triple, not one assertion of it, re-asserting a deleted edge brings its earlier claims back: an `@annotation` deleted with its edge reappears when the bare edge is inserted again. To remove the claims for good, delete them through `@reifies` or `<< s p o ~ ?r >>` (an anonymous reifier is reachable only that way), or use LPG mode below.
 
-- The attachment linking each currently-asserted annotation to the edge is retracted in the same transaction.
-- Anonymous (blank-node) annotation subjects also have their body metadata retracted, since the synthetic SID is unaddressable once the attachment is gone.
-- Explicit-IRI annotation subjects keep their body metadata as ordinary RDF on the named subject (default RDF mode). To extend cleanup to explicit-IRI annotations as well, set `opts.lpgEdgeLifecycle: true` on the transaction — this matches the property-graph relationship lifecycle.
+**The annotation form of a *delete* is a base-edge retract.** `DELETE DATA { :alice :knows :bob ~ :claim1 {| … |} }` — and the bare `~ :claim1` tail with no block — expand to include the base triple, because RDF 1.2 annotation syntax both reifies *and asserts* the triple it annotates. The annotation syntax therefore stops matching **every** claim on that edge, not only the one named. An `upsert` that changes an annotated edge's object does the same thing, with no delete written at all. See [Which spelling does what](../concepts/edge-annotations.md#which-spelling-does-what) for the full table.
 
-**The annotation form of a *delete* is a base-edge retract.** `DELETE DATA { :alice :knows :bob ~ :claim1 {| … |} }` — and the bare `~ :claim1` tail with no block — expand to include the base triple, because RDF 1.2 annotation syntax both reifies *and asserts* the triple it annotates. They therefore fire the cascade above against **every** claim on that edge, not only the one named, and a sibling claim is left with its body intact but nothing to attach to. An `upsert` that changes an annotated edge's object does the same thing, with no delete written at all. See [Which spelling does what](../concepts/edge-annotations.md#which-spelling-does-what) for the full table, including the two spellings that withdraw or detach a single claim.
+**LPG mode** (`opts.lpgEdgeLifecycle: true`, which Cypher `DELETE` sets) adds the property-graph relationship lifecycle: retracting an edge retracts every link naming it, and a reifier left with no link loses its body. The cascade is graph-aware: named-graph links are retracted in the same named graph as the edge they reify.
 
-**Metadata-only retract** — fires when the user retracts every body fact of an annotation subject without touching the base edge:
-
-- The attachment is also retracted, so the annotation is fully disposed of and inline `@annotation` queries no longer surface it.
-- Same-transaction replacements (delete one body fact, insert another on the same annotation in a single update) keep the attachment — the post-transaction metadata set is non-empty, so the cascade reads "the user is updating, not removing."
-- Partial retracts (some body facts gone, others still asserted) keep the attachment — the annotation is still meaningful.
-
-The cascade is graph-aware: named-graph annotations are retracted in the same named graph as the edge they reify, never by mismatched-graph retracts.
-
-Manage annotation lifecycle through `@annotation` and the cascade above — the [reserved system predicates](../reference/vocabulary.md#edge-annotation-predicates-reserved) that back annotations can't be written by hand on any surface.
+Manage annotation lifecycle through `@annotation` and LPG mode — the [reserved system predicates](../reference/vocabulary.md#edge-annotation-predicates-reserved) that back older annotations can't be written by hand on any surface.
 
 ## Soft Delete vs Hard Retraction
 
@@ -337,15 +327,15 @@ instantiated once for each: a triple that any solution inserts is kept,
 however many solutions delete it, and a stored triple that solutions both
 delete and insert is not committed at all.
 
-An integer too large for 64 bits is matched by its value, not by the XSD
-subtype it was written with, since the index keeps no such subtype. A DELETE
-naming the same big integer under another integer datatype retracts it,
-whether it is indexed yet or not. Storage holds such an integer as one
-fact per value, so when a transaction retracts one and
-inserts the same value, the two cancel whatever subtype the insert names:
-`DELETE { x } INSERT { x } WHERE {}` commits nothing for it, as for any value
-that is present, and neither does a write that retracts it and inserts it
-under another subtype.
+An integer too large for 64 bits is matched by its term, the value and the
+XSD subtype it was written with, as any other literal is: a DELETE naming it
+under another integer datatype retracts nothing. A ledger whose index was
+built by an earlier release (a v4 index) keeps no such subtype until its
+first v5 index build. Until then, a DELETE naming any integer subtype of a
+value that index holds retracts the value under every subtype. A value
+first written since is held under each subtype it was written with: a
+DELETE naming one of those retracts it under all of them, and one naming
+another subtype retracts nothing.
 
 ### Lists
 
@@ -362,8 +352,31 @@ value where it is also stored beside the list. With
 }
 ```
 
-To remove one entry of a list that repeats a value, or to replace a list,
-upsert the list. SPARQL deletes behave the same way: see
+A `@list` in a delete names a list, as a value names a value: it deletes the
+property's lists that are that list, the same members in the same order and
+no more, each whole. Each member is matched as the same value deleted on its
+own would be, by RDF term, so `1` does not delete `"1"^^xsd:int`. A shorter
+or longer list, a reordering, and plain values are not it, and lose nothing.
+With `ex:items` holding the lists `(1 2)` and `(1 2 3)`, this deletes `(1 2)`
+alone:
+
+```json
+{
+  "@context": { "ex": "http://example.org/ns/" },
+  "delete": { "@id": "ex:s", "ex:items": { "@list": [1, 2] } }
+}
+```
+
+In an update with a `where`, each solution's list is matched on its own, and
+a list with a member the solution leaves unbound names nothing.
+
+An empty list, `{"@list": []}`, is the IRI `rdf:nil`, as JSON-LD defines it,
+and is stored as that value. Deleting it deletes the value `rdf:nil`, as a
+delete naming any value does, so it also deletes an entry of a list that
+holds `rdf:nil` as a member.
+
+To remove one entry of a list, or to replace a list, upsert the list. SPARQL
+deletes behave the same way: see
 [Writing lists](../query/sparql.md#writing-lists).
 
 ### No Cascading by Default
@@ -486,6 +499,7 @@ Good:
 Over:
 ```json
 {
+  "where": [{ "@id": "ex:alice", "?pred": "?val" }],
   "delete": [{ "@id": "ex:alice", "?pred": "?val" }]
 }
 ```
@@ -517,10 +531,13 @@ Good:
 }
 ```
 
-Dangerous:
+Dangerous (every property of every entity with an age):
 ```json
 {
-  "where": [{ "@id": "?entity", "schema:age": "?age" }],
+  "where": [
+    { "@id": "?entity", "schema:age": "?age" },
+    { "@id": "?entity", "?pred": "?val" }
+  ],
   "delete": [{ "@id": "?entity", "?pred": "?val" }]
 }
 ```
@@ -584,13 +601,16 @@ Track retraction metrics:
 
 ### GDPR "Right to be Forgotten"
 
-For compliance, consider:
+A retraction alone does not satisfy an erasure request: the value leaves current state, and history and the commit log still hold it. For compliance:
 
-1. **Soft delete first** (marks as deleted)
-2. **Schedule purge** (actual removal from history)
-3. **Anonymize references** (replace with pseudonymous ID)
+1. **Retract or anonymize** the current data, as in the example below.
+2. **Withdraw it from history** with a [targeted removal](history-retention.md#targeted-removal), which makes the ledger refuse historical reads of the value at once and keeps the commit log for audit.
+3. **Destroy it** with a [permanent erasure](permanent-erasure.md), which replaces the commits that hold the value and deletes the originals from storage. An erasure does steps 1 and 2 itself.
+4. **Use opaque identifiers** from the start (`ex:user-123`, not an email address): erasure removes values, not IRIs.
 
-Example:
+The [permanent erasure cookbook](../guides/cookbook-erasure.md) walks through a request, and [Data lifecycle](../concepts/data-lifecycle.md) covers designing a ledger for it.
+
+Example (step 1):
 ```json
 {
   "where": [{ "@id": "ex:user-123", "?pred": "?val" }],
@@ -603,7 +623,7 @@ Example:
 }
 ```
 
-Note: True purging from history requires administrative operations beyond standard retractions.
+Note: this transaction changes current state only. The retracted values remain readable through time travel until a targeted removal or permanent erasure withdraws them.
 
 ## Related Documentation
 

@@ -69,7 +69,7 @@ async fn sparql_data_writes_refuse_the_txn_meta_graph() {
     let ledger_id = "it/reserved-write-sparql:main";
     let txn_meta = fluree_db_core::txn_meta_graph_iri(ledger_id);
     let user_graph = "http://example.org/g1";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Three spellings reach `Txn::write_graphs`: a GRAPH block, the WITH
     // default target, and CREATE (which lowers to an update carrying only a
@@ -124,7 +124,7 @@ async fn trig_data_writes_refuse_the_txn_meta_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/reserved-write-trig:main";
     let txn_meta = fluree_db_core::txn_meta_graph_iri(ledger_id);
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let forged = format!(
         "@prefix f: <https://ns.flur.ee/db#> .\nGRAPH <{txn_meta}> {{ <fluree:commit:sha256:deadbeef> f:t 5 . }}\n"
@@ -170,7 +170,7 @@ async fn jsonld_data_writes_refuse_the_txn_meta_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/reserved-write-jsonld:main";
     let txn_meta = fluree_db_core::txn_meta_graph_iri(ledger_id);
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let forged = json!({
         "@context": {"f": "https://ns.flur.ee/db#"},
@@ -253,7 +253,7 @@ async fn a_forged_commit_record_cannot_shadow_a_real_commit_prefix() {
         .expect("commit 3");
 
     // 12 hex characters is what `fluree show` / `--at` users actually type.
-    let prefix = target_id.digest_hex()[..12].to_string();
+    let prefix = target_id.address_digest()[..12].to_string();
     // A well-formed sibling digest: same 12-character prefix, then padding. It
     // is not a real commit — no blob exists for it — which is the point: only
     // the content store fails closed, resolution itself is steerable by data.
@@ -337,7 +337,7 @@ async fn commit_provenance_still_lands_in_the_txn_meta_graph() {
         .snapshot()
         .await;
     for id in &commit_ids {
-        let prefix = id.digest_hex()[..12].to_string();
+        let prefix = id.address_digest()[..12].to_string();
         let resolved = view
             .resolve_commit(CommitRef::Prefix(prefix.clone()))
             .await
@@ -360,7 +360,7 @@ async fn config_graph_stays_writable_by_an_ordinary_write() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/reserved-write-config:main";
     let config = fluree_db_core::config_graph_iri(ledger_id);
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let sparql = format!(
         r#"INSERT DATA {{ GRAPH <{config}> {{ <http://example.org/shape> <http://example.org/p> "v" }} }}"#
@@ -395,7 +395,7 @@ async fn whole_graph_verbs_still_refuse_both_reserved_graphs() {
     let config = fluree_db_core::config_graph_iri(ledger_id);
     let txn_meta = fluree_db_core::txn_meta_graph_iri(ledger_id);
     let g1 = "http://example.org/g1";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed a user graph so the transfers have a valid non-reserved end.
     let seed = format!(

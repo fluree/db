@@ -78,7 +78,7 @@ fn family_with_rules() -> Value {
 /// the writer's in-memory state.
 async fn seeded_reader(ledger_id: &str, data: &Value, storage: Storage) -> MemoryFluree {
     let (writer, reader) = instances_sharing_storage();
-    let ledger = genesis_ledger(&writer, ledger_id);
+    let ledger = genesis_ledger(&writer, ledger_id).await;
     let committed = writer.insert(ledger, data).await.expect("seed").ledger;
     if let Storage::Indexed = storage {
         rebuild_and_publish_index(&writer, ledger_id).await;
@@ -599,7 +599,8 @@ async fn one_view_judges_classes_by_each_query_s_reasoning() {
 
 /// A class deny under reasoning reaches an aggregate's fast path, a join and
 /// SPARQL alike: `ex:alice`, a `HighEarner` only by rule, is hidden; `ex:bob`
-/// is not.
+/// is not. A graph crawl uses the same derived memberships
+/// (`a_graph_crawl_uses_reasoned_classes_under_a_view_policy`).
 #[tokio::test]
 async fn a_derived_class_deny_reaches_every_row_shape() {
     use fluree_db_api::{GovernanceOptions, GraphDb};
@@ -654,6 +655,302 @@ async fn a_derived_class_deny_reaches_every_row_shape() {
             vec![json!(["ex:bob", 90000])],
             "{storage:?}/sparql"
         );
+    }
+}
+
+/// A graph crawl renders stored facts at formatting time and judges class
+/// policies on stored classes, where `ex:alice` is no `HighEarner`: in a
+/// reasoning query a deny on the class would leave her crawled salary
+/// visible. Every single-graph crawl form must instead use the reasoned
+/// read state and hide that salary, including nested hydration.
+#[tokio::test]
+async fn a_graph_crawl_uses_reasoned_classes_under_a_view_policy() {
+    for storage in STORAGE {
+        let ledger_id = format!("reasoning-policy/crawl-{storage:?}:main");
+        let fluree = seeded_reader(&ledger_id, &family_with_rules(), storage).await;
+        let crawl = |select: Value, where_: Value, reasoning: &str| {
+            let mut crawl = query(&ledger_id, select, where_, reasoning);
+            if crawl["where"].is_null() {
+                crawl.as_object_mut().expect("query").remove("where");
+            }
+            crawl
+        };
+        let forms = [
+            crawl(json!({"ex:alice": ["*"]}), json!(null), "datalog"),
+            crawl(
+                json!({"?s": ["*"]}),
+                json!({"@id": "?s", "ex:parent": {"@id": "ex:bob"}}),
+                "datalog",
+            ),
+            crawl(
+                json!(["?s", {"?s": ["*", {"ex:parent": ["*"]}]}]),
+                json!({"@id": "?s", "ex:salary": "?v"}),
+                "datalog",
+            ),
+        ];
+        let run = |q: Value| {
+            let fluree = &fluree;
+            async move {
+                fluree
+                    .query_connection_tracked(&q)
+                    .await
+                    .map(|r| r.result.to_string())
+                    .map_err(|e| (e.status, e.error))
+            }
+        };
+        for form in &forms {
+            let root = run(form.clone()).await.expect("root crawl");
+            assert!(root.contains("250000"), "{storage:?}: root: {root}");
+            let denied = run(class_restricted(form, HIGH_EARNER))
+                .await
+                .expect("reasoned crawl");
+            assert!(!denied.contains("250000"), "{storage:?}: {denied}");
+            let unrelated = run(restricted(form, UNRELATED))
+                .await
+                .expect("unrelated deny");
+            assert!(unrelated.contains("250000"), "{storage:?}: {unrelated}");
+        }
+
+        let plain = crawl(json!({"ex:alice": ["*"]}), json!(null), "none");
+        let plain = run(class_restricted(&plain, HIGH_EARNER))
+            .await
+            .expect("plain crawl");
+        assert!(plain.contains("250000"), "{storage:?}: plain: {plain}");
+    }
+}
+
+/// A one-graph dataset's crawl is one result however it is formatted: the
+/// dataset formatter renders it from the state the query read, as the view
+/// formatter does, and not from the member as stored, where `ex:alice` is no
+/// `HighEarner` and a deny on the class would leave her salary visible.
+#[tokio::test]
+async fn a_one_graph_dataset_crawl_formats_alike_through_both_formatters() {
+    use fluree_db_api::format::{format_results_async_dataset, FormatterConfig};
+    use fluree_db_api::{DataSetDb, GovernanceOptions, GraphDb};
+    for storage in STORAGE {
+        let ledger_id = format!("reasoning-policy/crawl-formatters-{storage:?}:main");
+        let fluree = seeded_reader(&ledger_id, &family_with_rules(), storage).await;
+        let ledger = fluree.ledger(&ledger_id).await.expect("ledger");
+        let opts = GovernanceOptions {
+            policy: Some(denying_class(HIGH_EARNER)["policy"].clone()),
+            default_allow: Some(true),
+            ..Default::default()
+        };
+        let view = fluree
+            .wrap_policy(GraphDb::from_ledger_state(&ledger), &opts)
+            .await
+            .expect("policy view");
+        let dataset = DataSetDb::single(view.clone());
+        let config = FormatterConfig::jsonld();
+        for reasoning in ["datalog", "none"] {
+            let crawl = json!({"@context": context(), "select": {"ex:alice": ["*"]},
+                "reasoning": reasoning});
+            let result = fluree.query_dataset(&dataset, &crawl).await.expect("crawl");
+            let by_view = result
+                .format_async_for_view(&view, &config)
+                .await
+                .expect("view formatter");
+            let by_dataset =
+                format_results_async_dataset(&result, &result.context, &dataset, &config, None)
+                    .await
+                    .expect("dataset formatter");
+            assert_eq!(
+                by_view.to_string().contains("250000"),
+                reasoning == "none",
+                "{storage:?}/{reasoning}: {by_view}"
+            );
+            assert_eq!(by_dataset, by_view, "{storage:?}/{reasoning}");
+        }
+    }
+}
+
+/// Ledger reasoning defaults make a crawl that names no reasoning a
+/// reasoning query, so hydration must use derived class memberships too.
+#[tokio::test]
+async fn a_graph_crawl_under_reasoning_defaults_uses_reasoned_classes() {
+    let fluree = fluree_db_api::FlureeBuilder::memory().build_memory();
+    let ledger_id = "reasoning-policy/crawl-defaults:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let ledger = fluree
+        .insert(ledger, &family_with_rules())
+        .await
+        .expect("seed")
+        .ledger;
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:cfg:main> rdf:type f:LedgerConfig ;
+                               f:reasoningDefaults <urn:cfg:reason> .
+                <urn:cfg:reason> f:reasoningModes f:datalog .
+            }}
+            "
+        ))
+        .execute()
+        .await
+        .expect("reasoning defaults");
+    let mut crawl = json!({
+        "@context": context(),
+        "from": ledger_id,
+        "select": {"ex:alice": ["*"]}
+    });
+    let root = fluree
+        .query_connection_tracked(&crawl)
+        .await
+        .expect("root crawl");
+    assert!(
+        root.result.to_string().contains("250000"),
+        "{:?}",
+        root.result
+    );
+    crawl["opts"] = denying_class(HIGH_EARNER);
+    let denied = fluree
+        .query_connection_tracked(&crawl)
+        .await
+        .expect("reasoned crawl");
+    assert!(
+        !denied.result.to_string().contains("250000"),
+        "{:?}",
+        denied.result
+    );
+}
+
+/// A dataset can hold one ledger under several policies. A restricted
+/// member keeps its deny on a derived class whatever its primary is, and
+/// whether or not the ledger has an index to serve the reasoning from.
+#[tokio::test]
+async fn a_restricted_member_of_an_indexed_dataset_keeps_its_class_deny() {
+    use fluree_db_api::{DataSetDb, FlureeBuilder, GovernanceOptions, GraphDb};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "reasoning-policy/dataset-member:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    fluree
+        .insert(ledger, &family_with_rules())
+        .await
+        .expect("seed");
+    let index = fluree
+        .register_reasoning_index(ledger_id, &json!({"reasoning": "datalog"}))
+        .await
+        .expect("register");
+    fluree
+        .refresh_reasoning_index(ledger_id, &index)
+        .await
+        .expect("refresh");
+
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let root = GraphDb::from_ledger_state(&ledger);
+    let run = |dataset: DataSetDb, query: Value| {
+        let (fluree, snapshot) = (&fluree, &ledger.snapshot);
+        async move {
+            let result = fluree.query_dataset(&dataset, &query).await.expect("query");
+            normalize_rows(&result.to_jsonld(snapshot).expect("format"))
+        }
+    };
+    // Capped query-time reasoning derives no `HighEarner`: alice answers
+    // only from the index, so the index serves this ledger.
+    let earners = json!({
+        "@context": context(),
+        "select": "?s",
+        "where": {"@id": "?s", "@type": "ex:HighEarner"},
+        "reasoning": "datalog",
+        "reasoningBudget": {"maxFacts": 1}
+    });
+    assert_eq!(
+        run(DataSetDb::single(root.clone()), earners).await,
+        normalize_rows(&json!(["ex:alice"]))
+    );
+
+    let opts = GovernanceOptions {
+        policy: Some(denying_class(HIGH_EARNER)["policy"].clone()),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let restricted = fluree
+        .wrap_policy(root.clone(), &opts)
+        .await
+        .expect("policy");
+    let dataset = DataSetDb::new()
+        .with_default(root.clone())
+        .with_named("urn:root", root)
+        .with_named("urn:restricted", restricted);
+    let salaries = |graph: &str| {
+        json!({
+            "@context": context(),
+            "select": ["?s", "?v"],
+            "where": [["graph", graph, {"@id": "?s", "ex:salary": "?v"}]],
+            "reasoning": "datalog"
+        })
+    };
+    assert_eq!(
+        run(dataset.clone(), salaries("urn:root")).await,
+        normalize_rows(&json!([["ex:alice", 250_000], ["ex:bob", 90000]]))
+    );
+    assert_eq!(
+        run(dataset, salaries("urn:restricted")).await,
+        normalize_rows(&json!([["ex:bob", 90000]]))
+    );
+}
+
+/// A single source can expand into several runtime graphs through either
+/// request options or ledger defaults. It still needs the multi-graph gate.
+#[tokio::test]
+async fn a_union_crawl_under_policy_remains_unsupported() {
+    use fluree_db_api::{DataSetDb, FlureeBuilder, GovernanceOptions, GraphDb};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "reasoning-policy/union-crawl:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let ledger = fluree
+        .insert(ledger, &family_with_rules())
+        .await
+        .unwrap()
+        .ledger;
+    let ledger = fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r#"
+            @prefix ex: <http://example.org/> .
+            @prefix f: <https://ns.flur.ee/db#> .
+            GRAPH ex:people {{ ex:bob ex:name "Bob" . }}
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:cfg:main> a f:LedgerConfig ; f:queryDefaults <urn:cfg:query> .
+                <urn:cfg:query> f:unionDefaultGraph true .
+            }}
+            "#
+        ))
+        .execute()
+        .await
+        .unwrap()
+        .ledger;
+    let view = fluree
+        .wrap_policy(
+            GraphDb::from_ledger_state(&ledger),
+            &GovernanceOptions {
+                policy: Some(denying_class(HIGH_EARNER)["policy"].clone()),
+                default_allow: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for explicit in [false, true] {
+        let mut query = json!({
+            "@context": context(),
+            "select": {"ex:alice": ["*"]},
+            "reasoning": "datalog"
+        });
+        if explicit {
+            query["opts"] = json!({"unionDefaultGraph": true});
+        }
+        let error = fluree.query(&view, &query).await.unwrap_err();
+        assert!(error.to_string().contains("multi-graph crawl"), "{error}");
+        let error = fluree
+            .query_dataset(&DataSetDb::single(view.clone()), &query)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("multi-graph crawl"), "{error}");
     }
 }
 

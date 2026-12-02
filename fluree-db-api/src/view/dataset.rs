@@ -348,6 +348,16 @@ impl DataSetDb {
         self
     }
 
+    /// Have every member read each model ledger at its head in `heads`, also
+    /// where the query itself is the first to read it: query preparation reads
+    /// the primary member's heads.
+    pub(crate) fn with_model_heads(mut self, heads: &Arc<crate::cross_ledger::ModelHeads>) -> Self {
+        for view in self.default.iter_mut().chain(self.named.values_mut()) {
+            view.cross_ledger_resolved_heads = Arc::clone(heads);
+        }
+        self
+    }
+
     /// Check if the dataset has any graphs.
     pub fn is_empty(&self) -> bool {
         self.default.is_empty() && self.named.is_empty()

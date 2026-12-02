@@ -169,14 +169,14 @@ pub fn deserialize_object(value: &serde_json::Value, dt: &Sid) -> Result<FlakeVa
                 if let Some(i) = n.as_i64() {
                     return Ok(FlakeValue::Long(i));
                 } else if let Some(f) = n.as_f64() {
-                    return Ok(FlakeValue::Double(f));
+                    return Ok(FlakeValue::double(f));
                 }
                 return Err(Error::other("Invalid decimal number"));
             }
             // String literals → BigDecimal (preserves precision from source)
             serde_json::Value::String(s) => {
                 return BigDecimal::from_str(s)
-                    .map(|bd| FlakeValue::Decimal(Box::new(bd)))
+                    .map(FlakeValue::decimal)
                     .map_err(|e| Error::other(format!("Invalid decimal: {e}")));
             }
             _ => {}
@@ -198,7 +198,7 @@ pub fn deserialize_object(value: &serde_json::Value, dt: &Sid) -> Result<FlakeVa
             if let Some(i) = n.as_i64() {
                 Ok(FlakeValue::Long(i))
             } else if let Some(f) = n.as_f64() {
-                Ok(FlakeValue::Double(f))
+                Ok(FlakeValue::double(f))
             } else {
                 Err(Error::other("Invalid number"))
             }
@@ -218,6 +218,11 @@ pub fn deserialize_object(value: &serde_json::Value, dt: &Sid) -> Result<FlakeVa
     }
 }
 
+/// A list position from JSON metadata.
+fn meta_position(v: i64) -> Result<i32> {
+    i32::try_from(v).map_err(|_| Error::other(format!("list position {v} is out of range")))
+}
+
 /// Deserialize flake metadata from JSON
 pub fn deserialize_meta(value: &serde_json::Value) -> Result<Option<FlakeMeta>> {
     match value {
@@ -227,17 +232,27 @@ pub fn deserialize_meta(value: &serde_json::Value) -> Result<Option<FlakeMeta>> 
             let i = map
                 .get("i")
                 .and_then(serde_json::Value::as_i64)
-                .map(|v| v as i32);
+                .map(meta_position)
+                .transpose()?;
+            let list = match map.get("list").and_then(serde_json::Value::as_u64) {
+                Some(v) if i.is_some() => u32::try_from(v)
+                    .map_err(|_| Error::other(format!("list {v} exceeds u32::MAX")))?,
+                _ => 0,
+            };
             if lang.is_none() && i.is_none() {
                 Ok(None)
             } else {
-                Ok(Some(FlakeMeta { lang, i }))
+                Ok(Some(FlakeMeta { lang, i, list }))
             }
         }
         // Integer metadata (hash for comparison)
         serde_json::Value::Number(n) => {
-            let i = n.as_i64().map(|v| v as i32);
-            Ok(Some(FlakeMeta { lang: None, i }))
+            let i = n.as_i64().map(meta_position).transpose()?;
+            Ok(Some(FlakeMeta {
+                lang: None,
+                i,
+                list: 0,
+            }))
         }
         _ => Ok(None),
     }
@@ -251,6 +266,23 @@ pub fn deserialize_meta(value: &serde_json::Value) -> Result<Option<FlakeMeta>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_rejects_a_list_or_position_out_of_range() {
+        let meta = |v: serde_json::Value| deserialize_meta(&v);
+        assert!(meta(serde_json::json!({"i": 0, "list": 4_294_967_296_u64})).is_err());
+        assert!(meta(serde_json::json!({"i": 2_147_483_648_i64})).is_err());
+        assert!(meta(serde_json::json!(2_147_483_648_i64)).is_err());
+        assert_eq!(
+            meta(serde_json::json!({"i": 3, "list": 4_294_967_295_u64})).unwrap(),
+            FlakeMeta::from_place(None, Some((u32::MAX, 3)))
+        );
+        assert_eq!(
+            meta(serde_json::json!({"lang": "en", "list": 7})).unwrap(),
+            Some(FlakeMeta::with_lang("en")),
+            "a list beside no position is dropped"
+        );
+    }
 
     #[test]
     fn test_deserialize_sid() {

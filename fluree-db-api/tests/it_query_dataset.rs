@@ -47,7 +47,7 @@ fn ctx_schema_value() -> serde_json::Value {
 }
 
 async fn seed_authors_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let insert = json!({
         "@context": ["https://schema.org", ctx_schema()],
         "@graph": [
@@ -63,7 +63,7 @@ async fn seed_authors_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLe
 }
 
 async fn seed_books_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let insert = json!({
         "@context": ["https://schema.org", ctx_schema()],
         "@graph": [
@@ -79,7 +79,7 @@ async fn seed_books_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedg
 }
 
 async fn seed_movies_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let insert = json!({
         "@context": ["https://schema.org", ctx_schema()],
         "@graph": [
@@ -96,7 +96,7 @@ async fn seed_movies_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLed
 
 /// Seed a "people" ledger with person data
 async fn seed_people_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     let insert = json!({
         "@context": {
@@ -128,7 +128,7 @@ async fn seed_people_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLed
 
 /// Seed an "organizations" ledger with organization data
 async fn seed_orgs_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     let insert = json!({
         "@context": {
@@ -158,7 +158,7 @@ async fn seed_orgs_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedge
 
 /// Seed a second "people" ledger with different person data (for union tests)
 async fn seed_people2_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     let insert = json!({
         "@context": {
@@ -734,7 +734,7 @@ async fn dataset_cross_graph_join_in_union() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Create a people ledger with employment info
-    let ledger0 = genesis_ledger(&fluree, "employed:main");
+    let ledger0 = genesis_ledger(&fluree, "employed:main").await;
     let insert = json!({
         "@context": {
             "ex": "http://example.org/ns/",
@@ -804,7 +804,7 @@ async fn sparql_graph_pattern_concrete_iri() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Create a default ledger (empty for this test)
-    let ledger0 = genesis_ledger(&fluree, "default:main");
+    let ledger0 = genesis_ledger(&fluree, "default:main").await;
     let insert_default = json!({
         "@context": {
             "ex": "http://example.org/ns/",
@@ -1040,7 +1040,7 @@ async fn fql_graph_pattern_basic() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Create ledgers
-    let ledger0 = genesis_ledger(&fluree, "default:main");
+    let ledger0 = genesis_ledger(&fluree, "default:main").await;
     let insert_default = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:defaultEntity", "schema:name": "Default Entity"}]
@@ -1142,7 +1142,7 @@ async fn dataset_time_travel_at_t() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1186,13 +1186,14 @@ async fn dataset_time_travel_at_time_iso() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice (capture its timestamp)
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
     });
     let tx1 = fluree.insert(ledger0, &insert1).await.unwrap();
-    let content_store = fluree.content_store("people:main");
+    let content_store =
+        fluree.content_store(&fluree.storage_namespace("people:main").await.unwrap());
     let commit1 = load_commit_by_id(&content_store, &tx1.receipt.commit_id)
         .await
         .unwrap();
@@ -1240,7 +1241,7 @@ async fn dataset_time_travel_future_t_errors() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Single commit so head t=1
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1263,7 +1264,7 @@ async fn dataset_time_travel_mixed_graphs() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // People ledger: t=1 Alice, t=2 Bob
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1276,7 +1277,7 @@ async fn dataset_time_travel_mixed_graphs() {
     let _ledger2 = fluree.insert(ledger1, &insert2).await.unwrap().ledger;
 
     // Orgs ledger: single commit Acme
-    let orgs_ledger0 = genesis_ledger(&fluree, "orgs:main");
+    let orgs_ledger0 = genesis_ledger(&fluree, "orgs:main").await;
     let orgs_insert = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:acme", "@type": "ex:Organization", "schema:name": "Acme Corp"}]
@@ -1320,7 +1321,7 @@ async fn dataset_time_travel_alias_syntax_at_t() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1375,7 +1376,7 @@ async fn dataset_time_travel_at_commit() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice (capture its commit ID)
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1383,7 +1384,7 @@ async fn dataset_time_travel_at_commit() {
     let tx1 = fluree.insert(ledger0, &insert1).await.unwrap();
 
     // Extract the hex digest directly from the receipt's ContentId
-    let commit_prefix = tx1.receipt.commit_id.digest_hex();
+    let commit_prefix = tx1.receipt.commit_id.address_digest();
 
     // Commit 2: Bob
     let insert2 = json!({
@@ -1422,7 +1423,7 @@ async fn dataset_time_travel_at_commit_short_prefix() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice (capture its commit ID)
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1430,7 +1431,7 @@ async fn dataset_time_travel_at_commit_short_prefix() {
     let tx1 = fluree.insert(ledger0, &insert1).await.unwrap();
 
     // Extract the hex digest directly from the receipt's ContentId
-    let digest_full = tx1.receipt.commit_id.digest_hex();
+    let digest_full = tx1.receipt.commit_id.address_digest();
     // Use just the first 10 characters as a prefix
     let commit_prefix = &digest_full[..10.min(digest_full.len())];
 
@@ -1471,7 +1472,7 @@ async fn dataset_time_travel_alias_syntax_commit() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Commit 1: Alice (capture its commit ID)
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1479,7 +1480,7 @@ async fn dataset_time_travel_alias_syntax_commit() {
     let tx1 = fluree.insert(ledger0, &insert1).await.unwrap();
 
     // Extract the hex digest directly from the receipt's ContentId
-    let commit_prefix = tx1.receipt.commit_id.digest_hex();
+    let commit_prefix = tx1.receipt.commit_id.address_digest();
 
     // Commit 2: Bob
     let insert2 = json!({
@@ -1530,7 +1531,7 @@ async fn dataset_time_travel_commit_not_found_errors() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Single commit
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1558,7 +1559,7 @@ async fn dataset_time_travel_commit_too_short_errors() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Single commit
-    let ledger0 = genesis_ledger(&fluree, "people:main");
+    let ledger0 = genesis_ledger(&fluree, "people:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -1753,7 +1754,7 @@ async fn sparql_single_db_graph_variable_bound_non_matching() {
 /// Seed a ledger via TriG upsert: "Alice" in the default graph and "Bob" in the
 /// user named graph `<urn:probegraph>` (registered at g_id >= FIRST_USER_GRAPH_ID).
 async fn seed_named_graph_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let trig = r#"
         @prefix ex: <http://example.org/ns/> .
         @prefix schema: <http://schema.org/> .
@@ -1913,7 +1914,7 @@ async fn sparql_single_db_graph_alias_wins_over_colliding_named_graph() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
 
-    let ledger0 = genesis_ledger(&fluree, "ngquirk:main");
+    let ledger0 = genesis_ledger(&fluree, "ngquirk:main").await;
     let trig = r#"
         @prefix ex: <http://example.org/ns/> .
         @prefix schema: <http://schema.org/> .
@@ -2036,7 +2037,7 @@ async fn fql_single_db_graph_variable_join_inner_use() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
 
-    let ledger0 = genesis_ledger(&fluree, "ngjoin:main");
+    let ledger0 = genesis_ledger(&fluree, "ngjoin:main").await;
     // Named graph <urn:g1> holds two triples; only ONE has the graph's own
     // name as its subject. `["graph","?g",{"@id":"?g",...}]` must return only
     // that one (mirror of W3C graph-variable-join).
@@ -2082,7 +2083,7 @@ async fn fql_single_db_graph_variable_bound_from_scan_exists() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
 
-    let ledger0 = genesis_ledger(&fluree, "ngscan:main");
+    let ledger0 = genesis_ledger(&fluree, "ngscan:main").await;
     // Default graph points at the named graph; the named graph has content.
     let trig = r#"
         @prefix ex: <http://example.org/ns/> .
@@ -2173,7 +2174,7 @@ async fn dataset_multi_ledger_time_travel_execution() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Ledger 1: t=1 Alice, t=2 Bob
-    let ledger1_0 = genesis_ledger(&fluree, "ledger1:main");
+    let ledger1_0 = genesis_ledger(&fluree, "ledger1:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -2186,7 +2187,7 @@ async fn dataset_multi_ledger_time_travel_execution() {
     let _ledger1_2 = fluree.insert(ledger1_1, &insert2).await.unwrap().ledger;
 
     // Ledger 2: t=1 Carol, t=2 Dave
-    let ledger2_0 = genesis_ledger(&fluree, "ledger2:main");
+    let ledger2_0 = genesis_ledger(&fluree, "ledger2:main").await;
     let insert3 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:carol", "@type": "ex:Person", "schema:name": "Carol"}]
@@ -2226,7 +2227,7 @@ async fn sparql_from_time_travel_suffixes() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Ledger 1: t=1 Alice, t=2 Bob
-    let ledger1_0 = genesis_ledger(&fluree, "ledger1:main");
+    let ledger1_0 = genesis_ledger(&fluree, "ledger1:main").await;
     let insert1 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:alice", "@type": "ex:Person", "schema:name": "Alice"}]
@@ -2239,7 +2240,7 @@ async fn sparql_from_time_travel_suffixes() {
     let _ledger1_2 = fluree.insert(ledger1_1, &insert2).await.unwrap().ledger;
 
     // Ledger 2: t=1 Carol, t=2 Dave
-    let ledger2_0 = genesis_ledger(&fluree, "ledger2:main");
+    let ledger2_0 = genesis_ledger(&fluree, "ledger2:main").await;
     let insert3 = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [{"@id": "ex:carol", "@type": "ex:Person", "schema:name": "Carol"}]
@@ -2379,7 +2380,7 @@ async fn dataset_staged_transaction_with_novel_namespace() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Ledger A: committed data using "ex:" namespace
-    let ledger_a0 = genesis_ledger(&fluree, "committed:main");
+    let ledger_a0 = genesis_ledger(&fluree, "committed:main").await;
     let insert_a = json!({
         "@context": {
             "ex": "http://example.org/ns/",
@@ -2400,7 +2401,7 @@ async fn dataset_staged_transaction_with_novel_namespace() {
     // Ledger B: stage (not commit) a transaction that introduces
     // "http://novel-namespace.example.com/org/" — a namespace prefix that
     // does NOT exist on ledger B's base (genesis) snapshot.
-    let ledger_b0 = genesis_ledger(&fluree, "staged:main");
+    let ledger_b0 = genesis_ledger(&fluree, "staged:main").await;
     let insert_b = json!({
         "@context": {
             "novel": "http://novel-namespace.example.com/org/",
@@ -2469,7 +2470,7 @@ async fn dataset_staged_transaction_with_novel_namespace() {
 /// distinct `schema:name`: default = Alice, `<urn:g1>` = Bob, `<urn:g2>` =
 /// Carol. All three live in the same ledger/snapshot.
 async fn seed_within_ledger_dataset(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let trig = r#"
         @prefix ex: <http://example.org/ns/> .
         @prefix schema: <http://schema.org/> .
@@ -3016,7 +3017,7 @@ async fn sparql_within_ledger_repeated_from_is_deduped() {
 /// / `ex:d2`) to pin the EmitMask pruning trap. The ledger default graph holds
 /// only `ex:alice schema:name "Alice"`.
 async fn seed_union_dataset(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let trig = r#"
         @prefix ex: <http://example.org/ns/> .
         @prefix schema: <http://schema.org/> .
@@ -3341,7 +3342,7 @@ async fn sparql_within_ledger_from_union_var_var_join_is_set_merged() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "wl-union-join:main";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
     // ex:x carries BOTH properties in BOTH graphs — the worst case for
     // bag-union join inflation (2 copies × 2 copies = 4 rows).
     let trig = r#"
@@ -3386,7 +3387,7 @@ async fn sparql_within_ledger_from_union_var_var_join_is_set_merged() {
 /// Seed mutual `schema:knows` edges — the shape that makes a join's right
 /// triple bind nothing new (`?a knows ?b . ?b knows ?a`).
 async fn seed_mutual_knows_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let insert = json!({
         "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
         "@graph": [
@@ -3491,7 +3492,7 @@ const HTTP_DS_G2: &str = "http://ex.org/g2";
 /// One default-graph triple plus a two-triple named graph, so "empty default
 /// graph" and "named graph enumerated once" are separately discriminating.
 async fn seed_http_dataset_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let trig = r#"
         @prefix ex: <http://ex.org/> .
 
@@ -3583,11 +3584,11 @@ async fn http_dataset_from_named_binds_only_declared_graph() {
         2,
         "one solution per triple, not one per graph key"
     );
+    // `?g` reads as the query's `ex:` prefix compacts it.
     for row in &rows {
-        let g = serde_json::to_string(row).expect("row json");
-        assert!(
-            g.contains(HTTP_DS_G1) && !g.contains(HTTP_DS_LEDGER),
-            "?g must bind only the declared graph, got {g}"
+        assert_eq!(
+            row[0], "ex:g1",
+            "?g must bind only the declared graph, got {row}"
         );
     }
 }
@@ -3648,11 +3649,14 @@ async fn http_dataset_two_from_named_give_two_bindings() {
 
     // g1 carries two names, g2 one — three solutions over exactly two graphs.
     assert_eq!(rows.len(), 3);
-    let all = serde_json::to_string(&rows).expect("rows json");
-    assert!(all.contains(HTTP_DS_G1) && all.contains(HTTP_DS_G2));
-    assert!(
-        !all.contains(HTTP_DS_LEDGER),
-        "no ledger-alias graph binding, got {all}"
+    let graphs: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .map(|row| row[0].as_str().expect("?g"))
+        .collect();
+    assert_eq!(
+        graphs,
+        ["ex:g1", "ex:g2"].into_iter().collect(),
+        "only the two declared graphs, no ledger-alias graph binding"
     );
 }
 
@@ -3854,7 +3858,7 @@ async fn sparql_within_ledger_from_rejections_are_typed() {
 
 /// Seed `nm:main` over two commits: Alice at t=1, Dave added at t=2.
 async fn seed_two_commit_ledger(fluree: &MemoryFluree) {
-    let ledger = genesis_ledger(fluree, "nm:main");
+    let ledger = genesis_ledger(fluree, "nm:main").await;
     let ledger = fluree
         .insert(
             ledger,
@@ -4018,12 +4022,12 @@ async fn seed_spelled_ledger(fluree: &MemoryFluree) -> String {
         GRAPH <http://ex.org/g> { ex:gina schema:name "Gina" . }
     "#;
     let t1 = fluree
-        .stage_owned(genesis_ledger(fluree, "sp:main"))
+        .stage_owned(genesis_ledger(fluree, "sp:main").await)
         .upsert_turtle(trig)
         .execute()
         .await
         .expect("t=1");
-    let commit = t1.receipt.commit_id.digest_hex();
+    let commit = t1.receipt.commit_id.address_digest();
     fluree
         .insert(
             t1.ledger,
@@ -4732,7 +4736,7 @@ async fn connection_dataset_iris_expand_against_the_prologue() {
 async fn base_leaves_a_ledger_address_with_a_branch_or_time_as_written() {
     let fluree = FlureeBuilder::memory().build_memory();
     seed_two_commit_ledger(&fluree).await;
-    let ledger = genesis_ledger(&fluree, "n_m:main");
+    let ledger = genesis_ledger(&fluree, "n_m:main").await;
     fluree
         .insert(
             ledger,
@@ -5427,6 +5431,7 @@ fn the_embedder_surface_on_the_hard_keep_list_still_compiles() {
         from_count: 1,
         iso_timestamp: None,
         resume_limit: 100,
+        binds_params: false,
     };
 
     // Paths, including the stats graph selector (a different type from

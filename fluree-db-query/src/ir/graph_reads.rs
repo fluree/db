@@ -1,10 +1,8 @@
 //! The graphs a query reads beyond the one it runs against.
 
-use super::expression::Expression;
-use super::grouping::Grouping;
 use super::pattern::{GraphName, Pattern};
 use super::query::Query;
-use crate::var_registry::VarId;
+use super::walk::{for_each_pattern, for_each_pattern_in_mut, for_each_pattern_mut};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -28,103 +26,31 @@ impl GraphReads {
             any: query.union_default_graph == Some(true) || query.reasoning.has_reasoning(),
             ..Self::default()
         };
-        reads.patterns(&query.patterns);
-        reads.solution_modifiers(query.grouping.as_ref(), &query.order_binds);
-        if let Some(post_values) = &query.post_values {
-            for (_, expr) in &post_values.then {
-                reads.expression(expr);
-            }
-        }
+        for_each_pattern(query, &mut |pattern| match pattern {
+            Pattern::Graph { name, .. } => match name {
+                GraphName::Iri(iri) => {
+                    reads.named.insert(Arc::clone(iri));
+                }
+                GraphName::Var(_) => reads.any = true,
+            },
+            Pattern::Service(_) => reads.any = true,
+            _ => {}
+        });
         reads
-    }
-
-    fn patterns(&mut self, patterns: &[Pattern]) {
-        for pattern in patterns {
-            match pattern {
-                Pattern::Graph { name, patterns } => {
-                    match name {
-                        GraphName::Iri(iri) => {
-                            self.named.insert(Arc::clone(iri));
-                        }
-                        GraphName::Var(_) => self.any = true,
-                    }
-                    self.patterns(patterns);
-                }
-                Pattern::Service(_) => self.any = true,
-                Pattern::Optional(inner)
-                | Pattern::Minus(inner)
-                | Pattern::Exists(inner)
-                | Pattern::NotExists(inner)
-                | Pattern::DefaultGraphSource { patterns: inner }
-                | Pattern::EdgeAnnotation { body: inner, .. }
-                | Pattern::AnnotationTarget { body: inner, .. } => self.patterns(inner),
-                Pattern::Union(branches) => {
-                    for branch in branches {
-                        self.patterns(branch);
-                    }
-                }
-                Pattern::Subquery(sub) => {
-                    self.patterns(&sub.patterns);
-                    self.solution_modifiers(sub.grouping.as_ref(), &sub.order_binds);
-                }
-                Pattern::Filter(expr)
-                | Pattern::Bind { expr, .. }
-                | Pattern::Unwind { list: expr, .. } => self.expression(expr),
-                Pattern::Triple(_)
-                | Pattern::ListView(_)
-                | Pattern::Values { .. }
-                | Pattern::PropertyPath(_)
-                | Pattern::ShortestPath(_)
-                | Pattern::IndexSearch(_)
-                | Pattern::VectorSearch(_)
-                | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_) => {}
-            }
-        }
-    }
-
-    fn solution_modifiers(
-        &mut self,
-        grouping: Option<&Grouping>,
-        order_binds: &[(VarId, Expression)],
-    ) {
-        if let Some(
-            Grouping::Implicit { having, binds, .. } | Grouping::Explicit { having, binds, .. },
-        ) = grouping
-        {
-            for expr in having.iter().chain(binds.iter().map(|(_, expr)| expr)) {
-                self.expression(expr);
-            }
-        }
-        for (_, expr) in order_binds {
-            self.expression(expr);
-        }
-    }
-
-    fn expression(&mut self, expr: &Expression) {
-        expr.for_each_embedded_patterns(&mut |patterns| self.patterns(patterns));
     }
 }
 
 /// Rename each `GRAPH <iri>` of `query` to the name `rename` gives it, where it
 /// gives one: every graph [`GraphReads::of`] reads by name, in the WHERE, its
 /// subqueries, and the `EXISTS` patterns of its expressions and solution
-/// modifiers. A `SERVICE` body names the graphs of its own endpoint and is left
-/// as written.
+/// modifiers, since both walk the query with [`super::walk`]. A `SERVICE` body
+/// names the graphs of its own endpoint and is left as written.
 ///
 /// A dataset query calls this once, before planning, with the member each
 /// spelling of a member's name reaches, so every reader of the plan sees that
 /// member's own name.
 pub fn rename_graphs(query: &mut Query, rename: &mut dyn FnMut(&str) -> Option<Arc<str>>) {
-    let mut renamer = GraphRenamer(rename);
-    renamer.patterns(&mut query.patterns);
-    renamer.solution_modifiers(query.grouping.as_mut(), &mut query.order_binds);
-    if let Some(post_values) = &mut query.post_values {
-        for (_, expr) in &mut post_values.then {
-            renamer.expression(expr);
-        }
-    }
+    for_each_pattern_mut(query, &mut |pattern| rename_graph(pattern, rename));
 }
 
 /// [`rename_graphs`] for a WHERE with no solution modifiers (an update's).
@@ -132,73 +58,18 @@ pub fn rename_pattern_graphs(
     patterns: &mut [Pattern],
     rename: &mut dyn FnMut(&str) -> Option<Arc<str>>,
 ) {
-    GraphRenamer(rename).patterns(patterns);
+    for_each_pattern_in_mut(patterns, &mut |pattern| rename_graph(pattern, rename));
 }
 
-/// The walk of [`rename_graphs`], over the patterns [`GraphReads`] reads.
-struct GraphRenamer<'r>(&'r mut dyn FnMut(&str) -> Option<Arc<str>>);
-
-impl GraphRenamer<'_> {
-    fn patterns(&mut self, patterns: &mut [Pattern]) {
-        for pattern in patterns {
-            match pattern {
-                Pattern::Graph { name, patterns } => {
-                    if let GraphName::Iri(iri) = name {
-                        if let Some(renamed) = (self.0)(iri) {
-                            *iri = renamed;
-                        }
-                    }
-                    self.patterns(patterns);
-                }
-                Pattern::Service(_) => {}
-                Pattern::Optional(inner)
-                | Pattern::Minus(inner)
-                | Pattern::Exists(inner)
-                | Pattern::NotExists(inner)
-                | Pattern::DefaultGraphSource { patterns: inner }
-                | Pattern::EdgeAnnotation { body: inner, .. }
-                | Pattern::AnnotationTarget { body: inner, .. } => self.patterns(inner),
-                Pattern::Union(branches) => {
-                    for branch in branches {
-                        self.patterns(branch);
-                    }
-                }
-                Pattern::Subquery(sub) => {
-                    self.patterns(&mut sub.patterns);
-                    self.solution_modifiers(sub.grouping.as_mut(), &mut sub.order_binds);
-                }
-                Pattern::Filter(expr)
-                | Pattern::Bind { expr, .. }
-                | Pattern::Unwind { list: expr, .. } => self.expression(expr),
-                Pattern::Triple(_)
-                | Pattern::ListView(_)
-                | Pattern::Values { .. }
-                | Pattern::PropertyPath(_)
-                | Pattern::ShortestPath(_)
-                | Pattern::IndexSearch(_)
-                | Pattern::VectorSearch(_)
-                | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_) => {}
-            }
+fn rename_graph(pattern: &mut Pattern, rename: &mut dyn FnMut(&str) -> Option<Arc<str>>) {
+    if let Pattern::Graph {
+        name: GraphName::Iri(iri),
+        ..
+    } = pattern
+    {
+        if let Some(renamed) = rename(iri) {
+            *iri = renamed;
         }
-    }
-
-    fn solution_modifiers(
-        &mut self,
-        grouping: Option<&mut Grouping>,
-        order_binds: &mut [(VarId, Expression)],
-    ) {
-        if let Some(grouping) = grouping {
-            grouping.for_each_expression_mut(&mut |expr| self.expression(expr));
-        }
-        for (_, expr) in order_binds {
-            self.expression(expr);
-        }
-    }
-
-    fn expression(&mut self, expr: &mut Expression) {
-        expr.for_each_embedded_patterns_mut(&mut |patterns| self.patterns(patterns));
     }
 }
 

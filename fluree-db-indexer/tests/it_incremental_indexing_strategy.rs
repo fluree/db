@@ -18,7 +18,13 @@ use fluree_db_core::ContentId;
 use fluree_db_indexer::run_index::incremental_branch::{update_branch, BranchUpdateConfig};
 use std::collections::HashMap;
 
-fn int_record_v2(g_id: u16, s_id: u64, p_id: u32, v: i64, t: u32) -> RunRecordV2 {
+fn int_record_v2(
+    g_id: fluree_db_core::GraphId,
+    s_id: u64,
+    p_id: u32,
+    v: i64,
+    t: u32,
+) -> RunRecordV2 {
     use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
     use fluree_db_core::value_id::ObjKey;
     RunRecordV2 {
@@ -74,12 +80,14 @@ fn incremental_branch_only_fetches_and_rewrites_touched_leaves() {
     let novelty_ops = vec![1u8]; // assert
 
     let config = BranchUpdateConfig {
+        pool: Default::default(),
         order: RunSortOrder::Spot,
         g_id: 0,
         zstd_level: 1,
         leaflet_target_rows: 50, // avoid splits in this test
         leaf_target_rows: 200,   // irrelevant unless split
         collect_matched: false,
+        history_drop: None,
     };
 
     let fetched: std::cell::RefCell<Vec<ContentId>> = std::cell::RefCell::new(Vec::new());
@@ -151,7 +159,7 @@ fn incremental_branch_only_fetches_and_rewrites_touched_leaves() {
     assert!(hdr.total_rows >= 6, "expected row count to increase");
 
     // Sanity: branch CID matches the encoded bytes.
-    let expected_branch_cid = ContentId::from_hex_digest(
+    let expected_branch_cid = ContentId::from_address_digest(
         CODEC_FLUREE_INDEX_BRANCH,
         &fluree_db_core::sha256_hex(&update.branch_bytes),
     )
@@ -171,7 +179,7 @@ fn forward_dict_incremental_appends_new_packs_and_reuses_existing_refs() {
         PackBranchEntry {
             first_id: 0,
             last_id: 9,
-            pack_cid: ContentId::from_hex_digest(
+            pack_cid: ContentId::from_address_digest(
                 CODEC_FLUREE_DICT_BLOB,
                 &fluree_db_core::sha256_hex(b"pack0"),
             )
@@ -180,7 +188,7 @@ fn forward_dict_incremental_appends_new_packs_and_reuses_existing_refs() {
         PackBranchEntry {
             first_id: 10,
             last_id: 19,
-            pack_cid: ContentId::from_hex_digest(
+            pack_cid: ContentId::from_address_digest(
                 CODEC_FLUREE_DICT_BLOB,
                 &fluree_db_core::sha256_hex(b"pack1"),
             )
@@ -287,6 +295,7 @@ fn reverse_dict_incremental_only_rewrites_affected_leaf_and_lookups_still_work()
         &existing_branch,
         &new_entries,
         target_leaf_bytes,
+        fluree_db_binary_index::dict::reverse_leaf::LeafFormat::Plain,
         &mut fetch_leaf,
     )
     .expect("update_reverse_tree");

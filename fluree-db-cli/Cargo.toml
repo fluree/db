@@ -35,7 +35,7 @@ graphql = ["dep:fluree-db-graphql", "fluree-db-api/graphql", "fluree-db-server?/
 # Use mimalloc as the global allocator. Default: better multicore allocation
 # throughput, and under sustained writes with index builds the system allocator
 # keeps most of the memory the process frees. See docs/operations/configuration.md.
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 otel = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -46,6 +46,7 @@ otel = [
 [dependencies]
 # Optional global allocator (see the `mimalloc` feature).
 mimalloc = { workspace = true, optional = true }
+libmimalloc-sys = { workspace = true, optional = true }
 fluree-db-graphql = { path = "../fluree-db-graphql", optional = true }
 fluree-db-api = { path = "../fluree-db-api" }
 # Temp dir for streaming CSV → .jsonl into the bulk import pipeline.
@@ -57,6 +58,7 @@ fluree-db-nameservice = { path = "../fluree-db-nameservice" }
 fluree-db-core = { path = "../fluree-db-core" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
 fluree-graph-ir = { path = "../fluree-graph-ir" }
+fluree-graph-json-ld = { path = "../fluree-graph-json-ld" }
 fluree-db-transact = { path = "../fluree-db-transact" }
 fluree-db-indexer = { path = "../fluree-db-indexer" }
 fluree-vocab = { path = "../fluree-vocab" }
@@ -129,6 +131,8 @@ sha2.workspace = true
 # `stream` enables streaming a .flpack file body to POST /import without
 # buffering the whole archive; `tokio-util` io gives ReaderStream for it.
 reqwest = { workspace = true, features = ["form", "stream"] }
+# `fluree prover install` unpacks the prover.
+zstd = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
 bytes.workspace = true
 urlencoding = { workspace = true }
@@ -144,6 +148,8 @@ parking_lot = "0.12"
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+# A native prover with fake receipts, for tests of erased history in transfers.
+fluree-db-erasure = { path = "../fluree-db-erasure", features = ["testing"] }
 # Drive the server's router in-process (behind the `server` feature) so the
 # tracking headers this CLI emits are tested against the parser that consumes
 # them, rather than each side being asserted in isolation.
@@ -153,7 +159,6 @@ http-body-util = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 # Used by `create --from` integration tests to produce .gz / .zst fixtures inline.
 flate2 = { workspace = true }
-zstd = { workspace = true }
 
 [lints]
 workspace = true

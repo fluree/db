@@ -43,18 +43,18 @@
 
 use crate::config::IndexerConfig;
 use crate::error::Result;
+use crate::fence::{BuildTicket as FenceTicket, FenceError, HeldWindow, IndexFence, WindowKind};
 use crate::{publish_index_result, IndexResult};
 #[cfg(feature = "embedded-orchestrator")]
 use fluree_db_core::Storage;
 use fluree_db_core::StorageBackend;
-use fluree_db_core::{LedgerId, LedgerName};
+use fluree_db_core::{LedgerId, LedgerName, StorageNamespace};
 use fluree_db_nameservice::{
     IndexingNameService, LedgerEventBus, NameServiceEvent, NsRecord, SubscriptionScope,
 };
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -513,13 +513,16 @@ type MaintenanceHolds = Arc<std::sync::Mutex<std::collections::HashSet<LedgerId>
 /// that is gone. A pass therefore releases inside a [`ReleaseWindow`], which
 /// waits out builds in flight and keeps new ones from starting.
 ///
-/// Only this process is covered; a second-process indexer is the
-/// single-process caveat that [`MaintenanceGuard`] carries too.
+/// Only this process is covered here. Workers in other processes that share
+/// the storage are excluded through the configured [`IndexFence`], which
+/// every window and build here also goes through: see [`crate::fence`].
 #[derive(Default)]
 struct GcLockState {
     inner: std::sync::Mutex<GcLockInner>,
     /// Woken on every change, so a waiter re-checks.
     changed: Notify,
+    /// Exclusion against other workers on the same storage, if any.
+    fence: Option<Arc<dyn IndexFence>>,
 }
 
 #[derive(Default)]
@@ -588,8 +591,10 @@ async fn hold_gc(locks: &GcLocks, ledger_name: &LedgerName) -> GcGuard {
     }
 }
 
-/// A worker build in flight on some branch of a ledger. Dropping it ends it.
-struct BuildTicket {
+/// A build in flight on some branch of a ledger: release windows wait for
+/// it. Dropping it ends it.
+#[must_use = "the build is registered only while the ticket is held"]
+pub struct BuildTicket {
     ledger_name: LedgerName,
     locks: GcLocks,
 }
@@ -655,6 +660,92 @@ fn built_branches(locks: &GcLocks, ledger_name: &LedgerName) -> Vec<LedgerId> {
     )
 }
 
+/// A fence ticket held by a build. Returned to the fence on drop unless the
+/// build took it to publish.
+struct TicketGuard {
+    fence: Arc<dyn IndexFence>,
+    ledger_name: LedgerName,
+    ticket: Option<FenceTicket>,
+}
+
+impl TicketGuard {
+    fn take(&mut self) -> Option<(Arc<dyn IndexFence>, FenceTicket)> {
+        self.ticket.take().map(|t| (Arc::clone(&self.fence), t))
+    }
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let fence = Arc::clone(&self.fence);
+        let ledger_name = self.ledger_name.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                fence.end_build(ledger_name.as_str(), ticket).await;
+            });
+        }
+    }
+}
+
+/// A build outside the worker, registered here and, under a fence, with
+/// every worker on the storage: see [`IndexerHandle::begin_external_build`].
+pub struct ExternalBuild {
+    _local: BuildTicket,
+    fenced: Option<TicketGuard>,
+}
+
+impl ExternalBuild {
+    /// Admit the build's publish, which it holds the permit across. `None`
+    /// without a fence; `Err` when a window overtook the build, which is
+    /// then not published.
+    pub async fn admit_publish(
+        &mut self,
+    ) -> std::result::Result<Option<crate::fence::PublishPermit>, FenceError> {
+        let Some(guard) = self.fenced.as_mut() else {
+            return Ok(None);
+        };
+        let ledger_name = guard.ledger_name.clone();
+        let Some((fence, ticket)) = guard.take() else {
+            return Err(FenceError::Refused(
+                "the publish was already admitted".to_string(),
+            ));
+        };
+        fence
+            .admit_publish(ledger_name.as_str(), ticket)
+            .await
+            .map(Some)
+    }
+}
+
+/// [`crate::publish_index_result`] through the fence, with the build's ticket.
+async fn publish_fenced(
+    store: &dyn fluree_db_core::ContentStore,
+    fence: &dyn IndexFence,
+    ticket: FenceTicket,
+    result: &IndexResult,
+) -> Result<()> {
+    store.sync().await.map_err(|e| {
+        crate::error::IndexerError::Core(fluree_db_core::Error::io(format!(
+            "flush index artifacts: {e}"
+        )))
+    })?;
+    fence
+        .publish_index(
+            ticket,
+            result.ledger_id.as_str(),
+            result.basis.clone(),
+            result.index_t,
+            &result.root_id,
+        )
+        .await
+        .map_err(|e| match e {
+            FenceError::Refused(reason) => crate::error::IndexerError::FenceRefused(reason),
+            other => crate::error::IndexerError::NameService(other.to_string()),
+        })
+}
+
 /// What a pass does about a build already running when it wants to release.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InFlightBuild {
@@ -673,6 +764,21 @@ pub struct ReleaseWindow {
     locks: GcLocks,
     /// Wakes the worker on close so deferred builds resume promptly.
     tick: watch::Sender<u64>,
+    /// The window other workers on the storage honour, where a fence exists.
+    lease: Option<HeldWindow>,
+}
+
+impl ReleaseWindow {
+    /// The fence's window, for gating releases: see
+    /// [`GatedStore`](crate::fence::GatedStore). `None` without a fence.
+    pub fn fence_window(&self) -> Option<&HeldWindow> {
+        self.lease.as_ref()
+    }
+
+    /// Whether releases may still go ahead under this window.
+    pub fn held(&self) -> bool {
+        self.lease.as_ref().is_none_or(HeldWindow::held)
+    }
 }
 
 impl std::fmt::Debug for ReleaseWindow {
@@ -711,10 +817,11 @@ async fn open_release_window(
 ) -> Option<ReleaseWindow> {
     let name = &gc.ledger_name;
     gc.locks.inner.lock().ok()?.releasing.insert(name.clone());
-    let window = ReleaseWindow {
+    let mut window = ReleaseWindow {
         ledger_name: name.clone(),
         locks: Arc::clone(&gc.locks),
         tick: tick.clone(),
+        lease: None,
     };
     let under_maintenance = maintenance.lock().map_or(true, |holds| {
         holds.iter().any(|id| ledger_name_of(id) == *name)
@@ -725,14 +832,36 @@ async fn open_release_window(
     loop {
         let changed = gc.locks.changed.notified();
         if !gc.locks.inner.lock().ok()?.building.contains_key(name) {
-            return Some(window);
+            break;
         }
         if in_flight == InFlightBuild::GiveUp {
             return None;
         }
         changed.await;
     }
+    if let Some(fence) = &gc.locks.fence {
+        let wait = match in_flight {
+            InFlightBuild::WaitOut => FENCE_RELEASE_WAIT,
+            InFlightBuild::GiveUp => Duration::ZERO,
+        };
+        window.lease =
+            Some(HeldWindow::open(fence, name.as_str(), WindowKind::Release, wait).await?);
+    }
+    Some(window)
 }
+
+/// How long a pass that waits out builds waits for other workers' builds
+/// before leaving the release to a later pass.
+const FENCE_RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long maintenance waits for other workers' builds and releases.
+const FENCE_MAINTENANCE_WAIT: Duration = Duration::from_secs(60);
+
+/// How soon a build the fence deferred, or refused at publish, is tried again.
+const FENCE_RETRY: Duration = Duration::from_millis(500);
+
+/// How soon a build is tried again when the fence could not be reached.
+const FENCE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(2);
 
 /// Wait until no release window is open on `ledger_name`.
 async fn wait_release_window_closed(locks: &GcLocks, ledger_name: &LedgerName) {
@@ -807,18 +936,17 @@ impl GcPassContext {
     async fn run(
         &self,
         ledger_id: &LedgerId,
+        namespace: &StorageNamespace,
         root_id: &fluree_db_core::ContentId,
         gc: &GcGuard,
         in_flight: InFlightBuild,
     ) -> Result<crate::gc::CleanGarbageResult> {
-        let cache_dir = self.config.artifact_cache_dir();
-        let store = self.backend.content_store(ledger_id);
+        let store = self.backend.content_store(namespace);
         let config = crate::gc::CleanGarbageConfig {
             max_old_indexes: Some(self.config.gc_max_old_indexes),
             min_time_garbage_mins: Some(self.config.gc_min_time_mins),
             // `None` sets no ceiling: the age guard always holds.
             hard_max_old_indexes: self.config.gc_hard_max_old_indexes,
-            artifact_cache_dir: Some(cache_dir.clone()),
             ..Default::default()
         };
         let plan = crate::gc::plan_garbage(store.as_ref(), root_id, &config).await?;
@@ -840,7 +968,7 @@ impl GcPassContext {
             self.nameservice.as_ref(),
             ledger_id,
             siblings.as_deref(),
-            Some(&cache_dir),
+            _window.fence_window(),
         )
         .await
     }
@@ -862,6 +990,17 @@ pub struct MaintenanceGuard {
     /// Wakes the worker on release so deferred builds resume promptly rather
     /// than waiting for the next commit to tick.
     tick: watch::Sender<u64>,
+    /// The window other workers on the storage honour, where a fence exists.
+    lease: Option<HeldWindow>,
+}
+
+impl MaintenanceGuard {
+    /// Whether the hold still excludes every worker on the storage. Always
+    /// true without a fence; with one, false once its window lapsed, after
+    /// which deletes under the hold must stop.
+    pub fn held(&self) -> bool {
+        self.lease.as_ref().is_none_or(HeldWindow::held)
+    }
 }
 
 impl std::fmt::Debug for MaintenanceGuard {
@@ -944,6 +1083,71 @@ impl std::fmt::Debug for TriggerHandle {
     }
 }
 
+/// Work that the node owning catch-up runs on every catch-up tick, besides
+/// indexing and collection: see [`IndexerHandle::set_housekeeping`].
+///
+/// Exactly one worker per nameservice owns catch-up (the Raft leader's;
+/// never a peer's), so this runs once per deployment, every
+/// [`IndexerConfig::catchup_interval`] and once at start-up. Nothing runs it
+/// while that interval is zero.
+#[async_trait::async_trait]
+pub trait Housekeeping: Send + Sync {
+    async fn tick(&self);
+}
+
+/// Several housekeepings run as one, in order, each to completion.
+pub struct Housekeepings(pub Vec<Arc<dyn Housekeeping>>);
+
+#[async_trait::async_trait]
+impl Housekeeping for Housekeepings {
+    async fn tick(&self) {
+        for housekeeping in &self.0 {
+            housekeeping.tick().await;
+        }
+    }
+}
+
+/// The housekeeping a worker's catch-up tick runs, shared with its handle so
+/// it can be installed once the worker is running.
+type HousekeepingSlot = Arc<std::sync::RwLock<Option<Arc<dyn Housekeeping>>>>;
+
+/// Work the background worker runs around a build of a ledger's index, with
+/// the record it builds from: see [`IndexerHandle::set_build_observer`].
+#[async_trait::async_trait]
+pub trait BuildObserver: Send + Sync {
+    /// Runs before the build. An error skips the build, which is retried.
+    async fn before_build(
+        &self,
+        record: &fluree_db_nameservice::NsRecord,
+    ) -> std::result::Result<BuildDirectives, String>;
+
+    /// Runs once `result` is built from `record` and before it is published:
+    /// what the build read that the index will cover. An error leaves the
+    /// root unpublished, and the build is retried.
+    async fn before_publish(
+        &self,
+        record: &fluree_db_nameservice::NsRecord,
+        result: &IndexResult,
+    ) -> std::result::Result<(), String>;
+}
+
+/// What a [`BuildObserver`] asks of the build it was shown.
+#[derive(Clone, Debug, Default)]
+pub struct BuildDirectives {
+    /// History the build leaves out of the index (retention).
+    pub history_suppression: Vec<crate::config::SuppressedHistory>,
+}
+
+/// The build observer, shared with the worker's handle like housekeeping.
+type BuildObserverSlot = Arc<std::sync::RwLock<Option<Arc<dyn BuildObserver>>>>;
+
+async fn run_housekeeping(slot: &HousekeepingSlot) {
+    let housekeeping = slot.read().ok().and_then(|h| h.clone());
+    if let Some(housekeeping) = housekeeping {
+        housekeeping.tick().await;
+    }
+}
+
 /// Handle for triggering background indexing
 ///
 /// Provides APIs for:
@@ -959,10 +1163,10 @@ impl std::fmt::Debug for TriggerHandle {
 #[derive(Clone)]
 pub struct IndexerHandle {
     trigger: TriggerHandle,
-    /// Where this worker's builds and collector cache index artifacts, so
-    /// maintenance run from outside the worker reads through the same cache
-    /// rather than a directory of its own.
-    artifact_cache_dir: Arc<Path>,
+    housekeeping: HousekeepingSlot,
+    build_observer: BuildObserverSlot,
+    /// The configuration the worker runs with.
+    config: Arc<IndexerConfig>,
     /// Holding this Arc bumps the shutdown trigger's strong count;
     /// dropping the last clone fires the worker's `shutdown_rx`.
     _shutdown: Arc<ShutdownTrigger>,
@@ -972,7 +1176,6 @@ impl std::fmt::Debug for IndexerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexerHandle")
             .field("trigger", &self.trigger)
-            .field("artifact_cache_dir", &self.artifact_cache_dir)
             .finish()
     }
 }
@@ -1148,6 +1351,7 @@ impl TriggerHandle {
             ledger_id: ledger_id.clone(),
             holds: Arc::clone(&self.maintenance),
             tick: self.tick.clone(),
+            lease: None,
         })
     }
 
@@ -1209,14 +1413,30 @@ impl TriggerHandle {
     /// Returns `None` when another maintenance operation already holds the
     /// ledger. Callers report that rather than waiting: a sweep queued behind
     /// a multi-hour reindex is indistinguishable from a hang.
+    ///
+    /// With a fence, the hold also opens a maintenance window, which waits out
+    /// other workers' builds and releases and keeps them off until the guard
+    /// drops. `None` as well when that window cannot open.
     pub async fn hold_quiesced(&self, ledger_id: &LedgerId) -> Option<MaintenanceGuard> {
-        let guard = self.acquire_maintenance(ledger_id)?;
+        let mut guard = self.acquire_maintenance(ledger_id)?;
         // The ledger goes on, so a halt stays.
         self.cancel_inner(ledger_id, false).await;
         self.wait_for_idle(ledger_id).await;
         // A collector pass mid-release on any branch of the ledger finishes
         // first; later passes see the hold and release nothing.
-        wait_release_window_closed(&self.gc_locks, &ledger_name_of(ledger_id)).await;
+        let ledger_name = ledger_name_of(ledger_id);
+        wait_release_window_closed(&self.gc_locks, &ledger_name).await;
+        if let Some(fence) = &self.gc_locks.fence {
+            guard.lease = Some(
+                HeldWindow::open(
+                    fence,
+                    ledger_name.as_str(),
+                    WindowKind::Maintenance,
+                    FENCE_MAINTENANCE_WAIT,
+                )
+                .await?,
+            );
+        }
         Some(guard)
     }
 
@@ -1350,6 +1570,32 @@ impl TriggerHandle {
 }
 
 impl IndexerHandle {
+    /// Where the worker's builds spill: [`IndexerConfig::data_dir`].
+    pub fn data_dir(&self) -> Option<&std::path::Path> {
+        self.config.data_dir.as_deref()
+    }
+
+    /// The configuration the worker runs with.
+    pub fn config(&self) -> &IndexerConfig {
+        &self.config
+    }
+
+    /// Run `housekeeping` on this worker's catch-up ticks, replacing any
+    /// installed before. A worker that does not own catch-up never runs it.
+    /// Run `observer` before each background build, replacing any observer
+    /// installed before.
+    pub fn set_build_observer(&self, observer: Arc<dyn BuildObserver>) {
+        if let Ok(mut slot) = self.build_observer.write() {
+            *slot = Some(observer);
+        }
+    }
+
+    pub fn set_housekeeping(&self, housekeeping: Arc<dyn Housekeeping>) {
+        if let Ok(mut slot) = self.housekeeping.write() {
+            *slot = Some(housekeeping);
+        }
+    }
+
     /// Trigger indexing for a ledger with completion tracking. See
     /// [`TriggerHandle::trigger`].
     pub async fn trigger(&self, ledger_id: &LedgerId, min_t: i64) -> IndexCompletion {
@@ -1387,15 +1633,51 @@ impl IndexerHandle {
         self.trigger.acquire_maintenance(ledger_id)
     }
 
-    /// Where this worker caches index artifacts on local disk.
-    pub fn artifact_cache_dir(&self) -> &Path {
-        &self.artifact_cache_dir
-    }
-
     /// Take an exclusive hold and drain in-flight work. See
     /// [`TriggerHandle::hold_quiesced`].
     pub async fn hold_quiesced(&self, ledger_id: &LedgerId) -> Option<MaintenanceGuard> {
         self.trigger.hold_quiesced(ledger_id).await
+    }
+
+    /// Register a build that writes index artifacts outside the worker, on a
+    /// branch of `ledger_id`'s ledger: a collector pass's release window
+    /// waits for it as for the worker's own builds, so nothing it will
+    /// reference is released before it publishes. `None` while a window is
+    /// open; the caller retries later.
+    pub fn begin_build(&self, ledger_id: &LedgerId) -> Option<BuildTicket> {
+        try_begin_build(&self.trigger.gc_locks, ledger_id)
+    }
+
+    /// [`Self::begin_build`], also excluded against other workers on the
+    /// storage through the fence, when there is one: the build takes a
+    /// ticket, and [`ExternalBuild::admit_publish`] admits its publish.
+    /// `Ok(None)` while a window is open here or elsewhere; `Err` when the
+    /// fence cannot be reached. Either way the caller retries later.
+    pub async fn begin_external_build(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> std::result::Result<Option<ExternalBuild>, FenceError> {
+        let Some(local) = try_begin_build(&self.trigger.gc_locks, ledger_id) else {
+            return Ok(None);
+        };
+        let fenced = match &self.trigger.gc_locks.fence {
+            None => None,
+            Some(fence) => {
+                let ledger_name = ledger_name_of(ledger_id);
+                match fence.begin_build(ledger_name.as_str()).await? {
+                    Some(ticket) => Some(TicketGuard {
+                        fence: Arc::clone(fence),
+                        ledger_name,
+                        ticket: Some(ticket),
+                    }),
+                    None => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(ExternalBuild {
+            _local: local,
+            fenced,
+        }))
     }
 
     /// Hold `ledger_name`'s collector passes off until the guard drops,
@@ -1518,6 +1800,9 @@ pub struct BackgroundIndexerWorker {
     /// Shared with the handle. One collector pass per ledger name at a
     /// time; see [`GcLockState`].
     gc_locks: GcLocks,
+    /// Shared with the handle; run on each catch-up tick.
+    housekeeping: HousekeepingSlot,
+    build_observer: BuildObserverSlot,
 }
 
 /// Max concurrent background-GC tasks (see `BackgroundIndexerWorker::gc_semaphore`).
@@ -1572,7 +1857,12 @@ impl BackgroundIndexerWorker {
         let idle_notify = Arc::new(Notify::new());
         let (shutdown, shutdown_rx) = ShutdownTrigger::pair();
         let maintenance: MaintenanceHolds = Arc::default();
-        let gc_locks: GcLocks = Arc::default();
+        let gc_locks: GcLocks = Arc::new(GcLockState {
+            fence: config.fence.clone(),
+            ..GcLockState::default()
+        });
+        let housekeeping: HousekeepingSlot = Arc::default();
+        let build_observer: BuildObserverSlot = Arc::default();
 
         let trigger = TriggerHandle {
             states: Arc::clone(&states),
@@ -1583,7 +1873,9 @@ impl BackgroundIndexerWorker {
         };
         let handle = IndexerHandle {
             trigger: trigger.clone(),
-            artifact_cache_dir: Arc::from(config.artifact_cache_dir()),
+            housekeeping: Arc::clone(&housekeeping),
+            build_observer: Arc::clone(&build_observer),
+            config: Arc::new(config.clone()),
             _shutdown: shutdown,
         };
 
@@ -1600,6 +1892,8 @@ impl BackgroundIndexerWorker {
             gc_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GC)),
             maintenance,
             gc_locks,
+            housekeeping,
+            build_observer,
         };
 
         (worker, handle)
@@ -1610,8 +1904,9 @@ impl BackgroundIndexerWorker {
     /// re-sweeping if the broadcast channel lags. The subscriber's
     /// lifetime is tied to the `run` task.
     ///
-    /// This is optional and orthogonal to catching up: `run` sweeps for
-    /// behind ledgers with or without a bus.
+    /// Every commit then triggers a build, with no `reindex_min_bytes`
+    /// gate. This is optional and orthogonal to catching up: `run` sweeps
+    /// for behind ledgers with or without a bus.
     pub fn with_event_bus(mut self, event_bus: Arc<LedgerEventBus>) -> Self {
         self.event_bus = Some(event_bus);
         self
@@ -1644,8 +1939,8 @@ impl BackgroundIndexerWorker {
         // bus was wired.
         //
         // This sweep used to live in `run_event_subscriber`, which runs only
-        // when a caller supplied an event bus — and the only caller that does
-        // is the raft leader task. Every embedded and standalone deployment
+        // when a caller supplied an event bus — and the only caller that did
+        // was the raft leader task. Every embedded and standalone deployment
         // therefore had NO catch-up sweep at all, not even at startup, leaving
         // triggering entirely to the post-commit hooks in the api layer. Those
         // are in-process, so they die with the process.
@@ -1710,13 +2005,14 @@ impl BackgroundIndexerWorker {
                 semaphore: Arc::clone(&self.gc_semaphore),
                 locks: Arc::clone(&self.gc_locks),
             };
+            let housekeeping = Arc::clone(&self.housekeeping);
             Some(AbortOnDrop(tokio::spawn(async move {
                 catch_up_sweep(&trigger, nameservice.as_ref()).await;
                 if interval.is_zero() {
                     debug!("indexer catch-up re-sweep disabled");
                     return;
                 }
-                run_catchup_sweeps(trigger, nameservice, interval, gc_tick).await;
+                run_catchup_sweeps(trigger, nameservice, interval, gc_tick, housekeeping).await;
             })))
         } else {
             debug!("indexer catch-up sweeps disabled; another worker owns catch-up");
@@ -1977,6 +2273,16 @@ impl BackgroundIndexerWorker {
                 "Deferring queued indexing; a collector pass is releasing on this ledger"
             );
             return;
+        };
+
+        // And while another worker on the storage holds a window on it. The
+        // ticket goes back to the fence on any return that does not publish.
+        let mut ticket = match self.begin_fenced_build(ledger_id).await {
+            Ok(ticket) => ticket,
+            Err(retry_in) => {
+                self.defer_build(ledger_id, retry_in).await;
+                return;
+            }
         };
 
         // Mark as in-progress
@@ -2285,15 +2591,7 @@ impl BackgroundIndexerWorker {
                 return;
             }
         };
-        // Per-job config: clone the worker's static config and stamp
-        // in the running ledger's attachment events when a provider
-        // is attached. The provider returning `None` (e.g. ledger not
-        // loaded into the running registry) becomes "delta unknown"
-        // in the indexer — see `IndexerConfig.attachment_events`.
         let mut job_config = self.config.clone();
-        if let Some(provider) = self.config.attachment_events_provider.as_ref() {
-            job_config.attachment_events = provider.attachment_events(ledger_id).await;
-        }
         // Always create a fuel-enabled, no-limit tracker per build so each
         // background indexing pass is measured. Indexing never enforces a
         // limit — measurement only. The tally is logged on success and
@@ -2322,6 +2620,20 @@ impl BackgroundIndexerWorker {
                 .unwrap_or(None)
         };
 
+        let observer = self.build_observer.read().ok().and_then(|o| o.clone());
+        if let Some(observer) = &observer {
+            match observer.before_build(&record).await {
+                Ok(directives) => {
+                    job_config.history_suppression = directives.history_suppression;
+                }
+                Err(e) => {
+                    warn!(ledger_id = %ledger_id, error = %e, "build observer failed; build deferred");
+                    self.schedule_retry(ledger_id, &e).await;
+                    return;
+                }
+            }
+        }
+        let colocated = job_config.warm_cache_source.clone();
         let result = crate::build_index_for_record_with_tracker(
             content_store.clone(),
             build_tracker.clone(),
@@ -2331,8 +2643,16 @@ impl BackgroundIndexerWorker {
         .await;
 
         match result {
-            Ok(index_result) => {
+            Ok(mut index_result) => {
+                if let Some(observer) = &observer {
+                    if let Err(e) = observer.before_publish(&record, &index_result).await {
+                        warn!(ledger_id = %ledger_id, error = %e, "build observer failed; publish deferred");
+                        self.schedule_retry(ledger_id, &e).await;
+                        return;
+                    }
+                }
                 // Try to publish
+                let mut offered = false;
                 let published = match crate::refuse_build_off_the_line(
                     self.nameservice.as_ref(),
                     content_store.as_ref(),
@@ -2341,16 +2661,52 @@ impl BackgroundIndexerWorker {
                 .await
                 {
                     Ok(()) => {
-                        crate::publish_index_result(
-                            &content_store,
-                            self.nameservice.as_ref(),
-                            &index_result,
-                        )
-                        .await
+                        if let (Some(handoff), Some(colocated)) =
+                            (index_result.handoff.take(), &colocated)
+                        {
+                            colocated.offer_index(
+                                &index_result.ledger_id,
+                                &index_result.root_id,
+                                handoff,
+                            );
+                            offered = true;
+                        }
+                        match ticket.as_mut().and_then(TicketGuard::take) {
+                            Some((fence, ticket)) => {
+                                publish_fenced(
+                                    &content_store,
+                                    fence.as_ref(),
+                                    ticket,
+                                    &index_result,
+                                )
+                                .await
+                            }
+                            None => {
+                                crate::publish_index_result(
+                                    &content_store,
+                                    self.nameservice.as_ref(),
+                                    &index_result,
+                                )
+                                .await
+                            }
+                        }
                     }
                     Err(e) => Err(e),
                 };
-                if let Err(e) = published {
+                if let (true, Err(_), Some(colocated)) = (offered, &published, &colocated) {
+                    colocated.withdraw_index(&index_result.ledger_id, &index_result.root_id);
+                }
+                if let Err(crate::error::IndexerError::FenceRefused(reason)) = &published {
+                    // Not a failure of the build: it may name a blob the
+                    // release removed. Discarded, and built again.
+                    info!(
+                        ledger_id = %ledger_id,
+                        index_t = index_result.index_t,
+                        reason = %reason,
+                        "Index build discarded: a release ran on the ledger while it built; rebuilding"
+                    );
+                    self.defer_build(ledger_id, FENCE_RETRY).await;
+                } else if let Err(e) = published {
                     // Surface the build's fuel + index_t on publish failure —
                     // in background mode there is no caller, so this is the
                     // only place the (already-paid-for) work shows up.
@@ -2385,6 +2741,7 @@ impl BackgroundIndexerWorker {
                         let gc_ctx = self.gc_context();
                         let gc_root_id = index_result.root_id.clone();
                         let gc_ledger_id = index_result.ledger_id.clone();
+                        let gc_namespace = record.storage_namespace();
                         let gc_index_t = index_result.index_t;
                         tokio::spawn(async move {
                             // Hold the permit and the per-ledger lock for the
@@ -2394,6 +2751,7 @@ impl BackgroundIndexerWorker {
                             if let Err(e) = gc_ctx
                                 .run(
                                     &gc_ledger_id,
+                                    &gc_namespace,
                                     &gc_root_id,
                                     &gc_guard,
                                     InFlightBuild::WaitOut,
@@ -2545,6 +2903,52 @@ impl BackgroundIndexerWorker {
         }
     }
 
+    /// A fence ticket for a build of `ledger_id`, `None` without a fence, or
+    /// how soon to try again.
+    async fn begin_fenced_build(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> std::result::Result<Option<TicketGuard>, Duration> {
+        let Some(fence) = &self.gc_locks.fence else {
+            return Ok(None);
+        };
+        let ledger_name = ledger_name_of(ledger_id);
+        match fence.begin_build(ledger_name.as_str()).await {
+            Ok(Some(ticket)) => Ok(Some(TicketGuard {
+                fence: Arc::clone(fence),
+                ledger_name,
+                ticket: Some(ticket),
+            })),
+            Ok(None) => {
+                debug!(
+                    ledger_id = %ledger_id,
+                    "Deferring queued indexing; a window is open on this ledger"
+                );
+                Err(FENCE_RETRY)
+            }
+            Err(e) => {
+                debug!(
+                    ledger_id = %ledger_id,
+                    error = %e,
+                    "Deferring queued indexing; the index fence is unavailable"
+                );
+                Err(FENCE_UNAVAILABLE_RETRY)
+            }
+        }
+    }
+
+    /// Try `ledger_id` again in `delay`, without counting a failure.
+    async fn defer_build(&self, ledger_id: &LedgerId, delay: Duration) {
+        let mut states = self.states.lock().await;
+        if let Some(state) = states.get_mut(ledger_id) {
+            if state.cancelled || !state.has_pending_work() {
+                return;
+            }
+            state.phase = IndexPhase::Pending;
+            state.next_retry_at = Some(tokio::time::Instant::now() + delay);
+        }
+    }
+
     /// Schedule a retry with exponential backoff
     async fn schedule_retry(&self, ledger_id: &LedgerId, error: &str) {
         let mut states = self.states.lock().await;
@@ -2679,12 +3083,14 @@ fn stalled_ledgers(
 ///
 /// The same tick runs a collector pass over every ledger whose chain may
 /// exceed retention (see [`GcTick`]), so a ledger that stops publishing does
-/// not keep the versions its last burst left inside the age guard.
+/// not keep the versions its last burst left inside the age guard, and then
+/// any [`Housekeeping`] installed on the handle.
 async fn run_catchup_sweeps(
     handle: TriggerHandle,
     nameservice: Arc<dyn IndexingNameService>,
     interval: Duration,
     gc: GcTick,
+    housekeeping: HousekeepingSlot,
 ) {
     let mut ticker = tokio::time::interval(interval);
     // `Skip` rather than the default `Burst`: if a sweep overruns the period,
@@ -2700,6 +3106,7 @@ async fn run_catchup_sweeps(
         Ok(records) => gc.collect_idle(&records).await,
         Err(e) => warn!(error = %e, "start-up collector pass: all_records() failed"),
     }
+    run_housekeeping(&housekeeping).await;
 
     let mut last_seen: HashMap<LedgerId, i64> = HashMap::new();
     loop {
@@ -2719,6 +3126,7 @@ async fn run_catchup_sweeps(
         }
 
         gc.collect_idle(&records).await;
+        run_housekeeping(&housekeeping).await;
 
         last_seen = records
             .iter()
@@ -2775,7 +3183,13 @@ impl GcTick {
             passes += 1;
             match self
                 .ctx
-                .run(&record.ledger_id, root_id, &guard, InFlightBuild::GiveUp)
+                .run(
+                    &record.ledger_id,
+                    &record.storage_namespace(),
+                    root_id,
+                    &guard,
+                    InFlightBuild::GiveUp,
+                )
                 .await
             {
                 Ok(result) => cleaned += result.indexes_cleaned,
@@ -3009,7 +3423,12 @@ where
             // go to the device before the pointer that names them.
             let publish_result = match cs.sync().await {
                 Ok(()) => nameservice
-                    .publish_index(&ledger_addr, result.index_t, &result.root_id)
+                    .publish_index_fenced(
+                        &ledger_addr,
+                        result.basis.clone(),
+                        result.index_t,
+                        &result.root_id,
+                    )
                     .await
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(format!("flush index artifacts: {e}")),
@@ -3125,7 +3544,7 @@ where
         )))
     })?;
     nameservice
-        .publish_index(&ledger_addr, result.index_t, &result.root_id)
+        .publish_index_fenced(&ledger_addr, result.basis, result.index_t, &result.root_id)
         .await
         .map_err(|e| crate::error::IndexerError::NameService(e.to_string()))?;
 
@@ -3140,6 +3559,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_nameservice::testing::CurrentFence;
 
     fn id(s: &str) -> LedgerId {
         LedgerId::parse(s).unwrap()
@@ -3152,7 +3572,7 @@ mod tests {
         ContentAddressedWrite, ContentId, ContentKind, Flake, FlakeValue, MemoryStorage, Sid,
     };
     use fluree_db_nameservice::memory::MemoryNameService;
-    use fluree_db_nameservice::{CommitPublisher, NameServiceLookup};
+    use fluree_db_nameservice::NameServiceLookup;
     use fluree_db_novelty::Commit;
     use std::collections::HashMap;
 
@@ -3258,7 +3678,11 @@ mod tests {
 
         // Write via content_write_bytes (CID = SHA-256 of full blob)
         storage
-            .content_write_bytes(ContentKind::Commit, "test:main", &blob)
+            .content_write_bytes(
+                ContentKind::Commit,
+                &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+                &blob,
+            )
             .await
             .unwrap();
 
@@ -3298,12 +3722,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let orchestrator = IndexerOrchestrator::new(
@@ -3333,12 +3762,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let config = IndexerConfig::small()
@@ -3377,12 +3811,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid1 = store_commit(&storage, &commit1).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid1).await.unwrap();
 
         let config = IndexerConfig::small()
@@ -3408,10 +3847,12 @@ mod tests {
             namespace_delta: HashMap::new(),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid2 = store_commit(&storage, &commit2).await;
         ns.publish_commit("test:main", 2, &cid2).await.unwrap();
@@ -3437,12 +3878,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let config = IndexerConfig::small()
@@ -3652,7 +4098,6 @@ mod tests {
         use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
         use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
         use fluree_db_core::{ContentStore, StorageWrite};
-        use fluree_db_nameservice::IndexPublisher;
 
         const LEDGER: &str = "idle:main";
         let storage = MemoryStorage::new();
@@ -3723,7 +4168,10 @@ mod tests {
             semaphore: Arc::new(Semaphore::new(1)),
             locks: Arc::default(),
         };
-        let store = fluree_db_core::storage::content_store_for(storage.clone(), LEDGER);
+        let store = fluree_db_core::storage::content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
 
         tick.ctx.maintenance.lock().unwrap().insert(id(LEDGER));
         tick.collect_idle(std::slice::from_ref(&record)).await;
@@ -3796,6 +4244,16 @@ mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         #[async_trait]
+        impl fluree_db_nameservice::ReasoningIndexesLookup for ListingNs {
+            async fn get_reasoning_indexes(
+                &self,
+                ledger_id: &str,
+            ) -> Result<Option<fluree_db_nameservice::ReasoningIndexes>> {
+                self.inner.get_reasoning_indexes(ledger_id).await
+            }
+        }
+
+        #[async_trait]
         impl NameServiceLookup for ListingNs {
             async fn lookup(&self, ledger_id: &str) -> Result<Option<NsRecord>> {
                 self.inner.lookup(ledger_id).await
@@ -3846,29 +4304,28 @@ mod tests {
 
         #[async_trait]
         impl IndexPublisher for ListingNs {
-            async fn publish_index(&self, id: &str, t: i64, index_id: &ContentId) -> Result<()> {
-                self.inner.publish_index(id, t, index_id).await
+            async fn publish_index_fenced(
+                &self,
+                id: &str,
+                basis: fluree_db_nameservice::WriteBasis,
+                t: i64,
+                index_id: &ContentId,
+            ) -> Result<()> {
+                self.inner
+                    .publish_index_fenced(id, basis, t, index_id)
+                    .await
             }
         }
 
         #[async_trait]
         impl BranchLifecycle for ListingNs {
-            async fn create_branch(
+            async fn reset_head_fenced(
                 &self,
-                ledger_name: &str,
-                new_branch: &str,
-                source_branch: &str,
-                at_commit: Option<(ContentId, i64)>,
+                id: &str,
+                basis: fluree_db_nameservice::WriteBasis,
+                snapshot: NsRecordSnapshot,
             ) -> Result<()> {
-                self.inner
-                    .create_branch(ledger_name, new_branch, source_branch, at_commit)
-                    .await
-            }
-            async fn drop_branch(&self, id: &str) -> Result<Option<u32>> {
-                self.inner.drop_branch(id).await
-            }
-            async fn reset_head(&self, id: &str, snapshot: NsRecordSnapshot) -> Result<()> {
-                self.inner.reset_head(id, snapshot).await
+                self.inner.reset_head_fenced(id, basis, snapshot).await
             }
         }
     }
@@ -3883,7 +4340,6 @@ mod tests {
         use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
         use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
         use fluree_db_core::{ContentStore, DictKind, StorageWrite};
-        use fluree_db_nameservice::IndexPublisher;
 
         const MAIN: &str = "db:main";
         const DEV: &str = "db:dev";
@@ -3951,11 +4407,20 @@ mod tests {
 
         let gc = try_hold_gc(&locks, &name("db")).expect("free lock");
         let result = ctx
-            .run(&id(MAIN), &cid3, &gc, InFlightBuild::GiveUp)
+            .run(
+                &id(MAIN),
+                &StorageNamespace::legacy(&id(MAIN)),
+                &cid3,
+                &gc,
+                InFlightBuild::GiveUp,
+            )
             .await
             .unwrap();
 
-        let store = fluree_db_core::storage::content_store_for(storage.clone(), MAIN);
+        let store = fluree_db_core::storage::content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+        );
         assert_eq!(result.indexes_cleaned, 1, "t=1 goes");
         assert_eq!(result.shared_deferred, 1);
         assert!(
@@ -3963,6 +4428,150 @@ mod tests {
             "db:dev's head references the blob; it must survive main's pass"
         );
         assert_eq!(ns.calls(), (0, 1), "one listing of db's branches");
+    }
+
+    /// A pass in one worker does not release while another worker on the same
+    /// storage builds the ledger, once both share a fence. Each worker's own
+    /// locks see only its own builds, so without the fence the pass releases
+    /// a blob the other worker's build has produced again, and the root that
+    /// build publishes names a blob that is gone.
+    #[tokio::test]
+    async fn a_pass_does_not_release_while_another_workers_build_is_in_flight() {
+        use crate::fence::{IndexFence, LocalIndexFence};
+        use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
+        use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
+        use fluree_db_core::{ContentStore, DictKind, StorageWrite};
+
+        const MAIN: &str = "twowk:main";
+        let dict_kind = ContentKind::DictBlob {
+            dict: DictKind::Graphs,
+        };
+        let storage = MemoryStorage::new();
+        let (shared, shared_addr) = cid_and_addr_for(MAIN, dict_kind, b"twowk leaf N");
+        let (touched, touched_addr) = cid_and_addr_for(MAIN, dict_kind, b"twowk leaf N+1");
+        let (cid1, addr1) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r1");
+        let (cid2, addr2) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r2");
+        let (cid3, addr3) = cid_and_addr_for(MAIN, ContentKind::IndexRoot, b"twowk-r3");
+        let (garb2, garb2_addr) = cid_and_addr_for(MAIN, ContentKind::GarbageRecord, b"twowk-g2");
+        let prev = |t: i64, id: &ContentId| Some(BinaryPrevIndexRef { t, id: id.clone() });
+        let root1 = minimal_fir6_for(MAIN, 1, None, None, shared.clone());
+        let root2 = minimal_fir6_for(
+            MAIN,
+            2,
+            prev(1, &cid1),
+            Some(BinaryGarbageRef { id: garb2.clone() }),
+            touched.clone(),
+        );
+        let root3 = minimal_fir6_for(MAIN, 3, prev(2, &cid2), None, touched.clone());
+        let garbage2 = format!(
+            r#"{{"ledger_id": "{MAIN}", "t": 2, "garbage": ["{shared}"], "created_at_ms": 1}}"#
+        );
+        for (addr, bytes) in [
+            (&addr1, root1.as_slice()),
+            (&addr2, root2.as_slice()),
+            (&addr3, root3.as_slice()),
+            (&garb2_addr, garbage2.as_bytes()),
+            (&shared_addr, b"twowk leaf N".as_slice()),
+            (&touched_addr, b"twowk leaf N+1".as_slice()),
+        ] {
+            storage.write_bytes(addr, bytes).await.unwrap();
+        }
+        let ns = Arc::new(MemoryNameService::new());
+        ns.create_ledger(MAIN).unwrap();
+        ns.publish_index(MAIN, 3, &cid3).await.unwrap();
+
+        let fence: Arc<dyn IndexFence> = Arc::new(LocalIndexFence::new(ns.clone()));
+        let fenced_locks = || -> GcLocks {
+            Arc::new(GcLockState {
+                fence: Some(Arc::clone(&fence)),
+                ..GcLockState::default()
+            })
+        };
+
+        // The other worker's build: in its own locks, with its fence ticket.
+        let builder_locks = fenced_locks();
+        let _build = try_begin_build(&builder_locks, &id(MAIN)).expect("no window open");
+        let ticket = fence
+            .begin_build("twowk")
+            .await
+            .unwrap()
+            .expect("no window open");
+
+        let record_basis = ns.lookup(&id(MAIN)).await.unwrap().unwrap().write_basis();
+        let collector_locks = fenced_locks();
+        let ctx = GcPassContext {
+            backend: StorageBackend::Managed(Arc::new(storage.clone())),
+            nameservice: ns.clone(),
+            config: IndexerConfig {
+                gc_max_old_indexes: 1,
+                ..IndexerConfig::default()
+            },
+            maintenance: Arc::default(),
+            tick: watch::channel(0u64).0,
+        };
+        let gc = try_hold_gc(&collector_locks, &name("twowk")).expect("free lock");
+        let result = ctx
+            .run(
+                &id(MAIN),
+                &StorageNamespace::legacy(&id(MAIN)),
+                &cid3,
+                &gc,
+                InFlightBuild::GiveUp,
+            )
+            .await
+            .unwrap();
+
+        let store = fluree_db_core::storage::content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+        );
+        assert_eq!(result.indexes_cleaned, 0, "the pass gave way to the build");
+        assert!(
+            store.has(&shared).await.unwrap(),
+            "the other worker's build may name the blob; it must survive"
+        );
+        fence
+            .publish_index(ticket, MAIN, record_basis, 4, &cid3)
+            .await
+            .expect("no release ran while the build was in flight");
+    }
+
+    /// A build whose ticket a window has since overtaken is refused at
+    /// publish, and the worker reads that as a discard, not a failure.
+    #[tokio::test]
+    async fn a_build_a_window_overtook_is_refused_at_publish() {
+        use crate::fence::{HeldWindow, IndexFence, LocalIndexFence, WindowKind};
+        use fluree_db_nameservice::NameServiceLookup;
+
+        let ns = Arc::new(MemoryNameService::new());
+        ns.create_ledger("overtaken:main").unwrap();
+        let fence: Arc<dyn IndexFence> = Arc::new(LocalIndexFence::new(ns.clone()));
+        let ticket = fence.begin_build("overtaken").await.unwrap().unwrap();
+        fence.end_build("overtaken", ticket).await;
+        let window = HeldWindow::open(&fence, "overtaken", WindowKind::Release, Duration::ZERO)
+            .await
+            .expect("no build in flight");
+        drop(window);
+
+        let root = ContentId::new(ContentKind::IndexRoot, b"overtaken-root");
+        let result = IndexResult {
+            root_id: root.clone(),
+            index_t: 1,
+            ledger_id: id("overtaken:main"),
+            stats: Default::default(),
+            fuel: None,
+            basis: fluree_db_nameservice::WriteBasis::default(),
+            retention_input_from_t: None,
+            handoff: None,
+        };
+        let store = fluree_db_core::MemoryContentStore::new();
+        let outcome = publish_fenced(&store, fence.as_ref(), ticket, &result).await;
+        assert!(
+            matches!(outcome, Err(crate::error::IndexerError::FenceRefused(_))),
+            "{outcome:?}"
+        );
+        let record = ns.lookup(&id("overtaken:main")).await.unwrap().unwrap();
+        assert_eq!(record.index_head_id, None, "nothing published");
     }
 
     /// A pass lists its ledger's branches afresh, inside the release window
@@ -3975,7 +4584,6 @@ mod tests {
         use crate::gc::test_support::{cid_and_addr_for, minimal_fir6_for};
         use fluree_db_binary_index::{BinaryGarbageRef, BinaryPrevIndexRef};
         use fluree_db_core::{ContentStore, DictKind, StorageWrite};
-        use fluree_db_nameservice::IndexPublisher;
 
         const MAIN: &str = "ceil:main";
         const DEV: &str = "ceil:dev";
@@ -4063,11 +4671,20 @@ mod tests {
         let locks: GcLocks = Arc::default();
         let gc = try_hold_gc(&locks, &name("ceil")).expect("free lock");
         let result = ctx
-            .run(&id(MAIN), &head, &gc, InFlightBuild::GiveUp)
+            .run(
+                &id(MAIN),
+                &StorageNamespace::legacy(&id(MAIN)),
+                &head,
+                &gc,
+                InFlightBuild::GiveUp,
+            )
             .await
             .unwrap();
 
-        let store = fluree_db_core::storage::content_store_for(storage.clone(), MAIN);
+        let store = fluree_db_core::storage::content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(MAIN).unwrap(),
+        );
         assert_eq!(
             (result.indexes_cleaned, result.age_guard_overridden),
             (1, 1),
@@ -4103,12 +4720,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let config = IndexerConfig::small()
@@ -4147,12 +4769,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let config = IndexerConfig::small()
@@ -4666,7 +5293,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(handle.status(&ledger).await.unwrap().halted);
 
-        use fluree_db_nameservice::IndexPublisher;
         let root = ContentId::new(ContentKind::IndexRoot, b"built elsewhere");
         ns.publish_index("moved:main", 1, &root).await.unwrap();
         let lifted = tokio::time::timeout(Duration::from_secs(5), async {
@@ -4700,12 +5326,17 @@ mod tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
         let index_t = || async { ns.lookup("test:main").await.unwrap().unwrap().index_t };
 
@@ -4749,6 +5380,87 @@ mod tests {
         // Idle and halt-free, the entry may already be pruned.
         assert!(handle.status(&ledger).await.is_none_or(|s| !s.halted));
         run.abort();
+    }
+
+    /// The build reports the earliest commit carrying retention input to the
+    /// observer before publishing, and a refusal there leaves the root
+    /// unpublished.
+    #[tokio::test]
+    async fn a_refused_publish_hook_leaves_the_build_unpublished() {
+        struct Refusing(std::sync::Mutex<Vec<Option<i64>>>);
+        #[async_trait::async_trait]
+        impl BuildObserver for Refusing {
+            async fn before_build(
+                &self,
+                _: &NsRecord,
+            ) -> std::result::Result<BuildDirectives, String> {
+                Ok(BuildDirectives::default())
+            }
+            async fn before_publish(
+                &self,
+                _: &NsRecord,
+                built: &IndexResult,
+            ) -> std::result::Result<(), String> {
+                self.0.lock().unwrap().push(built.retention_input_from_t);
+                Err("refused".into())
+            }
+        }
+
+        let storage = MemoryStorage::new();
+        let ns = Arc::new(MemoryNameService::new());
+        let commit = |t: i64, parents: Vec<ContentId>, marked: bool| Commit {
+            id: None,
+            t,
+            time: None,
+            flakes: vec![make_flake(1, "ex:alice", 1, "ex:age", t, t)],
+            parents,
+            txn: None,
+            namespace_delta: HashMap::from([(1, "ex:".to_string())]),
+            txn_signature: None,
+            commit_signatures: Vec::new(),
+            redaction: None,
+            txn_meta: if marked {
+                vec![fluree_db_core::TxnMetaEntry::new(
+                    fluree_vocab::namespaces::FLUREE_DB,
+                    fluree_vocab::db::RETENTION_CONTROL,
+                    fluree_db_core::TxnMetaValue::Boolean(true),
+                )]
+            } else {
+                Vec::new()
+            },
+            graph_delta: HashMap::new(),
+            ns_split_mode: None,
+            graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
+        };
+        let first = store_commit(&storage, &commit(1, Vec::new(), false)).await;
+        let second = store_commit(&storage, &commit(2, vec![first], true)).await;
+        let third = store_commit(&storage, &commit(3, vec![second.clone()], true)).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
+        ns.publish_commit("test:main", 3, &third).await.unwrap();
+
+        let config = IndexerConfig::small()
+            .with_data_dir(std::env::temp_dir().join("fluree-test-orch-publish-hook"));
+        let (worker, handle) = BackgroundIndexerWorker::new(
+            StorageBackend::Managed(Arc::new(storage)),
+            Arc::clone(&ns) as Arc<dyn IndexingNameService>,
+            config,
+        );
+        let observer = Arc::new(Refusing(std::sync::Mutex::default()));
+        handle.set_build_observer(observer.clone());
+        let ledger = id("test:main");
+        let _waiter = handle.trigger(&ledger, 3).await;
+        worker.process_ledger(&ledger).await;
+
+        assert_eq!(*observer.0.lock().unwrap(), vec![Some(2)]);
+        let record = ns.lookup("test:main").await.unwrap().unwrap();
+        assert_eq!(record.index_t, 0, "a refused hook publishes nothing");
+        let states = handle.trigger.states.lock().await;
+        let state = states.get(&ledger).expect("state exists");
+        assert_eq!(state.retry_count, 1);
+        assert_eq!(state.last_error.as_deref(), Some("refused"));
     }
 
     #[tokio::test]
@@ -5250,7 +5962,7 @@ mod tests {
 
     /// **The deadlock this exists to break.** The catch-up sweep used to run
     /// only from `run_event_subscriber`, which is spawned only when a caller
-    /// supplied an event bus — and in this repo only the raft leader task does.
+    /// supplied an event bus — and in this repo only the raft leader task did.
     /// So every embedded and standalone deployment started with no sweep, and a
     /// ledger whose backlog already exceeded `reindex_max_bytes` rejected every
     /// write, published no commit, and therefore never triggered the indexer
@@ -5467,6 +6179,51 @@ mod tests {
         );
     }
 
+    /// Housekeeping runs on the ticks of the worker that owns catch-up, and
+    /// never on one that does not: that is what keeps it to one node.
+    #[tokio::test]
+    async fn catchup_ticks_run_the_installed_housekeeping() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Count(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Housekeeping for Count {
+            async fn tick(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Ticks counted once `want` arrive, or when `within` runs out: a
+        /// loaded runner can take far longer than the interval per tick.
+        async fn ticks(owns_catchup: bool, want: usize, within: Duration) -> usize {
+            let backend = StorageBackend::Managed(Arc::new(MemoryStorage::new()));
+            let ns: Arc<dyn IndexingNameService> = Arc::new(MemoryNameService::new());
+            let config = IndexerConfig::default()
+                .with_catchup_interval(Duration::from_millis(10))
+                .with_catchup_sweeps(owns_catchup);
+            let (worker, handle) = BackgroundIndexerWorker::new(backend, ns, config);
+            let count = Arc::new(Count(AtomicUsize::new(0)));
+            let run_task = tokio::spawn(worker.run());
+            handle.set_housekeeping(count.clone());
+            let deadline = tokio::time::Instant::now() + within;
+            while count.0.load(Ordering::SeqCst) < want && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            run_task.abort();
+            count.0.load(Ordering::SeqCst)
+        }
+
+        assert!(
+            ticks(true, 2, Duration::from_secs(30)).await >= 2,
+            "the catch-up owner runs it each tick"
+        );
+        assert_eq!(
+            ticks(false, 1, Duration::from_millis(200)).await,
+            0,
+            "no other worker runs it"
+        );
+    }
+
     #[tokio::test]
     async fn trigger_if_idle_does_not_reset_the_retry_backoff() {
         let backend = StorageBackend::Managed(Arc::new(MemoryStorage::new()));
@@ -5611,7 +6368,7 @@ mod embedded_tests {
     };
     use fluree_db_ledger::LedgerState;
     use fluree_db_nameservice::memory::MemoryNameService;
-    use fluree_db_nameservice::CommitPublisher;
+    use fluree_db_nameservice::testing::CurrentFence;
     use fluree_db_novelty::{Commit, Novelty};
     use std::collections::HashMap;
 
@@ -5729,7 +6486,11 @@ mod embedded_tests {
 
         // Write via content_write_bytes (CID = SHA-256 of full blob)
         storage
-            .content_write_bytes(ContentKind::Commit, "test:main", &blob)
+            .content_write_bytes(
+                ContentKind::Commit,
+                &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+                &blob,
+            )
             .await
             .unwrap();
 
@@ -5802,12 +6563,17 @@ mod embedded_tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         // Create a LedgerState with enough novelty to trigger threshold
@@ -5856,12 +6622,17 @@ mod embedded_tests {
             namespace_delta: HashMap::from([(1, "ex:".to_string())]),
             txn_signature: None,
             commit_signatures: Vec::new(),
+            redaction: None,
             txn_meta: Vec::new(),
             graph_delta: HashMap::new(),
             ns_split_mode: None,
             graph_drops: Vec::new(),
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
         };
         let cid = store_commit(&storage, &commit).await;
+        fluree_db_nameservice::testing::create_at_name_root(&ns, "test:main")
+            .await
+            .unwrap();
         ns.publish_commit("test:main", 1, &cid).await.unwrap();
 
         let db = LedgerSnapshot::genesis("test:main");

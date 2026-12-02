@@ -35,7 +35,7 @@ async fn seed(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
         "#
     );
     fluree
-        .stage_owned(genesis_ledger(fluree, ledger_id))
+        .stage_owned(genesis_ledger(fluree, ledger_id).await)
         .upsert_turtle(&trig)
         .execute()
         .await
@@ -150,11 +150,7 @@ async fn graph_patterns_address_graphs_as_before() {
                     SELECT ?g ?name WHERE { GRAPH ?g { ?s ex:name ?name } }";
     assert_eq!(
         sparql(&fluree, &ledger, by_graph).await,
-        strs(&[
-            "http://example.org/g1 Alice",
-            "http://example.org/g1 Bob",
-            "http://example.org/g2 Carol"
-        ])
+        strs(&["ex:g1 Alice", "ex:g1 Bob", "ex:g2 Carol"])
     );
 
     let in_alias = "PREFIX ex: <http://example.org/>
@@ -463,7 +459,7 @@ async fn from_the_ledger_and_one_of_its_graphs_reads_just_those() {
     );
 
     let other = fluree
-        .stage_owned(genesis_ledger(&fluree, "union/from-other:main"))
+        .stage_owned(genesis_ledger(&fluree, "union/from-other:main").await)
         .upsert_turtle(&format!(
             r#"
             @prefix ex: <http://example.org/> .
@@ -668,7 +664,7 @@ async fn cypher_ledger(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
         "#
     );
     let ledger = fluree
-        .stage_owned(genesis_ledger(fluree, ledger_id))
+        .stage_owned(genesis_ledger(fluree, ledger_id).await)
         .upsert_turtle(&trig)
         .execute()
         .await
@@ -761,4 +757,41 @@ async fn search_connection_path_reads_the_union() {
         column(&result.to_jsonld(&ledger.snapshot).expect("jsonld")),
         strs(&["Alice", "Bob", "Carol"])
     );
+}
+
+/// A fused aggregate reads one graph's index, so execution declines it over a
+/// union default graph; EXPLAIN plans the union execution reads and declines
+/// it too, while one graph keeps it.
+#[tokio::test]
+async fn explain_plans_the_union_execution_reads() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let trig = format!(
+        r"
+        @prefix ex: <http://example.org/> .
+        ex:a ex:n 1 .
+        ex:b ex:n 2 .
+        GRAPH <{G1}> {{ ex:c ex:n 5 . }}
+        "
+    );
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "union/explain-sum:main").await)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let db = support::graphdb_from_ledger(&ledger);
+    let sum = "PREFIX ex: <http://example.org/>
+               SELECT (SUM(?o) AS ?total) WHERE { ?x ex:n ?o }";
+    for (union, total, fused) in [(false, "3", true), (true, "8", false)] {
+        let query = format!("# PRAGMA union-default-graph: {union}\n{sum}");
+        assert_eq!(sparql(&fluree, &ledger, &query).await, strs(&[total]));
+        let plan = fluree.explain_sparql(&db, &query).await.expect("explain");
+        let physical = plan["plan"]["physical"].to_string();
+        assert_eq!(
+            physical.contains("FastPath:"),
+            fused,
+            "union {union}: {physical}"
+        );
+    }
 }

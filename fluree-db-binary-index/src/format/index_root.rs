@@ -15,16 +15,19 @@ use std::io;
 
 use super::branch::LeafEntry;
 use super::run_record::RunSortOrder;
-use super::run_record_v2::{RunRecordV2, RECORD_V2_WIRE_SIZE};
+use super::run_record_v2::{RunRecordV2, RECORD_V2_NARROW_WIRE_SIZE, RECORD_V2_WIRE_SIZE};
 use super::stats_wire;
 use super::wire_helpers::{
-    ensure_bytes, io_err, read_cid, read_dict_pack_refs, read_dict_tree_refs, read_i64_at,
-    read_string, read_string_array, read_u16_at, read_u32_at, read_u64_at, read_u8_at, write_cid,
-    write_dict_pack_refs, write_dict_tree_refs, write_str, write_string_array, BinaryGarbageRef,
-    BinaryPrevIndexRef, DictRefs, FulltextArenaRef, GraphArenaRefs, SpatialArenaRef, VectorDictRef,
+    ensure_bytes, io_err, read_cid, read_class_store_refs, read_dict_pack_refs,
+    read_dict_tree_refs, read_i64_at, read_stats_store_refs, read_string, read_string_array,
+    read_term_dict_refs, read_u16_at, read_u32_at, read_u64_at, read_u8_at, write_cid,
+    write_class_store_refs, write_dict_pack_refs, write_dict_tree_refs, write_stats_store_refs,
+    write_str, write_string_array, write_term_dict_refs, BinaryGarbageRef, BinaryPrevIndexRef,
+    ClassStoreRefs, DictRefs, FulltextArenaRef, GraphArenaRefs, NumBigArenaRef, NumBigChunkRef,
+    SpatialArenaRef, StatsStoreRefs, TermDictRefs, VectorDictRef,
 };
 use fluree_db_core::index_schema::IndexSchema;
-use fluree_db_core::index_stats::IndexStats;
+use fluree_db_core::index_stats::{ClassPlacement, IndexStats};
 use fluree_vocab::{fluree, geo, rdf, xsd};
 
 // ============================================================================
@@ -66,6 +69,8 @@ pub enum DictFamily {
     NumBigArena = 4,
     /// Spatial arena (per-predicate)
     SpatialArena = 5,
+    /// Triple-term dictionary (ledger-global, partitioned by inner predicate)
+    TermDict = 6,
 }
 
 impl DictFamily {
@@ -77,6 +82,7 @@ impl DictFamily {
             3 => Some(Self::VectorArena),
             4 => Some(Self::NumBigArena),
             5 => Some(Self::SpatialArena),
+            6 => Some(Self::TermDict),
             _ => None,
         }
     }
@@ -104,6 +110,84 @@ pub struct NamedGraphRouting {
     pub orders: Vec<(RunSortOrder, ContentId)>,
 }
 
+/// The tree a branch manifest belongs to (see [`IndexRoot::branches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchTree {
+    /// A named graph's own tree.
+    Graph(GraphId),
+    /// The pooled tree.
+    Pool,
+}
+
+/// A pooled graph and its size in the pool, which placement weighs: its live
+/// rows and its retained history entries (both saturating).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolMember {
+    pub g_id: GraphId,
+    pub rows: u32,
+    pub history: u32,
+}
+
+impl PoolMember {
+    pub fn new(g_id: GraphId) -> Self {
+        Self {
+            g_id,
+            rows: 0,
+            history: 0,
+        }
+    }
+}
+
+/// One delta run of a pooled secondary order (see
+/// [`crate::format::pool_delta`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolDeltaRun {
+    pub cid: ContentId,
+    pub events: u32,
+}
+
+/// The shared tree for small named graphs: one branch per pooled order, and
+/// the graphs it holds. A graph listed here has no `NamedGraphRouting` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolRouting {
+    /// Pooled graphs, sorted by id.
+    pub members: Vec<PoolMember>,
+    /// `(order, branch_cid)` pairs over [`RunSortOrder::pool_build_orders`]:
+    /// GSPO current, the secondary orders as of their last compaction.
+    pub orders: Vec<(RunSortOrder, ContentId)>,
+    /// Each secondary order's delta runs since its base, oldest first.
+    pub deltas: Vec<(RunSortOrder, Vec<PoolDeltaRun>)>,
+}
+
+impl PoolRouting {
+    /// Whether `g_id` lives in the pool.
+    #[inline]
+    pub fn contains(&self, g_id: GraphId) -> bool {
+        self.member(g_id).is_some()
+    }
+
+    #[inline]
+    pub fn member(&self, g_id: GraphId) -> Option<&PoolMember> {
+        self.members
+            .binary_search_by_key(&g_id, |m| m.g_id)
+            .ok()
+            .map(|i| &self.members[i])
+    }
+
+    /// Pooled graph ids, ascending.
+    pub fn graph_ids(&self) -> impl Iterator<Item = GraphId> + '_ {
+        self.members.iter().map(|m| m.g_id)
+    }
+
+    /// The delta runs of `order`, oldest first.
+    pub fn delta(&self, order: RunSortOrder) -> &[PoolDeltaRun] {
+        self.deltas
+            .iter()
+            .find(|(o, _)| *o == order)
+            .map_or(&[], |(_, runs)| runs.as_slice())
+    }
+}
+
 // ============================================================================
 // IndexRoot
 // ============================================================================
@@ -111,13 +195,51 @@ pub struct NamedGraphRouting {
 /// Magic bytes for the index root.
 pub const ROOT_V6_MAGIC: &[u8; 4] = b"FIR6";
 
-/// Format version.
+/// `main`'s root format version, which this build reads but never writes.
 ///
 /// Version 2 adds `lang_id: u16` to each `FulltextArenaRef` so arenas can
 /// be keyed by `(g_id, p_id, lang_id)` for multi-language full-text indexing.
 /// Pre-v2 roots are refused outright — operators upgrading must run a full
 /// reindex before queries resume.
 pub const ROOT_V6_VERSION: u8 = 2;
+
+/// The v5 (`next`) root format, `next`'s one version bump over `main`: inline
+/// `xsd:decimal` encoding, the triple-term dictionary, the pooled tree, the
+/// compressed body, graph-carrying history, 32-bit graph ids and 64-bit list
+/// places all ride on it. Every root this build writes is v5, and `main`
+/// refuses v5 outright rather than misreading it. The decimal policy is an
+/// extended flag, so an arena-only ledger stays arena-only until a reindex.
+pub const ROOT_V6_VERSION_V5: u8 = 4;
+
+/// Whether `bytes` is a root of the format this build writes.
+///
+/// A root of `main`'s format is served as it is, and its ledger's next build
+/// is a full rebuild, never an incremental one, so no root mixes artifacts of
+/// two formats.
+pub fn is_current_format(bytes: &[u8]) -> bool {
+    bytes.len() > 7
+        && bytes[0..4] == *ROOT_V6_MAGIC
+        && bytes[4] == ROOT_V6_VERSION_V5
+        // Every root this build writes carries a statistics store; an earlier
+        // alpha's carries the monolithic sketch it replaced, or nothing.
+        && bytes[5] & IndexRoot::FLAG_HAS_SKETCH == 0
+        && bytes[7] & IndexRoot::FLAG_EXT2_HAS_STATS_STORE != 0
+}
+
+/// What garbage collection needs from a retired annotation-arena root
+/// section: its two branch manifests. Decoding ignores the section's other
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LegacyAnnotationArena {
+    pub forward_branch_cid: ContentId,
+    pub reverse_branch_cid: ContentId,
+}
+
+impl LegacyAnnotationArena {
+    pub fn branches(&self) -> impl Iterator<Item = &ContentId> {
+        [&self.forward_branch_cid, &self.reverse_branch_cid].into_iter()
+    }
+}
 
 /// Binary index root (`FIR6`).
 ///
@@ -164,6 +286,16 @@ pub struct IndexRoot {
     /// this flag on the first post-import write.
     pub lex_sorted_string_ids: bool,
 
+    /// How this root encodes `xsd:decimal` values: arena-only for a `main` (v2)
+    /// root, otherwise the `FLAG_EXT_DECIMAL_ARENA_ONLY` flag. Sticky:
+    /// incremental writes preserve it; only a full reindex changes it.
+    pub decimal_encoding: fluree_db_core::DecimalEncoding,
+
+    /// How this root types its NumBig arena values. Never encoded: a `main`
+    /// (v2) root types them by value, and every root this build writes by
+    /// declared datatype.
+    pub num_big_typing: fluree_db_core::NumBigTyping,
+
     // ── Cumulative commit stats ────────────────────────────────────
     pub total_commit_size: u64,
     pub total_asserts: u64,
@@ -186,13 +318,22 @@ pub struct IndexRoot {
     // ── V3-specific: named graph routing using V3 branch CIDs ────────
     /// Named graph routing: branch CIDs per sort order (FBR3 branches).
     pub named_graphs: Vec<NamedGraphRouting>,
+    /// The pooled tree for small named graphs, when any graph lives there.
+    pub pool: Option<PoolRouting>,
 
     // ── Optional sections ──────────────────────────────────────────────────
     pub stats: Option<IndexStats>,
     pub schema: Option<IndexSchema>,
     pub prev_index: Option<BinaryPrevIndexRef>,
     pub garbage: Option<BinaryGarbageRef>,
+    /// The monolithic HLL sketch of a `main` root or an earlier alpha's.
+    /// Read for garbage collection; a v5 build writes `stats_store` instead.
     pub sketch_ref: Option<ContentId>,
+    /// The statistics store's objects (v5 only).
+    pub stats_store: Option<StatsStoreRefs>,
+    /// The statistics store's class objects, once the per-graph class tables
+    /// outgrow the root ([`IndexStats::class_placement`]; v5 only).
+    pub class_store: Option<ClassStoreRefs>,
 
     // ── Edge-annotation gate ──────────────────────────────────────
     /// Sticky bit: `true` once any `f:reifies*` flake (assertion or
@@ -209,55 +350,14 @@ pub struct IndexRoot {
     /// lookup entirely.
     pub has_annotations: bool,
 
-    /// Inline pointer to the on-disk forward/reverse annotation
-    /// arenas (M2b). See `fluree_db_core::annotation_index` for the
-    /// truth table that pairs this field with `has_annotations`. The
-    /// hard "zero attachments" guarantee requires both
-    /// `has_annotations == false` AND `annotation_index.is_none()`.
-    ///
-    /// Pre-builder: always `None`; the cascade fast-path consults
-    /// `has_annotations` instead. Once the M2b builder lands,
-    /// downstream readers migrate to this field for arena-backed
-    /// lookups.
-    ///
-    /// Encoder invariant: `annotation_index.is_some()` implies
-    /// `FLAG_HAS_ANNOTATIONS` on the wire, so the cascade fast-path
-    /// can never desynchronize from a populated arena.
-    pub annotation_index: Option<fluree_db_core::AnnotationIndexRoot>,
+    /// Branches of a retired annotation arena, read from a root that still
+    /// carries one so the next build can release its blobs. Never encoded.
+    pub legacy_annotation_arena: Option<LegacyAnnotationArena>,
 
-    /// Sticky bit governing whether the api's
-    /// `ApiAttachmentEventsProvider` is allowed to bootstrap an
-    /// `Authoritative` annotation arena from a one-time base-index
-    /// scan. Despite the historical name, the load-bearing meaning
-    /// is closer to "base-index bootstrap is **not** allowed":
-    ///
-    /// - `false` only on fresh bulk-import roots (no indexer pass
-    ///   has yet touched the annotation history). The live base
-    ///   IS the complete history, so a one-time PSOT scan can
-    ///   produce a complete `Authoritative` event set.
-    /// - `true` on any indexer-produced root with
-    ///   `has_annotations=true`, regardless of whether an arena
-    ///   was sealed by that pass. Covers:
-    ///     * arena-seal path (`set_annotation_index(Some, ..)` flips
-    ///       the bit and never clears it on subsequent
-    ///       `set_annotation_index(None, ..)` defensive drops),
-    ///     * indexer pass that processed annotation events without
-    ///       sealing (coerced in `IncrementalRootBuilder::build()`
-    ///       and `encode_and_write_root_v6` whenever
-    ///       `has_annotations=true`),
-    ///     * legacy pre-this-change roots that have
-    ///       `annotation_index=Some(_)` but `pad=0` on the wire
-    ///       (coerced in the decoder).
-    ///
-    /// Once set, never cleared by any root assembly path. Carried
-    /// in the FIR6 extended-flags byte (low byte of the
-    /// historically-zero `pad(2)` header field). Wire-compat:
-    /// - old roots with `annotation_index=None` decode to `false`
-    ///   (matches the never-touched state),
-    /// - old roots with `annotation_index=Some(_)` decode to
-    ///   `true` via the `|| annotation_index.is_some()` coercion
-    ///   (matches "indexer already sealed an arena here").
-    pub had_annotation_arena: bool,
+    /// Triple-term dictionary (`OType::TRIPLE_TERM` handles ↔ encoded base
+    /// edges). `None` until a build has interned reification links. Lives in
+    /// its own trailing section, flagged by `FLAG_EXT_HAS_TERM_DICT`.
+    pub term_dict: Option<TermDictRefs>,
 
     /// Whether any indexed row carries an RDF-list position (`o_i !=
     /// LIST_INDEX_NONE`, i.e. a `@list` value).
@@ -285,11 +385,8 @@ pub struct IndexRoot {
     /// the graph does not exist (until revived) and that its history before
     /// the floor is gone rather than empty.
     ///
-    /// Carried in a section after `annotation_index`, flagged by
-    /// `FLAG_EXT_GRAPH_DROPS`: a decoder predating DROP refuses the root
-    /// ("trailing bytes") instead of reading the graph as merely emptied.
-    /// Empty on every ledger that never dropped a graph, whose roots are
-    /// byte-identical to before.
+    /// Carried in the root's last section, flagged by `FLAG_EXT_GRAPH_DROPS`
+    /// as in `main`'s roots. Empty on every ledger that never dropped a graph.
     pub graph_drops: Vec<(fluree_db_core::GraphId, fluree_db_core::GraphDrop)>,
 }
 
@@ -443,6 +540,14 @@ impl IndexRoot {
                 Some(geo::WKT_LITERAL),
             ),
             (OType::BLANK_NODE.as_u16(), DecodeKind::BlankNode, None),
+            // Inline exact xsd:decimal (v3 roots). Maps back to xsd:decimal so
+            // decoded values carry the correct datatype, distinct from the lossy
+            // f64 XSD_DECIMAL lane above.
+            (
+                OType::XSD_DECIMAL_INLINE.as_u16(),
+                DecodeKind::Decimal,
+                Some(xsd::DECIMAL),
+            ),
         ];
 
         for &(o_type, decode_kind, dt_iri) in embedded_types {
@@ -529,10 +634,58 @@ impl IndexRoot {
                 DictFamily::NumBigArena,
             ),
             (
+                OType::NUM_BIG_INTEGER.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::INTEGER),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_DECIMAL.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::DECIMAL),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_UNSIGNED_LONG.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::UNSIGNED_LONG),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_NON_NEGATIVE_INTEGER.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::NON_NEGATIVE_INTEGER),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_POSITIVE_INTEGER.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::POSITIVE_INTEGER),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_NON_POSITIVE_INTEGER.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::NON_POSITIVE_INTEGER),
+                DictFamily::NumBigArena,
+            ),
+            (
+                OType::NUM_BIG_NEGATIVE_INTEGER.as_u16(),
+                DecodeKind::NumBigArena,
+                Some(xsd::NEGATIVE_INTEGER),
+                DictFamily::NumBigArena,
+            ),
+            (
                 OType::SPATIAL_COMPLEX.as_u16(),
                 DecodeKind::SpatialArena,
                 None,
                 DictFamily::SpatialArena,
+            ),
+            (
+                OType::TRIPLE_TERM.as_u16(),
+                DecodeKind::TripleTermDict,
+                Some(fluree::TRIPLE_TERM),
+                DictFamily::TermDict,
             ),
         ];
 
@@ -595,58 +748,194 @@ impl IndexRoot {
     /// `fluree-db-transact::stage` — non-annotation ledgers skip
     /// the per-retract POST lookup entirely.
     const FLAG_HAS_ANNOTATIONS: u8 = 1 << 6;
-    /// Optional on-disk arena pointer (`AnnotationIndexRoot`) is present
-    /// in the inline tail. Independent of `FLAG_HAS_ANNOTATIONS`: the
-    /// sticky bit may be set without the arena (pre-builder roots);
-    /// once the builder runs the bit is set whenever the section is
-    /// present.
-    const FLAG_HAS_ANNOTATION_INDEX: u8 = 1 << 7;
+    /// Legacy: the root carries a retired annotation-arena section (u32
+    /// length + CBOR) before the term dictionary. Read, never written; the
+    /// bit is reserved.
+    const FLAG_LEGACY_ANNOTATION_ARENA: u8 = 1 << 7;
 
-    /// Extended-flags bit (lives in the low byte of the
-    /// historically-zero `pad(2)` header field, i.e. `data[6]`).
-    /// Gates the api's `ApiAttachmentEventsProvider` base-index
-    /// scan-fallback: `1` means the indexer owns the annotation
-    /// history and bootstrap is **not** allowed; `0` means
-    /// fresh-bulk-import bootstrap is permitted. Sticky once set.
-    /// See `IndexRoot.had_annotation_arena` for the full state
-    /// machine.
-    const FLAG_EXT_HAD_ANNOTATION_ARENA: u8 = 1 << 0;
+    // Extended-flags byte (`data[6]`, the low byte of the historically-zero
+    // `pad(2)` header field). Bit 0 is retired and reserved.
     /// Extended-flags bit: `has_list_meta` is tracked (`Some(_)`).
     /// Zero on legacy roots, which therefore decode to `None`.
     const FLAG_EXT_LIST_META_TRACKED: u8 = 1 << 1;
     /// Extended-flags bit: at least one indexed row carries a list index.
     /// Only meaningful when `FLAG_EXT_LIST_META_TRACKED` is set.
     const FLAG_EXT_HAS_LIST_META: u8 = 1 << 2;
-    /// Extended-flags bit: the `graph_drops` section follows
-    /// `annotation_index`.
+    /// Root ends with the `graph_drops` section: the bit `main`'s roots use.
     const FLAG_EXT_GRAPH_DROPS: u8 = 1 << 3;
+    /// Root carries a pool routing section after the named-graph routing.
+    const FLAG_EXT_HAS_POOL: u8 = 1 << 4;
+    // Bit 5 marks a zstd-compressed body: `fluree_db_core::fir6_frame`.
+    /// v5 root whose decimals are arena-only (a `main` ledger not yet
+    /// reindexed); clear means inline-when-fits.
+    const FLAG_EXT_DECIMAL_ARENA_ONLY: u8 = 1 << 6;
+    /// Root carries a triple-term dictionary section.
+    const FLAG_EXT_HAS_TERM_DICT: u8 = 1 << 7;
 
-    /// Encode to the binary FIR6 wire format.
+    // Second extended-flags byte (`data[7]`, the high byte of the same pad,
+    // zero in every earlier root). v5 only.
+    /// Root ends with the statistics store references.
+    const FLAG_EXT2_HAS_STATS_STORE: u8 = 1 << 0;
+    /// The per-graph property stats are the statistics store's, not the
+    /// stats section's (see [`IndexStats::graphs_unfilled`]).
+    const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
+    /// The per-graph class tables are in the statistics store's class
+    /// objects, whose references follow the statistics store's.
+    const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
+    /// Their ledger-wide union is there too, not in the stats section.
+    const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
+
+    /// The decimal-encoding policy this root writes under. Equivalent to reading
+    /// [`decimal_encoding`](Self::decimal_encoding) directly; provided as the
+    /// stable accessor for encode-path callers.
+    #[inline]
+    pub fn decimal_encoding(&self) -> fluree_db_core::DecimalEncoding {
+        self.decimal_encoding
+    }
+
+    /// Make this root what decoding [`Self::encode`]'s bytes gives: every
+    /// list in the order the encoding writes it, what it leaves out (an order
+    /// with no delta runs) dropped, and what it implies set (the NumBig
+    /// typing of every root it writes). A root a build hands to a reader
+    /// without encoding it then reads as its decoded twin would.
     ///
-    /// Determinism: namespaces sorted by ns_code, named graphs by g_id,
-    /// orders by order_id, numbig/vectors/spatial/fulltext by p_id.
-    pub fn encode(&self) -> Vec<u8> {
-        // Invariant guard for the sticky bit. The field doc says
-        // `had_annotation_arena` is "never cleared by any root
-        // assembly path" — a populated `annotation_index` in
-        // particular implies the bit was set on the seal that
-        // produced it. The encoder also coerces the wire bit on
-        // (below), so a forgotten in-memory flip never escapes to
-        // disk — but the in-memory invariant is still useful to
-        // pin in dev/CI so a regression in the seal/drop
-        // bookkeeping surfaces here instead of as a phantom
-        // bootstrap-eligible state on the next reindex.
-        debug_assert!(
-            self.had_annotation_arena || self.annotation_index.is_none(),
-            "had_annotation_arena=false with annotation_index=Some(_) violates the sticky-bit \
-             contract — once an arena is set, the bit must be set too. See IndexRoot field doc."
-        );
+    /// The root's own lists are ordered here and nowhere else: the writer
+    /// writes them as they stand. Stats and schema keep the order their
+    /// codecs write, which their `canonicalize` mirrors.
+    pub fn canonicalize(&mut self) {
+        self.num_big_typing = fluree_db_core::NumBigTyping::Declared;
+        self.order_lists();
+        if let Some(stats) = &mut self.stats {
+            stats.canonicalize();
+        }
+        if let Some(schema) = &mut self.schema {
+            schema.canonicalize();
+        }
+    }
 
+    /// Whether the writer can write this root's lists as they stand.
+    fn lists_in_order(&self) -> bool {
+        let wire = |o: &RunSortOrder| o.to_wire_id();
+        self.graph_arenas.is_sorted_by_key(|ga| ga.g_id)
+            && self.graph_arenas.iter().all(|ga| {
+                ga.numbig.is_sorted_by_key(|nb| nb.p_id)
+                    && ga.vectors.is_sorted_by_key(|v| v.p_id)
+                    && ga.spatial.is_sorted_by_key(|s| s.p_id)
+                    && ga.fulltext.is_sorted_by_key(|f| (f.p_id, f.lang_id))
+            })
+            && self
+                .default_graph_orders
+                .is_sorted_by_key(|o| wire(&o.order))
+            && self.named_graphs.is_sorted_by_key(|ng| ng.g_id)
+            && self
+                .named_graphs
+                .iter()
+                .all(|ng| ng.orders.is_sorted_by_key(|(order, _)| wire(order)))
+            && self.pool.as_ref().is_none_or(|pool| {
+                pool.members.is_sorted_by_key(|m| m.g_id)
+                    && pool.orders.is_sorted_by_key(|(order, _)| wire(order))
+                    && pool.deltas.iter().all(|(_, runs)| !runs.is_empty())
+                    && pool.deltas.is_sorted_by_key(|(order, _)| wire(order))
+            })
+            && self
+                .dict_refs
+                .forward_packs
+                .subject_fwd_ns_packs
+                .is_sorted_by_key(|(ns_code, _)| *ns_code)
+            && self.term_dict.as_ref().is_none_or(|td| {
+                td.forward_packs.is_sorted_by_key(|(p_id, _)| *p_id)
+                    && td.watermarks.is_sorted_by_key(|(p_id, _)| *p_id)
+            })
+    }
+
+    fn order_lists(&mut self) {
+        self.graph_arenas.sort_by_key(|ga| ga.g_id);
+        for ga in &mut self.graph_arenas {
+            ga.numbig.sort_by_key(|nb| nb.p_id);
+            ga.vectors.sort_by_key(|v| v.p_id);
+            ga.spatial.sort_by_key(|s| s.p_id);
+            ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
+        }
+        self.default_graph_orders
+            .sort_by_key(|o| o.order.to_wire_id());
+        self.named_graphs.sort_by_key(|ng| ng.g_id);
+        for ng in &mut self.named_graphs {
+            ng.orders.sort_by_key(|(order, _)| order.to_wire_id());
+        }
+        if let Some(pool) = &mut self.pool {
+            pool.members.sort_unstable_by_key(|m| m.g_id);
+            pool.orders.sort_by_key(|(order, _)| order.to_wire_id());
+            pool.deltas.retain(|(_, runs)| !runs.is_empty());
+            pool.deltas.sort_by_key(|(order, _)| order.to_wire_id());
+        }
+        self.dict_refs
+            .forward_packs
+            .subject_fwd_ns_packs
+            .sort_by_key(|(ns_code, _)| *ns_code);
+        if let Some(td) = &mut self.term_dict {
+            td.forward_packs.sort_by_key(|(p_id, _)| *p_id);
+            td.watermarks.sort_by_key(|(p_id, _)| *p_id);
+        }
+    }
+
+    /// Encode to the binary FIR6 wire format. A v5 root's body after the
+    /// header is zstd-compressed (`fluree_db_core::fir6_frame`); a `main`-format
+    /// root stays byte-compatible with `main`.
+    ///
+    /// Determinism: the lists in [`Self::canonicalize`]'s order, whatever
+    /// order this root holds them in.
+    pub fn encode(&self) -> Vec<u8> {
+        if self.lists_in_order() {
+            return self.encode_v5();
+        }
+        let mut ordered = self.clone();
+        ordered.order_lists();
+        ordered.encode_v5()
+    }
+
+    /// [`Self::canonicalize`] this root, then encode it: afterwards it is
+    /// what decoding the bytes gives, for a build that keeps it.
+    pub fn encode_canonical(&mut self) -> Vec<u8> {
+        self.canonicalize();
+        self.encode_v5()
+    }
+
+    fn encode_v5(&self) -> Vec<u8> {
+        fluree_db_core::fir6_frame::deflate(&self.encode_raw(true)).expect("root has its header")
+    }
+
+    /// `main`'s v2 layout (16-bit graph ids, no v5 sections), for tests of the
+    /// read path a `main` ledger's first v5 index takes.
+    #[cfg(test)]
+    pub(crate) fn encode_main_layout(&self) -> Vec<u8> {
+        assert!(self.pool.is_none() && self.stats.is_none() && self.term_dict.is_none());
+        let mut ordered = self.clone();
+        ordered.order_lists();
+        ordered.encode_raw(false)
+    }
+
+    /// The uncompressed encoding; `wide` is the v5 layout, otherwise `main`'s.
+    /// The root's lists are written as they stand, in [`Self::order_lists`]'s
+    /// order.
+    fn encode_raw(&self, wide: bool) -> Vec<u8> {
+        debug_assert!(self.lists_in_order(), "a root's lists are encoded in order");
+        let write_graph = |buf: &mut Vec<u8>, v: u32| {
+            if wide {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                let narrow = u16::try_from(v).expect("main's layout holds 16-bit graph ids");
+                buf.extend_from_slice(&narrow.to_le_bytes());
+            }
+        };
         let mut buf = Vec::with_capacity(8192);
 
         // ---- Header (24 bytes) ----
         buf.extend_from_slice(ROOT_V6_MAGIC);
-        buf.push(ROOT_V6_VERSION);
+        buf.push(if wide {
+            ROOT_V6_VERSION_V5
+        } else {
+            ROOT_V6_VERSION
+        });
         let flags = (if self.stats.is_some() {
             Self::FLAG_HAS_STATS
         } else {
@@ -671,40 +960,15 @@ impl IndexRoot {
             Self::FLAG_LEX_SORTED_STRING_IDS
         } else {
             0
-        }) | (if self.has_annotations || self.annotation_index.is_some() {
-            // The cascade fast-path in `fluree-db-transact::stage` gates
-            // on `LedgerSnapshot.has_annotations`. A populated
-            // `annotation_index` without the sticky bit set would let
-            // post-reindex retracts skip cascade — so the encoder
-            // forces the two signals to agree on the wire regardless
-            // of caller bookkeeping.
+        }) | (if self.has_annotations {
             Self::FLAG_HAS_ANNOTATIONS
-        } else {
-            0
-        }) | (if self.annotation_index.is_some() {
-            Self::FLAG_HAS_ANNOTATION_INDEX
         } else {
             0
         });
         buf.push(flags);
         // Extended-flags byte (low byte of historically-zero pad).
         // High byte stays zero (reserved for future extension).
-        //
-        // Encoder invariant: a populated `annotation_index` implies
-        // `had_annotation_arena=true` on the wire — symmetric with
-        // the `FLAG_HAS_ANNOTATIONS` coercion above. Without this,
-        // a caller that constructs a root with `annotation_index =
-        // Some(_)` but forgets to flip the sticky bit would produce
-        // a wire root that, on later defensive drop, misrepresents
-        // itself as "never sealed" and re-enables the provider's
-        // bootstrap scan-fallback.
-        let had_annotation_arena_on_wire =
-            self.had_annotation_arena || self.annotation_index.is_some();
-        let mut flags_ext = if had_annotation_arena_on_wire {
-            Self::FLAG_EXT_HAD_ANNOTATION_ARENA
-        } else {
-            0
-        };
+        let mut flags_ext = 0u8;
         match self.has_list_meta {
             Some(true) => {
                 flags_ext |= Self::FLAG_EXT_LIST_META_TRACKED | Self::FLAG_EXT_HAS_LIST_META;
@@ -712,11 +976,45 @@ impl IndexRoot {
             Some(false) => flags_ext |= Self::FLAG_EXT_LIST_META_TRACKED,
             None => {}
         }
+        if self.term_dict.is_some() {
+            flags_ext |= Self::FLAG_EXT_HAS_TERM_DICT;
+        }
+        if self.pool.is_some() {
+            flags_ext |= Self::FLAG_EXT_HAS_POOL;
+        }
+        if wide && self.decimal_encoding == fluree_db_core::DecimalEncoding::ArenaOnly {
+            flags_ext |= Self::FLAG_EXT_DECIMAL_ARENA_ONLY;
+        }
         if !self.graph_drops.is_empty() {
             flags_ext |= Self::FLAG_EXT_GRAPH_DROPS;
         }
         buf.push(flags_ext);
-        buf.push(0); // reserved high pad byte
+        let mut flags_ext2 = 0u8;
+        if wide && self.stats_store.is_some() {
+            flags_ext2 |= Self::FLAG_EXT2_HAS_STATS_STORE;
+            if self.stats.as_ref().is_some_and(IndexStats::graphs_unfilled) {
+                flags_ext2 |= Self::FLAG_EXT2_GRAPH_STATS_IN_STORE;
+            }
+        }
+        let class_placement = self
+            .stats
+            .as_ref()
+            .map_or(ClassPlacement::Inline, |s| s.class_placement);
+        // A root that says its class tables are in the store must say where,
+        // and one that keeps them inline names no class objects: either
+        // mismatch would publish class statistics no reader can reach.
+        assert_eq!(
+            class_placement.detail_in_store(),
+            self.class_store.is_some(),
+            "class placement {class_placement:?} disagrees with the class store references"
+        );
+        if wide && class_placement.detail_in_store() {
+            flags_ext2 |= Self::FLAG_EXT2_CLASS_DETAIL_IN_STORE;
+            if class_placement == ClassPlacement::AllInStore {
+                flags_ext2 |= Self::FLAG_EXT2_CLASS_UNION_IN_STORE;
+            }
+        }
+        buf.push(flags_ext2);
         buf.extend_from_slice(&self.index_t.to_le_bytes());
         buf.extend_from_slice(&self.base_t.to_le_bytes());
 
@@ -751,7 +1049,11 @@ impl IndexRoot {
         }
 
         // ---- Small dict inlines ----
-        write_string_array(&mut buf, &self.graph_iris);
+        // A graph per document outgrows a 16-bit count: v5 counts in 32 bits.
+        write_graph(&mut buf, self.graph_iris.len() as u32);
+        for iri in &self.graph_iris {
+            write_str(&mut buf, iri);
+        }
         write_string_array(&mut buf, &self.datatype_iris);
         write_string_array(&mut buf, &self.language_tags);
 
@@ -761,12 +1063,10 @@ impl IndexRoot {
         write_dict_tree_refs(&mut buf, &self.dict_refs.string_reverse);
 
         // ---- Per-graph specialty arenas ----
-        let mut sorted_arenas = self.graph_arenas.clone();
-        sorted_arenas.sort_by_key(|ga| ga.g_id);
-        buf.extend_from_slice(&(sorted_arenas.len() as u16).to_le_bytes());
-        for ga in &sorted_arenas {
-            buf.extend_from_slice(&ga.g_id.to_le_bytes());
-            write_graph_arenas_v5(&mut buf, ga);
+        write_graph(&mut buf, self.graph_arenas.len() as u32);
+        for ga in &self.graph_arenas {
+            write_graph(&mut buf, ga.g_id);
+            write_graph_arenas_v5(&mut buf, ga, wide);
         }
 
         // ---- Watermarks ----
@@ -799,18 +1099,25 @@ impl IndexRoot {
         }
 
         // ---- Default graph routing (inline, V3 key types) ----
-        let mut sorted_default = self.default_graph_orders.clone();
-        sorted_default.sort_by_key(|o| o.order.to_wire_id());
-        buf.push(sorted_default.len() as u8);
-        let mut rec_buf = [0u8; RECORD_V2_WIRE_SIZE];
-        for dgo in &sorted_default {
+        buf.push(self.default_graph_orders.len() as u8);
+        // `main`'s layout stores keys with a 32-bit `o_i`.
+        let write_key = |buf: &mut Vec<u8>, key: &RunRecordV2| {
+            if wide {
+                let mut rec_buf = [0u8; RECORD_V2_WIRE_SIZE];
+                key.write_run_le(&mut rec_buf);
+                buf.extend_from_slice(&rec_buf);
+            } else {
+                let mut rec_buf = [0u8; RECORD_V2_NARROW_WIRE_SIZE];
+                key.write_run_le_narrow(&mut rec_buf);
+                buf.extend_from_slice(&rec_buf);
+            }
+        };
+        for dgo in &self.default_graph_orders {
             buf.push(dgo.order.to_wire_id());
             buf.extend_from_slice(&(dgo.leaves.len() as u32).to_le_bytes());
             for leaf in &dgo.leaves {
-                leaf.first_key.write_run_le(&mut rec_buf);
-                buf.extend_from_slice(&rec_buf);
-                leaf.last_key.write_run_le(&mut rec_buf);
-                buf.extend_from_slice(&rec_buf);
+                write_key(&mut buf, &leaf.first_key);
+                write_key(&mut buf, &leaf.last_key);
                 buf.extend_from_slice(&leaf.row_count.to_le_bytes());
                 write_cid(&mut buf, &leaf.leaf_cid);
                 if let Some(ref sidecar) = leaf.sidecar_cid {
@@ -823,17 +1130,37 @@ impl IndexRoot {
         }
 
         // ---- Named graph routing (V3 branch CIDs) ----
-        let mut sorted_named = self.named_graphs.clone();
-        sorted_named.sort_by_key(|ng| ng.g_id);
-        buf.extend_from_slice(&(sorted_named.len() as u16).to_le_bytes());
-        for ng in &sorted_named {
-            buf.extend_from_slice(&ng.g_id.to_le_bytes());
-            let mut sorted_orders = ng.orders.clone();
-            sorted_orders.sort_by_key(|(order, _)| order.to_wire_id());
-            buf.push(sorted_orders.len() as u8);
-            for (order, branch_cid) in &sorted_orders {
+        write_graph(&mut buf, self.named_graphs.len() as u32);
+        for ng in &self.named_graphs {
+            write_graph(&mut buf, ng.g_id);
+            buf.push(ng.orders.len() as u8);
+            for (order, branch_cid) in &ng.orders {
                 buf.push(order.to_wire_id());
                 write_cid(&mut buf, branch_cid);
+            }
+        }
+
+        // ---- Optional: pool routing ----
+        if let Some(pool) = &self.pool {
+            buf.extend_from_slice(&(pool.members.len() as u32).to_le_bytes());
+            for m in &pool.members {
+                buf.extend_from_slice(&m.g_id.to_le_bytes());
+                buf.extend_from_slice(&m.rows.to_le_bytes());
+                buf.extend_from_slice(&m.history.to_le_bytes());
+            }
+            buf.push(pool.orders.len() as u8);
+            for (order, branch_cid) in &pool.orders {
+                buf.push(order.to_wire_id());
+                write_cid(&mut buf, branch_cid);
+            }
+            buf.push(pool.deltas.len() as u8);
+            for (order, runs) in &pool.deltas {
+                buf.push(order.to_wire_id());
+                buf.extend_from_slice(&(runs.len() as u16).to_le_bytes());
+                for run in runs {
+                    write_cid(&mut buf, &run.cid);
+                    buf.extend_from_slice(&run.events.to_le_bytes());
+                }
             }
         }
 
@@ -867,28 +1194,74 @@ impl IndexRoot {
             write_cid(&mut buf, sketch);
         }
 
-        // ---- Optional: annotation_index (M2b) ----
-        // CBOR-encoded inline so the index format can grow new fields
-        // (e.g. histograms in M3) without bumping FIR6 itself. Length
-        // prefix lets old readers skip the section.
-        if let Some(ref ann) = self.annotation_index {
-            let mut body = Vec::new();
-            ciborium::ser::into_writer(ann, &mut body)
-                .expect("ciborium serialization to Vec<u8> is infallible");
-            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&body);
+        // ---- Optional: triple-term dictionary ----
+        if let Some(ref td) = self.term_dict {
+            write_term_dict_refs(&mut buf, td);
         }
 
         // ---- Optional: graph_drops ----
         if !self.graph_drops.is_empty() {
-            fluree_db_core::graph_registry::encode_graph_drops(&self.graph_drops, &mut buf);
+            let width = if wide {
+                stats_wire::GraphWidth::Wide
+            } else {
+                stats_wire::GraphWidth::Narrow
+            };
+            fluree_db_core::graph_registry::encode_graph_drops(&self.graph_drops, width, &mut buf);
+        }
+
+        // ---- Optional (v5): statistics store ----
+        if let (true, Some(refs)) = (wide, &self.stats_store) {
+            write_stats_store_refs(&mut buf, refs);
+        }
+        if let (true, Some(refs)) = (wide, &self.class_store) {
+            write_class_store_refs(&mut buf, refs);
         }
 
         buf
     }
 
+    /// The snapshot metadata this root carries, so a caller holding the
+    /// decoded root does not decode the bytes a second time for the snapshot.
+    /// The large sections (stats and schema) move out; everything the binary
+    /// index store reads stays in place. `root_id` is this root's content id.
+    pub fn take_snapshot_metadata(
+        &mut self,
+        root_id: &ContentId,
+    ) -> io::Result<fluree_db_core::db::LedgerSnapshotMetadata> {
+        let ledger_id = fluree_db_core::LedgerId::parse(&self.ledger_id).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("index root ledger id: {e}"),
+            )
+        })?;
+        Ok(fluree_db_core::db::LedgerSnapshotMetadata {
+            ledger_id,
+            t: self.index_t,
+            base_t: self.base_t,
+            namespace_codes: self
+                .namespace_codes
+                .iter()
+                .map(|(&code, prefix)| (code, prefix.clone()))
+                .collect(),
+            ns_split_mode: self.ns_split_mode,
+            stats: self.stats.take().map(std::sync::Arc::new),
+            schema: self.schema.take(),
+            subject_watermarks: self.subject_watermarks.clone(),
+            string_watermark: self.string_watermark,
+            graph_iris: self.graph_iris.clone(),
+            has_annotations: self.has_annotations,
+            needs_link_reindex: self.has_annotations && self.term_dict.is_none(),
+            has_list_meta: self.has_list_meta,
+            prev_index: self.prev_index.as_ref().map(|prev| prev.id.clone()),
+            graph_drops: self.graph_drops.clone(),
+            index_root_id: Some(root_id.clone()),
+        })
+    }
+
     /// Decode from FIR6 binary bytes.
     pub fn decode(data: &[u8]) -> io::Result<Self> {
+        let inflated = fluree_db_core::fir6_frame::inflate(data)?;
+        let data: &[u8] = &inflated;
         if data.len() < Self::HEADER_LEN {
             return Err(io_err("root v6: too small for header"));
         }
@@ -899,7 +1272,13 @@ impl IndexRoot {
             )));
         }
         let version = data[4];
-        if version != ROOT_V6_VERSION {
+        // `main`'s v2 roots hold 16-bit graph ids and counts and keys with a
+        // 32-bit `o_i`; v5 roots 32-bit ids and 64-bit list places.
+        let wide = version != ROOT_V6_VERSION;
+        let narrow_keys = !wide;
+        // `main`'s v2 root (served until the ledger's next build rebuilds it;
+        // see `is_current_format`), or v5.
+        if ![ROOT_V6_VERSION, ROOT_V6_VERSION_V5].contains(&version) {
             return Err(io_err(&format!("root v6: unsupported version {version}")));
         }
 
@@ -907,14 +1286,24 @@ impl IndexRoot {
         // Extended-flags byte at data[6]; data[7] reserved.
         // Old encoders (FIR6 with the original `pad(2)`) wrote
         // `0u16` here, so old roots decode to all extended flags
-        // = false — matching the "never sealed an arena" state.
+        // = false.
         let flags_ext = data[6];
+        let decimal_encoding =
+            if version == ROOT_V6_VERSION || flags_ext & Self::FLAG_EXT_DECIMAL_ARENA_ONLY != 0 {
+                fluree_db_core::DecimalEncoding::ArenaOnly
+            } else {
+                fluree_db_core::DecimalEncoding::InlineWhenFits
+            };
+        let num_big_typing = if version == ROOT_V6_VERSION {
+            fluree_db_core::NumBigTyping::ByValue
+        } else {
+            fluree_db_core::NumBigTyping::Declared
+        };
         let mut pos = 8; // skip past flags_ext + reserved
         let index_t = read_i64_at(data, &mut pos)?;
         let base_t = read_i64_at(data, &mut pos)?;
         let lex_sorted_string_ids = (flags & Self::FLAG_LEX_SORTED_STRING_IDS) != 0;
         let has_annotations = (flags & Self::FLAG_HAS_ANNOTATIONS) != 0;
-        let had_annotation_arena = (flags_ext & Self::FLAG_EXT_HAD_ANNOTATION_ARENA) != 0;
         let has_list_meta = decode_list_meta_flags(
             flags_ext,
             Self::FLAG_EXT_LIST_META_TRACKED,
@@ -947,7 +1336,7 @@ impl IndexRoot {
 
         // Predicate SIDs
         let pred_count = read_u32_at(data, &mut pos)? as usize;
-        let mut predicate_sids = Vec::with_capacity(pred_count);
+        let mut predicate_sids = Vec::with_capacity(pred_count.min(data.len()));
         for _ in 0..pred_count {
             let ns_code = read_u16_at(data, &mut pos)?;
             let suffix = read_string(data, &mut pos)?;
@@ -955,7 +1344,11 @@ impl IndexRoot {
         }
 
         // Small dict inlines
-        let graph_iris = read_string_array(data, &mut pos)?;
+        let graph_iri_count = read_graph_width(data, &mut pos, wide)? as usize;
+        let mut graph_iris = Vec::with_capacity(graph_iri_count.min(data.len()));
+        for _ in 0..graph_iri_count {
+            graph_iris.push(read_string(data, &mut pos)?);
+        }
         let datatype_iris = read_string_array(data, &mut pos)?;
         let language_tags = read_string_array(data, &mut pos)?;
 
@@ -970,10 +1363,10 @@ impl IndexRoot {
         };
 
         // Per-graph specialty arenas
-        let arena_count = read_u16_at(data, &mut pos)? as usize;
-        let mut graph_arenas = Vec::with_capacity(arena_count);
+        let arena_count = read_graph_width(data, &mut pos, wide)? as usize;
+        let mut graph_arenas = Vec::with_capacity(arena_count.min(data.len()));
         for _ in 0..arena_count {
-            graph_arenas.push(read_graph_arenas_v5(data, &mut pos)?);
+            graph_arenas.push(read_graph_arenas_v5(data, &mut pos, wide)?);
         }
 
         // Watermarks
@@ -1028,10 +1421,10 @@ impl IndexRoot {
             let order = RunSortOrder::from_wire_id(order_id)
                 .ok_or_else(|| io_err(&format!("root v6: invalid order_id {order_id}")))?;
             let leaf_count = read_u32_at(data, &mut pos)? as usize;
-            let mut leaves = Vec::with_capacity(leaf_count);
+            let mut leaves = Vec::with_capacity(leaf_count.min(data.len()));
             for _ in 0..leaf_count {
-                let first_key = read_run_record_v2(data, &mut pos)?;
-                let last_key = read_run_record_v2(data, &mut pos)?;
+                let first_key = read_run_record_v2(data, &mut pos, narrow_keys)?;
+                let last_key = read_run_record_v2(data, &mut pos, narrow_keys)?;
                 let row_count = read_u64_at(data, &mut pos)?;
                 let leaf_cid = read_cid(data, &mut pos)?;
                 let has_sidecar = read_u8_at(data, &mut pos)?;
@@ -1052,10 +1445,10 @@ impl IndexRoot {
         }
 
         // Named graph routing
-        let named_count = read_u16_at(data, &mut pos)? as usize;
-        let mut named_graphs = Vec::with_capacity(named_count);
+        let named_count = read_graph_width(data, &mut pos, wide)? as usize;
+        let mut named_graphs = Vec::with_capacity(named_count.min(data.len()));
         for _ in 0..named_count {
-            let g_id = read_u16_at(data, &mut pos)?;
+            let g_id = read_graph_width(data, &mut pos, wide)?;
             let ng_order_count = read_u8_at(data, &mut pos)? as usize;
             let mut orders = Vec::with_capacity(ng_order_count);
             for _ in 0..ng_order_count {
@@ -1069,11 +1462,63 @@ impl IndexRoot {
             named_graphs.push(NamedGraphRouting { g_id, orders });
         }
 
+        // Pool routing
+        let pool = if flags_ext & Self::FLAG_EXT_HAS_POOL != 0 {
+            let member_count = read_u32_at(data, &mut pos)? as usize;
+            ensure_bytes(data, pos, member_count * 12, "pool members")?;
+            let mut members = Vec::with_capacity(member_count);
+            for _ in 0..member_count {
+                members.push(PoolMember {
+                    g_id: read_u32_at(data, &mut pos)?,
+                    rows: read_u32_at(data, &mut pos)?,
+                    history: read_u32_at(data, &mut pos)?,
+                });
+            }
+            members.sort_unstable_by_key(|m| m.g_id);
+            let order_count = read_u8_at(data, &mut pos)? as usize;
+            let mut orders = Vec::with_capacity(order_count);
+            for _ in 0..order_count {
+                let oid = read_u8_at(data, &mut pos)?;
+                let order = RunSortOrder::from_wire_id(oid)
+                    .filter(|o| o.is_pooled())
+                    .ok_or_else(|| io_err(&format!("root v6: invalid pool order_id {oid}")))?;
+                orders.push((order, read_cid(data, &mut pos)?));
+            }
+            let delta_count = read_u8_at(data, &mut pos)? as usize;
+            let mut deltas = Vec::with_capacity(delta_count);
+            for _ in 0..delta_count {
+                let oid = read_u8_at(data, &mut pos)?;
+                let order = RunSortOrder::from_wire_id(oid)
+                    .filter(|o| o.is_pooled() && *o != RunSortOrder::Gspo)
+                    .ok_or_else(|| io_err(&format!("root v6: invalid delta order_id {oid}")))?;
+                let run_count = read_u16_at(data, &mut pos)? as usize;
+                let mut runs = Vec::with_capacity(run_count);
+                for _ in 0..run_count {
+                    let cid = read_cid(data, &mut pos)?;
+                    runs.push(PoolDeltaRun {
+                        cid,
+                        events: read_u32_at(data, &mut pos)?,
+                    });
+                }
+                deltas.push((order, runs));
+            }
+            Some(PoolRouting {
+                members,
+                orders,
+                deltas,
+            })
+        } else {
+            None
+        };
+
         // Optional sections
         let stats = if flags & Self::FLAG_HAS_STATS != 0 {
             let stats_len = read_u32_at(data, &mut pos)? as usize;
             ensure_bytes(data, pos, stats_len, "stats section")?;
-            let (stats, _) = stats_wire::decode_stats_with_len(&data[pos..pos + stats_len])?;
+            let (stats, _) = stats_wire::decode_stats_with_len(
+                &data[pos..pos + stats_len],
+                stats_wire::GraphWidth::for_root_version(version),
+            )?;
             pos += stats_len;
             Some(stats)
         } else {
@@ -1111,24 +1556,58 @@ impl IndexRoot {
             None
         };
 
-        let annotation_index = if flags & Self::FLAG_HAS_ANNOTATION_INDEX != 0 {
+        let legacy_annotation_arena = if flags & Self::FLAG_LEGACY_ANNOTATION_ARENA != 0 {
             let len = read_u32_at(data, &mut pos)? as usize;
-            ensure_bytes(data, pos, len, "annotation_index section")?;
-            let ann = ciborium::de::from_reader::<fluree_db_core::AnnotationIndexRoot, _>(
-                &data[pos..pos + len],
-            )
-            .map_err(|e| io_err(&format!("annotation_index decode: {e}")))?;
+            ensure_bytes(data, pos, len, "legacy annotation arena section")?;
+            let arena =
+                ciborium::de::from_reader::<LegacyAnnotationArena, _>(&data[pos..pos + len])
+                    .map_err(|e| io_err(&format!("legacy annotation arena decode: {e}")))?;
             pos += len;
-            Some(ann)
+            Some(arena)
+        } else {
+            None
+        };
+
+        let term_dict = if wide && flags_ext & Self::FLAG_EXT_HAS_TERM_DICT != 0 {
+            Some(read_term_dict_refs(data, &mut pos)?)
         } else {
             None
         };
 
         let graph_drops = if flags_ext & Self::FLAG_EXT_GRAPH_DROPS != 0 {
-            fluree_db_core::graph_registry::decode_graph_drops(data, &mut pos)?
+            fluree_db_core::graph_registry::decode_graph_drops(
+                data,
+                &mut pos,
+                stats_wire::GraphWidth::for_root_version(version),
+            )?
         } else {
             Vec::new()
         };
+
+        let stats_store = if wide && data[7] & Self::FLAG_EXT2_HAS_STATS_STORE != 0 {
+            Some(read_stats_store_refs(data, &mut pos)?)
+        } else {
+            None
+        };
+        let class_store = if wide && data[7] & Self::FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0 {
+            Some(read_class_store_refs(data, &mut pos)?)
+        } else {
+            None
+        };
+        let mut stats = stats;
+        if let Some(stats) = stats.as_mut() {
+            if stats_store.is_some() && data[7] & Self::FLAG_EXT2_GRAPH_STATS_IN_STORE != 0 {
+                stats.mark_graphs_in_store();
+            }
+            if class_store.is_some() {
+                stats.class_placement = if data[7] & Self::FLAG_EXT2_CLASS_UNION_IN_STORE != 0 {
+                    stats.classes = None;
+                    ClassPlacement::AllInStore
+                } else {
+                    ClassPlacement::DetailInStore
+                };
+            }
+        }
 
         // All optional sections consumed. `pos` should now equal the
         // input length — anything else means a future format added
@@ -1158,6 +1637,8 @@ impl IndexRoot {
             subject_watermarks,
             string_watermark,
             lex_sorted_string_ids,
+            decimal_encoding,
+            num_big_typing,
             total_commit_size,
             total_asserts,
             total_retracts,
@@ -1165,27 +1646,17 @@ impl IndexRoot {
             o_type_table,
             default_graph_orders,
             named_graphs,
+            pool,
             stats,
             schema,
             prev_index,
             garbage,
             sketch_ref,
+            stats_store,
+            class_store,
             has_annotations,
-            // Decode-side coercion (mirrors the encode-side
-            // coercion in `encode`): a root with a populated
-            // `annotation_index` implies `had_annotation_arena =
-            // true`, regardless of what the extended-flags byte
-            // says. This makes the contract durable across the
-            // upgrade boundary: a pre-this-change FIR6 root has
-            // `pad = 0` (so the raw bit decodes as `false`) but
-            // may already carry `annotation_index = Some(_)`. Such
-            // a root has provably sealed an arena, so the sticky
-            // semantics must apply — otherwise a later defensive
-            // drop would land at the bootstrap-eligible state and
-            // the provider would re-seal from a live-only scan,
-            // losing the dropped arena's history.
-            had_annotation_arena: had_annotation_arena || annotation_index.is_some(),
-            annotation_index,
+            legacy_annotation_arena,
+            term_dict,
             has_list_meta,
             graph_drops,
         })
@@ -1198,17 +1669,45 @@ impl IndexRoot {
     /// - Per-graph arena CIDs (numbig, vectors, spatial, fulltext).
     /// - Default-graph inline leaf CIDs and their sidecar CIDs.
     /// - Named-graph **branch** CIDs (the leaves they route to are NOT included).
-    /// - Annotation forward + reverse **branch** CIDs (the leaves behind those
-    ///   branches are NOT included).
-    /// - Sketch CID.
+    /// - A legacy annotation arena's two **branch** CIDs (the leaves behind
+    ///   them are NOT included).
+    /// - Sketch CID, or the statistics store's hot object and segments.
     ///
     /// Does NOT include the root's own CID or the garbage manifest CID.
     ///
-    /// Callers that need leaf CIDs sitting behind named-graph or annotation
-    /// branches must fetch + decode those branch manifests from storage. See
+    /// Callers that need leaf CIDs sitting behind branches (see
+    /// [`Self::branches`]) or legacy arena branches must fetch + decode those
+    /// manifests from storage. See
     /// [`crate::collect_root_cas_ids_expanded`] (strict) and
     /// [`crate::collect_root_cas_ids_expanded_tolerant`] (best-effort) for
     /// the shared expansion helpers.
+    /// Every branch manifest the root routes to — each named graph's own
+    /// orders and the pooled tree's — with the tree it belongs to. The one
+    /// enumeration every walk of the root's physical artifacts builds on
+    /// (reachability, GC, pack, drop). Default-graph orders are inline
+    /// leaves, not branches.
+    pub fn branches(&self) -> impl Iterator<Item = (BranchTree, RunSortOrder, &ContentId)> {
+        self.named_graphs
+            .iter()
+            .flat_map(|ng| {
+                ng.orders
+                    .iter()
+                    .map(move |(order, cid)| (BranchTree::Graph(ng.g_id), *order, cid))
+            })
+            .chain(self.pool.iter().flat_map(|pool| {
+                pool.orders
+                    .iter()
+                    .map(|(order, cid)| (BranchTree::Pool, *order, cid))
+            }))
+    }
+
+    /// Every delta run of the pooled tree's secondary orders.
+    pub fn pool_delta_runs(&self) -> impl Iterator<Item = &PoolDeltaRun> {
+        self.pool
+            .iter()
+            .flat_map(|pool| pool.deltas.iter().flat_map(|(_, runs)| runs))
+    }
+
     pub fn all_cas_ids(&self) -> Vec<ContentId> {
         let mut ids = Vec::new();
 
@@ -1233,8 +1732,8 @@ impl IndexRoot {
 
         // Per-graph arenas (numbig, vectors, spatial, fulltext)
         for ga in &self.graph_arenas {
-            for (_, cid) in &ga.numbig {
-                ids.push(cid.clone());
+            for nb in &ga.numbig {
+                ids.extend(nb.cids().cloned());
             }
             for vdr in &ga.vectors {
                 ids.push(vdr.manifest.clone());
@@ -1261,24 +1760,33 @@ impl IndexRoot {
             }
         }
 
-        // Named graph branch CIDs
-        for ng in &self.named_graphs {
-            for (_, branch_cid) in &ng.orders {
-                ids.push(branch_cid.clone());
-            }
-        }
+        ids.extend(self.branches().map(|(_, _, cid)| cid.clone()));
+        ids.extend(self.pool_delta_runs().map(|run| run.cid.clone()));
 
-        // Sketch
+        // Sketch, or the statistics store that replaces it
         if let Some(ref sketch) = self.sketch_ref {
             ids.push(sketch.clone());
         }
+        if let Some(ref store) = self.stats_store {
+            ids.extend(store.cids().cloned());
+        }
+        if let Some(ref store) = self.class_store {
+            ids.extend(store.cids().cloned());
+        }
 
-        // Annotation arena: forward + reverse branch CIDs.
-        // Leaves behind these branches are NOT included here — see the
-        // doc comment above and the expanded helper.
-        if let Some(ref ann) = self.annotation_index {
-            ids.push(ann.forward_branch_cid.clone());
-            ids.push(ann.reverse_branch_cid.clone());
+        if let Some(ref arena) = self.legacy_annotation_arena {
+            ids.extend(arena.branches().cloned());
+        }
+
+        // Triple-term dictionary: forward packs + both reverse trees.
+        if let Some(ref td) = self.term_dict {
+            for (_, packs) in &td.forward_packs {
+                ids.extend(packs.iter().map(|e| e.pack_cid.clone()));
+            }
+            for tree in std::iter::once(&td.reverse).chain(&td.object_reverse) {
+                ids.push(tree.branch.clone());
+                ids.extend(tree.leaves.iter().cloned());
+            }
         }
 
         ids.sort();
@@ -1291,20 +1799,28 @@ impl IndexRoot {
 // Shared arena encode/decode
 // ============================================================================
 
-fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs) {
-    // numbig
-    let mut sorted_nb = ga.numbig.clone();
-    sorted_nb.sort_by_key(|(p_id, _)| *p_id);
-    buf.extend_from_slice(&(sorted_nb.len() as u16).to_le_bytes());
-    for (p_id, cid) in &sorted_nb {
-        buf.extend_from_slice(&p_id.to_le_bytes());
-        write_cid(buf, cid);
+fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs, wide: bool) {
+    // numbig: v5 lists each arena's chunks with their entry counts; `main`'s
+    // v2 layout holds one blob per arena.
+    buf.extend_from_slice(&(ga.numbig.len() as u16).to_le_bytes());
+    for nb in &ga.numbig {
+        buf.extend_from_slice(&nb.p_id.to_le_bytes());
+        if wide {
+            buf.extend_from_slice(&(nb.chunks.len() as u32).to_le_bytes());
+            for chunk in &nb.chunks {
+                buf.extend_from_slice(&chunk.entries.to_le_bytes());
+                write_cid(buf, &chunk.cid);
+            }
+        } else {
+            let [chunk] = nb.chunks.as_slice() else {
+                panic!("main's layout holds one NumBig blob per arena");
+            };
+            write_cid(buf, &chunk.cid);
+        }
     }
     // vectors
-    let mut sorted_v = ga.vectors.clone();
-    sorted_v.sort_by_key(|v| v.p_id);
-    buf.extend_from_slice(&(sorted_v.len() as u16).to_le_bytes());
-    for vdr in &sorted_v {
+    buf.extend_from_slice(&(ga.vectors.len() as u16).to_le_bytes());
+    for vdr in &ga.vectors {
         buf.extend_from_slice(&vdr.p_id.to_le_bytes());
         write_cid(buf, &vdr.manifest);
         buf.extend_from_slice(&(vdr.shards.len() as u16).to_le_bytes());
@@ -1313,10 +1829,8 @@ fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs) {
         }
     }
     // spatial
-    let mut sorted_s = ga.spatial.clone();
-    sorted_s.sort_by_key(|s| s.p_id);
-    buf.extend_from_slice(&(sorted_s.len() as u16).to_le_bytes());
-    for sar in &sorted_s {
+    buf.extend_from_slice(&(ga.spatial.len() as u16).to_le_bytes());
+    for sar in &ga.spatial {
         buf.extend_from_slice(&sar.p_id.to_le_bytes());
         write_cid(buf, &sar.root_cid);
         write_cid(buf, &sar.manifest);
@@ -1327,25 +1841,46 @@ fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs) {
         }
     }
     // fulltext (v6 v2: adds lang_id per entry, sorted by (p_id, lang_id))
-    let mut sorted_ft = ga.fulltext.clone();
-    sorted_ft.sort_by_key(|f| (f.p_id, f.lang_id));
-    buf.extend_from_slice(&(sorted_ft.len() as u16).to_le_bytes());
-    for ftr in &sorted_ft {
+    buf.extend_from_slice(&(ga.fulltext.len() as u16).to_le_bytes());
+    for ftr in &ga.fulltext {
         buf.extend_from_slice(&ftr.p_id.to_le_bytes());
         buf.extend_from_slice(&ftr.lang_id.to_le_bytes());
         write_cid(buf, &ftr.arena_cid);
     }
 }
 
-fn read_graph_arenas_v5(data: &[u8], pos: &mut usize) -> io::Result<GraphArenaRefs> {
-    let g_id = read_u16_at(data, pos)?;
+/// A graph id or graph count: 16-bit in `main`'s v2 roots, 32-bit in v5.
+fn read_graph_width(data: &[u8], pos: &mut usize, wide: bool) -> io::Result<u32> {
+    if wide {
+        read_u32_at(data, pos)
+    } else {
+        read_u16_at(data, pos).map(u32::from)
+    }
+}
+
+fn read_graph_arenas_v5(data: &[u8], pos: &mut usize, wide: bool) -> io::Result<GraphArenaRefs> {
+    let g_id = read_graph_width(data, pos, wide)?;
     // numbig
     let nb_count = read_u16_at(data, pos)? as usize;
     let mut numbig = Vec::with_capacity(nb_count);
     for _ in 0..nb_count {
         let p_id = read_u32_at(data, pos)?;
-        let cid = read_cid(data, pos)?;
-        numbig.push((p_id, cid));
+        let chunks = if wide {
+            let chunk_count = read_u32_at(data, pos)? as usize;
+            let mut chunks = Vec::with_capacity(chunk_count.min(1024));
+            for _ in 0..chunk_count {
+                let entries = read_u32_at(data, pos)?;
+                let cid = read_cid(data, pos)?;
+                chunks.push(NumBigChunkRef { cid, entries });
+            }
+            chunks
+        } else {
+            vec![NumBigChunkRef {
+                cid: read_cid(data, pos)?,
+                entries: 0,
+            }]
+        };
+        numbig.push(NumBigArenaRef { p_id, chunks });
     }
     // vectors
     let vec_count = read_u16_at(data, pos)? as usize;
@@ -1407,11 +1942,22 @@ fn read_graph_arenas_v5(data: &[u8], pos: &mut usize) -> io::Result<GraphArenaRe
     })
 }
 
-/// Read a V2 run record (30 bytes) at the current position.
-fn read_run_record_v2(data: &[u8], pos: &mut usize) -> io::Result<RunRecordV2> {
-    ensure_bytes(data, *pos, RECORD_V2_WIRE_SIZE, "RunRecordV2")?;
-    let rec = RunRecordV2::read_run_le(data[*pos..*pos + RECORD_V2_WIRE_SIZE].try_into().unwrap());
-    *pos += RECORD_V2_WIRE_SIZE;
+/// Read a V2 run record at the current position: 34 bytes, or the 30 of a
+/// root whose artifacts store a 32-bit `o_i` (`narrow`).
+fn read_run_record_v2(data: &[u8], pos: &mut usize, narrow: bool) -> io::Result<RunRecordV2> {
+    let len = if narrow {
+        RECORD_V2_NARROW_WIRE_SIZE
+    } else {
+        RECORD_V2_WIRE_SIZE
+    };
+    ensure_bytes(data, *pos, len, "RunRecordV2")?;
+    let bytes = &data[*pos..*pos + len];
+    let rec = if narrow {
+        RunRecordV2::read_run_le_narrow(bytes.try_into().unwrap())
+    } else {
+        RunRecordV2::read_run_le(bytes.try_into().unwrap())
+    };
+    *pos += len;
     Ok(rec)
 }
 
@@ -1419,13 +1965,14 @@ fn read_run_record_v2(data: &[u8], pos: &mut usize) -> io::Result<RunRecordV2> {
 mod tests {
     use super::super::wire_helpers::{DictPackRefs, DictRefs, DictTreeRefs, PackBranchEntry};
     use super::*;
+    use crate::format::run_record::LIST_INDEX_NONE;
     use fluree_db_core::subject_id::SubjectId;
     use fluree_vocab::{rdf, xsd};
 
     /// Build a minimal IndexRoot for testing.
     fn minimal_root_v6() -> IndexRoot {
         // Create a dummy CID for dict refs
-        let dummy_cid = ContentId::from_hex_digest(
+        let dummy_cid = ContentId::from_address_digest(
             fluree_db_core::content_kind::CODEC_FLUREE_DICT_BLOB,
             &fluree_db_core::sha256_hex(b"dummy"),
         )
@@ -1485,12 +2032,17 @@ mod tests {
             prev_index: None,
             garbage: None,
             sketch_ref: None,
+            stats_store: None,
             has_annotations: false,
-            annotation_index: None,
-            had_annotation_arena: false,
+            legacy_annotation_arena: None,
+            term_dict: None,
             has_list_meta: None,
             graph_drops: Vec::new(),
             ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode::default(),
+            decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
+            pool: None,
+            class_store: None,
         }
     }
 
@@ -1500,10 +2052,14 @@ mod tests {
         let bytes = root.encode();
 
         assert_eq!(&bytes[0..4], b"FIR6");
-        assert_eq!(bytes[4], ROOT_V6_VERSION);
+        assert_eq!(bytes[4], ROOT_V6_VERSION_V5);
         assert_eq!(bytes[5], 0); // no optional sections
 
         let decoded = IndexRoot::decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.decimal_encoding(),
+            fluree_db_core::DecimalEncoding::ArenaOnly
+        );
         assert_eq!(decoded.ledger_id, "test:main");
         assert_eq!(decoded.index_t, 42);
         assert_eq!(decoded.base_t, 0);
@@ -1514,18 +2070,354 @@ mod tests {
         assert_eq!(decoded.default_graph_orders.len(), 0);
         assert_eq!(decoded.named_graphs.len(), 0);
         assert!(decoded.stats.is_none());
-        assert!(decoded.annotation_index.is_none());
+        assert!(decoded.legacy_annotation_arena.is_none());
+    }
+
+    /// An earlier alpha's v5 root carries the monolithic sketch the statistics
+    /// store replaced, or no statistics store at all: it decodes, but is not
+    /// of the format this build writes, so its ledger's next build is a full
+    /// rebuild.
+    #[test]
+    fn a_v5_root_without_a_stats_store_is_not_current() {
+        use fluree_db_core::ContentKind;
+        let mut root = minimal_root_v6();
+        assert!(
+            !is_current_format(&root.encode()),
+            "neither sketch nor store"
+        );
+        root.sketch_ref = Some(ContentId::new(ContentKind::StatsSketch, b"sketch"));
+        let bytes = root.encode();
+        assert!(!is_current_format(&bytes), "a sketch");
+        assert_eq!(
+            IndexRoot::decode(&bytes).unwrap().sketch_ref,
+            root.sketch_ref
+        );
+        root.sketch_ref = None;
+        root.stats_store = Some(StatsStoreRefs::default());
+        let bytes = root.encode();
+        assert!(is_current_format(&bytes), "an empty store");
+        assert_eq!(
+            IndexRoot::decode(&bytes).unwrap().stats_store,
+            root.stats_store
+        );
+    }
+
+    /// The statistics store references round-trip after the last other
+    /// section, and GC sees the hot object and every segment.
+    #[test]
+    fn stats_store_refs_round_trip_and_reach_gc() {
+        use fluree_db_core::ContentKind;
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let refs = StatsStoreRefs {
+            hot: Some(cid(b"hot")),
+            segments: vec![
+                crate::StatsSegmentRef {
+                    first: (0, 0),
+                    last: (811, 9),
+                    entries: 40_000,
+                    cid: cid(b"seg-0"),
+                },
+                crate::StatsSegmentRef {
+                    first: (812, 3),
+                    last: (1_500, 2),
+                    entries: 38_500,
+                    cid: cid(b"seg-1"),
+                },
+            ],
+        };
+        let mut root = minimal_root_v6();
+        root.graph_drops = vec![(
+            9,
+            fluree_db_core::GraphDrop {
+                floor: 5,
+                revived: None,
+            },
+        )];
+        root.stats_store = Some(refs.clone());
+        let bytes = root.encode();
+        let decoded = IndexRoot::decode(&bytes).unwrap();
+        assert_eq!(decoded.stats_store, Some(refs.clone()));
+        fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).expect("core metadata decode");
+        assert_eq!(decoded.graph_drops, root.graph_drops);
+        let ids = decoded.all_cas_ids();
+        for c in refs.cids() {
+            assert!(ids.contains(c), "{c} unreachable");
+        }
+
+        root.stats_store = Some(StatsStoreRefs::default());
+        let decoded = IndexRoot::decode(&root.encode()).unwrap();
+        assert_eq!(decoded.stats_store, Some(StatsStoreRefs::default()));
+
+        root.stats_store = None;
+        let decoded = IndexRoot::decode(&root.encode()).unwrap();
+        assert_eq!(decoded.stats_store, None);
+    }
+
+    /// Class tables round-trip in each placement, through both root
+    /// decoders: inline per graph; per-graph tables in the store with the
+    /// union in the stats section; both in the store, the union unknown
+    /// until read from it. The class store's objects reach GC.
+    #[test]
+    fn class_tables_round_trip_in_each_placement() {
+        use crate::format::class_store::ClassKey;
+        use crate::{ClassSegmentRef, ClassStoreRefs};
+        use fluree_db_core::index_stats::{ClassPlacement, ClassStatEntry};
+        use fluree_db_core::{ContentKind, Sid};
+        let class = |n: &str, count| ClassStatEntry {
+            class_sid: Sid::new(100, n),
+            count,
+            properties: Vec::new(),
+        };
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let refs = ClassStoreRefs {
+            hot: Some(cid(b"class-hot")),
+            segments: vec![ClassSegmentRef {
+                first: ClassKey {
+                    g_id: 0,
+                    class: Sid::new(100, "Org"),
+                },
+                last: ClassKey {
+                    g_id: 9,
+                    class: Sid::new(100, "Person"),
+                },
+                records: 2,
+                cid: cid(b"class-seg"),
+            }],
+        };
+        let union = vec![class("Org", 3), class("Person", 5)];
+        // A segment key with a name past u16 lengths reads back whole.
+        let mut refs = refs;
+        refs.segments[0].last.class = Sid::new(100, "P".repeat(70_000));
+        let mut root = minimal_root_v6();
+        root.stats_store = Some(StatsStoreRefs::default());
+
+        root.stats = Some(IndexStats {
+            flakes: 8,
+            classes: Some(union.clone()),
+            graph_classes: Some(vec![(0, union.clone().into())]),
+            class_placement: ClassPlacement::Inline,
+            ..Default::default()
+        });
+        let bytes = root.encode();
+        let stats = IndexRoot::decode(&bytes).unwrap().stats.unwrap();
+        assert_eq!(stats.class_placement, ClassPlacement::Inline);
+        assert_eq!(stats.classes.as_deref(), Some(union.as_slice()));
+        assert_eq!(stats.per_graph_classes().count(), 1);
+
+        for placement in [ClassPlacement::DetailInStore, ClassPlacement::AllInStore] {
+            root.class_store = Some(refs.clone());
+            root.stats = Some(IndexStats {
+                flakes: 8,
+                classes: Some(union.clone()),
+                graph_classes: Some(Vec::new()),
+                class_placement: placement,
+                ..Default::default()
+            });
+            let bytes = root.encode();
+            let decoded = IndexRoot::decode(&bytes).unwrap();
+            assert_eq!(decoded.class_store, Some(refs.clone()));
+            let ids = decoded.all_cas_ids();
+            for c in refs.cids() {
+                assert!(ids.contains(c), "{c} unreachable");
+            }
+            let core = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .expect("core metadata decode")
+                .stats
+                .expect("stats");
+            for stats in [decoded.stats.unwrap(), (*core).clone()] {
+                assert_eq!(stats.class_placement, placement);
+                assert_eq!(stats.per_graph_classes().count(), 0, "{placement:?}");
+                let expected = (placement == ClassPlacement::DetailInStore).then_some(&union);
+                assert_eq!(stats.classes.as_ref(), expected, "{placement:?}");
+            }
+        }
+
+        // A union known to hold no class reads back known, not unknown.
+        root.class_store = Some(refs.clone());
+        for union in [Some(Vec::new()), None] {
+            root.stats = Some(IndexStats {
+                flakes: 8,
+                classes: union.clone(),
+                graph_classes: Some(Vec::new()),
+                class_placement: ClassPlacement::DetailInStore,
+                ..Default::default()
+            });
+            let bytes = root.encode();
+            let core = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .unwrap()
+                .stats
+                .unwrap();
+            for stats in [
+                IndexRoot::decode(&bytes).unwrap().stats.unwrap(),
+                (*core).clone(),
+            ] {
+                assert_eq!(stats.classes, union, "{union:?}");
+            }
+        }
+    }
+
+    /// A root whose class placement and class store references disagree is
+    /// never encoded: it would publish class statistics no reader can reach.
+    #[test]
+    #[should_panic(expected = "disagrees with the class store references")]
+    fn a_class_placement_without_references_is_refused() {
+        let mut root = minimal_root_v6();
+        root.stats = Some(IndexStats {
+            class_placement: fluree_db_core::index_stats::ClassPlacement::DetailInStore,
+            ..Default::default()
+        });
+        root.encode();
+    }
+
+    /// Per-graph stats round-trip in either place: inline in the stats
+    /// section, or left to the statistics store, which both decoders mark.
+    #[test]
+    fn per_graph_stats_round_trip_inline_or_in_the_store() {
+        use fluree_db_core::index_stats::GraphStatsEntry;
+        let mut root = minimal_root_v6();
+        root.stats_store = Some(StatsStoreRefs::default());
+        root.stats = Some(IndexStats {
+            flakes: 3,
+            graphs: Some(vec![GraphStatsEntry {
+                g_id: 0,
+                flakes: 3,
+                size: 0,
+                properties: Default::default(),
+                classes: None,
+            }]),
+            ..Default::default()
+        });
+        let bytes = root.encode();
+        let decoded = IndexRoot::decode(&bytes).unwrap().stats.unwrap();
+        assert!(!decoded.graphs_unfilled());
+        assert_eq!(decoded.graphs.map(|g| g.len()), Some(1));
+        let snapshot = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).unwrap();
+        assert!(!snapshot.needs_graph_stats(), "inline stats need no fill");
+
+        root.stats = Some(IndexStats {
+            flakes: 3,
+            graph_classes: Some(Vec::new()),
+            ..Default::default()
+        });
+        let bytes = root.encode();
+        let decoded = IndexRoot::decode(&bytes).unwrap().stats.unwrap();
+        assert!(decoded.graphs_unfilled());
+        let snapshot = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).unwrap();
+        assert!(snapshot.needs_graph_stats(), "the store holds them");
+    }
+
+    /// The term dictionary section round-trips with both reverse trees, the
+    /// core metadata decoder walks past it, and GC sees every tree CID.
+    #[test]
+    fn fir6_round_trip_with_term_dict_trees() {
+        let cid = |tag: &[u8]| ContentId::new(fluree_db_core::ContentKind::Commit, tag);
+        let tree = |tag: &str| crate::format::wire_helpers::DictTreeRefs {
+            branch: cid(format!("{tag}-branch").as_bytes()),
+            leaves: vec![cid(format!("{tag}-leaf").as_bytes())],
+        };
+        let mut root = minimal_root_v6();
+        root.term_dict = Some(crate::format::wire_helpers::TermDictRefs {
+            forward_packs: vec![(
+                7,
+                vec![crate::format::wire_helpers::PackBranchEntry {
+                    first_id: 0,
+                    last_id: 3,
+                    pack_cid: cid(b"pack"),
+                }],
+            )],
+            reverse: tree("subject"),
+            watermarks: vec![(7, 3)],
+            term_count: 4,
+            object_reverse: Some(tree("object")),
+        });
+        let bytes = root.encode();
+        let decoded = IndexRoot::decode(&bytes).unwrap();
+        assert_eq!(decoded.term_dict, root.term_dict);
+        fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).expect("core metadata decode");
+
+        let ids = root.all_cas_ids();
+        for c in [
+            "object-branch",
+            "object-leaf",
+            "subject-branch",
+            "subject-leaf",
+        ] {
+            assert!(ids.contains(&cid(c.as_bytes())), "{c} unreachable");
+        }
+    }
+
+    /// A root written while the annotation arena existed still loads: both
+    /// decoders step over its section to the term dictionary after it, GC
+    /// still reaches the arena's branches, and re-encoding drops it.
+    #[test]
+    fn fir6_decodes_a_legacy_annotation_arena_section() {
+        #[derive(serde::Serialize)]
+        struct Section {
+            version: u8,
+            max_t: i64,
+            forward_branch_cid: ContentId,
+            reverse_branch_cid: ContentId,
+            stats: BTreeMap<&'static str, u64>,
+        }
+        let cid = |tag: &[u8]| ContentId::new(fluree_db_core::ContentKind::Commit, tag);
+        let arena = LegacyAnnotationArena {
+            forward_branch_cid: cid(b"fwd"),
+            reverse_branch_cid: cid(b"rev"),
+        };
+        let mut section = Vec::new();
+        ciborium::ser::into_writer(
+            &Section {
+                version: 1,
+                max_t: 9,
+                forward_branch_cid: arena.forward_branch_cid.clone(),
+                reverse_branch_cid: arena.reverse_branch_cid.clone(),
+                stats: BTreeMap::from([("forward_rows", 3)]),
+            },
+            &mut section,
+        )
+        .unwrap();
+
+        let mut root = minimal_root_v6();
+        root.has_annotations = true;
+        let section_at = raw(&root.encode()).len();
+        root.term_dict = Some(crate::format::wire_helpers::TermDictRefs {
+            forward_packs: vec![],
+            reverse: crate::format::wire_helpers::DictTreeRefs {
+                branch: cid(b"term-branch"),
+                leaves: vec![],
+            },
+            watermarks: vec![],
+            term_count: 0,
+            object_reverse: None,
+        });
+        let current = raw(&root.encode());
+        let mut legacy = current[..section_at].to_vec();
+        legacy[5] |= IndexRoot::FLAG_LEGACY_ANNOTATION_ARENA;
+        legacy[6] |= 1 << 0; // the retired sticky bit legacy encoders set
+        legacy.extend_from_slice(&(section.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&section);
+        legacy.extend_from_slice(&current[section_at..]);
+
+        let decoded = IndexRoot::decode(&legacy).unwrap();
+        assert_eq!(decoded.legacy_annotation_arena.as_ref(), Some(&arena));
+        assert_eq!(decoded.term_dict, root.term_dict);
+        assert!(decoded.has_annotations);
+        let snap = fluree_db_core::LedgerSnapshot::from_root_bytes(&legacy)
+            .expect("core metadata decode skips the section");
+        assert!(snap.has_annotations);
+
+        let ids = decoded.all_cas_ids();
+        assert!(arena.branches().all(|branch| ids.contains(branch)));
+
+        let reencoded = raw(&decoded.encode());
+        assert_eq!(reencoded, current, "re-encoding drops the legacy section");
     }
 
     #[test]
     fn fir6_round_trip_graph_drops() {
         use fluree_db_core::GraphDrop;
 
-        let plain = minimal_root_v6().encode();
-        assert_eq!(plain[6] & IndexRoot::FLAG_EXT_GRAPH_DROPS, 0);
-
-        let mut root = minimal_root_v6();
-        root.graph_drops = vec![
+        let drops = vec![
             (
                 0,
                 GraphDrop {
@@ -1541,90 +2433,133 @@ mod tests {
                 },
             ),
         ];
-        let bytes = root.encode();
-        assert_ne!(bytes[6] & IndexRoot::FLAG_EXT_GRAPH_DROPS, 0);
-        // The section comes last, so a decoder predating it refuses the root
-        // on its trailing-bytes check rather than skipping the drops.
-        assert_eq!(&bytes[..plain.len()][8..], &plain[8..]);
+        let plain = minimal_root_v6();
+        assert_eq!(plain.encode()[6] & IndexRoot::FLAG_EXT_GRAPH_DROPS, 0);
 
-        let decoded = IndexRoot::decode(&bytes).unwrap();
-        assert_eq!(decoded.graph_drops, root.graph_drops);
+        let mut root = minimal_root_v6();
+        root.graph_drops = drops.clone();
+        // The section comes last.
+        let (plain_raw, raw) = (plain.encode_raw(true), root.encode_raw(true));
+        assert_eq!(&raw[..plain_raw.len()][8..], &plain_raw[8..]);
 
-        let snap = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).unwrap();
-        assert!(!snap.graph_registry.visible_at(0, 6));
-        assert!(snap.graph_registry.visible_at(0, 7));
-        assert!(snap.graph_registry.is_dropped(4));
+        // Drops take bit 3 in a v5 root, beside a term dictionary, and in
+        // `main`'s v2 root, with 16-bit graph ids.
+        let mut with_term_dict = root.clone();
+        with_term_dict.term_dict = Some(crate::format::wire_helpers::TermDictRefs {
+            forward_packs: vec![],
+            reverse: crate::format::wire_helpers::DictTreeRefs {
+                branch: ContentId::new(fluree_db_core::ContentKind::Commit, b"branch"),
+                leaves: vec![],
+            },
+            watermarks: vec![],
+            term_count: 0,
+            object_reverse: None,
+        });
+        for (bytes, term_dict) in [
+            (root.encode(), false),
+            (with_term_dict.encode(), true),
+            (root.encode_main_layout(), false),
+        ] {
+            assert_ne!(bytes[6] & IndexRoot::FLAG_EXT_GRAPH_DROPS, 0);
+            assert_eq!(bytes[6] & IndexRoot::FLAG_EXT_HAS_TERM_DICT != 0, term_dict);
+
+            let decoded = IndexRoot::decode(&bytes).unwrap();
+            assert_eq!(decoded.graph_drops, drops);
+            assert_eq!(decoded.term_dict.is_some(), term_dict);
+
+            let snap = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).unwrap();
+            assert!(!snap.graph_registry.visible_at(0, 6));
+            assert!(snap.graph_registry.visible_at(0, 7));
+            assert!(snap.graph_registry.is_dropped(4));
+        }
     }
 
     #[test]
-    fn fir6_round_trip_with_annotation_index() {
+    fn snapshot_metadata_from_the_decoded_root_matches_the_metadata_decoder() {
+        use fluree_db_core::index_stats::{ClassStatEntry, GraphStatsEntry};
+        use fluree_db_core::sid::Sid;
+        use fluree_db_core::LedgerSnapshot;
+
         let mut root = minimal_root_v6();
-        let dummy_cid = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_FORWARD_BRANCH,
-            &fluree_db_core::sha256_hex(b"fwd"),
-        )
-        .unwrap();
-        let dummy_rev = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_REVERSE_BRANCH,
-            &fluree_db_core::sha256_hex(b"rev"),
-        )
-        .unwrap();
-        root.annotation_index = Some(fluree_db_core::AnnotationIndexRoot {
-            version: 1,
-            max_t: 99,
-            forward_branch_cid: dummy_cid.clone(),
-            reverse_branch_cid: dummy_rev.clone(),
-            stats: fluree_db_core::AnnotationStats {
-                forward_rows: 100,
-                reverse_rows: 100,
-                distinct_edges: 25,
-                distinct_annotations: 75,
-                ..Default::default()
-            },
+        root.base_t = 7;
+        root.graph_iris = vec!["urn:g:txn".into(), "urn:g:config".into(), "urn:g:a".into()];
+        root.subject_watermarks = vec![5, 9];
+        root.string_watermark = 11;
+        root.has_annotations = true;
+        root.has_list_meta = Some(true);
+        root.stats = Some(IndexStats {
+            graph_classes: None,
+            flakes: 3,
+            size: 30,
+            properties: None,
+            classes: None,
+            graphs: Some(vec![GraphStatsEntry {
+                g_id: 0,
+                flakes: 3,
+                size: 30,
+                properties: vec![].into(),
+                classes: Some(
+                    vec![ClassStatEntry {
+                        class_sid: Sid::new(0, "Person"),
+                        count: 2,
+                        properties: vec![],
+                    }]
+                    .into(),
+                ),
+            }]),
+            historical_since_t: Some(0),
+            links: None,
+            class_placement: Default::default(),
         });
-        // Sticky-bit contract: a populated `annotation_index` implies
-        // the seal pass set `had_annotation_arena=true`. The encoder
-        // debug-asserts the in-memory pair so a regression in the
-        // seal bookkeeping surfaces here rather than as a phantom
-        // bootstrap-eligible state on the next reindex.
-        root.had_annotation_arena = true;
-
-        // `minimal_root_v6` leaves `has_annotations = false`. The
-        // encoder must coerce the sticky bit on whenever an arena is
-        // present, so the cascade fast-path can never desynchronize
-        // from a populated arena.
-        assert!(!root.has_annotations);
+        root.schema = Some(IndexSchema {
+            t: 4,
+            ..Default::default()
+        });
+        root.prev_index = Some(BinaryPrevIndexRef {
+            t: 7,
+            id: ContentId::new(fluree_db_core::ContentKind::IndexRoot, b"replaced root"),
+        });
         let bytes = root.encode();
-        assert_ne!(bytes[5] & IndexRoot::FLAG_HAS_ANNOTATION_INDEX, 0);
-        assert_ne!(
-            bytes[5] & IndexRoot::FLAG_HAS_ANNOTATIONS,
-            0,
-            "arena present must imply sticky bit on the wire"
-        );
 
-        let decoded = IndexRoot::decode(&bytes).unwrap();
+        let view = |s: &LedgerSnapshot| {
+            let namespaces: BTreeMap<_, _> = s.namespaces().iter().collect();
+            let graphs: Vec<_> = s.graph_registry.iter_entries().collect();
+            format!(
+                "{:?}",
+                (
+                    &s.ledger_id,
+                    s.t,
+                    s.base_t,
+                    namespaces,
+                    s.ns_split_mode(),
+                    &s.stats,
+                    &s.schema,
+                    &s.subject_watermarks,
+                    s.string_watermark,
+                    graphs,
+                    s.has_annotations,
+                    s.has_list_meta,
+                )
+            )
+        };
+        let root_id = ContentId::new(fluree_db_core::ContentKind::IndexRoot, &bytes);
+        let from_bytes = LedgerSnapshot::from_root(&root_id, &bytes).unwrap();
+        let mut decoded = IndexRoot::decode(&bytes).unwrap();
+        let from_root =
+            LedgerSnapshot::new_meta(decoded.take_snapshot_metadata(&root_id).unwrap()).unwrap();
+        assert_eq!(from_root.index_root_id(), Some(&root_id));
+        assert_eq!(from_root.index_root_id(), from_bytes.index_root_id());
+        assert_eq!(view(&from_root), view(&from_bytes));
+        assert!(from_root.stats.is_some() && from_root.schema.is_some());
+        let replaced = root.prev_index.map(|prev| prev.id);
+        assert_eq!(
+            (&from_root.prev_index, &from_bytes.prev_index),
+            (&replaced, &replaced)
+        );
         assert!(
-            decoded.has_annotations,
-            "decoded sticky bit follows the encoded flag"
+            decoded.stats.is_none() && decoded.schema.is_none(),
+            "stats and schema move into the snapshot rather than being copied"
         );
-        let ann = decoded
-            .annotation_index
-            .expect("annotation_index roundtrip");
-        assert_eq!(ann.version, 1);
-        assert_eq!(ann.max_t, 99);
-        assert_eq!(ann.forward_branch_cid, dummy_cid);
-        assert_eq!(ann.reverse_branch_cid, dummy_rev);
-        assert_eq!(ann.stats.forward_rows, 100);
-        assert_eq!(ann.stats.distinct_edges, 25);
-        assert_eq!(ann.stats.distinct_annotations, 75);
-
-        // Metadata-only path (`LedgerSnapshot::from_root_bytes`) must
-        // surface the same pointer — callers that only load metadata
-        // still see the section.
-        let snap = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).unwrap();
-        assert!(snap.has_annotations, "snapshot path also sees sticky bit");
-        let snap_ann = snap.annotation_index.expect("metadata path roundtrip");
-        assert_eq!(snap_ann, ann);
     }
 
     #[test]
@@ -1669,7 +2604,7 @@ mod tests {
         );
 
         // Legacy: a zeroed extended-flags byte decodes to untracked.
-        let mut bytes_legacy = bytes_true;
+        let mut bytes_legacy = raw(&bytes_true);
         bytes_legacy[6] = 0;
         assert_eq!(
             IndexRoot::decode(&bytes_legacy).unwrap().has_list_meta,
@@ -1683,174 +2618,92 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fir6_round_trip_had_annotation_arena_sticky() {
-        // The sticky bit lives in the extended-flags byte at
-        // `data[6]` (low byte of the historically-zero `pad(2)`
-        // header field). Old encoders wrote `0u16` there, so old
-        // roots decode to `had_annotation_arena = false` —
-        // matching the "never sealed" state.
-        let mut root = minimal_root_v6();
-        assert!(
-            !root.had_annotation_arena,
-            "minimal helper starts with the bit clear"
-        );
-        let bytes_clear = root.encode();
-        assert_eq!(
-            bytes_clear[6] & IndexRoot::FLAG_EXT_HAD_ANNOTATION_ARENA,
-            0,
-            "extended-flags byte (data[6]) carries the bit; clear when had_annotation_arena=false"
-        );
-        let decoded_clear = IndexRoot::decode(&bytes_clear).unwrap();
-        assert!(!decoded_clear.had_annotation_arena);
-
-        // Flip the bit, re-encode, verify byte position + decode.
-        root.had_annotation_arena = true;
-        let bytes_set = root.encode();
-        assert_ne!(
-            bytes_set[6] & IndexRoot::FLAG_EXT_HAD_ANNOTATION_ARENA,
-            0,
-            "extended-flags byte must reflect had_annotation_arena=true"
-        );
-        let decoded_set = IndexRoot::decode(&bytes_set).unwrap();
-        assert!(decoded_set.had_annotation_arena);
-
-        // Metadata-only path (`LedgerSnapshot::from_root_bytes`)
-        // must surface the same value.
-        let snap = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes_set).unwrap();
-        assert!(
-            snap.had_annotation_arena,
-            "metadata-only decode also surfaces the sticky bit"
-        );
-
-        // Backward compat 1: an artificially-zeroed extended-flags
-        // byte on a no-arena root (simulating a pre-this-change FIR6
-        // root that never sealed an arena) decodes to
-        // `had_annotation_arena = false`, NOT a panic or
-        // unsupported-version error.
-        let mut bytes_legacy = bytes_set.clone();
-        bytes_legacy[6] = 0;
-        bytes_legacy[7] = 0;
-        let decoded_legacy = IndexRoot::decode(&bytes_legacy).unwrap();
-        assert!(
-            !decoded_legacy.had_annotation_arena,
-            "old roots with pad=0 and no arena decode to bit clear \
-             (the 'never sealed' state)"
-        );
-
-        // Backward compat 2: a pre-this-change FIR6 root that
-        // *already had an arena sealed* (annotation_index =
-        // Some(_)) has `pad = 0` on the wire because the encoder
-        // didn't know about the extended-flags byte. The decoder
-        // must coerce `had_annotation_arena = true` from the
-        // presence of `annotation_index`, otherwise a later
-        // defensive drop would land in the bootstrap-eligible
-        // state and the provider's base-index scan-fallback could
-        // re-seal from a live-only scan, losing the dropped
-        // arena's history.
-        let dummy_fwd = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_FORWARD_BRANCH,
-            &fluree_db_core::sha256_hex(b"fwd"),
-        )
-        .unwrap();
-        let dummy_rev = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_REVERSE_BRANCH,
-            &fluree_db_core::sha256_hex(b"rev"),
-        )
-        .unwrap();
-        let mut root_with_arena = minimal_root_v6();
-        root_with_arena.annotation_index = Some(fluree_db_core::AnnotationIndexRoot {
-            version: 1,
-            max_t: 7,
-            forward_branch_cid: dummy_fwd,
-            reverse_branch_cid: dummy_rev,
-            stats: fluree_db_core::AnnotationStats::default(),
-        });
-        // Set the sticky bit true (matches the in-memory invariant
-        // enforced by `encode()`'s `debug_assert!`) so the encode
-        // call succeeds; we then forcibly zero the extended-flags
-        // bytes to simulate a pre-this-change encoder that wrote
-        // `pad = 0` on the wire even when an arena was sealed.
-        // What's actually under test here is the *decoder's*
-        // legacy-byte coercion, not the encoder.
-        root_with_arena.had_annotation_arena = true;
-        let mut bytes_legacy_with_arena = root_with_arena.encode();
-        bytes_legacy_with_arena[6] = 0;
-        bytes_legacy_with_arena[7] = 0;
-        let decoded = IndexRoot::decode(&bytes_legacy_with_arena).unwrap();
-        assert!(
-            decoded.had_annotation_arena,
-            "legacy root with annotation_index=Some + pad=0 must coerce \
-             had_annotation_arena=true on decode (otherwise a later \
-             defensive drop would silently re-enable provider bootstrap)"
-        );
-        let snap_legacy =
-            fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes_legacy_with_arena).unwrap();
-        assert!(
-            snap_legacy.had_annotation_arena,
-            "metadata-only decode applies the same coercion"
-        );
-    }
-
-    // debug_assert!-only invariant: not compiled in release/`bench` profile
-    // builds (where bench-gate runs the unit tests), so gate on debug_assertions
-    // — otherwise `#[should_panic]` fails because the assert is stripped.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "had_annotation_arena=false with annotation_index=Some")]
-    fn fir6_encoder_debug_asserts_sticky_bit_when_arena_present() {
-        // The in-memory contract is now the source of truth: an
-        // `IndexRoot` with `annotation_index = Some(_)` must also
-        // carry `had_annotation_arena = true`. `encode()` debug-
-        // asserts the invariant so a regression in seal/drop
-        // bookkeeping fails fast in dev/CI rather than relying on
-        // the wire-format coercion to paper over it at release
-        // time.
-        //
-        // The encoder's `|| self.annotation_index.is_some()`
-        // coercion (around line 633) is retained as a release-build
-        // safety net — if `debug_assertions = false` and a caller
-        // somehow violates the invariant anyway, the wire bit is
-        // still forced on, preserving correct
-        // bootstrap-vs-defensive-drop semantics on the next
-        // reindex.
-        let dummy_fwd = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_FORWARD_BRANCH,
-            &fluree_db_core::sha256_hex(b"fwd"),
-        )
-        .unwrap();
-        let dummy_rev = fluree_db_core::ContentId::from_hex_digest(
-            fluree_db_core::CODEC_FLUREE_ANNOTATION_REVERSE_BRANCH,
-            &fluree_db_core::sha256_hex(b"rev"),
-        )
-        .unwrap();
-        let mut root = minimal_root_v6();
-        root.annotation_index = Some(fluree_db_core::AnnotationIndexRoot {
-            version: 1,
-            max_t: 7,
-            forward_branch_cid: dummy_fwd,
-            reverse_branch_cid: dummy_rev,
-            stats: fluree_db_core::AnnotationStats::default(),
-        });
-        // Deliberately leave the sticky bit clear: the debug_assert
-        // in `encode()` must fire.
-        root.had_annotation_arena = false;
-        let _ = root.encode();
+    /// The uncompressed encoding, the layout roots had before compression.
+    fn raw(bytes: &[u8]) -> Vec<u8> {
+        fluree_db_core::fir6_frame::inflate(bytes)
+            .unwrap()
+            .into_owned()
     }
 
     #[test]
     fn fir6_rejects_trailing_bytes() {
         // A future format extension that appended bytes after the
-        // annotation section must not silently load on this build.
+        // last section must not silently load on this build.
         // Both decode paths reject the stray byte explicitly.
         let bytes = minimal_root_v6().encode();
-        let mut tampered = bytes.clone();
+        let mut tampered = raw(&bytes);
         tampered.push(0xff);
         let err = IndexRoot::decode(&tampered).expect_err("trailing byte must be rejected");
         assert!(err.to_string().contains("trailing bytes"), "got: {err}");
         let err = fluree_db_core::LedgerSnapshot::from_root_bytes(&tampered)
             .expect_err("metadata path must reject trailing bytes too");
         assert!(err.to_string().contains("trailing bytes"), "got: {err}");
+
+        // After the compressed body, too.
+        let mut tampered = bytes;
+        tampered.push(0xff);
+        assert!(IndexRoot::decode(&tampered).is_err());
+        assert!(fluree_db_core::LedgerSnapshot::from_root_bytes(&tampered).is_err());
+    }
+
+    #[test]
+    fn fir6_decimal_encoding_version_round_trip() {
+        use fluree_db_core::DecimalEncoding;
+
+        // Every root is written v5; the decimal policy is a flag on it.
+        for encoding in [DecimalEncoding::ArenaOnly, DecimalEncoding::InlineWhenFits] {
+            let mut root = minimal_root_v6();
+            root.decimal_encoding = encoding;
+            let bytes = root.encode();
+            assert_eq!(bytes[4], ROOT_V6_VERSION_V5);
+            assert_ne!(
+                bytes[6] & fluree_db_core::fir6_frame::FLAG_EXT_COMPRESSED,
+                0
+            );
+            assert_eq!(
+                IndexRoot::decode(&bytes).unwrap().decimal_encoding(),
+                encoding
+            );
+        }
+    }
+
+    /// A `main` (v2) root decodes, arena-only, so a `main` ledger upgrades on
+    /// its first index.
+    #[test]
+    fn fir6_reads_a_main_root() {
+        let mut root = minimal_root_v6();
+        root.named_graphs = vec![NamedGraphRouting {
+            g_id: 7,
+            orders: vec![(
+                RunSortOrder::Spot,
+                ContentId::from_address_digest(
+                    fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
+                    &fluree_db_core::sha256_hex(b"main-branch"),
+                )
+                .unwrap(),
+            )],
+        }];
+        let main_root = root.encode_main_layout();
+        assert_eq!(main_root[4], ROOT_V6_VERSION);
+        let decoded = IndexRoot::decode(&main_root).unwrap();
+        assert_eq!(decoded.named_graphs.len(), 1);
+        assert_eq!(decoded.named_graphs[0].g_id, 7);
+        assert_eq!(decoded.named_graphs[0].orders, root.named_graphs[0].orders);
+        fluree_db_core::LedgerSnapshot::from_root_bytes(&main_root)
+            .expect("core's metadata decode reads main's layout");
+        assert_eq!(
+            decoded.decimal_encoding(),
+            fluree_db_core::DecimalEncoding::ArenaOnly
+        );
+        assert_eq!(decoded.index_t, minimal_root_v6().index_t);
+    }
+
+    #[test]
+    fn fir6_unknown_version_refused() {
+        let mut bytes = minimal_root_v6().encode();
+        bytes[4] = 99; // neither v2 nor v3
+        let err = IndexRoot::decode(&bytes).unwrap_err();
+        assert!(err.to_string().contains("unsupported version"));
     }
 
     #[test]
@@ -1858,12 +2711,12 @@ mod tests {
         let mut root = minimal_root_v6();
 
         // Create dummy leaf entries for the default graph
-        let dummy_cid = ContentId::from_hex_digest(
+        let dummy_cid = ContentId::from_address_digest(
             fluree_db_core::content_kind::CODEC_FLUREE_INDEX_LEAF,
             &fluree_db_core::sha256_hex(b"leaf1"),
         )
         .unwrap();
-        let sidecar_cid = ContentId::from_hex_digest(
+        let sidecar_cid = ContentId::from_address_digest(
             fluree_db_core::content_kind::CODEC_FLUREE_HISTORY_SIDECAR,
             &fluree_db_core::sha256_hex(b"sidecar1"),
         )
@@ -1875,7 +2728,7 @@ mod tests {
                 o_key: 100,
                 p_id: 2,
                 t: 1,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 o_type: OType::XSD_INTEGER.as_u16(),
                 g_id: 0,
             },
@@ -1884,7 +2737,7 @@ mod tests {
                 o_key: 500,
                 p_id: 5,
                 t: 1,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 o_type: OType::XSD_STRING.as_u16(),
                 g_id: 0,
             },
@@ -1922,11 +2775,81 @@ mod tests {
             .is_some());
     }
 
+    /// The pool section round-trips, its branches are reachable for GC, and
+    /// core's metadata-only parser skips it to read the stats behind it.
+    #[test]
+    fn fir6_round_trip_with_pool() {
+        let cid = |tag: &[u8]| {
+            ContentId::from_address_digest(
+                fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
+                &fluree_db_core::sha256_hex(tag),
+            )
+            .unwrap()
+        };
+        let mut root = minimal_root_v6();
+        root.decimal_encoding = fluree_db_core::DecimalEncoding::InlineWhenFits;
+        root.pool = Some(PoolRouting {
+            members: vec![
+                PoolMember::new(3),
+                PoolMember {
+                    g_id: 4,
+                    rows: 17,
+                    history: 9,
+                },
+                PoolMember::new(70),
+            ],
+            orders: RunSortOrder::pool_build_orders()
+                .iter()
+                .map(|&o| (o, cid(o.dir_name().as_bytes())))
+                .collect(),
+            deltas: vec![(
+                RunSortOrder::PostG,
+                vec![
+                    PoolDeltaRun {
+                        cid: cid(b"post-run-1"),
+                        events: 12,
+                    },
+                    PoolDeltaRun {
+                        cid: cid(b"post-run-2"),
+                        events: 3,
+                    },
+                ],
+            )],
+        });
+        root.stats = Some(IndexStats {
+            flakes: 42,
+            ..Default::default()
+        });
+
+        let bytes = root.encode();
+        let decoded = IndexRoot::decode(&bytes).unwrap();
+        let pool = decoded.pool.as_ref().expect("pool decodes");
+        assert_eq!(pool, root.pool.as_ref().unwrap());
+        assert!(pool.contains(70) && !pool.contains(5));
+        assert_eq!(pool.member(4).map(|m| (m.rows, m.history)), Some((17, 9)));
+        assert_eq!(pool.delta(RunSortOrder::PostG).len(), 2);
+        assert!(pool.delta(RunSortOrder::OpstG).is_empty());
+        assert_eq!(decoded.stats.as_ref().unwrap().flakes, 42);
+
+        let ids = root.all_cas_ids();
+        for &o in RunSortOrder::pool_build_orders() {
+            assert!(
+                ids.contains(&cid(o.dir_name().as_bytes())),
+                "{o:?} unreachable"
+            );
+        }
+        assert!(ids.contains(&cid(b"post-run-1")) && ids.contains(&cid(b"post-run-2")));
+
+        let snap =
+            fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes).expect("core metadata decode");
+        assert_eq!(snap.stats.as_ref().map(|s| s.flakes), Some(42));
+    }
+
     #[test]
     fn fir6_round_trip_with_named_graphs() {
         let mut root = minimal_root_v6();
 
-        let branch_cid = ContentId::from_hex_digest(
+        let branch_cid = ContentId::from_address_digest(
             fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
             &fluree_db_core::sha256_hex(b"branch1"),
         )
@@ -1946,6 +2869,114 @@ mod tests {
         assert_eq!(decoded.named_graphs.len(), 1);
         assert_eq!(decoded.named_graphs[0].g_id, 1);
         assert_eq!(decoded.named_graphs[0].orders.len(), 2);
+    }
+
+    /// The writer writes a root's lists as they stand, so `encode` orders a
+    /// copy of one a builder left out of order: the bytes are the same either
+    /// way, and `encode_canonical` leaves the root as decoding them gives.
+    #[test]
+    fn lists_encode_in_one_order_whatever_order_a_builder_left() {
+        use super::super::wire_helpers::{
+            FulltextArenaRef, NumBigArenaRef, NumBigChunkRef, TermDictRefs,
+        };
+        let cid = |tag: &str| ContentId::new(fluree_db_core::ContentKind::Commit, tag.as_bytes());
+        let pack = |tag: &str| PackBranchEntry {
+            first_id: 0,
+            last_id: 1,
+            pack_cid: cid(tag),
+        };
+        let fulltext = |p_id, lang_id| FulltextArenaRef {
+            p_id,
+            lang_id,
+            arena_cid: cid(&format!("ft-{p_id}-{lang_id}")),
+        };
+        let numbig = |p_id| NumBigArenaRef {
+            p_id,
+            chunks: vec![NumBigChunkRef {
+                cid: cid(&format!("nb-{p_id}")),
+                entries: 1,
+            }],
+        };
+        let mut root = minimal_root_v6();
+        root.decimal_encoding = fluree_db_core::DecimalEncoding::InlineWhenFits;
+        root.graph_arenas = [7, 2]
+            .into_iter()
+            .map(|g_id| GraphArenaRefs {
+                g_id,
+                numbig: vec![numbig(9), numbig(4)],
+                vectors: Vec::new(),
+                spatial: Vec::new(),
+                fulltext: vec![fulltext(5, 2), fulltext(5, 1), fulltext(3, 9)],
+            })
+            .collect();
+        root.default_graph_orders = [RunSortOrder::Post, RunSortOrder::Spot]
+            .into_iter()
+            .map(|order| DefaultGraphOrder {
+                order,
+                leaves: Vec::new(),
+            })
+            .collect();
+        root.named_graphs = [3, 1]
+            .into_iter()
+            .map(|g_id| NamedGraphRouting {
+                g_id,
+                orders: vec![
+                    (RunSortOrder::Post, cid(&format!("{g_id}-post"))),
+                    (RunSortOrder::Spot, cid(&format!("{g_id}-spot"))),
+                ],
+            })
+            .collect();
+        root.pool = Some(PoolRouting {
+            members: vec![PoolMember::new(70), PoolMember::new(3)],
+            orders: RunSortOrder::pool_build_orders()
+                .iter()
+                .rev()
+                .map(|&o| (o, cid(o.dir_name())))
+                .collect(),
+            deltas: vec![
+                (
+                    RunSortOrder::PostG,
+                    vec![PoolDeltaRun {
+                        cid: cid("post-run"),
+                        events: 2,
+                    }],
+                ),
+                (RunSortOrder::OpstG, Vec::new()),
+                (
+                    RunSortOrder::SpotG,
+                    vec![PoolDeltaRun {
+                        cid: cid("spot-run"),
+                        events: 1,
+                    }],
+                ),
+            ],
+        });
+        root.dict_refs.forward_packs.subject_fwd_ns_packs =
+            vec![(12, vec![pack("ns12")]), (3, vec![pack("ns3")])];
+        root.term_dict = Some(TermDictRefs {
+            forward_packs: vec![(8, vec![pack("t8")]), (2, vec![pack("t2")])],
+            reverse: DictTreeRefs {
+                branch: cid("term-branch"),
+                leaves: vec![cid("term-leaf")],
+            },
+            watermarks: vec![(8, 1), (2, 1)],
+            term_count: 4,
+            object_reverse: None,
+        });
+
+        let mut ordered = root.clone();
+        ordered.order_lists();
+        assert!(!root.lists_in_order() && ordered.lists_in_order());
+        let bytes = root.encode();
+        assert_eq!(bytes, ordered.encode());
+
+        let mut kept = root.clone();
+        assert_eq!(kept.encode_canonical(), bytes);
+        assert_eq!(
+            format!("{:?}", IndexRoot::decode(&bytes).unwrap()),
+            format!("{kept:?}"),
+            "the root a build keeps is what a reader decodes"
+        );
     }
 
     #[test]
@@ -1976,8 +3007,8 @@ mod tests {
     #[test]
     fn o_type_table_built_in() {
         let table = IndexRoot::build_o_type_table(&[], &[]);
-        // Should contain all 31 embedded + 13 Fluree = 44 entries.
-        assert_eq!(table.len(), 44);
+        // Should contain all 32 embedded + 21 Fluree = 53 entries.
+        assert_eq!(table.len(), 53);
 
         // Spot-check a few entries.
         let int_entry = table
@@ -2001,13 +3032,21 @@ mod tests {
             .unwrap();
         assert_eq!(ref_entry.decode_kind, DecodeKind::IriRef);
         assert_eq!(ref_entry.dict_family, Some(DictFamily::SubjectDict));
+
+        let big_entry = table
+            .iter()
+            .find(|e| e.o_type == OType::NUM_BIG_UNSIGNED_LONG.as_u16())
+            .unwrap();
+        assert_eq!(big_entry.decode_kind, DecodeKind::NumBigArena);
+        assert_eq!(big_entry.datatype_iri.as_deref(), Some(xsd::UNSIGNED_LONG));
+        assert_eq!(big_entry.dict_family, Some(DictFamily::NumBigArena));
     }
 
     #[test]
     fn o_type_table_with_langs() {
         let table = IndexRoot::build_o_type_table(&[], &["en".to_string(), "fr".to_string()]);
-        // 44 built-in + 2 langString = 46.
-        assert_eq!(table.len(), 46);
+        // 53 built-in + 2 langString = 55.
+        assert_eq!(table.len(), 55);
 
         // lang_id is 1-based: first tag "en" gets lang_id=1
         let en_entry = table
@@ -2021,8 +3060,8 @@ mod tests {
     #[test]
     fn o_type_table_with_custom_types() {
         let table = IndexRoot::build_o_type_table(&["http://example.org/myType".to_string()], &[]);
-        // 44 built-in + 1 customer = 45.
-        assert_eq!(table.len(), 45);
+        // 53 built-in + 1 customer = 54.
+        assert_eq!(table.len(), 54);
 
         let custom = table.last().unwrap();
         assert!(OType::from_u16(custom.o_type).is_customer_datatype());
@@ -2081,12 +3120,9 @@ mod tests {
             orders: vec![(RunSortOrder::Spot, branch_cid.clone())],
         }];
         root.sketch_ref = Some(sketch_cid.clone());
-        root.annotation_index = Some(fluree_db_core::AnnotationIndexRoot {
-            version: 1,
-            max_t: 0,
+        root.legacy_annotation_arena = Some(LegacyAnnotationArena {
             forward_branch_cid: ann_fwd_cid.clone(),
             reverse_branch_cid: ann_rev_cid.clone(),
-            stats: fluree_db_core::AnnotationStats::default(),
         });
 
         let ids = root.all_cas_ids();
@@ -2100,7 +3136,7 @@ mod tests {
         assert!(ids.contains(&branch_cid), "missing branch_cid");
         // Sketch present
         assert!(ids.contains(&sketch_cid), "missing sketch_cid");
-        // Annotation arena branch CIDs present (leaves behind them are not).
+        // Legacy arena branch CIDs present (leaves behind them are not).
         assert!(
             ids.contains(&ann_fwd_cid),
             "missing annotation forward branch CID"
@@ -2120,5 +3156,50 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(ids.len(), sorted.len(), "all_cas_ids has duplicates");
+    }
+
+    /// A `main`-layout root's default-graph leaf keys hold a 32-bit `o_i`:
+    /// both decoders read them, and the root is of an earlier format, so its
+    /// ledger's next build is a full rebuild. A root this build writes is of
+    /// the current format.
+    #[test]
+    fn a_main_layout_root_reads_its_narrow_keys_and_is_an_earlier_format() {
+        use super::super::branch::LeafEntry;
+        let key = |s_id: u64, o_i: u64| RunRecordV2 {
+            s_id: fluree_db_core::subject_id::SubjectId(s_id),
+            o_key: 9,
+            p_id: 2,
+            t: 1,
+            o_i,
+            o_type: 5,
+            g_id: 0,
+        };
+        let mut root = minimal_root_v6();
+        root.default_graph_orders = vec![DefaultGraphOrder {
+            order: RunSortOrder::Spot,
+            leaves: vec![LeafEntry {
+                first_key: key(1, LIST_INDEX_NONE),
+                last_key: key(8, 3),
+                row_count: 8,
+                leaf_cid: ContentId::from_address_digest(
+                    fluree_db_core::content_kind::CODEC_FLUREE_INDEX_LEAF,
+                    &fluree_db_core::sha256_hex(b"main-leaf"),
+                )
+                .unwrap(),
+                sidecar_cid: None,
+            }],
+        }];
+        let main_layout = root.encode_main_layout();
+        root.stats_store = Some(StatsStoreRefs::default());
+        for (bytes, current) in [(main_layout, false), (root.encode(), true)] {
+            assert_eq!(is_current_format(&bytes), current);
+            let decoded = IndexRoot::decode(&bytes).unwrap();
+            let leaf = &decoded.default_graph_orders[0].leaves[0];
+            assert_eq!(leaf.first_key.o_i, LIST_INDEX_NONE);
+            assert_eq!(leaf.last_key.o_i, 3);
+            assert_eq!(leaf.last_key.s_id.as_u64(), 8);
+            fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .expect("core's metadata decode skips the keys at the root's width");
+        }
     }
 }

@@ -4,6 +4,7 @@
 //! This is separate from local ledger state which may lag behind.
 
 use fluree_db_api::LedgerId;
+use fluree_db_core::InstanceId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -14,10 +15,15 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone)]
 pub struct RemoteLedgerWatermark {
     pub ledger_id: String,
+    /// The ledger the heads belong to; heads of another are not comparable.
+    pub instance: Option<InstanceId>,
     pub commit_t: i64,
     pub index_t: i64,
     pub commit_head_id: Option<String>,
     pub index_head_id: Option<String>,
+    /// The branch's index head count naming `index_head_id`; `0` when the
+    /// server does not count.
+    pub index_seq: u64,
     pub last_updated: Instant,
 }
 
@@ -126,7 +132,8 @@ impl PeerState {
     /// Record the transaction server's latest record for a ledger, returning
     /// whether it changed. The stream is authoritative, so a record that
     /// moves the watermark back (a rebase lowers a branch's head or index)
-    /// replaces it too.
+    /// replaces it too, as does one of a ledger created under the name
+    /// since, at whatever `t` it starts.
     pub async fn update_ledger(
         &self,
         ledger_id: &LedgerId,
@@ -134,6 +141,7 @@ impl PeerState {
         index_t: i64,
         commit_head_id: Option<String>,
         index_head_id: Option<String>,
+        instance: Option<InstanceId>,
     ) -> bool {
         self.update_ledger_in(
             self.epoch(),
@@ -142,12 +150,15 @@ impl PeerState {
             index_t,
             commit_head_id,
             index_head_id,
+            0,
+            instance,
         )
         .await
     }
 
     /// [`Self::update_ledger`] for a record received in connection `epoch`:
     /// nothing is set once the watermarks were cleared for a later one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_ledger_in(
         &self,
         epoch: u64,
@@ -156,6 +167,8 @@ impl PeerState {
         index_t: i64,
         commit_head_id: Option<String>,
         index_head_id: Option<String>,
+        index_seq: u64,
+        instance: Option<InstanceId>,
     ) -> bool {
         let mut ledgers = self.ledgers.write().await;
         if self.epoch() != epoch {
@@ -163,10 +176,12 @@ impl PeerState {
         }
 
         let changed = ledgers.get(ledger_id).is_none_or(|existing| {
-            existing.commit_t != commit_t
+            existing.instance != instance
+                || existing.commit_t != commit_t
                 || existing.index_t != index_t
                 || existing.commit_head_id != commit_head_id
                 || existing.index_head_id != index_head_id
+                || existing.index_seq != index_seq
         });
 
         if changed {
@@ -174,10 +189,12 @@ impl PeerState {
                 ledger_id.clone(),
                 RemoteLedgerWatermark {
                     ledger_id: ledger_id.to_string(),
+                    instance,
                     commit_t,
                     index_t,
                     commit_head_id,
                     index_head_id,
+                    index_seq,
                     last_updated: Instant::now(),
                 },
             );
@@ -187,28 +204,51 @@ impl PeerState {
     }
 
     /// Remove ledger (on retraction)
-    pub async fn remove_ledger(&self, ledger_id: &LedgerId) {
-        self.ledgers.write().await.remove(ledger_id);
+    ///
+    /// Given the `instance` the retracted branch belonged to, a watermark of
+    /// another ledger under the name is kept, and `false` returned: the
+    /// retraction is older than that ledger and does not apply to it.
+    pub async fn remove_ledger(&self, ledger_id: &LedgerId, instance: Option<&InstanceId>) -> bool {
+        let mut ledgers = self.ledgers.write().await;
+        if Self::holds_another(&ledgers, ledger_id, instance) {
+            return false;
+        }
+        ledgers.remove(ledger_id);
+        true
     }
 
-    /// Apply a retraction received in connection `epoch`: remove the
-    /// ledger's watermark and run `evict`, holding the watermarks throughout
-    /// so a reconnect cannot clear them in between. Once they were cleared
-    /// for a later connection, nothing is done: that connection's records
-    /// say whether the ledger exists. Returns whether it was applied.
+    /// Apply a retraction received in connection `epoch`, of the ledger
+    /// `instance` if the server named one: remove the ledger's watermark and
+    /// run `evict`, holding the watermarks throughout so a reconnect cannot
+    /// clear them in between. Once they were cleared for a later connection,
+    /// nothing is done: that connection's records say whether the ledger
+    /// exists. Nor is anything done when the watermark is of another ledger
+    /// under the name, created since. Returns whether it was applied.
     pub async fn retract_ledger_in(
         &self,
         epoch: u64,
         ledger_id: &LedgerId,
+        instance: Option<&InstanceId>,
         evict: impl std::future::Future<Output = ()>,
     ) -> bool {
         let mut ledgers = self.ledgers.write().await;
-        if self.epoch() != epoch {
+        if self.epoch() != epoch || Self::holds_another(&ledgers, ledger_id, instance) {
             return false;
         }
         ledgers.remove(ledger_id);
         evict.await;
         true
+    }
+
+    /// Whether the watermark held for `ledger_id` is of another ledger than
+    /// `instance`. Either side naming none matches.
+    fn holds_another(
+        ledgers: &HashMap<LedgerId, RemoteLedgerWatermark>,
+        ledger_id: &LedgerId,
+        instance: Option<&InstanceId>,
+    ) -> bool {
+        let held = ledgers.get(ledger_id).and_then(|w| w.instance.as_ref());
+        matches!((instance, held), (Some(a), Some(b)) if a != b)
     }
 
     /// Update graph source watermark from SSE event (returns true if changed)
@@ -341,6 +381,8 @@ impl fluree_db_api::FreshnessSource for PeerState {
                 .index_head_id
                 .as_deref()
                 .and_then(|s| s.parse::<fluree_db_core::ContentId>().ok()),
+            index_seq: w.index_seq,
+            instance: w.instance.clone(),
             updated_at: w.last_updated,
         })
     }
@@ -365,6 +407,7 @@ mod tests {
                 3,
                 Some("commit-cid:5".to_string()),
                 Some("index-cid:3".to_string()),
+                None,
             )
             .await;
 
@@ -375,18 +418,37 @@ mod tests {
         assert_eq!(ledger.index_t, 3);
     }
 
+    /// A ledger created under the name since starts over at a lower t, and
+    /// its watermark replaces the old one's.
+    #[tokio::test]
+    async fn a_ledger_created_under_the_name_replaces_the_watermark() {
+        let state = PeerState::new();
+        let old = InstanceId::parse("01JB8ZK4X5Y6Z7A8B9C0D1E2F3").unwrap();
+        let new = InstanceId::parse("01JC2QW7X5Y6Z7A8B9C0D1E2F3").unwrap();
+        state
+            .update_ledger(&id("books:main"), 50, 40, None, None, Some(old))
+            .await;
+        assert!(
+            state
+                .update_ledger(&id("books:main"), 2, 0, None, None, Some(new.clone()))
+                .await
+        );
+        let ledger = state.get_remote_ledger(&id("books:main")).await.unwrap();
+        assert_eq!((ledger.commit_t, ledger.instance), (2, Some(new)));
+    }
+
     #[tokio::test]
     async fn test_ledger_update_no_change() {
         let state = PeerState::new();
 
         // Initial update
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
 
         // Same watermarks - no change
         let changed = state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
         assert!(!changed);
     }
@@ -396,12 +458,12 @@ mod tests {
         let state = PeerState::new();
 
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
 
         // Higher commit_t
         let changed = state
-            .update_ledger(&id("books:main"), 6, 3, None, None)
+            .update_ledger(&id("books:main"), 6, 3, None, None, None)
             .await;
         assert!(changed);
 
@@ -414,17 +476,32 @@ mod tests {
         let state = PeerState::new();
 
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
 
         // Higher index_t
         let changed = state
-            .update_ledger(&id("books:main"), 5, 5, None, None)
+            .update_ledger(&id("books:main"), 5, 5, None, None, None)
             .await;
         assert!(changed);
 
         let ledger = state.get_remote_ledger(&id("books:main")).await.unwrap();
         assert_eq!(ledger.index_t, 5);
+
+        // Another root at the same index_t (compaction, reindex)
+        let root = || Some("index-5-compacted".to_string());
+        assert!(
+            state
+                .update_ledger(&id("books:main"), 5, 5, None, root(), None)
+                .await
+        );
+        assert!(
+            !state
+                .update_ledger(&id("books:main"), 5, 5, None, root(), None)
+                .await
+        );
+        let ledger = state.get_remote_ledger(&id("books:main")).await.unwrap();
+        assert_eq!(ledger.index_head_id, root());
     }
 
     /// A rebase lowers a branch's index: the watermark follows it down, or
@@ -434,11 +511,18 @@ mod tests {
         let state = PeerState::new();
         let head = Some("head".to_string());
         state
-            .update_ledger(&id("books:main"), 5, 5, head.clone(), Some("index".into()))
+            .update_ledger(
+                &id("books:main"),
+                5,
+                5,
+                head.clone(),
+                Some("index".into()),
+                None,
+            )
             .await;
         assert!(
             state
-                .update_ledger(&id("books:main"), 5, 0, head, None)
+                .update_ledger(&id("books:main"), 5, 0, head, None, None)
                 .await
         );
         let ledger = state.get_remote_ledger(&id("books:main")).await.unwrap();
@@ -454,7 +538,7 @@ mod tests {
     async fn test_check_ledger_freshness_no() {
         let state = PeerState::new();
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
 
         let result = state.check_ledger_freshness(&id("books:main"), 3).await;
@@ -465,7 +549,7 @@ mod tests {
     async fn test_check_ledger_freshness_yes() {
         let state = PeerState::new();
         state
-            .update_ledger(&id("books:main"), 5, 5, None, None)
+            .update_ledger(&id("books:main"), 5, 5, None, None, None)
             .await;
 
         let result = state.check_ledger_freshness(&id("books:main"), 3).await;
@@ -494,11 +578,11 @@ mod tests {
     async fn test_remove_ledger() {
         let state = PeerState::new();
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
         assert!(state.get_remote_ledger(&id("books:main")).await.is_some());
 
-        state.remove_ledger(&id("books:main")).await;
+        assert!(state.remove_ledger(&id("books:main"), None).await);
         assert!(state.get_remote_ledger(&id("books:main")).await.is_none());
     }
 
@@ -506,7 +590,7 @@ mod tests {
     async fn test_clear() {
         let state = PeerState::new();
         state
-            .update_ledger(&id("books:main"), 5, 3, None, None)
+            .update_ledger(&id("books:main"), 5, 3, None, None, None)
             .await;
         state
             .update_graph_source(&id("search:main"), 2, "abc123".to_string(), None)

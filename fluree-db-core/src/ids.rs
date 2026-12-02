@@ -66,11 +66,12 @@ impl fmt::Display for RuntimePredicateId {
 // GraphId
 // ---------------------------------------------------------------------------
 
-/// Graph dictionary ID (u16).
+/// Graph dictionary ID (u32).
 ///
 /// 0 = default graph, 1 = txn-meta. Named-graph dict indices start at 2.
-/// Using a type alias keeps a single definition for easy future changes.
-pub type GraphId = u16;
+/// v5 formats persist it at 32 bits, or block-local width where a column
+/// holds many; `main`'s v2 roots hold 16-bit ids, widened on read.
+pub type GraphId = u32;
 
 /// The graph a literal names when it holds no per-graph arena handle.
 ///
@@ -296,6 +297,10 @@ impl DatatypeDictId {
     /// A custom datatype is persisted as `OType::customer_datatype(id)`,
     /// whose payload is 14 bits wide.
     pub const MAX: u16 = crate::o_type::OType::MAX_PAYLOAD;
+    /// Not a datatype: the id a by-value NumBig `EncodedLit` (a `main` root's
+    /// `OType::NUM_BIG_OVERFLOW` row) carries, whose datatype is read from
+    /// its decoded value. Past [`Self::MAX`], so no stored datatype has it.
+    pub const NUM_BIG_BY_VALUE: Self = Self(u16::MAX);
 
     /// Convert a datatype dictionary ID to a `DatatypeDictId`.
     ///

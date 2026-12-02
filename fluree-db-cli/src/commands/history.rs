@@ -16,7 +16,6 @@ pub async fn run(
     format_str: &str,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    direct: bool,
 ) -> CliResult<()> {
     let alias = context::resolve_ledger(ledger, dirs)?;
 
@@ -61,12 +60,10 @@ pub async fn run(
         return result;
     }
 
-    if !direct {
-        if let Some(client) = context::try_server_route_client(dirs) {
-            let result = run_remote(&alias, &ledger_id, &query, output_format, &client).await;
-            context::persist_refreshed_tokens(&client, context::LOCAL_SERVER_REMOTE, dirs).await;
-            return result;
-        }
+    if let Some(client) = context::local_server_client(dirs) {
+        let result = run_remote(&alias, &ledger_id, &query, output_format, &client).await;
+        context::persist_refreshed_tokens(&client, context::LOCAL_SERVER_REMOTE, dirs).await;
+        return result;
     }
 
     // Local path: tracked ledgers have no commit chain, so history can't run.
@@ -266,7 +263,7 @@ impl<'a> HistoryRow<'a> {
 }
 
 fn format_history_table(json: &serde_json::Value) -> CliResult<String> {
-    use comfy_table::{ContentArrangement, Table};
+    use comfy_table::ContentArrangement;
 
     let arr = match json.as_array() {
         Some(a) => a,
@@ -277,7 +274,7 @@ fn format_history_table(json: &serde_json::Value) -> CliResult<String> {
         return Ok("(no history found)".to_string());
     }
 
-    let mut table = Table::new();
+    let mut table = crate::output::new_table();
     table.set_content_arrangement(ContentArrangement::Dynamic);
 
     // Determine columns from first row: the predicate is projected only when

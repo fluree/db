@@ -9,15 +9,16 @@
 //!
 //! 1. Root type: `IndexRoot` (shared `DictRefs` for dict trees)
 //! 2. Output records: `Vec<RunRecordV2>` + `Vec<u8>` (parallel ops)
-//! 3. `OTypeRegistry` built from root's `datatype_iris` + `language_tags`
+//! 3. `OTypeRegistry` built from the root's `datatype_iris` and the window's
 
+use crate::run_index::resolve::link_synth::SlotValue;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::stream::StreamExt;
+use futures::stream::{StreamExt, TryStreamExt};
 
 use fluree_db_binary_index::dict::DictTreeReader;
 use fluree_db_binary_index::format::index_root::IndexRoot;
@@ -36,21 +37,13 @@ use crate::run_index::resolve::resolver::{RebuildChunk, ResolverError, SharedRes
 async fn fetch_cached_or_get(
     cs: &dyn ContentStore,
     cid: &ContentId,
-    cache_dir: Option<&Path>,
     context: impl Into<String>,
 ) -> Result<Vec<u8>, IncrementalResolveError> {
     let context = context.into();
-    match cache_dir {
-        Some(cache_dir) => {
-            fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(cs, cid, cache_dir)
-                .await
-                .map_err(|e| IncrementalResolveError::RootLoad(format!("{context}: {e}")))
-        }
-        None => cs
-            .get(cid)
-            .await
-            .map_err(|e| IncrementalResolveError::RootLoad(format!("{context}: {e}"))),
-    }
+    cs.get(cid)
+        .await
+        .map(fluree_db_core::ContentBytes::into_vec)
+        .map_err(|e| IncrementalResolveError::RootLoad(format!("{context}: {e}")))
 }
 
 // ============================================================================
@@ -70,8 +63,7 @@ pub enum IncrementalResolveError {
     Resolve(ResolverError),
     /// I/O error.
     Io(io::Error),
-    /// The window cannot be folded into the base incrementally; a full
-    /// rebuild can.
+    /// The window cannot be applied incrementally; a full rebuild can.
     NeedsRebuild(String),
 }
 
@@ -138,8 +130,6 @@ pub struct IncrementalResolveConfig {
     pub head_commit_id: ContentId,
     /// Only include commits with `t > from_t` (typically `root.index_t`).
     pub from_t: i64,
-    /// Optional disk-backed artifact cache directory for remote dict leaves.
-    pub artifact_cache_dir: Option<std::path::PathBuf>,
     /// Maximum cumulative commit bytes to load during the commit-chain walk.
     /// If exceeded, incremental resolution aborts so the caller can fall back
     /// to a full rebuild. `None` means unlimited.
@@ -157,6 +147,10 @@ pub struct IncrementalResolveConfig {
     pub pending_commit_cids: Option<Vec<(i64, ContentId)>>,
     /// Global bound on in-flight commit-body fetches on the fast path.
     pub commit_fetch_concurrency: usize,
+    /// A reasoning index's derived facts, in commit-codec form, applied after
+    /// the window's commits at their `t` (see
+    /// [`crate::config::IndexerConfig::derived_facts`]).
+    pub derived_facts: Option<Arc<Vec<u8>>>,
 }
 
 /// Result of V6 incremental commit resolution.
@@ -192,6 +186,9 @@ pub struct IncrementalNovelty {
     /// starting at `string_watermark + 1`. Consumed directly by forward
     /// pack builders (no re-sorting needed).
     pub new_strings: Vec<(u32, Vec<u8>)>,
+    /// The hash of each new string looked up by its hashed key, by string
+    /// id, so the string tree's update doesn't hash it again.
+    pub new_string_hashes: crate::build::dicts::StringHashes,
     /// Updated subject watermarks.
     pub updated_watermarks: Vec<u64>,
     /// Updated string watermark.
@@ -205,14 +202,20 @@ pub struct IncrementalNovelty {
     /// Total retractions.
     pub delta_retracts: u64,
     /// Base vector arena counts per (g_id, p_id) for handle offsetting.
-    pub base_vector_counts: HashMap<(u16, u32), u32>,
+    pub base_vector_counts: HashMap<(fluree_db_core::GraphId, u32), u32>,
     /// Base numbig arena counts per (g_id, p_id).
-    pub base_numbig_counts: HashMap<(u16, u32), usize>,
+    pub base_numbig_counts: HashMap<(fluree_db_core::GraphId, u32), usize>,
     /// String text bytes for fulltext assertion entries.
     pub fulltext_string_bytes: HashMap<u32, Vec<u8>>,
+    /// Triple terms first interned by this window as `(p_id, seq, key bytes)`,
+    /// ascending by `(p_id, seq)`; their handles continue above the base
+    /// root's per-predicate watermarks.
+    pub new_terms: Vec<(u32, u32, Vec<u8>)>,
+    /// Per-predicate term watermarks after this window (base merged with new).
+    pub term_watermarks: Vec<(u32, u32)>,
     /// The graphs a commit in the window dropped. `base_root` holds nothing
     /// of them, so they merge as graphs the base never indexed.
-    pub purged_graphs: Vec<u16>,
+    pub purged_graphs: Vec<fluree_db_core::GraphId>,
     /// Artifacts of the original base root the purge left unreferenced:
     /// garbage of the root built from this.
     pub purged_cids: Vec<ContentId>,
@@ -244,13 +247,17 @@ pub async fn resolve_incremental_commits_v6(
         let bytes = fetch_cached_or_get(
             cs.as_ref(),
             &config.base_root_id,
-            config.artifact_cache_dir.as_deref(),
             format!("failed to load FIR6 root {}", config.base_root_id),
         )
         .await?;
         (bytes, t0.elapsed().as_millis() as u64)
     };
 
+    if !fluree_db_binary_index::format::index_root::is_current_format(&root_bytes) {
+        return Err(IncrementalResolveError::RootLoad(
+            "the base index is of an earlier format; a full rebuild replaces it".to_string(),
+        ));
+    }
     let (root, t_root_decode_ms) = {
         let t0 = Instant::now();
         let root = IndexRoot::decode(&root_bytes).map_err(|e| {
@@ -266,34 +273,32 @@ pub async fn resolve_incremental_commits_v6(
         "V6 incremental resolve: loaded base root"
     );
 
-    // 2. Build OTypeRegistry from root's datatype and language metadata.
-    let custom_dt_iris = custom_datatype_iris(&root.datatype_iris)?;
-    let o_type_registry = OTypeRegistry::new(&custom_dt_iris);
+    // 2. Check the root's datatype list. The `OTypeRegistry` is built once
+    //    the window's datatypes are known (below).
+    custom_datatype_iris(&root.datatype_iris)?;
 
     // 3. Load subject + string reverse dict trees (same DictRefs as V5).
     let (subject_tree, string_tree, t_dict_load_ms) = {
         let t0 = Instant::now();
-        let subject_tree = DictTreeReader::from_refs(
-            &cs,
-            &root.dict_refs.subject_reverse,
-            None,
-            config.artifact_cache_dir.as_deref(),
-        )
-        .await
-        .map_err(|e| IncrementalResolveError::DictTreeLoad(format!("subject reverse: {e}")))?;
-        let string_tree = DictTreeReader::from_refs(
-            &cs,
-            &root.dict_refs.string_reverse,
-            None,
-            config.artifact_cache_dir.as_deref(),
-        )
-        .await
-        .map_err(|e| IncrementalResolveError::DictTreeLoad(format!("string reverse: {e}")))?;
+        let subject_tree = DictTreeReader::from_refs(&cs, &root.dict_refs.subject_reverse, None)
+            .await
+            .map_err(|e| IncrementalResolveError::DictTreeLoad(format!("subject reverse: {e}")))?;
+        let string_tree = DictTreeReader::from_refs(&cs, &root.dict_refs.string_reverse, None)
+            .await
+            .map_err(|e| IncrementalResolveError::DictTreeLoad(format!("string reverse: {e}")))?;
         (subject_tree, string_tree, t0.elapsed().as_millis() as u64)
     };
 
     // 4. Seed SharedResolverState from V6 root.
     let mut shared = SharedResolverState::from_index_root(&root, &config.ledger_id)?;
+    // Incremental builds resolve term ordinals in step 9a, so links are
+    // synthesized — except over an annotated index built before links, whose
+    // earlier annotations only a full rebuild links: a term dictionary started
+    // here would cover the window alone, and readers take its presence to mean
+    // every annotation is linked.
+    if !(root.has_annotations && root.term_dict.is_none()) {
+        shared.link_synth.enable();
+    }
 
     // Enable spatial hook for non-POINT geometry detection.
     shared.spatial_hook = Some(crate::spatial_hook::SpatialHook::new());
@@ -323,33 +328,42 @@ pub async fn resolve_incremental_commits_v6(
     let (base_numbig_counts, base_vector_counts, vector_manifests, t_seed_arenas_ms) = {
         let t0 = Instant::now();
 
-        let mut base_numbig_counts: HashMap<(u16, u32), usize> = HashMap::new();
+        let mut base_numbig_counts: HashMap<(fluree_db_core::GraphId, u32), usize> = HashMap::new();
         for ga in &root.graph_arenas {
             if ga.numbig.is_empty() {
                 continue;
             }
             let nb_map = shared.numbigs.entry(ga.g_id).or_default();
-            for (p_id, cid) in &ga.numbig {
-                let bytes = fetch_cached_or_get(
-                    cs.as_ref(),
-                    cid,
-                    config.artifact_cache_dir.as_deref(),
-                    format!("numbig arena load for g_id={}, p_id={}", ga.g_id, p_id),
+            for nb in &ga.numbig {
+                let fetches: Vec<_> = nb
+                    .chunks
+                    .iter()
+                    .map(|chunk| {
+                        let cs = Arc::clone(&cs);
+                        let cid = chunk.cid.clone();
+                        let context =
+                            format!("numbig arena load for g_id={}, p_id={}", ga.g_id, nb.p_id);
+                        async move { fetch_cached_or_get(cs.as_ref(), &cid, context).await }
+                    })
+                    .collect();
+                let chunks: Vec<Vec<u8>> = futures::stream::iter(fetches)
+                    .buffered(fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_FETCH_WIDTH)
+                    .try_collect()
+                    .await?;
+                let arena = fluree_db_binary_index::arena::numbig::read_numbig_arena_from_chunks(
+                    chunks.iter().map(std::convert::AsRef::as_ref),
                 )
-                .await?;
-                let arena =
-                    fluree_db_binary_index::arena::numbig::read_numbig_arena_from_bytes(&bytes)
-                        .map_err(|e| {
-                            IncrementalResolveError::RootLoad(format!("numbig arena decode: {e}"))
-                        })?;
-                base_numbig_counts.insert((ga.g_id, *p_id), arena.len());
-                nb_map.insert(*p_id, arena);
+                .map_err(|e| {
+                    IncrementalResolveError::RootLoad(format!("numbig arena decode: {e}"))
+                })?;
+                base_numbig_counts.insert((ga.g_id, nb.p_id), arena.len());
+                nb_map.insert(nb.p_id, arena);
             }
         }
 
-        let mut base_vector_counts: HashMap<(u16, u32), u32> = HashMap::new();
+        let mut base_vector_counts: HashMap<(fluree_db_core::GraphId, u32), u32> = HashMap::new();
         let mut vector_manifests: Vec<(
-            u16,
+            fluree_db_core::GraphId,
             u32,
             fluree_db_binary_index::arena::vector::VectorManifest,
         )> = Vec::new();
@@ -358,7 +372,6 @@ pub async fn resolve_incremental_commits_v6(
                 let manifest_bytes = fetch_cached_or_get(
                     cs.as_ref(),
                     &vref.manifest,
-                    config.artifact_cache_dir.as_deref(),
                     format!(
                         "vector manifest load for g_id={}, p_id={}",
                         ga.g_id, vref.p_id
@@ -388,11 +401,26 @@ pub async fn resolve_incremental_commits_v6(
     // 5. Walk commit chain (commit format is version-independent). Moved
     // ahead of the vector-shard load so we can detect whether the chunk
     // contains any vector op before deciding to pay that cost.
-    let (walked_commits, t_walk_chain_ms) = {
+    let (mut walked_commits, t_walk_chain_ms) = {
         let t0 = Instant::now();
         let commits = walk_commit_chain_since(cs.as_ref(), &config).await?;
         refuse_base_off_the_line(&commits, &subject_tree)?;
         (commits, t0.elapsed().as_millis() as u64)
+    };
+    // The derived facts go last, so at their `t` they follow the commit that
+    // ends the window.
+    let derived_index = match &config.derived_facts {
+        Some(bytes) => {
+            let envelope = fluree_db_core::commit::codec::read_commit_envelope(bytes)
+                .map_err(|e| IncrementalResolveError::CommitChain(format!("derived facts: {e}")))?;
+            walked_commits.push(WalkedCommit {
+                cid: ContentId::new(fluree_db_core::ContentKind::DerivedFacts, bytes),
+                t: envelope.t,
+                bytes: bytes.as_ref().clone(),
+            });
+            Some(walked_commits.len() - 1)
+        }
+        None => None,
     };
 
     // 4b/4c. Vector arena shard load + fact-handle seeding — gated on the
@@ -433,7 +461,6 @@ pub async fn resolve_incremental_commits_v6(
                 let bytes = fetch_cached_or_get(
                     cs.as_ref(),
                     &cid,
-                    config.artifact_cache_dir.as_deref(),
                     format!(
                         "vector shard load for g_id={g_id}, p_id={p_id}, cid={}",
                         shard_info.cas
@@ -463,16 +490,11 @@ pub async fn resolve_incremental_commits_v6(
                 .insert(*p_id, arena);
         }
         if !shared.vectors.is_empty() {
-            seed_vector_fact_handles(
-                Arc::clone(&cs),
-                &root,
-                &mut shared,
-                config.artifact_cache_dir.as_deref(),
-            )
-            .await
-            .map_err(|e| {
-                IncrementalResolveError::RootLoad(format!("vector fact-handle seed: {e}"))
-            })?;
+            seed_vector_fact_handles(Arc::clone(&cs), &root, &mut shared)
+                .await
+                .map_err(|e| {
+                    IncrementalResolveError::RootLoad(format!("vector fact-handle seed: {e}"))
+                })?;
         }
         t0.elapsed().as_millis() as u64
     } else {
@@ -503,7 +525,22 @@ pub async fn resolve_incremental_commits_v6(
         "V6 incremental resolve: setup and commit-chain walk finished"
     );
 
-    // 6. Resolve commits into chunk, leaving out what a drop later in the
+    // 6. A commit staged by value retracts a big integer under every subtype
+    // stored before it (`Commit::num_big_typing`), which only a replay from
+    // the first commit knows.
+    for (index, walked) in walked_commits.iter().enumerate() {
+        if Some(index) != derived_index
+            && fluree_db_core::commit::codec::retracts_big_integers_by_value(&walked.bytes)
+                .map_err(|e| IncrementalResolveError::Resolve(e.into()))?
+        {
+            return Err(IncrementalResolveError::NeedsRebuild(format!(
+                "commit {} retracts big integers by value",
+                walked.cid
+            )));
+        }
+    }
+
+    // 6.1 Resolve commits into chunk, leaving out what a drop later in the
     // window took (see `Commit::graph_drops`).
     let lifecycles = window_lifecycles(&walked_commits)?;
     shared.set_graph_floors(graph_floors(&lifecycles, &shared));
@@ -524,17 +561,24 @@ pub async fn resolve_incremental_commits_v6(
         let mut delta_retracts = 0u64;
         let mut commit_count = 0usize;
 
-        for walked in &walked_commits {
-            let resolved = shared
-                .resolve_commit_into_chunk(&walked.bytes, &walked.cid.digest_hex(), &mut chunk)
-                .map_err(|e| {
-                    IncrementalResolveError::Resolve(match e {
-                        ResolverError::Unindexable(msg) => {
-                            ResolverError::Unindexable(format!("commit {}: {msg}", walked.cid))
-                        }
-                        e => e,
-                    })
-                })?;
+        for (index, walked) in walked_commits.iter().enumerate() {
+            let resolved = if Some(index) == derived_index {
+                shared.resolve_derived_into_chunk(&walked.bytes, &mut chunk)
+            } else {
+                shared.resolve_commit_into_chunk(
+                    &walked.bytes,
+                    &walked.cid.address_digest(),
+                    &mut chunk,
+                )
+            };
+            let resolved = resolved.map_err(|e| {
+                IncrementalResolveError::Resolve(match e {
+                    ResolverError::Unindexable(msg) => {
+                        ResolverError::Unindexable(format!("commit {}: {msg}", walked.cid))
+                    }
+                    e => e,
+                })
+            })?;
 
             max_t = max_t.max(walked.t);
             delta_commit_size += resolved.size;
@@ -583,6 +627,13 @@ pub async fn resolve_incremental_commits_v6(
     let mut root = root;
     let original_root = root.clone();
     let purged_graphs = purge_dropped_graphs(&lifecycles, &mut root, &shared)?;
+    // The ledger-wide class/property hierarchy is not per graph, so a
+    // dropped graph that may have contributed to it needs a full rebuild.
+    if let Some(g_id) = dropped_schema_holder(cs.as_ref(), &original_root, &purged_graphs).await? {
+        return Err(IncrementalResolveError::NeedsRebuild(format!(
+            "dropped graph {g_id} may have contributed to the class/property hierarchy"
+        )));
+    }
     let purged_cids = if purged_graphs.is_empty() {
         Vec::new()
     } else {
@@ -616,6 +667,7 @@ pub async fn resolve_incremental_commits_v6(
             commit_count,
             "V6 incremental resolve: timings (no records)"
         );
+        let base_term_watermarks = root_term_watermarks(&root);
         return Ok(IncrementalNovelty {
             records: Vec::new(),
             ops: Vec::new(),
@@ -627,6 +679,7 @@ pub async fn resolve_incremental_commits_v6(
             updated_string_watermark: base_string_watermark,
             new_subjects: Vec::new(),
             new_strings: Vec::new(),
+            new_string_hashes: Default::default(),
             max_t,
             delta_commit_size,
             delta_asserts,
@@ -634,6 +687,8 @@ pub async fn resolve_incremental_commits_v6(
             base_vector_counts,
             base_numbig_counts,
             fulltext_string_bytes: HashMap::new(),
+            new_terms: Vec::new(),
+            term_watermarks: base_term_watermarks,
             purged_graphs,
             purged_cids,
         });
@@ -646,22 +701,32 @@ pub async fn resolve_incremental_commits_v6(
     // hit a warm disk cache instead. Prefetch only WARMS the cache — lookup
     // results, remaps, and downstream encoding are unchanged. Failures are
     // ignored: the sync path will fetch the leaf the old way.
+    let string_lookup = string_lookup_keys(&string_tree, &chunk);
     let t_prefetch_ms = {
         let t0 = Instant::now();
-        prefetch_reconcile_leaves(cs.as_ref(), &chunk, &subject_tree, &string_tree, &s3_budget)
-            .await;
+        prefetch_reconcile_leaves(
+            cs.as_ref(),
+            &chunk,
+            &subject_tree,
+            &string_tree,
+            &string_lookup,
+            &s3_budget,
+        )
+        .await;
         t0.elapsed().as_millis() as u64
     };
 
     // 7. Reconcile chunk-local IDs to global IDs (same algorithm as V5).
     let t_reconcile_start = Instant::now();
-    let reconcile = reconcile_chunk_to_global(
+    let mut reconcile = reconcile_chunk_to_global(
         &chunk,
         &subject_tree,
         &string_tree,
+        &string_lookup,
         &base_subject_watermarks,
         base_string_watermark,
     )?;
+    drop(string_lookup);
     let t_reconcile_ms = t_reconcile_start.elapsed().as_millis() as u64;
 
     // 8. Remap fulltext hook entries.
@@ -719,6 +784,185 @@ pub async fn resolve_incremental_commits_v6(
         remap_record(record, &reconcile.subject_remap, &reconcile.string_remap)?;
     }
     let t_remap_records_ms = t0.elapsed().as_millis() as u64;
+
+    // 9a. Triple terms: remap the chunk's term table the same way, then give
+    //     every link record its global handle — an existing one from the base
+    //     dictionary, or a fresh one above the base watermarks.
+    let mut chunk_terms = chunk.terms;
+    for term in &mut chunk_terms {
+        crate::run_index::resolve::resolver::remap_term_record(
+            term,
+            &reconcile.subject_remap,
+            &reconcile.string_remap,
+        )
+        .map_err(|e| IncrementalResolveError::Resolve(ResolverError::Resolve(e)))?;
+    }
+    // Attachment ops replay per reifier from the attachment the base index
+    // holds, so a re-point that touched one slot still moves the link.
+    let mut attachments = chunk.attachments;
+    for op in &mut attachments {
+        op.remap(&reconcile.subject_remap, &reconcile.string_remap)
+            .map_err(|e| IncrementalResolveError::Io(io::Error::other(e)))?;
+    }
+    let prior_attachments = if attachments.is_empty() {
+        HashMap::new()
+    } else {
+        let mut keys: Vec<(fluree_db_core::GraphId, u64)> =
+            attachments.iter().map(|a| (a.g_id, a.ann)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        base_attachment_states(
+            Arc::clone(&cs),
+            &root,
+            &shared.predicates,
+            shared.link_synth.slots(),
+            &keys,
+            &mut WindowStrings {
+                new: &mut reconcile.new_strings,
+                watermark: &mut reconcile.updated_string_watermark,
+                index: None,
+            },
+        )
+        .await
+        .map_err(IncrementalResolveError::Io)?
+    };
+    // The registry knows every datatype the window wrote, as a full
+    // rebuild's does: one first written since the base index has an id past
+    // the root's list, and resolved against the root's list alone it read
+    // as a custom datatype (an `xsd:int` decoded as a string id).
+    let o_type_registry = {
+        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+        let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
+            .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
+            .collect();
+        OTypeRegistry::new(&custom)
+    };
+    let (new_terms, term_watermarks) = {
+        let base_refs = root.term_dict.as_ref();
+        let base_reader = match base_refs {
+            Some(refs) => Some(
+                fluree_db_binary_index::dict::TermDictReader::from_refs_reusing(
+                    Arc::clone(&cs),
+                    refs,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|e| {
+                    IncrementalResolveError::DictTreeLoad(format!("term dictionary: {e}"))
+                })?,
+            ),
+            None => None,
+        };
+        let base_wms: Vec<(u32, u32)> = base_refs.map(|r| r.watermarks.clone()).unwrap_or_default();
+        let mut builder =
+            fluree_db_binary_index::dict::TermDictBuilder::above_watermarks(&base_wms);
+        // The window's terms, inner terms first, each level's base handles
+        // in one batched lookup: a reverse lookup reads a whole tree leaf.
+        let handles = crate::run_index::resolve::resolver::intern_chunk_terms(
+            &chunk_terms,
+            &o_type_registry,
+            &mut |keys| {
+                let found = match &base_reader {
+                    Some(reader) => reader.find_handles(keys)?,
+                    None => vec![None; keys.len()],
+                };
+                keys.iter()
+                    .zip(found)
+                    .map(|(&key, found)| match found {
+                        Some(handle) => Ok(handle),
+                        None => builder.get_or_insert(key),
+                    })
+                    .collect()
+            },
+        )?;
+        let triple_term = ObjKind::TRIPLE_TERM.as_u8();
+        for record in &mut v1_records {
+            if record.o_kind != triple_term {
+                continue;
+            }
+            record.o_key = *handles.get(record.o_key as usize).ok_or_else(|| {
+                IncrementalResolveError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("term ordinal {} out of range", record.o_key),
+                ))
+            })?;
+        }
+        let prior = |g_id: fluree_db_core::GraphId, ann: u64| {
+            prior_attachments
+                .get(&(g_id, ann))
+                .copied()
+                .unwrap_or([None; 3])
+        };
+        let link_ids = if attachments.is_empty() {
+            None
+        } else {
+            Some(shared.link_synth.link_ids().ok_or_else(|| {
+                IncrementalResolveError::Io(io::Error::other("attachment ops without link ids"))
+            })?)
+        };
+        // A re-point needs the base handle of the term it retracts; a dry
+        // replay names the terms the real one will ask for.
+        let mut base_handles = HashMap::new();
+        if let (Some(reader), Some(link_ids)) = (&base_reader, link_ids) {
+            let mut wanted = Vec::new();
+            crate::run_index::resolve::link_synth::replay_attachments(
+                &mut attachments,
+                prior,
+                &o_type_registry,
+                link_ids,
+                &mut |key| {
+                    wanted.push(key);
+                    Ok(0)
+                },
+                &mut |_| Ok(()),
+            )?;
+            wanted.sort_unstable();
+            wanted.dedup();
+            for (key, handle) in wanted.iter().zip(reader.find_handles(&wanted)?) {
+                if let Some(handle) = handle {
+                    base_handles.insert(*key, handle);
+                }
+            }
+        }
+        let mut handle_for = |key: fluree_db_core::triple_term::TermKey| -> io::Result<u64> {
+            match base_handles.get(&key) {
+                Some(&handle) => Ok(handle),
+                None => builder.get_or_insert(key),
+            }
+        };
+        if let Some(link_ids) = link_ids {
+            let emitted = crate::run_index::resolve::link_synth::replay_attachments(
+                &mut attachments,
+                prior,
+                &o_type_registry,
+                link_ids,
+                &mut handle_for,
+                &mut |record| {
+                    v1_records.push(record);
+                    Ok(())
+                },
+            )?;
+            tracing::debug!(
+                links = emitted,
+                reifiers = prior_attachments.len(),
+                "V6 incremental resolve: links replayed"
+            );
+        }
+        let new_terms = builder.new_term_entries();
+        let mut wms: std::collections::BTreeMap<u32, u32> = base_wms.into_iter().collect();
+        for (p_id, wm) in builder.watermarks() {
+            wms.insert(p_id, wm);
+        }
+        (new_terms, wms.into_iter().collect::<Vec<_>>())
+    };
+    drop(chunk_terms);
+    if root.has_annotations && root.term_dict.is_none() && !new_terms.is_empty() {
+        return Err(IncrementalResolveError::NeedsRebuild(
+            "the window holds triple terms over an annotated index built before links".to_string(),
+        ));
+    }
 
     // VECTOR_ID handles are already globally-correct: chunk inserts
     // appended to the pre-loaded base arena (step 4b) so they return
@@ -824,6 +1068,7 @@ pub async fn resolve_incremental_commits_v6(
         shared,
         new_subjects: reconcile.new_subjects,
         new_strings: reconcile.new_strings,
+        new_string_hashes: reconcile.new_string_hashes,
         updated_watermarks: reconcile.updated_watermarks,
         updated_string_watermark: reconcile.updated_string_watermark,
         max_t,
@@ -833,9 +1078,19 @@ pub async fn resolve_incremental_commits_v6(
         base_vector_counts,
         base_numbig_counts,
         fulltext_string_bytes,
+        new_terms,
+        term_watermarks,
         purged_graphs,
         purged_cids,
     })
+}
+
+/// The base root's per-predicate term watermarks, or none.
+fn root_term_watermarks(root: &IndexRoot) -> Vec<(u32, u32)> {
+    root.term_dict
+        .as_ref()
+        .map(|r| r.watermarks.clone())
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -857,7 +1112,7 @@ fn same_sort_prefix(a: &RunRecord, b: &RunRecord) -> bool {
 
 /// Resolved V2 fact identity within a sort-prefix group: `(o_type, o_i)` —
 /// the identity `merge_novelty`, replay, and the query overlay compare by.
-type ResolvedIdentity = (u16, u32);
+type ResolvedIdentity = (u16, u64);
 
 /// Resolve each fact's event sequence within the commit window to a single
 /// final op, so the updated index materializes the same state the in-memory
@@ -1050,7 +1305,7 @@ fn names_system_graph(iri: &str, shared: &SharedResolverState) -> bool {
         && shared
             .graphs
             .graph_dict_id(iri)
-            .and_then(|id| u16::try_from(id + 1).ok())
+            .and_then(|id| id.checked_add(1))
             .is_some_and(|g_id| !fluree_db_core::graph_registry::drop_may_take(g_id))
 }
 
@@ -1059,18 +1314,18 @@ fn names_system_graph(iri: &str, shared: &SharedResolverState) -> bool {
 /// ([`fluree_db_core::graph_registry::record_graph_drops`]): each commit's
 /// drops, then the dropped graphs it writes again.
 pub(crate) fn apply_lifecycles(
-    drops: &mut std::collections::BTreeMap<u16, fluree_db_core::GraphDrop>,
+    drops: &mut std::collections::BTreeMap<fluree_db_core::GraphId, fluree_db_core::GraphDrop>,
     lifecycles: &[CommitLifecycle],
     shared: &SharedResolverState,
 ) {
-    let graph_of = |iri: &str| -> Option<u16> {
+    let graph_of = |iri: &str| -> Option<fluree_db_core::GraphId> {
         if iri == fluree_db_core::DEFAULT_GRAPH_IRI {
             Some(fluree_db_core::DEFAULT_GRAPH_ID)
         } else {
             shared
                 .graphs
                 .graph_dict_id(iri)
-                .and_then(|id| u16::try_from(id + 1).ok())
+                .and_then(|id| id.checked_add(1))
         }
     };
     for lifecycle in lifecycles {
@@ -1093,13 +1348,13 @@ pub(crate) fn apply_lifecycles(
 /// base never held. Its numeric and vector arenas stay: records address them
 /// by position, and values nothing references are harmless.
 ///
-/// The ledger-wide class/property hierarchy is not per graph, so a dropped
-/// graph that may have contributed to it needs a full rebuild.
+/// A pooled graph keeps its pool membership here: its rows share the pooled tree, and
+/// the pool update drops them (`index_novelty`).
 fn purge_dropped_graphs(
     lifecycles: &[CommitLifecycle],
     root: &mut IndexRoot,
     shared: &SharedResolverState,
-) -> Result<Vec<u16>, IncrementalResolveError> {
+) -> Result<Vec<fluree_db_core::GraphId>, IncrementalResolveError> {
     if root.graph_drops.is_empty()
         && lifecycles
             .iter()
@@ -1107,10 +1362,10 @@ fn purge_dropped_graphs(
     {
         return Ok(Vec::new());
     }
-    let mut drops: std::collections::BTreeMap<u16, fluree_db_core::GraphDrop> =
+    let mut drops: std::collections::BTreeMap<fluree_db_core::GraphId, fluree_db_core::GraphDrop> =
         root.graph_drops.iter().copied().collect();
     apply_lifecycles(&mut drops, lifecycles, shared);
-    let mut purged: Vec<u16> = drops
+    let mut purged: Vec<fluree_db_core::GraphId> = drops
         .iter()
         .filter(|(_, drop)| drop.floor > root.index_t)
         .map(|(g_id, _)| *g_id)
@@ -1118,16 +1373,6 @@ fn purge_dropped_graphs(
     root.graph_drops = drops.into_iter().collect();
     if purged.is_empty() {
         return Ok(purged);
-    }
-
-    if let Some(g_id) = purged
-        .iter()
-        .copied()
-        .find(|g_id| graph_may_hold_schema(root, *g_id))
-    {
-        return Err(IncrementalResolveError::NeedsRebuild(format!(
-            "dropped graph {g_id} may have contributed to the class/property hierarchy"
-        )));
     }
 
     purged.sort_unstable();
@@ -1148,6 +1393,9 @@ fn purge_dropped_graphs(
             && arenas.fulltext.is_empty())
     });
     if let Some(stats) = root.stats.as_mut() {
+        if let Some(held) = stats.graph_classes.as_mut() {
+            held.retain(|(g_id, _)| !purged.contains(g_id));
+        }
         if let Some(graphs) = stats.graphs.as_mut() {
             let (mut flakes, mut size) = (0u64, 0u64);
             graphs.retain(|graph| {
@@ -1165,18 +1413,15 @@ fn purge_dropped_graphs(
     Ok(purged)
 }
 
-/// Whether graph `g_id` of `root` may hold `rdfs:subClassOf` or
-/// `rdfs:subPropertyOf` facts, which feed the ledger-wide hierarchy. Its
-/// statistics say; without them, any hierarchy at all might be its.
-fn graph_may_hold_schema(root: &IndexRoot, g_id: u16) -> bool {
-    let indexed = if g_id == 0 {
-        !root.default_graph_orders.is_empty()
-    } else {
-        root.named_graphs.iter().any(|ng| ng.g_id == g_id)
-    };
-    if !indexed {
-        return false;
-    }
+/// The first of `purged` that `root` holds `rdfs:subClassOf` or
+/// `rdfs:subPropertyOf` facts in, which feed the ledger-wide hierarchy: its
+/// entries in the statistics store say. Without a store, any hierarchy at all
+/// might be its.
+async fn dropped_schema_holder(
+    cs: &dyn fluree_db_core::ContentStore,
+    root: &IndexRoot,
+    purged: &[fluree_db_core::GraphId],
+) -> Result<Option<fluree_db_core::GraphId>, IncrementalResolveError> {
     let schema_p_ids: Vec<u32> = root
         .predicate_sids
         .iter()
@@ -1188,20 +1433,40 @@ fn graph_may_hold_schema(root: &IndexRoot, g_id: u16) -> bool {
         .map(|(p_id, _)| p_id as u32)
         .collect();
     if schema_p_ids.is_empty() {
-        return false;
+        return Ok(None);
     }
-    let graph_stats = root
-        .stats
-        .as_ref()
-        .and_then(|stats| stats.graphs.as_ref())
-        .and_then(|graphs| graphs.iter().find(|graph| graph.g_id == g_id));
-    match graph_stats {
-        Some(graph) => graph
-            .properties
-            .iter()
-            .any(|prop| schema_p_ids.contains(&prop.p_id) && prop.count > 0),
-        None => root.schema.is_some(),
-    }
+    let indexed: Vec<fluree_db_core::GraphId> = purged
+        .iter()
+        .copied()
+        .filter(|&g_id| {
+            if g_id == 0 {
+                !root.default_graph_orders.is_empty()
+            } else {
+                root.named_graphs.iter().any(|ng| ng.g_id == g_id)
+                    || root.pool.as_ref().is_some_and(|pool| pool.contains(g_id))
+            }
+        })
+        .collect();
+    let Some(&first) = indexed.first() else {
+        return Ok(None);
+    };
+    let Some(refs) = root.stats_store.as_ref() else {
+        return Ok(root.schema.is_some().then_some(first));
+    };
+    let by_graph = crate::stats::store_io::graph_summaries(cs, refs, &indexed)
+        .await
+        .map_err(|e| {
+            IncrementalResolveError::NeedsRebuild(format!(
+                "dropped graphs' statistics unreadable: {e}"
+            ))
+        })?;
+    Ok(indexed.into_iter().find(|g_id| {
+        by_graph.get(g_id).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| schema_p_ids.contains(&e.key.p_id) && e.count > 0)
+        })
+    }))
 }
 
 // ============================================================================
@@ -1275,7 +1540,6 @@ async fn seed_vector_fact_handles(
     cs: Arc<dyn ContentStore>,
     root: &fluree_db_binary_index::format::index_root::IndexRoot,
     shared: &mut SharedResolverState,
-    cache_dir: Option<&std::path::Path>,
 ) -> io::Result<()> {
     use fluree_db_binary_index::format::run_record::RunSortOrder;
     use fluree_db_binary_index::read::binary_cursor::BinaryCursor;
@@ -1283,22 +1547,16 @@ async fn seed_vector_fact_handles(
     use fluree_db_binary_index::read::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
     use fluree_db_core::o_type::OType;
 
-    let cache_dir = cache_dir
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-
-    let store = Arc::new(
-        BinaryIndexStore::load_from_root_v6(Arc::clone(&cs), root, &cache_dir, None).await?,
-    );
+    let store = Arc::new(BinaryIndexStore::load_from_root_v6(Arc::clone(&cs), root, None).await?);
 
     // Walk every graph that has vector arenas; for each, scan SPOT for
     // VECTOR_ID rows and decode (s_ns_code, s_name, p_id, o_i, value) →
     // handle into the shared fact map.
-    let graphs_with_vectors: Vec<u16> = shared.vectors.keys().copied().collect();
+    let graphs_with_vectors: Vec<fluree_db_core::GraphId> =
+        shared.vectors.keys().copied().collect();
     for g_id in graphs_with_vectors {
-        let branch = match store.branch_for_order(g_id, RunSortOrder::Spot) {
-            Some(b) => Arc::clone(b),
-            None => continue,
+        let Some(tree) = store.graph_tree(g_id, RunSortOrder::Spot) else {
+            continue;
         };
         let arena_map = match shared.vectors.get(&g_id) {
             Some(m) => m,
@@ -1306,16 +1564,41 @@ async fn seed_vector_fact_handles(
         };
         let filter = BinaryFilter {
             o_type: Some(OType::VECTOR.as_u16()),
+            g_id: tree.g_filter,
             ..Default::default()
         };
-        let projection = ColumnProjection::for_scan(ColumnSet::EMPTY, false, RunSortOrder::Spot);
-        let mut cursor = BinaryCursor::scan_all(
-            Arc::clone(&store),
-            RunSortOrder::Spot,
-            branch,
-            filter,
-            projection,
-        );
+        let projection = ColumnProjection::for_scan(ColumnSet::EMPTY, false, tree.order);
+        let mut cursor = match tree.g_filter {
+            // The graph's run of the pooled GSPO.
+            Some(g) => {
+                let bound =
+                    |low: bool| fluree_db_binary_index::format::run_record_v2::RunRecordV2 {
+                        s_id: fluree_db_core::subject_id::SubjectId(if low { 0 } else { u64::MAX }),
+                        o_key: if low { 0 } else { u64::MAX },
+                        p_id: if low { 0 } else { u32::MAX },
+                        t: if low { 0 } else { u32::MAX },
+                        o_i: if low { 0 } else { u64::MAX },
+                        o_type: if low { 0 } else { u16::MAX },
+                        g_id: g,
+                    };
+                BinaryCursor::new(
+                    Arc::clone(&store),
+                    tree.order,
+                    tree.branch,
+                    &bound(true),
+                    &bound(false),
+                    filter,
+                    projection,
+                )
+            }
+            None => BinaryCursor::scan_all(
+                Arc::clone(&store),
+                tree.order,
+                tree.branch,
+                filter,
+                projection,
+            ),
+        };
         let fact_map = shared.vector_fact_handles.entry(g_id).or_default();
         while let Some(batch) = cursor.next_batch()? {
             for i in 0..batch.row_count {
@@ -1325,7 +1608,7 @@ async fn seed_vector_fact_handles(
                 let s_id = batch.s_id.get(i);
                 let p_id = batch.p_id.get(i);
                 let handle = batch.o_key.get(i) as u32;
-                let o_i = batch.o_i.get_or(i, u32::MAX);
+                let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
                 let (ns_code, name) = match store.resolve_subject_parts(s_id) {
                     Ok(parts) => parts,
                     Err(e) => {
@@ -1370,26 +1653,155 @@ async fn seed_vector_fact_handles(
     Ok(())
 }
 
-/// Fetch one commit blob, honoring the optional artifact cache.
+/// The attachment the base index holds for each `(g_id, reifier)`: its live
+/// `f:reifies*` rows, read in one batched SPOT pass per graph. The
+/// predicate slot's row refers to the predicate IRI as a subject; it maps
+/// back to the predicate id through the dictionary.
+async fn base_attachment_states(
+    cs: Arc<dyn ContentStore>,
+    root: &IndexRoot,
+    predicates: &crate::run_index::resolve::global_dict::PredicateDict,
+    slots: [Option<u32>; 3],
+    keys: &[(fluree_db_core::GraphId, u64)],
+    strings: &mut WindowStrings<'_>,
+) -> io::Result<HashMap<(fluree_db_core::GraphId, u64), [Option<SlotValue>; 3]>> {
+    use crate::run_index::resolve::link_synth::ObjectId;
+    use fluree_db_binary_index::read::binary_index_store::BinaryIndexStore;
+    use fluree_db_core::o_type::OType;
+    use fluree_db_core::triple_term::{is_lexical_term_object, lexical_term_object};
+
+    let mut states = HashMap::new();
+    if keys.is_empty() || slots.iter().all(Option::is_none) {
+        return Ok(states);
+    }
+    let store = Arc::new(BinaryIndexStore::load_from_root_v6(Arc::clone(&cs), root, None).await?);
+    let iri_ref = OType::IRI_REF.as_u16();
+    // Attachments name few distinct predicates; resolve each sid once.
+    let mut predicate_ids: HashMap<u64, u32> = HashMap::new();
+    // `keys` is sorted, so each graph's reifiers are one contiguous run.
+    for run in keys.chunk_by(|a, b| a.0 == b.0) {
+        let g_id = run[0].0;
+        let anns: Vec<u64> = run.iter().map(|&(_, ann)| ann).collect();
+        let rows = fluree_db_binary_index::batched_lookup_subject_properties(
+            &store,
+            g_id,
+            &anns,
+            root.index_t,
+            &fluree_db_core::Tracker::disabled(),
+        )?;
+        for ann in anns {
+            let mut state: [Option<SlotValue>; 3] = [None; 3];
+            for &(p_id, o_type, o_key) in rows.get(&ann).map_or(&[][..], Vec::as_slice) {
+                let Some(slot) = slots.iter().position(|s| *s == Some(p_id)) else {
+                    continue;
+                };
+                state[slot] =
+                    match slot {
+                        0 if o_type == iri_ref => Some(SlotValue::Subject(o_key)),
+                        // A read failure or a predicate the dictionary does not
+                        // hold must fail the build: treated as "no predicate", an
+                        // object-only re-point would replay from and to an
+                        // incomplete attachment and leave the old link in place.
+                        1 if o_type == iri_ref => {
+                            let p_id = match predicate_ids.get(&o_key) {
+                                Some(&p_id) => p_id,
+                                None => {
+                                    let iri = store.resolve_subject_iri(o_key)?;
+                                    let p_id = predicates.get(&iri).ok_or_else(|| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!(
+                                                "reifier {ann} is attached to predicate {iri}, \
+                                             which the dictionary does not hold"
+                                            ),
+                                        )
+                                    })?;
+                                    predicate_ids.insert(o_key, p_id);
+                                    p_id
+                                }
+                            };
+                            Some(SlotValue::Predicate(p_id))
+                        }
+                        // An arena handle names the value only within this graph
+                        // and slot predicate; the window's ops carry the form.
+                        2 if is_lexical_term_object(OType::from_u16(o_type))
+                            || o_type == OType::XSD_DECIMAL_INLINE.as_u16() =>
+                        {
+                            let value = store.decode_value_v3(o_type, o_key, p_id, g_id)?;
+                            let dt = store
+                                .resolve_datatype_sid_for_value(o_type, &value)
+                                .ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "reifier {ann}: arena object {value:?} has no datatype"
+                                        ),
+                                    )
+                                })?;
+                            let (term_o_type, form) =
+                                lexical_term_object(&value, &dt).ok_or_else(|| {
+                                    io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("reifier {ann}: arena object {value:?} has no term form"),
+                            )
+                                })?;
+                            let id = match store.find_string_id(&form)? {
+                                Some(id) => id,
+                                None => strings.intern(form),
+                            };
+                            Some(SlotValue::Object(ObjectId::Typed {
+                                o_type: term_o_type.as_u16(),
+                                o_key: u64::from(id),
+                            }))
+                        }
+                        2 => Some(SlotValue::Object(ObjectId::Typed { o_type, o_key })),
+                        _ => None,
+                    };
+            }
+            states.insert((g_id, ann), state);
+        }
+    }
+    Ok(states)
+}
+
+/// The strings this window adds to the dictionary, which the canonical
+/// object form of a base attachment can still join after reconciliation.
+struct WindowStrings<'a> {
+    new: &'a mut Vec<(u32, Vec<u8>)>,
+    watermark: &'a mut u32,
+    index: Option<HashMap<Vec<u8>, u32>>,
+}
+
+impl WindowStrings<'_> {
+    /// The id `form` has in this window, allocating one above the watermark.
+    fn intern(&mut self, form: String) -> u32 {
+        let new = &*self.new;
+        let index = self
+            .index
+            .get_or_insert_with(|| new.iter().map(|(id, b)| (b.clone(), *id)).collect());
+        if let Some(&id) = index.get(form.as_bytes()) {
+            return id;
+        }
+        *self.watermark += 1;
+        let id = *self.watermark;
+        let bytes = form.into_bytes();
+        index.insert(bytes.clone(), id);
+        self.new.push((id, bytes));
+        id
+    }
+}
+
+/// Fetch one commit blob.
 async fn fetch_commit_bytes(
     cs: &dyn ContentStore,
     cid: &ContentId,
-    cache_dir: Option<&Path>,
 ) -> Result<Vec<u8>, IncrementalResolveError> {
-    match cache_dir {
-        Some(cache_dir) => {
-            fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(cs, cid, cache_dir)
-                .await
-                .map_err(|e| {
-                    IncrementalResolveError::CommitChain(format!(
-                        "failed to load commit {cid}: {e}"
-                    ))
-                })
-        }
-        None => cs.get(cid).await.map_err(|e| {
+    cs.get(cid)
+        .await
+        .map(fluree_db_core::ContentBytes::into_vec)
+        .map_err(|e| {
             IncrementalResolveError::CommitChain(format!("failed to load commit {cid}: {e}"))
-        }),
-    }
+        })
 }
 
 /// Validate that `pending` is the exact, gap-free set of commits in
@@ -1398,7 +1810,11 @@ async fn fetch_commit_bytes(
 /// is gap-free iff each `t` is exactly one greater than its predecessor and the
 /// first entry is `from_t + 1`. A failure here is never a correctness hazard —
 /// it just declines the fast path.
-fn pending_covers_range(pending: &[(i64, ContentId)], from_t: i64, head_id: &ContentId) -> bool {
+pub fn pending_covers_range(
+    pending: &[(i64, ContentId)],
+    from_t: i64,
+    head_id: &ContentId,
+) -> bool {
     let Some((_, tip_cid)) = pending.last() else {
         return false;
     };
@@ -1429,10 +1845,8 @@ fn refuse_base_off_the_line(
     let Some(base) = envelope.parents.first() else {
         return Ok(());
     };
-    let key = subject_reverse_key(
-        fluree_vocab::namespaces::FLUREE_COMMIT,
-        base.digest_hex().as_bytes(),
-    );
+    let sid = fluree_db_core::commit_subject::commit_sid(base);
+    let key = subject_reverse_key(sid.namespace_code, sid.name.as_bytes());
     match subject_tree.reverse_lookup(&key) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(IncrementalResolveError::CommitChain(format!(
@@ -1466,7 +1880,6 @@ async fn walk_commit_chain_since(
     let head_id = &config.head_commit_id;
     let from_t = config.from_t;
     let max_commit_bytes = config.max_commit_bytes;
-    let cache_dir = config.artifact_cache_dir.as_deref();
     let pending_commit_cids = config.pending_commit_cids.as_deref();
     let fetch_concurrency = config.commit_fetch_concurrency;
     let walk_started = Instant::now();
@@ -1481,13 +1894,9 @@ async fn walk_commit_chain_since(
             // Order-preserving `buffered(k)`: results arrive in t-ascending
             // order, so the byte-budget check below aborts deterministically
             // (over-reading up to k-1 in-flight before the abort is fine).
-            // Fetch via the async `cs.get` (NOT `fetch_cached_bytes_cid`): for local
-            // FileStorage the cache's `resolve_local_path` shortcut is a blocking
-            // `std::fs::read`, which serializes under `buffered` on a single task.
-            // `cs.get` is `tokio::fs::read` (local) / async network (S3) — both overlap
-            // under `buffered(k)`. Commit bodies are read once per fold then GC'd, so
-            // skipping the artifact cache here costs nothing. (cache_dir is still
-            // used by the serial fallback path below.)
+            // Fetch via the async `cs.get`, which is `tokio::fs::read` (local) or
+            // async network (S3): both overlap under `buffered(k)`, where a sync
+            // local read would serialize on a single task.
             let mut stream = futures::stream::iter(pending.iter().cloned())
                 .map(|(t, cid)| async move {
                     let bytes = cs.get(&cid).await.map_err(|e| {
@@ -1495,6 +1904,7 @@ async fn walk_commit_chain_since(
                             "failed to load commit {cid}: {e}"
                         ))
                     })?;
+                    let bytes = bytes.into_vec();
                     Ok::<_, IncrementalResolveError>(WalkedCommit { cid, t, bytes })
                 })
                 .buffered(k);
@@ -1581,7 +1991,7 @@ async fn walk_commit_chain_since(
             }
         }
 
-        let bytes = fetch_commit_bytes(cs, &cid, cache_dir).await?;
+        let bytes = fetch_commit_bytes(cs, &cid).await?;
         cumulative_bytes += bytes.len();
         commits.push(WalkedCommit { cid, t, bytes });
     }
@@ -1610,6 +2020,7 @@ struct ReconcileResult {
     string_remap: Vec<u32>,
     new_subjects: Vec<(u16, u64, Vec<u8>)>,
     new_strings: Vec<(u32, Vec<u8>)>,
+    new_string_hashes: crate::build::dicts::StringHashes,
     updated_watermarks: Vec<u64>,
     updated_string_watermark: u32,
 }
@@ -1620,30 +2031,60 @@ struct ReconcileResult {
 /// reverse keys (`ns_code` + name) and raw string value bytes (borrowed from
 /// the chunk). This is the single source of truth for the derivation so the
 /// async prefetch and the sync reconcile stay in lockstep.
-fn derive_reconcile_keys(chunk: &RebuildChunk) -> (Vec<Vec<u8>>, Vec<&[u8]>) {
-    let subject_keys: Vec<Vec<u8>> = chunk
+fn derive_reconcile_keys(chunk: &RebuildChunk) -> Vec<Vec<u8>> {
+    chunk
         .subjects
         .forward_entries()
         .iter()
         .map(|(ns_code, name_bytes)| subject_reverse_key(*ns_code, name_bytes))
-        .collect();
-    let string_keys: Vec<&[u8]> = chunk
+        .collect()
+}
+
+/// The string tree's lookup keys for the chunk's strings, in chunk-local-id
+/// order. A long string's key is its hash, so they are computed once, for
+/// the leaf prewarm, the reconcile and (through the hashes of new strings)
+/// the tree's update, and in parallel when the strings to hash are enough
+/// to pay for it.
+fn string_lookup_keys<'c>(
+    string_tree: &DictTreeReader,
+    chunk: &'c RebuildChunk,
+) -> Vec<fluree_db_binary_index::dict::key_scheme::LookupKeys<'c>> {
+    use rayon::prelude::*;
+    const PARALLEL_HASH_BYTES: usize = if cfg!(test) { 512 } else { 64 << 10 };
+    let rules = string_tree.key_rules();
+    let values: Vec<&'c [u8]> = chunk
         .strings
         .forward_entries()
         .iter()
         .map(Vec::as_slice)
         .collect();
-    (subject_keys, string_keys)
+    let to_hash: usize = values
+        .iter()
+        .filter(|value| rules.hashes(value))
+        .map(|value| value.len())
+        .sum();
+    if to_hash >= PARALLEL_HASH_BYTES {
+        values
+            .par_iter()
+            .with_min_len(64)
+            .map(|value| rules.lookup_keys(value))
+            .collect()
+    } else {
+        values
+            .iter()
+            .map(|value| rules.lookup_keys(value))
+            .collect()
+    }
 }
 
 /// Best-effort concurrent prewarm of the reverse-tree leaves the sync reconcile
-/// will touch. Computes the distinct remote leaf CIDs (subject ∪ string) and
-/// fetches them into each reader's disk artifact cache so `load_leaf` hits a
-/// warm cache instead of a serial `block_on` S3 fetch per leaf.
+/// will touch. Computes the distinct leaf CIDs (subject ∪ string) and warms
+/// the store's local tier with them ([`ContentStore::prefetch`]; a local store
+/// ignores it), so `load_leaf` finds them instead of a serial `block_on` S3
+/// fetch per leaf.
 ///
-/// Correctness: this only writes leaf bytes into the same disk cache dir the
-/// readers already read from. It never changes lookup results. Any per-leaf
-/// failure is ignored — the sync path fetches that leaf the old way.
+/// Correctness: it never changes lookup results. Any per-leaf failure is
+/// ignored — the sync path fetches that leaf the old way.
 ///
 /// Bounded: every fetch acquires a permit from the shared `s3_budget` (the one
 /// global in-flight S3 cap for the whole fold) and the stream width is capped at
@@ -1653,34 +2094,30 @@ async fn prefetch_reconcile_leaves(
     chunk: &RebuildChunk,
     subject_tree: &DictTreeReader,
     string_tree: &DictTreeReader,
+    string_lookup: &[fluree_db_binary_index::dict::key_scheme::LookupKeys<'_>],
     s3_budget: &Arc<tokio::sync::Semaphore>,
 ) {
-    let (subject_keys, string_keys) = derive_reconcile_keys(chunk);
+    let subject_keys = derive_reconcile_keys(chunk);
 
-    // Distinct (cache_dir, cid) pairs to prewarm, deduped by cid string across
-    // both trees. Only remote leaves with a configured disk cache dir qualify;
-    // local/in-memory readers and readers without a disk cache are skipped
-    // (the prefetch cannot warm what `load_leaf` does not read from disk).
-    let mut seen_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut targets: Vec<(std::path::PathBuf, ContentId)> = Vec::new();
-
-    let mut collect = |tree: &DictTreeReader, keys: Vec<&[u8]>| {
-        let Some(cache_dir) = tree.disk_cache_dir().map(std::path::Path::to_path_buf) else {
-            return;
-        };
-        for address in tree.touched_leaf_addresses(keys) {
-            if let Some(cid) = tree.remote_leaf_cid(address) {
-                if seen_cids.insert(cid.to_string()) {
-                    targets.push((cache_dir.clone(), cid.clone()));
+    let mut seen: std::collections::HashSet<ContentId> = std::collections::HashSet::new();
+    let mut targets: Vec<ContentId> = Vec::new();
+    let mut collect = |tree: &DictTreeReader, addresses: Vec<&str>| {
+        for address in addresses {
+            if let Some(cid) = tree.leaf_cid(address) {
+                if seen.insert(cid.clone()) {
+                    targets.push(cid.clone());
                 }
             }
         }
     };
     collect(
         subject_tree,
-        subject_keys.iter().map(Vec::as_slice).collect(),
+        subject_tree.touched_leaf_addresses(subject_keys.iter().map(Vec::as_slice)),
     );
-    collect(string_tree, string_keys);
+    collect(
+        string_tree,
+        string_tree.touched_leaf_addresses_keyed(string_lookup),
+    );
 
     if targets.is_empty() {
         return;
@@ -1693,20 +2130,12 @@ async fn prefetch_reconcile_leaves(
     let target_count = targets.len();
 
     futures::stream::iter(targets)
-        .for_each_concurrent(width, |(cache_dir, cid)| {
-            let s3_budget = Arc::clone(s3_budget);
-            async move {
-                let Ok(_permit) = s3_budget.acquire().await else {
-                    return;
-                };
-                if let Err(e) =
-                    fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(
-                        cs, &cid, &cache_dir,
-                    )
-                    .await
-                {
-                    tracing::debug!(%cid, error = %e, "reconcile leaf prefetch failed; continuing");
-                }
+        .for_each_concurrent(width, |cid| async move {
+            let Ok(_permit) = s3_budget.acquire().await else {
+                return;
+            };
+            if let Err(e) = cs.prefetch(&cid).await {
+                tracing::debug!(%cid, error = %e, "reconcile leaf prefetch failed; continuing");
             }
         })
         .await;
@@ -1722,10 +2151,11 @@ fn reconcile_chunk_to_global(
     chunk: &RebuildChunk,
     subject_tree: &DictTreeReader,
     string_tree: &DictTreeReader,
+    string_lookup: &[fluree_db_binary_index::dict::key_scheme::LookupKeys<'_>],
     subject_watermarks: &[u64],
     string_watermark: u32,
 ) -> Result<ReconcileResult, IncrementalResolveError> {
-    let (subject_reverse_keys, string_keys) = derive_reconcile_keys(chunk);
+    let subject_reverse_keys = derive_reconcile_keys(chunk);
 
     // Subject reconciliation.
     let subject_entries = chunk.subjects.forward_entries();
@@ -1746,8 +2176,6 @@ fn reconcile_chunk_to_global(
         subject_tree_entries = subject_tree.total_entries(),
         subject_tree_source = subject_tree.source_kind(),
         subject_tree_leaf_count = subject_tree.leaf_count(),
-        subject_tree_local_file_count = subject_tree.local_file_count(),
-        subject_tree_remote_cid_count = subject_tree.remote_cid_count(),
         subject_tree_has_global_cache = subject_tree.has_global_cache(),
         subject_tree_disk_reads = subject_reads_before,
         subject_tree_local_file_reads = subject_tree.local_file_reads(),
@@ -1822,6 +2250,7 @@ fn reconcile_chunk_to_global(
     let string_cache_misses_before = string_tree.cache_misses();
     let mut string_remap = vec![0u32; string_entries.len()];
     let mut new_strings = Vec::new();
+    let mut new_string_hashes = crate::build::dicts::StringHashes::default();
     let mut next_string_id = string_watermark + 1;
     let mut string_existing = 0usize;
     let mut string_new = 0usize;
@@ -1830,8 +2259,6 @@ fn reconcile_chunk_to_global(
         string_tree_entries = string_tree.total_entries(),
         string_tree_source = string_tree.source_kind(),
         string_tree_leaf_count = string_tree.leaf_count(),
-        string_tree_local_file_count = string_tree.local_file_count(),
-        string_tree_remote_cid_count = string_tree.remote_cid_count(),
         string_tree_has_global_cache = string_tree.has_global_cache(),
         string_tree_disk_reads = string_reads_before,
         string_tree_local_file_reads = string_tree.local_file_reads(),
@@ -1842,7 +2269,7 @@ fn reconcile_chunk_to_global(
     );
 
     let string_existing_ids = string_tree
-        .reverse_lookup_many(string_keys.iter().copied())
+        .reverse_lookup_keyed(string_lookup)
         .map_err(IncrementalResolveError::Io)?;
 
     for (chunk_local_id, (value_bytes, existing_id)) in
@@ -1858,6 +2285,9 @@ fn reconcile_chunk_to_global(
                 let id = next_string_id;
                 next_string_id += 1;
                 new_strings.push((id, value_bytes.clone()));
+                if let Some(hash) = string_lookup[chunk_local_id].hash() {
+                    new_string_hashes.insert(id, hash);
+                }
                 id
             }
         };
@@ -1903,6 +2333,7 @@ fn reconcile_chunk_to_global(
         string_remap,
         new_subjects,
         new_strings,
+        new_string_hashes,
         updated_watermarks,
         updated_string_watermark,
     })
@@ -1986,11 +2417,14 @@ mod tests {
             floors.sort();
             let mut drops = std::collections::BTreeMap::new();
             apply_lifecycles(&mut drops, &lifecycles, shared);
-            (floors, drops.into_keys().collect::<Vec<u16>>())
+            (
+                floors,
+                drops.into_keys().collect::<Vec<fluree_db_core::GraphId>>(),
+            )
         };
 
         let mut shared = SharedResolverState::new_for_ledger("b:main");
-        let g_id = u16::try_from(shared.graphs.get_or_insert(g) + 1).unwrap();
+        let g_id = shared.graphs.get_or_insert(g) + 1;
         assert_eq!(
             dropped(&shared),
             (
@@ -2000,8 +2434,8 @@ mod tests {
         );
 
         let mut legacy = SharedResolverState::new_for_ledger("b:main");
-        let source_id = u16::try_from(legacy.graphs.get_or_insert(&source) + 1).unwrap();
-        let g_id = u16::try_from(legacy.graphs.get_or_insert(g) + 1).unwrap();
+        let source_id = legacy.graphs.get_or_insert(&source) + 1;
+        let g_id = legacy.graphs.get_or_insert(g) + 1;
         let mut floors = vec![g.to_string(), source.clone(), DEFAULT_GRAPH_IRI.to_string()];
         floors.sort();
         assert_eq!(dropped(&legacy), (floors, vec![0, source_id, g_id]));
@@ -2037,7 +2471,7 @@ mod tests {
             o_key,
             p_id,
             t,
-            i: u32::MAX,
+            i: LIST_INDEX_NONE,
             g_id: 0,
             dt: 0,
             lang_id: 0,
@@ -2067,7 +2501,7 @@ mod tests {
         }
     }
 
-    fn list_rec(s_id: u64, p_id: u32, o_key: u64, i: u32, t: u32, op: u8) -> RunRecord {
+    fn list_rec(s_id: u64, p_id: u32, o_key: u64, i: u64, t: u32, op: u8) -> RunRecord {
         RunRecord {
             i,
             ..rec(s_id, p_id, o_key, t, op)
@@ -2083,7 +2517,7 @@ mod tests {
     }
 
     /// Field projection for assertions (`RunRecord` has no `Debug`).
-    type RecordKey = (u64, u32, u64, u16, u32, u16, u32, u8);
+    type RecordKey = (u64, u32, u64, u16, u64, u16, u32, u8);
 
     fn key(r: &RunRecord) -> RecordKey {
         (
@@ -2335,5 +2769,21 @@ mod tests {
                 lang_rec(1, 1, 10, 2, 6, OP_RETRACT),
             ])
         );
+    }
+
+    #[test]
+    fn a_base_object_form_joins_the_window_strings() {
+        let mut new = vec![(11, b"15e-1".to_vec())];
+        let mut watermark = 11;
+        let mut strings = WindowStrings {
+            new: &mut new,
+            watermark: &mut watermark,
+            index: None,
+        };
+        assert_eq!(strings.intern("15e-1".into()), 11);
+        assert_eq!(strings.intern("225e-2".into()), 12);
+        assert_eq!(strings.intern("225e-2".into()), 12);
+        assert_eq!(watermark, 12);
+        assert_eq!(new, vec![(11, b"15e-1".to_vec()), (12, b"225e-2".to_vec())]);
     }
 }

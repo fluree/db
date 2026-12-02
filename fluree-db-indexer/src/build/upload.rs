@@ -1,19 +1,15 @@
 //! CAS upload primitives and index artifact upload.
 //!
 //! Contains low-level helpers for writing content to a `ContentStore`
-//! (`upload_dict_blob`, `upload_dict_file`, `upload_stats_sketch`) and the bounded-parallelism
+//! (`upload_dict_blob`, `upload_dict_file`) and the bounded-parallelism
 //! `upload_indexes_to_cas` function for uploading index branches and leaves.
 
 use fluree_db_binary_index::RunSortOrder;
 use fluree_db_core::tracking::Tracker;
 use fluree_db_core::{ContentId, ContentKind, ContentStore, GraphId};
 
-use std::collections::HashMap;
-
 use crate::error::{IndexerError, Result};
 use crate::fuel::charge_extra_leaflets;
-use crate::stats::sketch_cas::MAX_PAYLOAD_BYTES;
-use crate::stats::{GraphPropertyKey, HllSketchBlob, IdPropertyHll};
 
 use super::types::UploadedIndexes;
 
@@ -36,43 +32,28 @@ pub(crate) async fn upload_dict_blob(
     Ok(cid)
 }
 
-/// Encode and upload the stats sketch. `None` when there is nothing to
-/// persist or the sketch cannot be encoded; otherwise the CID and the bytes
-/// written, for cache seeding.
-pub(crate) async fn upload_stats_sketch(
+/// Upload `chunks` of `p_id`'s NumBig arena, in handle order.
+pub(crate) async fn upload_numbig_chunks(
     cs: &dyn ContentStore,
-    index_t: i64,
-    properties: &HashMap<GraphPropertyKey, IdPropertyHll>,
-) -> Result<Option<(ContentId, Vec<u8>)>> {
-    upload_stats_sketch_within(cs, index_t, properties, MAX_PAYLOAD_BYTES).await
-}
-
-async fn upload_stats_sketch_within(
-    cs: &dyn ContentStore,
-    index_t: i64,
-    properties: &HashMap<GraphPropertyKey, IdPropertyHll>,
-    max_payload: usize,
-) -> Result<Option<(ContentId, Vec<u8>)>> {
-    if properties.is_empty() {
-        return Ok(None);
+    p_id: u32,
+    chunks: &[fluree_db_binary_index::arena::numbig::NumBigChunk],
+    msg: &'static str,
+) -> Result<Vec<fluree_db_binary_index::NumBigChunkRef>> {
+    let mut refs = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let cid = upload_dict_blob(
+            cs,
+            fluree_db_core::DictKind::NumBig { p_id },
+            &chunk.bytes,
+            msg,
+        )
+        .await?;
+        refs.push(fluree_db_binary_index::NumBigChunkRef {
+            cid,
+            entries: chunk.entries,
+        });
     }
-    let bytes =
-        match HllSketchBlob::from_properties(index_t, properties).to_bytes_within(max_payload) {
-            Ok(bytes) => bytes,
-            // Index without a sketch rather than not at all: failing here would
-            // fail every build of this ledger, rebuilds included. The next build
-            // reseeds NDV from the root's stats.
-            Err(e) => {
-                tracing::error!(error = %e, entries = properties.len(), "stats sketch not written");
-                return Ok(None);
-            }
-        };
-    let cid = cs
-        .put(ContentKind::StatsSketch, &bytes)
-        .await
-        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-    tracing::debug!(%cid, bytes = bytes.len(), entries = properties.len(), "stats sketch uploaded");
-    Ok(Some((cid, bytes)))
+    Ok(refs)
 }
 
 /// Read a dict artifact file from disk and upload it to the content store.
@@ -111,11 +92,13 @@ pub(crate) async fn upload_indexes_to_cas(
 
     let mut default_orders: Vec<(RunSortOrder, Vec<LeafEntry>)> = Vec::new();
     let mut named_map: BTreeMap<GraphId, Vec<(RunSortOrder, ContentId)>> = BTreeMap::new();
+    let mut pool_orders: Vec<(RunSortOrder, ContentId)> = Vec::new();
+    let mut pool_members: Vec<fluree_db_binary_index::PoolMember> = Vec::new();
 
     for (order, order_result) in &build_result.order_results {
         for graph in &order_result.graphs {
             let g_id = graph.g_id;
-            let is_default_graph = g_id == 0;
+            let is_default_graph = g_id == 0 && !order.is_pooled();
 
             // Upload leaf blobs + sidecar blobs.
             for leaf_info in &graph.leaf_infos {
@@ -179,6 +162,10 @@ pub(crate) async fn upload_indexes_to_cas(
 
             if is_default_graph {
                 default_orders.push((*order, graph.leaf_entries.clone()));
+            } else if order.is_pooled() {
+                let branch_cid = uploaded_branch_cid.expect("pooled tree must have branch CID");
+                pool_orders.push((*order, branch_cid));
+                pool_members.extend_from_slice(&graph.pool_members);
             } else {
                 let branch_cid = uploaded_branch_cid.expect("named graph must have branch CID");
                 named_map
@@ -197,44 +184,7 @@ pub(crate) async fn upload_indexes_to_cas(
     Ok(UploadedIndexes {
         default_graph_orders: default_orders,
         named_graphs,
+        pool_orders,
+        pool_members,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hll::HllSketch256;
-    use fluree_db_core::MemoryContentStore;
-
-    #[tokio::test]
-    async fn stats_sketch_past_the_ceiling_is_skipped_not_failed() {
-        let properties = HashMap::from([(
-            GraphPropertyKey { g_id: 0, p_id: 1 },
-            IdPropertyHll::from_sketches(
-                3,
-                HllSketch256::new(),
-                HllSketch256::new(),
-                1,
-                HashMap::from([(3u8, 3i64)]),
-            ),
-        )]);
-        let cs = MemoryContentStore::new();
-        let bytes = HllSketchBlob::from_properties(1, &properties)
-            .to_bytes()
-            .unwrap();
-        let cid = ContentId::new(ContentKind::StatsSketch, &bytes);
-
-        let skipped = upload_stats_sketch_within(&cs, 1, &properties, 8)
-            .await
-            .unwrap();
-        assert!(skipped.is_none());
-        assert!(!cs.has(&cid).await.unwrap());
-
-        let (written, _) = upload_stats_sketch(&cs, 1, &properties)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(written, cid);
-        assert!(cs.has(&cid).await.unwrap());
-    }
 }

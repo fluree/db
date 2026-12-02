@@ -174,7 +174,8 @@ fn union_declined(reason: FastPathFallback) -> Option<Batch> {
 /// resolve. With a `census`, the counts are of SPARQL's view of RDF lists
 /// (`crate::list_view`): a predicate holding lists counts one owner edge per
 /// list in place of its members, and `rdf:first` and `rdf:rest` count one
-/// triple per member each.
+/// triple per cell each: a cell per member, and per inner list of a nested
+/// list.
 fn predicate_count_batch(
     store: &BinaryIndexStore,
     schema: &Arc<[VarId]>,
@@ -198,17 +199,18 @@ fn predicate_count_batch(
         }
         rows.push((store.encode_iri(iri), count));
     }
-    let members: u64 = census
+    // A cell per member, and per inner list of a nested one.
+    let cells: u64 = census
         .iter()
         .flat_map(|c| c.values())
-        .map(|c| c.members)
+        .map(|c| c.members + c.inner)
         .sum();
-    if members > 0 {
+    if cells > 0 {
         for iri in [fluree_vocab::rdf::FIRST, fluree_vocab::rdf::REST] {
             let sid = store.encode_iri(iri);
             match rows.iter_mut().find(|(p, _)| *p == sid) {
-                Some((_, count)) => *count += members as i64,
-                None => rows.push((sid, members as i64)),
+                Some((_, count)) => *count += cells as i64,
+                None => rows.push((sid, cells as i64)),
             }
         }
     }
@@ -323,7 +325,7 @@ fn read_failed(e: QueryError) -> Result<FastPathFallback> {
 
 /// What one distinct fact of [`distinct_facts_by_value`]'s set is charged to
 /// the query's memory budget: the entry and the table's slack around it.
-const FACT_EST_BYTES: usize = 2 * std::mem::size_of::<(u64, u16, u64, u32)>();
+const FACT_EST_BYTES: usize = 2 * std::mem::size_of::<(u64, u16, u64, u64)>();
 
 /// The most entries [`distinct_facts_by_value`] reserves before reading: its
 /// facts are at most the predicate's rows over the members, which can be far
@@ -429,11 +431,11 @@ fn distinct_facts_by_value(
         p_id: Some(p_id),
         ..BinaryFilter::default()
     };
-    let numbig = OType::NUM_BIG_OVERFLOW.as_u16();
     // A fact: subject, object type, object, list position. A big number's
     // object is the id of its value: one per distinct normalized repr across
-    // the members, so equal values share it whatever their handles.
-    let mut facts: FxHashSet<(u64, u16, u64, u32)> = FxHashSet::with_capacity_and_hasher(
+    // the members, so equal values share it whatever their handles. Its
+    // o_type stays in the fact, so two datatypes of one value stay apart.
+    let mut facts: FxHashSet<(u64, u16, u64, u64)> = FxHashSet::with_capacity_and_hasher(
         usize::try_from(rows).unwrap_or(0).min(FACT_SET_PRESIZE_CAP),
         Default::default(),
     );
@@ -473,7 +475,7 @@ fn distinct_facts_by_value(
             for row in 0..batch.row_count {
                 let o_type = batch.o_type.get(row);
                 let o_key = batch.o_key.get(row);
-                let object = if o_type == numbig {
+                let object = if OType::from_u16(o_type).is_num_big() {
                     let handle = o_key as u32;
                     match handle_ids.get(&handle) {
                         Some(&id) => id,
@@ -492,7 +494,7 @@ fn distinct_facts_by_value(
                 } else {
                     o_key
                 };
-                let o_i = batch.o_i.get_or(row, u32::MAX);
+                let o_i = batch.o_i.get_or(row, fluree_db_core::list_index::NONE);
                 facts.insert((batch.s_id.get(row), o_type, object, o_i));
             }
             // The set grows for as long as the scan runs: charge each
@@ -519,7 +521,7 @@ fn exact_count_by_predicate_post(
     g_id: GraphId,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<Option<Vec<(u32, i64)>>> {
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Post) else {
+    let Some(branch) = store.dedicated_branch(g_id, RunSortOrder::Post) else {
         return Ok(None);
     };
 

@@ -8,6 +8,8 @@ mod encryption_rotation_http;
 mod export_omission_headers;
 #[path = "graph_store_http.rs"]
 mod graph_store_http;
+#[path = "reasoning_indexes_routes.rs"]
+mod reasoning_indexes_routes;
 // GraphQL is behind a feature flag (async-graphql is a heavy dependency), so
 // this module only compiles when it is on.
 #[cfg(feature = "graphql")]
@@ -17,6 +19,8 @@ mod graphql_http_integration;
 mod iceberg_connection_http;
 #[path = "iceberg_track_durability.rs"]
 mod iceberg_track_durability;
+#[path = "index_maintenance_http.rs"]
+mod index_maintenance_http;
 #[path = "integration.rs"]
 mod integration;
 #[path = "mcp_agent_json.rs"]

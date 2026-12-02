@@ -224,7 +224,10 @@ pub(crate) fn receipt_to_py<'py>(
     // A transaction that changes nothing writes no commit.
     let written = receipt.flake_count > 0;
     commit.set_item("id", written.then(|| receipt.commit_id.to_string()))?;
-    commit.set_item("digest", written.then(|| receipt.commit_id.digest_hex()))?;
+    commit.set_item(
+        "digest",
+        written.then(|| receipt.commit_id.address_digest()),
+    )?;
     commit.set_item("asserts", receipt.assert_count)?;
     commit.set_item("retracts", receipt.retract_count)?;
     Ok(commit)
@@ -353,23 +356,45 @@ impl Connection {
     #[staticmethod]
     fn from_config(py: Python<'_>, config: &Bound<'_, PyAny>) -> PyResult<Self> {
         let config = to_json(config)?;
-        let builder = FlureeBuilder::from_json_ld(&config)
-            .map_err(api_error)?
-            .with_storage_lock();
+        let builder = FlureeBuilder::from_json_ld(&config).map_err(api_error)?;
         let fluree = block_on(py, builder.build_client())?.map_err(api_error)?;
         Ok(Self {
             fluree: Database::new(fluree),
         })
     }
 
-    #[pyo3(signature = (ledger, source = None))]
-    fn create(&self, py: Python<'_>, ledger: &str, source: Option<PathBuf>) -> PyResult<String> {
+    #[pyo3(signature = (ledger, source = None, lists = None))]
+    fn create(
+        &self,
+        py: Python<'_>,
+        ledger: &str,
+        source: Option<PathBuf>,
+        lists: Option<&str>,
+    ) -> PyResult<String> {
         let id = canonical(ledger)?;
         let fluree = self.fluree.get()?;
+        let list_storage = match lists {
+            None | Some("compact") => fluree_db_api::ListStorage::Compact,
+            Some("rdf") => fluree_db_api::ListStorage::Rdf,
+            Some(other) => {
+                return Err(invalid_request(format!(
+                    "lists is \"compact\" or \"rdf\", not {other:?}"
+                )))
+            }
+        };
+        if list_storage == fluree_db_api::ListStorage::Rdf && source.is_some() {
+            return Err(invalid_request(
+                "a bulk load cannot create a ledger of RDF lists yet: create it, then transact \
+                 its data",
+            ));
+        }
         match source {
-            None => block_on(py, fluree.create_ledger(&id))?
-                .map(drop)
-                .map_err(api_error)?,
+            None => {
+                let options = fluree_db_api::CreateLedgerOptions { list_storage };
+                block_on(py, fluree.create_ledger_with(&id, options))?
+                    .map(drop)
+                    .map_err(api_error)?;
+            }
             Some(source) => block_on(py, async {
                 fluree.create(&id).import(&source).execute().await.map(drop)
             })?
@@ -653,7 +678,7 @@ impl Connection {
         commit.set_item("id", report.commit_id.as_ref().map(ToString::to_string))?;
         commit.set_item(
             "digest",
-            report.commit_id.as_ref().map(ContentId::digest_hex),
+            report.commit_id.as_ref().map(ContentId::address_digest),
         )?;
         commit.set_item("asserts", report.asserted)?;
         commit.set_item("retracts", report.retracted)?;
@@ -1174,7 +1199,7 @@ impl Connection {
         commit.set_item("id", report.commit_id.as_ref().map(ToString::to_string))?;
         commit.set_item(
             "digest",
-            report.commit_id.as_ref().map(ContentId::digest_hex),
+            report.commit_id.as_ref().map(ContentId::address_digest),
         )?;
         commit.set_item("asserts", 0)?;
         commit.set_item("retracts", report.retracted)?;
@@ -1204,7 +1229,7 @@ impl Connection {
         let commit = PyDict::new(py);
         commit.set_item("t", result.t)?;
         commit.set_item("id", result.commit_head_id.to_string())?;
-        commit.set_item("digest", result.commit_head_id.digest_hex())?;
+        commit.set_item("digest", result.commit_head_id.address_digest())?;
         commit.set_item("asserts", result.flake_count)?;
         commit.set_item("retracts", 0)?;
         Ok(commit)
@@ -1228,7 +1253,7 @@ fn commit_detail_to_py<'py>(
     let digest = detail
         .id
         .parse::<ContentId>()
-        .map(|cid| cid.digest_hex())
+        .map(|cid| cid.address_digest())
         .map_err(|e| fluree_error(e.to_string()))?;
     commit.set_item("digest", digest)?;
     commit.set_item("asserts", detail.asserts)?;

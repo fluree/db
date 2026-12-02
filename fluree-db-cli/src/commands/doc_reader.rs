@@ -147,6 +147,7 @@ pub async fn setup(
     cache_flag: Option<&str>,
     include: Include,
     doc_cache: Option<DocCache>,
+    project: Option<&fluree_db_api::Fluree>,
     dirs: Option<&FlureeDir>,
 ) -> CliResult<ReaderSetup> {
     let Some(spec) = ontology else {
@@ -163,9 +164,9 @@ pub async fn setup(
             )));
         }
     }
-    let ontology = doc_sources::load_rdf(&Source::parse(spec), dirs).await?;
+    let ontology = doc_sources::load_rdf(&Source::parse(spec), project, dirs).await?;
     let sources: Vec<Source> = catalog.iter().map(|s| Source::parse(s)).collect();
-    let loaded = doc_sources::load_catalog(&sources, dirs).await?;
+    let loaded = doc_sources::load_catalog(&sources, project, dirs).await?;
     let (url, credential) = resolve(endpoint).await?;
     let renewal_failed = Arc::new(Mutex::new(None));
     let mut client = ReaderClient::with_credential(&url, credential);

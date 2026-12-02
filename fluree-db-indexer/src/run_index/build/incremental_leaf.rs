@@ -16,6 +16,7 @@
 //! Their `row_count=0` but `history_offset/len/min_t/max_t` are preserved so
 //! time-travel replay can discover them.
 
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::io;
 
 use fluree_db_binary_index::format::history_sidecar::{
@@ -23,7 +24,7 @@ use fluree_db_binary_index::format::history_sidecar::{
 };
 use fluree_db_binary_index::format::leaf::{
     build_leaf_blob_raw_keys, compute_cid_leaf, compute_cid_sidecar, decode_leaf_dir_v3_with_base,
-    decode_leaf_header_v3, DecodedLeafDirV3, LeafInfo, LeafletDirEntryV3,
+    decode_leaf_header_v3, DecodedLeafDirV3, LeafInfo, LeafletDirEntryV3, LiveEdges,
 };
 use fluree_db_binary_index::format::leaflet::encode_leaflet;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
@@ -38,6 +39,28 @@ use super::novelty_merge::{merge_novelty, MergeInput, MergeOutput};
 // ============================================================================
 // Configuration and output types
 // ============================================================================
+
+/// What a pooled-tree leaf update does besides merging novelty.
+#[derive(Clone, Copy, Default)]
+pub struct PoolMerge<'a> {
+    /// Graphs leaving the pool, sorted: their rows and history are dropped
+    /// from every leaflet the update touches. Novelty carries an
+    /// [`OP_PURGE`](super::novelty_merge::OP_PURGE) marker per identity they
+    /// hold, so every leaflet holding them is touched.
+    pub purge: &'a [fluree_db_core::GraphId],
+    /// Report each graph's change in rows and history entries.
+    pub tally: bool,
+}
+
+/// One graph's change in rows and history entries across an update.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphDelta {
+    pub rows: i64,
+    pub history: i64,
+}
+
+/// Per-graph deltas, keyed by graph.
+pub type GraphDeltas = std::collections::BTreeMap<fluree_db_core::GraphId, GraphDelta>;
 
 /// Configuration for a single leaf update.
 pub struct LeafUpdateInput<'a> {
@@ -56,7 +79,7 @@ pub struct LeafUpdateInput<'a> {
     /// Sort order.
     pub order: RunSortOrder,
     /// Graph id (for routing context; not encoded in leaf V3).
-    pub g_id: u16,
+    pub g_id: fluree_db_core::GraphId,
     /// Zstd compression level for re-encoded leaflets.
     pub zstd_level: i32,
     /// Target rows per leaflet (for splitting oversized merged results).
@@ -66,6 +89,13 @@ pub struct LeafUpdateInput<'a> {
     /// Existing history sidecar bytes (None if no sidecar exists).
     /// Used to carry forward existing history for touched leaflets.
     pub sidecar_bytes: Option<&'a [u8]>,
+    /// History entries retention leaves out.
+    pub history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+    /// Rebuild the history even without novelty: it holds erased events.
+    pub rewrite_history: bool,
+    /// Pooled tree only: graphs to purge and whether to tally graphs.
+    pub pool: PoolMerge<'a>,
 }
 
 /// A new leaf blob produced by the update.
@@ -106,6 +136,9 @@ pub struct LeafUpdateOutput {
     /// Novelty ops whose identity matched an existing base row, aggregated
     /// across this leaf's merged leaflets (see [`MergeOutput::matched`]).
     pub matched: Vec<RunRecordV2>,
+    /// Each graph's change in rows and history (empty unless
+    /// [`PoolMerge::tally`]).
+    pub graph_deltas: GraphDeltas,
 }
 
 /// One key range's portion of the winner and superseded streams, sliced
@@ -129,6 +162,15 @@ pub struct StreamSlices<'a> {
     pub novelty_ops: &'a [u8],
     pub superseded: &'a [RunRecordV2],
     pub superseded_ops: &'a [u8],
+    /// Keys of erased events whose history this leaf holds.
+    pub erase: &'a [RunRecordV2],
+}
+
+impl StreamSlices<'_> {
+    /// Whether the leaf these slices route to is rewritten.
+    pub fn touched(&self) -> bool {
+        !self.novelty.is_empty() || !self.erase.is_empty()
+    }
 }
 
 // ============================================================================
@@ -176,7 +218,10 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
             "a leaf without novelty cannot hold superseded events: every \
              superseded identity routes with its winner"
         );
-        return passthrough_entire_leaf(input);
+        if !input.rewrite_history {
+            return passthrough_entire_leaf(input);
+        }
+        return rewrite_leaf_history(input);
     }
 
     let header = decode_leaf_header_v3(input.leaf_bytes)?;
@@ -189,6 +234,7 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
         header.leaflet_count as usize + input.novelty.len() / input.leaflet_target_rows,
     );
     let mut matched: Vec<RunRecordV2> = Vec::new();
+    let mut graph_deltas = GraphDeltas::new();
 
     for (i, slices) in leaflet_slices.iter().enumerate() {
         let entry = &dir.entries[i];
@@ -212,6 +258,7 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
                 (slices.novelty, slices.novelty_ops),
                 (slices.superseded, slices.superseded_ops),
                 &mut matched,
+                &mut graph_deltas,
             )?;
             processed.append(&mut merged);
         }
@@ -220,6 +267,11 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
     // Assemble processed leaflets into leaf blob(s).
     let mut output = assemble_output_leaves(processed, input)?;
     output.matched = matched;
+    for (g_id, delta) in graph_deltas {
+        let net = output.graph_deltas.entry(g_id).or_default();
+        net.rows += delta.rows;
+        net.history += delta.history;
+    }
     Ok(output)
 }
 
@@ -250,6 +302,7 @@ fn slice_streams_to_leaflets<'a>(
                 novelty_ops,
                 superseded,
                 superseded_ops,
+                erase: &[],
             }
         })
         .collect()
@@ -358,7 +411,30 @@ fn passthrough_entire_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdate
             replaced_leaf_cid: None,
         }],
         matched: Vec::new(),
+        graph_deltas: GraphDeltas::new(),
     })
+}
+
+/// Keep every leaflet's rows as they are and rebuild the history, which
+/// [`assemble_output_leaves`] filters through the input's `history_drop`.
+fn rewrite_leaf_history(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> {
+    let header = decode_leaf_header_v3(input.leaf_bytes)?;
+    let dir = decode_leaf_dir_v3_with_base(input.leaf_bytes, &header)?;
+    let processed = dir
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            passthrough_leaflet(
+                input.leaf_bytes,
+                entry,
+                i as u32,
+                dir.payload_base,
+                input.sidecar_bytes,
+            )
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    assemble_output_leaves(processed, input)
 }
 
 /// Passthrough a single untouched leaflet.
@@ -395,6 +471,7 @@ fn passthrough_leaflet(
 ///
 /// May produce multiple `ProcessedLeafletV3` if the merged result exceeds
 /// `leaflet_target_rows` or requires segmentation splits.
+#[allow(clippy::too_many_arguments)]
 fn merge_and_encode_leaflet(
     input: &LeafUpdateInput<'_>,
     entry: &LeafletDirEntryV3,
@@ -403,6 +480,7 @@ fn merge_and_encode_leaflet(
     (novelty, novelty_ops): (&[RunRecordV2], &[u8]),
     (superseded, superseded_ops): (&[RunRecordV2], &[u8]),
     matched: &mut Vec<RunRecordV2>,
+    graph_deltas: &mut GraphDeltas,
 ) -> io::Result<Vec<ProcessedLeafletV3>> {
     // 1. Load existing leaflet columns. A leaflet emptied by a prior
     //    retract-all (`empty_encoded_leaflet_with_keys`) carries no column
@@ -437,6 +515,7 @@ fn merge_and_encode_leaflet(
         superseded,
         superseded_ops,
         order,
+        purge: input.pool.purge,
     };
     let MergeOutput {
         records: merged,
@@ -444,6 +523,29 @@ fn merge_and_encode_leaflet(
         matched: leaflet_matched,
     } = merge_novelty(&merge_input);
     matched.extend(leaflet_matched);
+    if input.pool.tally {
+        for row in 0..batch.row_count {
+            graph_deltas
+                .entry(batch.g_id.get_or(row, 0))
+                .or_default()
+                .rows -= 1;
+        }
+        for rec in &merged {
+            graph_deltas.entry(rec.g_id).or_default().rows += 1;
+        }
+        for h in &existing_history {
+            graph_deltas.entry(h.g_id).or_default().history -= 1;
+        }
+        for h in &history {
+            graph_deltas.entry(h.g_id).or_default().history += 1;
+        }
+    }
+
+    // A leaflet left with neither rows nor history (only a purge empties
+    // one: a retraction always leaves history) has nothing to keep.
+    if merged.is_empty() && history.is_empty() {
+        return Ok(Vec::new());
+    }
 
     // 4. Handle empty-after-retract: valid in V3 (history preserved in sidecar).
     //    Preserve the original leaflet's key range and constants so branch
@@ -514,7 +616,7 @@ fn widen_leaflet_keys_over_history(
             t: entry.t,
             o_i: entry.o_i,
             o_type: entry.o_type,
-            g_id: 0,
+            g_id: entry.g_id,
         };
         write_ordered_key_v2(order, &rec, &mut key);
         if key < encoded.first_key {
@@ -563,7 +665,7 @@ fn split_by_segmentation_and_size(
 
 /// Find the end of the homogeneous segment starting at `start`.
 fn find_segment_end(records: &[RunRecordV2], start: usize, order: RunSortOrder) -> usize {
-    match order {
+    match order.base() {
         RunSortOrder::Post | RunSortOrder::Psot => {
             let p_id = records[start].p_id;
             records[start..]
@@ -578,8 +680,8 @@ fn find_segment_end(records: &[RunRecordV2], start: usize, order: RunSortOrder) 
                 .position(|r| r.o_type != o_type)
                 .map_or(records.len(), |pos| start + pos)
         }
-        RunSortOrder::Spot => {
-            // No segmentation — entire slice is one segment.
+        _ => {
+            // SPOT / GSPO: no segmentation — entire slice is one segment.
             records.len()
         }
     }
@@ -619,7 +721,7 @@ fn partition_history_to_chunks(
             t: 0,
             o_i: entry.o_i,
             o_type: entry.o_type,
-            g_id: 0,
+            g_id: entry.g_id,
         };
 
         // Find the chunk this entry belongs to via binary search on boundaries.
@@ -647,6 +749,7 @@ fn assemble_output_leaves(
         return Ok(LeafUpdateOutput {
             leaves: vec![],
             matched: Vec::new(),
+            graph_deltas: GraphDeltas::new(),
         });
     }
 
@@ -661,7 +764,7 @@ fn assemble_output_leaves(
     for p in processed {
         let (encoded, was_re_encoded) = match p.encoded {
             EncodedLeafletInfo::Passthrough { dir_entry, payload } => {
-                (reconstruct_encoded_leaflet(dir_entry, payload), false)
+                (reconstruct_encoded_leaflet(dir_entry, payload)?, false)
             }
             EncodedLeafletInfo::Encoded(e) => (e, true),
         };
@@ -694,9 +797,15 @@ fn assemble_output_leaves(
     // Build each leaf blob.
     let mut output = Vec::with_capacity(leaves.len());
     let mut origins = origins.into_iter();
+    let mut dropped = GraphDeltas::new();
     for group in leaves {
         let leaflet_origins = origins.by_ref().take(group.len()).collect();
-        let leaf_info = build_leaf_from_group(group, input.order)?;
+        let leaf_info = build_leaf_from_group(
+            group,
+            input.order,
+            input.history_drop.as_deref(),
+            input.pool.tally.then_some(&mut dropped),
+        )?;
         output.push(NewLeafBlob {
             info: leaf_info,
             leaflet_origins,
@@ -707,25 +816,45 @@ fn assemble_output_leaves(
     Ok(LeafUpdateOutput {
         leaves: output,
         matched: Vec::new(),
+        graph_deltas: dropped,
     })
 }
 
 /// Build a single leaf blob from a group of (EncodedLeaflet, history, was_re_encoded) triples.
+/// `dropped`, when given, takes each graph's history entries that retention
+/// leaves out.
 fn build_leaf_from_group(
-    group: Vec<(
+    mut group: Vec<(
         fluree_db_binary_index::format::leaflet::EncodedLeaflet,
         Vec<HistEntryV2>,
         bool,
     )>,
     order: RunSortOrder,
+    history_drop: Option<&fluree_db_binary_index::format::history_sidecar::HistoryDrop>,
+    mut dropped: Option<&mut GraphDeltas>,
 ) -> io::Result<LeafInfo> {
     use fluree_db_binary_index::format::leaflet::EncodedLeaflet;
 
-    // Build sidecar from history entries.
-    let mut sidecar_builder = HistSidecarBuilder::new();
-    for (_, history, _) in &group {
+    // Build sidecar from history entries, leaving out what retention drops
+    // (carried-forward history included).
+    let mut sidecar_builder = HistSidecarBuilder::for_order(order);
+    for (_, history, _) in &mut group {
+        if let Some(drop) = history_drop {
+            let tally = |deltas: &mut GraphDeltas, history: &[HistEntryV2], by: i64| {
+                for e in history {
+                    deltas.entry(e.g_id).or_default().history += by;
+                }
+            };
+            if let Some(deltas) = dropped.as_deref_mut() {
+                tally(deltas, history, -1);
+            }
+            drop.retain(history);
+            if let Some(deltas) = dropped.as_deref_mut() {
+                tally(deltas, history, 1);
+            }
+        }
         sidecar_builder.start_leaflet();
-        for entry in history {
+        for entry in history.iter() {
             sidecar_builder.push_entry(*entry);
         }
     }
@@ -821,28 +950,43 @@ fn zeroed_record() -> RunRecordV2 {
         o_key: 0,
         p_id: 0,
         t: 0,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: 0,
         g_id: 0,
     }
 }
 
 /// Reconstruct an `EncodedLeaflet` from a passthrough directory entry + payload.
+///
+/// Its rows are copied as they are, so their live groups carry over. A v4
+/// leaflet has none to carry, and a v5 build never copies one (its first build
+/// of a v4 ledger is a full rebuild).
 fn reconstruct_encoded_leaflet(
     entry: LeafletDirEntryV3,
     payload: Vec<u8>,
-) -> fluree_db_binary_index::format::leaflet::EncodedLeaflet {
-    fluree_db_binary_index::format::leaflet::EncodedLeaflet {
+) -> io::Result<fluree_db_binary_index::format::leaflet::EncodedLeaflet> {
+    let live_edges = match entry.live_edges {
+        LiveEdges::Exact { first, last } => Some((first, last)),
+        LiveEdges::Empty => None,
+        LiveEdges::Legacy => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a v4 leaflet cannot be copied into a v5 leaf",
+            ))
+        }
+    };
+    Ok(fluree_db_binary_index::format::leaflet::EncodedLeaflet {
         row_count: entry.row_count,
         lead_group_count: entry.lead_group_count,
         first_key: entry.first_key,
         last_key: entry.last_key,
+        live_edges,
         p_const: entry.p_const,
         o_type_const: entry.o_type_const,
         flags: entry.flags,
         column_refs: entry.column_refs,
         payload,
-    }
+    })
 }
 
 /// Clone a `LeafletDirEntryV3`.
@@ -852,6 +996,7 @@ fn clone_dir_entry(entry: &LeafletDirEntryV3) -> LeafletDirEntryV3 {
         lead_group_count: entry.lead_group_count,
         first_key: entry.first_key,
         last_key: entry.last_key,
+        live_edges: entry.live_edges,
         p_const: entry.p_const,
         o_type_const: entry.o_type_const,
         flags: entry.flags,
@@ -875,6 +1020,7 @@ fn empty_encoded_leaflet_with_keys(
         lead_group_count: 0,
         first_key: entry.first_key,
         last_key: entry.last_key,
+        live_edges: None,
         p_const: entry.p_const,
         o_type_const: entry.o_type_const,
         flags: 0,
@@ -892,7 +1038,7 @@ mod tests {
     use fluree_db_core::subject_id::SubjectId;
     use fluree_db_core::value_id::ObjKey;
 
-    const OI_NONE: u32 = u32::MAX;
+    const OI_NONE: u64 = LIST_INDEX_NONE;
 
     fn rec2(s_id: u64, p_id: u32, val: i64, t: u32) -> RunRecordV2 {
         RunRecordV2 {
@@ -989,6 +1135,7 @@ mod tests {
         let (leaf_bytes, sidecar) = build_test_leaf(&records, RunSortOrder::Spot);
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &[],
             novelty_ops: &[],
@@ -1000,6 +1147,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();
@@ -1017,6 +1166,7 @@ mod tests {
 
         // Small targets force the merged 400 rows to split into multiple leaves.
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1028,6 +1178,8 @@ mod tests {
             leaflet_target_rows: 50,
             leaf_target_rows: 100,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let output = update_leaf(&input).unwrap();
 
@@ -1085,6 +1237,7 @@ mod tests {
         let novelty = vec![rec2(301, 1, 0, 5)];
         let ops = vec![1u8];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1096,6 +1249,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let output = update_leaf(&input).unwrap();
         let origin = |leaflet_idx, copied| LeafletOrigin {
@@ -1123,6 +1278,7 @@ mod tests {
         let ops = vec![1u8];
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1134,6 +1290,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();
@@ -1153,6 +1311,7 @@ mod tests {
         let ops = vec![0u8];
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1164,6 +1323,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();
@@ -1180,6 +1341,7 @@ mod tests {
         let ops = vec![0u8];
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1191,6 +1353,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();
@@ -1216,6 +1380,7 @@ mod tests {
         let ops = vec![0u8, 0];
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1227,6 +1392,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();
@@ -1261,6 +1428,7 @@ mod tests {
         let retracts = vec![rec2(100, 1, 10, 5), rec2(200, 1, 20, 5)];
         let ops = vec![0u8, 0];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &retracts,
             novelty_ops: &ops,
@@ -1272,6 +1440,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen1 = update_leaf(&input).unwrap();
         assert_eq!(gen1.leaves.len(), 1);
@@ -1283,6 +1453,7 @@ mod tests {
         let novelty = vec![rec2(150, 1, 15, 9)];
         let ops = vec![1u8];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: empty_leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1294,6 +1465,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: empty_sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen2 = update_leaf(&input)
             .expect("merging novelty into an emptied-by-retract leaflet must not fail");
@@ -1371,6 +1544,7 @@ mod tests {
         let retracts = vec![rec2(30, 1, 30, 5), rec2(40, 1, 40, 5)];
         let ops = vec![0u8, 0];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &retracts,
             novelty_ops: &ops,
@@ -1382,6 +1556,8 @@ mod tests {
             leaflet_target_rows: 2,
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen1 = update_leaf(&input).unwrap();
         assert_eq!(gen1.leaves.len(), 1);
@@ -1391,6 +1567,7 @@ mod tests {
         let novelty = vec![rec2(35, 1, 35, 9)];
         let ops = vec![1u8];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &gen1.leaves[0].info.leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1402,6 +1579,8 @@ mod tests {
             leaflet_target_rows: 2,
             leaf_target_rows: 10000,
             sidecar_bytes: gen1.leaves[0].info.sidecar_bytes.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen2 = update_leaf(&input)
             .expect("merging novelty into an emptied middle leaflet must not fail");
@@ -1438,6 +1617,7 @@ mod tests {
                 o_i: OI_NONE,
                 t,
                 op,
+                g_id: 0,
             });
         }
         let leaves = writer.finish().unwrap();
@@ -1459,6 +1639,7 @@ mod tests {
         let novelty = vec![rec2(100, 2, 20, 9)];
         let ops = vec![1u8];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf.leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1470,6 +1651,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: leaf.sidecar_bytes.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen2 = update_leaf(&input)
             .expect("merging novelty into a rebuild-emitted empty partition must not fail");
@@ -1505,6 +1688,7 @@ mod tests {
                 o_i: OI_NONE,
                 t,
                 op,
+                g_id: 0,
             });
         }
         let leaves = writer.finish().unwrap();
@@ -1519,6 +1703,7 @@ mod tests {
         let novelty = vec![rec2(100, 2, 11, 9)];
         let ops = vec![1u8];
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf.leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1530,6 +1715,8 @@ mod tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10000,
             sidecar_bytes: leaf.sidecar_bytes.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
         let gen2 = update_leaf(&input).unwrap();
         assert_eq!(gen2.leaves.len(), 1);
@@ -1544,6 +1731,93 @@ mod tests {
             SubjectId(200),
             "the incremental re-derives the header from leaflet keys, so the \
              leaflet must span the history or the bound is lost"
+        );
+    }
+
+    /// Each leaflet with rows names its own first and last rows' groups in its
+    /// live edges.
+    fn assert_live_edges_name_rows(leaf_bytes: &[u8]) {
+        use fluree_db_binary_index::format::leaflet::LiveGroup;
+        let header = decode_leaf_header_v3(leaf_bytes).unwrap();
+        let dir = decode_leaf_dir_v3_with_base(leaf_bytes, &header).unwrap();
+        for e in &dir.entries {
+            if e.row_count == 0 {
+                assert_eq!(e.live_edges, LiveEdges::Empty);
+                continue;
+            }
+            let rows = batch_rows(
+                &load_leaflet_columns(
+                    leaf_bytes,
+                    e,
+                    dir.payload_base,
+                    &ColumnProjection::all(),
+                    header.order,
+                )
+                .unwrap(),
+            );
+            let group = |s: u64| LiveGroup::from_bytes(&s.to_be_bytes());
+            assert_eq!(
+                e.live_edges,
+                LiveEdges::Exact {
+                    first: group(rows[0].0),
+                    last: group(rows[rows.len() - 1].0),
+                }
+            );
+        }
+    }
+
+    /// An incremental build that retracts a leaflet's last subject widens that
+    /// leaflet's routing key over the retraction, to a subject the next
+    /// leaflet holds a row of. The live edges keep the rows' own groups, so a
+    /// reader does not take the two leaflets to share that subject.
+    #[test]
+    fn incremental_live_edges_name_the_rows_past_widened_keys() {
+        let mut writer = LeafWriter::new(RunSortOrder::Spot, 2, 10000, 1);
+        writer.set_skip_history(true);
+        for rec in [
+            rec2(1, 1, 10, 1),
+            rec2(2, 1, 20, 1),
+            rec2(2, 2, 21, 1),
+            rec2(3, 1, 30, 1),
+        ] {
+            writer.push_record(rec).unwrap();
+        }
+        let leaves = writer.finish().unwrap();
+        let base = &leaves[0];
+
+        let novelty = vec![rec2(2, 1, 20, 5)];
+        let ops = vec![0u8];
+        let input = LeafUpdateInput {
+            pool: Default::default(),
+            leaf_bytes: &base.leaf_bytes,
+            novelty: &novelty,
+            novelty_ops: &ops,
+            superseded: &[],
+            superseded_ops: &[],
+            order: RunSortOrder::Spot,
+            g_id: 0,
+            zstd_level: 1,
+            leaflet_target_rows: 2,
+            leaf_target_rows: 10000,
+            sidecar_bytes: base.sidecar_bytes.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
+        };
+        let out = update_leaf(&input).unwrap();
+        assert_eq!(out.leaves.len(), 1);
+        let bytes = &out.leaves[0].info.leaf_bytes;
+        assert_live_edges_name_rows(bytes);
+
+        let header = decode_leaf_header_v3(bytes).unwrap();
+        let dir = decode_leaf_dir_v3_with_base(bytes, &header).unwrap();
+        assert_eq!(
+            fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2(
+                RunSortOrder::Spot,
+                &dir.entries[0].last_key
+            )
+            .s_id,
+            SubjectId(2),
+            "the retraction widens the re-encoded leaflet's routing key to subject 2"
         );
     }
 
@@ -1570,6 +1844,7 @@ mod tests {
         let ops = vec![0u8, 1, 1, 1, 1, 0];
 
         let input = LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &leaf_bytes,
             novelty: &novelty,
             novelty_ops: &ops,
@@ -1581,6 +1856,8 @@ mod tests {
             leaflet_target_rows: 3, // Force split: 7 rows / 3 = 3 leaflets
             leaf_target_rows: 10000,
             sidecar_bytes: sidecar.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
         };
 
         let output = update_leaf(&input).unwrap();

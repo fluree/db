@@ -25,10 +25,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use fluree_db_core::ledger_config::{
-    DatalogDefaults, FullTextDefaults, FullTextProperty, GraphConfig, GraphSourceRef, LedgerConfig,
-    OntologyImportBinding, OverrideControl, PolicyDefaults, QueryDefaults, ReasoningDefaults,
-    ResolvedConfig, RollbackGuard, ServingDefaults, ShaclDefaults, TransactDefaults, TrustMode,
-    TrustPolicy, ValidationMode,
+    DataModel, DatalogDefaults, FullTextDefaults, FullTextProperty, GraphConfig, GraphPlacement,
+    GraphSourceRef, IndexingDefaults, LedgerConfig, ListStorage, OntologyImportBinding,
+    OverrideControl, PolicyDefaults, QueryDefaults, ReasoningDefaults, ResolvedConfig,
+    RetentionDefaults, RetentionProperty, RollbackGuard, ServingDefaults, ShaclDefaults,
+    TransactDefaults, TrustMode, TrustPolicy, ValidationMode,
 };
 use fluree_db_core::{GraphDbRef, LedgerSnapshot, OverlayProvider, Sid, CONFIG_GRAPH_ID};
 use fluree_db_novelty::Novelty;
@@ -137,8 +138,10 @@ async fn read_ledger_config(
     let datalog = read_datalog_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let transact = read_transact_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let full_text = read_fulltext_defaults(snapshot, overlay, to_t, &config_sid).await?;
+    let retention = read_retention_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let serving = read_serving_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let query = read_query_defaults(snapshot, overlay, to_t, &config_sid).await?;
+    let indexing = read_indexing_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let graph_overrides = read_graph_overrides(snapshot, overlay, to_t, &config_sid).await?;
 
     Ok(Some(LedgerConfig {
@@ -149,16 +152,35 @@ async fn read_ledger_config(
         datalog,
         transact,
         full_text,
+        retention,
         serving,
         query,
+        indexing,
         graph_overrides,
     }))
+}
+
+/// The ledger's data model as of `to_t` (`f:dataModel` on its
+/// `f:LedgerConfig`), or `None` when the config sets none. Reads that group
+/// alone.
+pub async fn resolve_data_model(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+) -> Result<Option<DataModel>> {
+    if !config_graph_may_hold_data(snapshot, overlay) {
+        return Ok(None);
+    }
+    let Some(config_sid) = resolve_config_sid(snapshot, overlay, to_t).await? else {
+        return Ok(None);
+    };
+    read_data_model(snapshot, overlay, to_t, &config_sid).await
 }
 
 /// Locate the single `f:LedgerConfig` subject in the config graph as-of `to_t`,
 /// or `None` when the ledger has no config. Shared prefix of
 /// [`resolve_ledger_config`] and [`resolve_serving_only`].
-async fn resolve_config_sid(
+pub(crate) async fn resolve_config_sid(
     snapshot: &LedgerSnapshot,
     overlay: &dyn OverlayProvider,
     to_t: i64,
@@ -323,10 +345,18 @@ async fn group_is_empty(
         config_iris::FULL_TEXT_DEFAULTS => read_fulltext_fields(snapshot, overlay, to_t, group_sid)
             .await?
             .is_empty(),
+        config_iris::RETENTION_DEFAULTS => {
+            read_retention_fields(snapshot, overlay, to_t, group_sid)
+                .await?
+                .is_empty()
+        }
         config_iris::SERVING_DEFAULTS => read_serving_fields(snapshot, overlay, to_t, group_sid)
             .await?
             .is_empty(),
         config_iris::QUERY_DEFAULTS => read_query_fields(snapshot, overlay, to_t, group_sid)
+            .await?
+            .is_empty(),
+        config_iris::DATA_MODEL => read_data_model_fields(snapshot, overlay, to_t, group_sid)
             .await?
             .is_empty(),
         _ => false,
@@ -717,6 +747,8 @@ pub(crate) async fn unenforced_shapes(
             )
             .any(|graph| {
                 merge_shacl_opts(&resolve_effective_config(c, graph), None, None)
+                    .ok()
+                    .flatten()
                     .is_some_and(|shacl| shacl.enabled)
             })
     });
@@ -861,6 +893,25 @@ pub fn resolve_effective_config(config: &LedgerConfig, graph_iri: Option<&str>) 
             &config.full_text,
             graph_override.and_then(|gc| gc.full_text.as_ref()),
         ),
+        retention: merge_retention(
+            &config.retention,
+            graph_override.and_then(|gc| gc.retention.as_ref()),
+        ),
+    }
+}
+
+/// Merge a graph's retention entries over the ledger-wide ones. Unlike the
+/// other groups there is no override control: a graph's entries always
+/// apply, field by field (see [`RetentionDefaults::merge_over`]).
+fn merge_retention(
+    ledger_wide: &Option<RetentionDefaults>,
+    per_graph: Option<&RetentionDefaults>,
+) -> Option<RetentionDefaults> {
+    match (ledger_wide, per_graph) {
+        (None, None) => None,
+        (Some(lw), None) => Some(lw.clone()),
+        (None, Some(pg)) => Some(pg.clone()),
+        (Some(lw), Some(pg)) => Some(pg.merge_over(lw)),
     }
 }
 
@@ -957,6 +1008,18 @@ pub fn configured_fulltext_properties_for_indexer(
     out
 }
 
+/// The ledger config an index build reads: configured full-text properties
+/// and named-graph placement.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn indexing_config_for_indexer(
+    config: &LedgerConfig,
+) -> fluree_db_indexer::LedgerIndexingConfig {
+    fluree_db_indexer::LedgerIndexingConfig {
+        fulltext_properties: configured_fulltext_properties_for_indexer(config),
+        graph_placement: fluree_db_core::ledger_config::GraphPlacementIntent::from_config(config),
+    }
+}
+
 // ============================================================================
 // Public: Per-subsystem merge functions (request-scoped)
 // ============================================================================
@@ -967,59 +1030,113 @@ pub fn configured_fulltext_properties_for_indexer(
 /// auth-layer-verified identity, never against `opts.identity`, which is the
 /// user-settable policy evaluation context.
 ///
-/// Algorithm:
-/// 1. No config policy → return opts unchanged
-/// 2. Override control denies a policy-carrying request → log warning and let
-///    config *force* its values over the request's (the documented truth table)
-/// 3. Otherwise → config fills only what the request left genuinely unset;
-///    `policy_class` additionally applies only when the request carried no
-///    policy inputs at all, preserving the pre-tri-state behavior
-///
-/// The distinction that matters for `default_allow`: `None` means the caller
-/// never spoke, so config governs; `Some(v)` is an explicit request value and
-/// survives, because the only thing entitled to overrule an explicit caller
-/// value is override control saying so.
-pub fn merge_policy_opts(resolved: &ResolvedConfig, opts: &GovernanceOptions) -> GovernanceOptions {
+/// 1. No config policy → opts unchanged: the application selects policy.
+/// 2. The group names an `f:overrideControl` that lets this request override
+///    (`f:OverrideAll`, or `f:IdentityRestricted` listing its verified
+///    identity) → config fills only what the request left unset.
+/// 3. Otherwise the configured selection and default hold. The request's
+///    identity is evaluation context: it binds `?$identity`, and selects its
+///    own classes where config sets no `f:policyClass`. Narrowing with
+///    `default-allow: false`, or naming exactly what config holds, is
+///    accepted. Any other `policy-class`, inline `policy`, `policy-values`, or
+///    `default-allow: true` is refused with
+///    [`ApiError::PolicyOverrideRefused`] naming it, rather than dropped: a
+///    dropped option reads as a valid, emptier answer.
+pub fn merge_policy_opts(
+    resolved: &ResolvedConfig,
+    opts: &GovernanceOptions,
+) -> crate::Result<GovernanceOptions> {
     let policy = match &resolved.policy {
         Some(p) => p,
-        None => return opts.clone(),
+        None => return Ok(opts.clone()),
     };
 
     // No configured grant may widen an explicit deny-all selection. This is
     // also how an empty host authorization survives the JSON/consensus wire.
     if opts.denies_all() {
-        return opts.clone();
+        return Ok(opts.clone());
     }
-
-    let query_selects_policy = opts.selects_policy_set();
-    let server_identity = opts.server_identity.as_ref();
-    let override_denied =
-        query_selects_policy && !policy.override_control.permits_override(server_identity);
 
     let mut merged = opts.clone();
-
-    if override_denied {
-        tracing::warn!(
-            server_identity = ?server_identity,
-            "Query-time policy override denied by config override control — applying config defaults"
-        );
-
-        // Denying an override must clear *all* caller-selected grants, even
-        // fields for which config has no replacement. Inline required grants
-        // and policy-values can otherwise weaken the configured policy set.
-        merged.policy_class = policy.policy_class.clone();
-        merged.policy = None;
-        merged.policy_values = None;
-        merged.default_allow = if opts.default_allow == Some(false) {
-            Some(false)
-        } else {
-            policy.default_allow
-        };
-        if !merged.has_any_policy_inputs() {
-            merged.policy = Some(serde_json::json!([]));
-        }
-        return merged;
+    if OverrideControl::permits_guarantee_override(
+        policy.override_control.as_ref(),
+        opts.server_identity.as_ref(),
+    ) {
+        fill_unset_policy_opts(policy, &mut merged);
+        return Ok(merged);
     }
+
+    let refused = changed_policy_options(policy, opts);
+    if !refused.is_empty() {
+        return Err(crate::ApiError::PolicyOverrideRefused {
+            options: refused,
+            control: refusing_control(policy.override_control.as_ref()),
+        });
+    }
+    merged.policy_class = policy.policy_class.clone();
+    if merged.default_allow != Some(false) {
+        merged.default_allow = policy.default_allow;
+    }
+
+    // policy_source (GraphSourceRef) is resolved to graph IDs by the caller
+    // via resolve_policy_source_g_ids() and passed to build_policy_context_from_opts().
+    // See wrap_policy() in fluree_ext.rs.
+
+    Ok(merged)
+}
+
+/// The request policy options that would change what the config's policy
+/// defaults select or default to, by request name.
+fn changed_policy_options(policy: &PolicyDefaults, opts: &GovernanceOptions) -> Vec<&'static str> {
+    let configured_classes = |requested: &[String]| {
+        policy.policy_class.as_ref().is_some_and(|configured| {
+            requested.iter().all(|c| configured.contains(c))
+                && configured.iter().all(|c| requested.contains(c))
+        })
+    };
+    [
+        (
+            opts.policy_class
+                .as_deref()
+                .is_some_and(|classes| !configured_classes(classes)),
+            "policy-class",
+        ),
+        (
+            opts.policy
+                .as_ref()
+                .is_some_and(|p| p.as_array().map_or(!p.is_null(), |rules| !rules.is_empty())),
+            "policy",
+        ),
+        (
+            opts.policy_values.as_ref().is_some_and(|v| !v.is_empty()),
+            "policy-values",
+        ),
+        (
+            opts.default_allow == Some(true) && policy.default_allow != Some(true),
+            "default-allow",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(changed, name)| changed.then_some(name))
+    .collect()
+}
+
+/// Why a policy group's override control refuses a request, for the error.
+fn refusing_control(control: Option<&OverrideControl>) -> &'static str {
+    match control {
+        None => "names no f:overrideControl",
+        Some(OverrideControl::None) => "has f:overrideControl f:OverrideNone",
+        Some(OverrideControl::IdentityRestricted { .. }) => {
+            "has an f:overrideControl allow-list without this request's verified identity"
+        }
+        Some(OverrideControl::AllowAll) => "has f:overrideControl f:OverrideAll",
+    }
+}
+
+/// Fill what a request the ledger lets override left unset, from the config's
+/// policy defaults.
+fn fill_unset_policy_opts(policy: &PolicyDefaults, merged: &mut GovernanceOptions) {
+    let selects_policy = merged.selects_policy_set();
 
     // Config fills only a genuine unset. An explicit `Some(false)` reaches here
     // via a request that carries no *other* policy selection, and it
@@ -1030,20 +1147,15 @@ pub fn merge_policy_opts(resolved: &ResolvedConfig, opts: &GovernanceOptions) ->
 
     // policy_class stays request-first: config supplies it only when the request
     // did not select a policy set (a deny default alone only narrows it).
-    // Widening this to "fill when unset" would
-    // start applying config's f:policyClass to identity-carrying requests on the
-    // local path, which it never has — see the note in fluree_ext.rs::wrap_policy.
-    if !query_selects_policy {
+    // Widening this to "fill when unset" would start applying config's
+    // f:policyClass to identity-carrying requests the ledger lets override, on
+    // the local path, which it never has — see the note in
+    // fluree_ext.rs::wrap_policy.
+    if !selects_policy {
         if let Some(ref classes) = policy.policy_class {
             merged.policy_class = Some(classes.clone());
         }
     }
-
-    // policy_source (GraphSourceRef) is resolved to graph IDs by the caller
-    // via resolve_policy_source_g_ids() and passed to build_policy_context_from_opts().
-    // See wrap_policy() in fluree_ext.rs.
-
-    merged
 }
 
 /// Compute effective reasoning for a view, respecting override control.
@@ -1070,7 +1182,10 @@ pub fn merge_reasoning(
         return None;
     }
 
-    let precedence = if reasoning.override_control.permits_override(server_identity) {
+    let precedence = if OverrideControl::permits_default_override(
+        reasoning.override_control.as_ref(),
+        server_identity,
+    ) {
         ReasoningModePrecedence::DefaultUnlessQueryOverrides
     } else {
         ReasoningModePrecedence::Force
@@ -1104,7 +1219,10 @@ pub fn config_reasoning_budget(
         max_facts: reasoning.max_facts,
         max_seconds: reasoning.max_seconds,
         max_memory_mb: reasoning.max_memory_mb,
-        force: !reasoning.override_control.permits_override(server_identity),
+        force: !OverrideControl::permits_default_override(
+            reasoning.override_control.as_ref(),
+            server_identity,
+        ),
     })
 }
 
@@ -1130,11 +1248,13 @@ pub struct EffectiveShaclConfig {
 /// - **Strengthening** (config `Warn`, request `Reject`) is always honored —
 ///   asking for stricter validation needs no permission.
 /// - **Softening** (config `Reject`, request `Warn`) is honored only when the
-///   SHACL group's `f:overrideControl` permits it for `server_identity`
-///   (`f:OverrideAll` — the default — permits everyone; `f:OverrideNone`
-///   denies all; an identity-restricted list checks membership). A denied
-///   request keeps the configured posture and logs a warning; it does not
-///   fail the transaction.
+///   SHACL group names an `f:overrideControl` that permits it for
+///   `server_identity` (`f:OverrideAll` permits everyone; `f:OverrideNone`
+///   denies all; an identity-restricted list checks membership). A group that
+///   names none denies it. A denied softening is refused
+///   ([`ShaclSofteningRefused`]), where validation is enabled: a write the
+///   caller expected to commit with findings is not answered with a
+///   violation it did not ask to see.
 ///
 /// The request can never toggle `enabled` — only the failure handling of
 /// validation that config already turned on.
@@ -1142,35 +1262,51 @@ pub fn merge_shacl_opts(
     resolved: &ResolvedConfig,
     requested_mode: Option<ValidationMode>,
     server_identity: Option<&VerifiedIdentity>,
-) -> Option<EffectiveShaclConfig> {
-    let shacl = resolved.shacl.as_ref()?;
+) -> std::result::Result<Option<EffectiveShaclConfig>, ShaclSofteningRefused> {
+    let Some(shacl) = resolved.shacl.as_ref() else {
+        return Ok(None);
+    };
+    // Default `false` per docs/ledger-config/setting-groups.md: opt-in is the
+    // safer posture.
+    let enabled = shacl.enabled.unwrap_or(false);
     let config_mode = shacl.validation_mode.unwrap_or(ValidationMode::Reject);
     let validation_mode = match requested_mode {
         None => config_mode,
         Some(ValidationMode::Reject) => ValidationMode::Reject,
         Some(ValidationMode::Warn) => {
             if config_mode == ValidationMode::Warn
-                || shacl.override_control.permits_override(server_identity)
+                || OverrideControl::permits_guarantee_override(
+                    shacl.override_control.as_ref(),
+                    server_identity,
+                )
             {
                 ValidationMode::Warn
+            } else if enabled {
+                return Err(ShaclSofteningRefused {
+                    control: match &shacl.override_control {
+                        None => "not named",
+                        Some(OverrideControl::None) => "f:OverrideNone",
+                        Some(OverrideControl::IdentityRestricted { .. }) => "f:IdentityRestricted",
+                        Some(OverrideControl::AllowAll) => "f:OverrideAll",
+                    },
+                });
             } else {
-                tracing::warn!(
-                    server_identity = ?server_identity,
-                    "Transaction-requested SHACL warn mode denied by config override control \
-                     — keeping configured reject posture"
-                );
                 config_mode
             }
         }
     };
-    Some(EffectiveShaclConfig {
-        // Default `false` per docs/ledger-config/setting-groups.md — opt-in is
-        // the safer posture. Prior code defaulted to `true`, silently enabling
-        // SHACL for any config that declared an `f:shaclDefaults` section
-        // without setting `f:shaclEnabled`, diverging from documented behavior.
-        enabled: shacl.enabled.unwrap_or(false),
+    Ok(Some(EffectiveShaclConfig {
+        enabled,
         validation_mode,
-    })
+    }))
+}
+
+/// A request to soften a configured SHACL `reject` to `warn` that the SHACL
+/// group's `f:overrideControl` does not permit for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaclSofteningRefused {
+    /// The group's control, as the error names it.
+    pub control: &'static str,
 }
 
 /// Query-time datalog configuration from config graph.
@@ -1200,7 +1336,10 @@ pub fn merge_datalog_opts(
     server_identity: Option<&VerifiedIdentity>,
 ) -> Option<EffectiveDatalogConfig> {
     let datalog = resolved.datalog.as_ref()?;
-    let override_allowed = datalog.override_control.permits_override(server_identity);
+    let override_allowed = OverrideControl::permits_default_override(
+        datalog.override_control.as_ref(),
+        server_identity,
+    );
 
     Some(EffectiveDatalogConfig {
         enabled: datalog.enabled.unwrap_or(true),
@@ -1256,7 +1395,9 @@ fn merge_setting_group<T: MergeableGroup>(
         (Some(lw), Some(pg)) => {
             // Step 4 of the resolution algorithm: if ledger-wide overrideControl
             // is OverrideNone, the group is final — per-graph cannot override.
-            if matches!(lw.override_control(), OverrideControl::None) {
+            // A ledger-wide group that names no control does not block a
+            // per-graph group: both are written by whoever writes config.
+            if matches!(lw.override_control(), Some(OverrideControl::None)) {
                 tracing::debug!(
                     "Ledger-wide OverrideNone blocks per-graph override for setting group"
                 );
@@ -1271,7 +1412,7 @@ fn merge_setting_group<T: MergeableGroup>(
 /// Trait for setting groups that support field-level merge with override control tightening.
 trait MergeableGroup: Clone {
     /// Access the override control for this group.
-    fn override_control(&self) -> &OverrideControl;
+    fn override_control(&self) -> Option<&OverrideControl>;
 
     /// Merge `self` (per-graph) over `base` (ledger-wide).
     /// Per-graph `Some` fields override base; override control is tightened.
@@ -1279,8 +1420,8 @@ trait MergeableGroup: Clone {
 }
 
 impl MergeableGroup for PolicyDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     fn merge_over(&self, base: &Self) -> Self {
@@ -1288,14 +1429,17 @@ impl MergeableGroup for PolicyDefaults {
             default_allow: self.default_allow.or(base.default_allow),
             policy_source: self.policy_source.clone().or(base.policy_source.clone()),
             policy_class: self.policy_class.clone().or(base.policy_class.clone()),
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
 
 impl MergeableGroup for ShaclDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     fn merge_over(&self, base: &Self) -> Self {
@@ -1308,14 +1452,17 @@ impl MergeableGroup for ShaclDefaults {
                 self.additional_data_sources.clone()
             },
             validation_mode: self.validation_mode.or(base.validation_mode),
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
 
 impl MergeableGroup for ReasoningDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     fn merge_over(&self, base: &Self) -> Self {
@@ -1337,14 +1484,17 @@ impl MergeableGroup for ReasoningDefaults {
             max_facts: self.max_facts.or(base.max_facts),
             max_seconds: self.max_seconds.or(base.max_seconds),
             max_memory_mb: self.max_memory_mb.or(base.max_memory_mb),
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
 
 impl MergeableGroup for DatalogDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     fn merge_over(&self, base: &Self) -> Self {
@@ -1352,14 +1502,17 @@ impl MergeableGroup for DatalogDefaults {
             enabled: self.enabled.or(base.enabled),
             rules_source: self.rules_source.clone().or(base.rules_source.clone()),
             allow_query_time_rules: self.allow_query_time_rules.or(base.allow_query_time_rules),
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
 
 impl MergeableGroup for TransactDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     /// Additive merge: once enabled at ledger level, stays enabled;
@@ -1374,14 +1527,17 @@ impl MergeableGroup for TransactDefaults {
                 sources.extend(self.constraints_sources.iter().cloned());
                 sources
             },
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
 
 impl MergeableGroup for FullTextDefaults {
-    fn override_control(&self) -> &OverrideControl {
-        &self.override_control
+    fn override_control(&self) -> Option<&OverrideControl> {
+        self.override_control.as_ref()
     }
 
     /// Additive merge for `properties`: per-graph entries append to ledger-wide.
@@ -1402,7 +1558,10 @@ impl MergeableGroup for FullTextDefaults {
                 .clone()
                 .or(base.default_language.clone()),
             properties,
-            override_control: base.override_control.effective_min(&self.override_control),
+            override_control: OverrideControl::merge_per_graph(
+                base.override_control.as_ref(),
+                self.override_control.as_ref(),
+            ),
         }
     }
 }
@@ -1480,6 +1639,35 @@ async fn query_config_predicate(
         }
     }
 
+    Ok(results)
+}
+
+/// Every predicate and value `subject_sid` holds in the config graph.
+async fn query_config_node(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    subject_sid: &Sid,
+) -> Result<Vec<(Sid, Binding)>> {
+    let mut vars = VarRegistry::new();
+    let pred_var = vars.get_or_insert("?pred");
+    let obj_var = vars.get_or_insert("?obj");
+    let pattern = TriplePattern::new(
+        Ref::Sid(subject_sid.clone()),
+        Ref::Var(pred_var),
+        Term::Var(obj_var),
+    );
+    let db = GraphDbRef::new(snapshot, CONFIG_GRAPH_ID, overlay, to_t).eager();
+    let batches = execute_pattern(db, &vars, pattern).await?;
+    let mut results = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.len() {
+            let pred = batch.get(row, pred_var).and_then(|b| b.as_sid().cloned());
+            if let (Some(pred), Some(obj)) = (pred, batch.get(row, obj_var)) {
+                results.push((pred, obj.clone()));
+            }
+        }
+    }
     Ok(results)
 }
 
@@ -1679,10 +1867,11 @@ async fn config_values(
         )
         .await?;
     let read = fluree_db_core::rdf_list::read_lists(db, &flakes).await?;
-    if read.malformed > 0 {
+    if read.malformed > 0 || read.nested > 0 {
         tracing::warn!(
             malformed = read.malformed,
-            "config list is not a well-formed RDF collection; ignoring it"
+            nested = read.nested,
+            "config list is not a well-formed RDF collection of values; ignoring it"
         );
     }
     Ok(read
@@ -2247,6 +2436,94 @@ async fn read_query_fields(
     })
 }
 
+/// Read the data model from the LedgerConfig subject.
+///
+/// Ledger-scoped group: read only off `f:LedgerConfig` (never GraphConfig)
+/// and carries no override control. It decides how the data is stored, so
+/// several groups that differ are not chosen between, and a value that is not
+/// a node is not skipped: they read as unknown.
+async fn read_data_model(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    parent_sid: &Sid,
+) -> Result<Option<DataModel>> {
+    let Some(pointer) = try_encode(snapshot, config_iris::DATA_MODEL) else {
+        return Ok(None);
+    };
+    let mut models: Vec<DataModel> = Vec::new();
+    for value in query_config_predicate(snapshot, overlay, to_t, parent_sid, &pointer).await? {
+        let group = match value.as_sid() {
+            Some(group_sid) => read_data_model_fields(snapshot, overlay, to_t, group_sid).await?,
+            None => DataModel {
+                list_storage: None,
+                unknown: vec!["an f:dataModel value that is not a node".to_string()],
+            },
+        };
+        if !group.is_empty() && !models.contains(&group) {
+            models.push(group);
+        }
+    }
+    Ok(match models.len() {
+        0 => None,
+        1 => models.pop(),
+        n => Some(DataModel {
+            list_storage: None,
+            unknown: vec![format!("{n} different f:dataModel groups")],
+        }),
+    })
+}
+
+/// The fields of one `DataModel` group node. Every field the node holds is
+/// read, so that one this release does not know is recorded, not skipped.
+async fn read_data_model_fields(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    group_sid: &Sid,
+) -> Result<DataModel> {
+    let list_storage_p = try_encode(snapshot, config_iris::LIST_STORAGE);
+    let rdf_type = snapshot.encode_iri(RDF_TYPE_IRI);
+    let iri = |sid: &Sid| {
+        snapshot
+            .decode_sid(sid)
+            .unwrap_or_else(|| format!("{sid:?}"))
+    };
+    let mut storages: Vec<ListStorage> = Vec::new();
+    let mut unknown = Vec::new();
+    for (p, o) in query_config_node(snapshot, overlay, to_t, group_sid).await? {
+        if Some(&p) == rdf_type.as_ref() {
+            continue;
+        }
+        if Some(&p) != list_storage_p.as_ref() {
+            unknown.push(format!("the field {}", iri(&p)));
+            continue;
+        }
+        let storage = match o.as_sid().map(&iri).as_deref() {
+            Some(config_iris::COMPACT_LISTS) => ListStorage::Compact,
+            Some(config_iris::RDF_LISTS) => ListStorage::Rdf,
+            Some(other) => {
+                unknown.push(format!("the f:listStorage value {other}"));
+                continue;
+            }
+            None => {
+                unknown.push("an f:listStorage value that is not an IRI".to_string());
+                continue;
+            }
+        };
+        if !storages.contains(&storage) {
+            storages.push(storage);
+        }
+    }
+    if storages.len() > 1 {
+        unknown.push("two f:listStorage values".to_string());
+    }
+    Ok(DataModel {
+        list_storage: storages.first().copied(),
+        unknown,
+    })
+}
+
 /// Read transact defaults from a parent subject (LedgerConfig or GraphConfig).
 ///
 /// `f:transactDefaults` points to a group with `f:uniqueEnabled` (bool) and
@@ -2412,6 +2689,244 @@ async fn read_fulltext_fields(
     })
 }
 
+/// Read retention defaults from a parent subject (LedgerConfig or GraphConfig).
+///
+/// `f:retentionDefaults` points to a group whose `f:property` entries each
+/// carry one `f:target` and optional `f:noHistory` / `f:ttl`. Unlike
+/// the other readers, a malformed entry is not skipped silently: it lands in
+/// [`RetentionDefaults::problems`], which blocks retention processing for the
+/// ledger instead of reading as "no policy". Returns `None` when the parent
+/// has no group.
+async fn read_retention_defaults(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    parent_sid: &Sid,
+) -> Result<Option<RetentionDefaults>> {
+    let groups = read_group_candidates(
+        snapshot,
+        overlay,
+        to_t,
+        parent_sid,
+        config_iris::RETENTION_DEFAULTS,
+    )
+    .await?;
+    let several = groups.len() > 1;
+    for group_sid in groups {
+        let mut group = read_retention_fields(snapshot, overlay, to_t, &group_sid).await?;
+        if several {
+            group
+                .problems
+                .push("several f:retentionDefaults groups on one config node".to_string());
+        }
+        if !group.is_empty() {
+            return Ok(Some(group));
+        }
+    }
+    Ok(None)
+}
+
+/// The entries of one `RetentionDefaults` group node.
+async fn read_retention_fields(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    group_sid: &Sid,
+) -> Result<RetentionDefaults> {
+    let mut group = RetentionDefaults::default();
+    // Fields that belong elsewhere: retention has no override control, and
+    // its fields sit on entries, not on the group.
+    for (misplaced, problem) in [
+        (
+            config_iris::OVERRIDE_CONTROL,
+            "f:overrideControl does not apply to f:retentionDefaults",
+        ),
+        (
+            config_iris::NO_HISTORY,
+            "f:noHistory belongs on an f:RetentionProperty entry, not on the group",
+        ),
+        (
+            config_iris::TTL,
+            "f:ttl belongs on an f:RetentionProperty entry, not on the group",
+        ),
+    ] {
+        if let Some(pred) = try_encode(snapshot, misplaced) {
+            if !query_config_predicate(snapshot, overlay, to_t, group_sid, &pred)
+                .await?
+                .is_empty()
+            {
+                group.problems.push(problem.to_string());
+            }
+        }
+    }
+    let Some(pred_sid) = try_encode(snapshot, config_iris::FULL_TEXT_PROPERTY) else {
+        return Ok(group);
+    };
+    for binding in query_config_predicate(snapshot, overlay, to_t, group_sid, &pred_sid).await? {
+        let Some(entry_sid) = binding.as_sid() else {
+            group
+                .problems
+                .push("f:property on f:retentionDefaults is not a node".to_string());
+            continue;
+        };
+        let targets: Vec<String> = match try_encode(snapshot, config_iris::FULL_TEXT_TARGET) {
+            Some(target_sid) => {
+                query_config_predicate(snapshot, overlay, to_t, entry_sid, &target_sid)
+                    .await?
+                    .iter()
+                    .filter_map(|b| {
+                        // A namespace this same write introduces does not
+                        // decode against the base snapshot; the entry still
+                        // has its one target.
+                        b.as_sid().map(|sid| {
+                            snapshot
+                                .decode_sid(sid)
+                                .unwrap_or_else(|| format!("{}:{}", sid.namespace_code, sid.name))
+                        })
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let target = match targets.as_slice() {
+            [one] => one.clone(),
+            [] => {
+                group
+                    .problems
+                    .push("f:RetentionProperty entry without an IRI f:target".to_string());
+                continue;
+            }
+            _ => {
+                group
+                    .problems
+                    .push("f:RetentionProperty entry with several f:target values".to_string());
+                continue;
+            }
+        };
+        let no_history = read_retention_scalar(
+            snapshot,
+            overlay,
+            to_t,
+            entry_sid,
+            config_iris::NO_HISTORY,
+            &target,
+            &mut group.problems,
+            |v| match v {
+                fluree_db_core::FlakeValue::Boolean(b) => Some(*b),
+                _ => None,
+            },
+        )
+        .await?;
+        let ttl_seconds = read_retention_scalar(
+            snapshot,
+            overlay,
+            to_t,
+            entry_sid,
+            config_iris::TTL,
+            &target,
+            &mut group.problems,
+            |v| fluree_db_transact::ttl_input::ttl_seconds_from_value(v).ok(),
+        )
+        .await?;
+        if target.starts_with(fluree_vocab::fluree::DB) || target == fluree_vocab::rdf::REIFIES {
+            group.problems.push(format!(
+                "retention may not govern the system predicate <{target}>"
+            ));
+            continue;
+        }
+        if group.properties.iter().any(|p| p.target == target) {
+            group.problems.push(format!(
+                "several f:RetentionProperty entries target <{target}>"
+            ));
+            continue;
+        }
+        group.properties.push(RetentionProperty {
+            target,
+            no_history,
+            ttl_seconds,
+        });
+    }
+    Ok(group)
+}
+
+/// One single-valued retention field, recording a wrong type, a value out of
+/// range or a second value as a problem rather than ignoring it.
+#[allow(clippy::too_many_arguments)]
+async fn read_retention_scalar<T>(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    entry_sid: &Sid,
+    pred_iri: &str,
+    target: &str,
+    problems: &mut Vec<String>,
+    accept: impl Fn(&fluree_db_core::FlakeValue) -> Option<T>,
+) -> Result<Option<T>> {
+    let Some(pred_sid) = try_encode(snapshot, pred_iri) else {
+        return Ok(None);
+    };
+    let bindings = query_config_predicate(snapshot, overlay, to_t, entry_sid, &pred_sid).await?;
+    let field = pred_iri
+        .strip_prefix(fluree_vocab::fluree::DB)
+        .unwrap_or(pred_iri);
+    if bindings.len() > 1 {
+        problems.push(format!("f:{field} on <{target}> has several values"));
+        return Ok(None);
+    }
+    let Some(binding) = bindings.first() else {
+        return Ok(None);
+    };
+    match binding.as_lit().and_then(|(v, _)| accept(v)) {
+        Some(value) => Ok(Some(value)),
+        None => {
+            problems.push(format!("f:{field} on <{target}> has an invalid value"));
+            Ok(None)
+        }
+    }
+}
+
+/// Read indexing defaults from a parent subject (LedgerConfig or GraphConfig).
+///
+/// `f:indexingDefaults` points to a group with `f:graphPlacement`
+/// (`f:PlacementAuto` / `f:PlacementDedicated`). It carries no override
+/// control: requests never choose index layout.
+async fn read_indexing_defaults(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    parent_sid: &Sid,
+) -> Result<Option<IndexingDefaults>> {
+    let Some(group_sid) = read_ref_field(
+        snapshot,
+        overlay,
+        to_t,
+        parent_sid,
+        config_iris::INDEXING_DEFAULTS,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let placement = read_iri_field(
+        snapshot,
+        overlay,
+        to_t,
+        &group_sid,
+        config_iris::GRAPH_PLACEMENT,
+    )
+    .await?;
+    let graph_placement = match placement.as_deref() {
+        None => None,
+        Some(iri) if iri == config_iris::PLACEMENT_AUTO => Some(GraphPlacement::Auto),
+        Some(iri) if iri == config_iris::PLACEMENT_DEDICATED => Some(GraphPlacement::Dedicated),
+        Some(iri) => {
+            tracing::warn!(value = iri, "unknown f:graphPlacement value — ignoring");
+            None
+        }
+    };
+    Ok(Some(IndexingDefaults { graph_placement }))
+}
+
 /// Read per-graph config overrides (`f:graphOverrides`).
 async fn read_graph_overrides(
     snapshot: &LedgerSnapshot,
@@ -2461,6 +2976,8 @@ async fn read_single_graph_config(
     let datalog = read_datalog_defaults(snapshot, overlay, to_t, gc_sid).await?;
     let transact = read_transact_defaults(snapshot, overlay, to_t, gc_sid).await?;
     let full_text = read_fulltext_defaults(snapshot, overlay, to_t, gc_sid).await?;
+    let retention = read_retention_defaults(snapshot, overlay, to_t, gc_sid).await?;
+    let indexing = read_indexing_defaults(snapshot, overlay, to_t, gc_sid).await?;
 
     Ok(Some(GraphConfig {
         target_graph,
@@ -2470,6 +2987,8 @@ async fn read_single_graph_config(
         datalog,
         transact,
         full_text,
+        retention,
+        indexing,
     }))
 }
 
@@ -2480,13 +2999,14 @@ async fn read_single_graph_config(
 /// - IRI: `f:OverrideAll` → `OverrideControl::AllowAll`
 /// - Ref to an object with `f:controlMode` = `f:IdentityRestricted` and `f:allowedIdentities` (IRI list)
 ///
-/// Defaults to `AllowAll` if not specified.
+/// `None` when the group names none, or names a mode this reader does not
+/// know: each gate then applies what an absent control means for it.
 async fn read_override_control(
     snapshot: &LedgerSnapshot,
     overlay: &dyn OverlayProvider,
     to_t: i64,
     group_sid: &Sid,
-) -> Result<OverrideControl> {
+) -> Result<Option<OverrideControl>> {
     let ref_sid = match read_ref_field(
         snapshot,
         overlay,
@@ -2497,16 +3017,16 @@ async fn read_override_control(
     .await?
     {
         Some(sid) => sid,
-        None => return Ok(OverrideControl::default()),
+        None => return Ok(None),
     };
 
     // Decode to IRI and check for simple mode values
     if let Some(iri) = snapshot.decode_sid(&ref_sid) {
         if iri == config_iris::OVERRIDE_NONE {
-            return Ok(OverrideControl::None);
+            return Ok(Some(OverrideControl::None));
         }
         if iri == config_iris::OVERRIDE_ALL {
-            return Ok(OverrideControl::AllowAll);
+            return Ok(Some(OverrideControl::AllowAll));
         }
     }
 
@@ -2528,17 +3048,18 @@ async fn read_override_control(
             .into_iter()
             .map(|s| Arc::from(s.as_str()))
             .collect();
-        return Ok(OverrideControl::IdentityRestricted {
+        return Ok(Some(OverrideControl::IdentityRestricted {
             allowed_identities: set,
-        });
+        }));
     }
 
-    // Unrecognized — default to AllowAll
+    // Unrecognized: read as naming none, which lets no request weaken a
+    // guarantee the group writes.
     tracing::warn!(
         control_mode = ?control_mode_iri,
-        "Unrecognized override control mode — defaulting to AllowAll"
+        "Unrecognized override control mode — treating the group as naming none"
     );
-    Ok(OverrideControl::AllowAll)
+    Ok(None)
 }
 
 /// Read a `GraphSourceRef` from a predicate on a subject.
@@ -2852,6 +3373,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -2881,6 +3404,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -2895,13 +3420,13 @@ mod tests {
     fn override_control_tightens_on_merge() {
         let config = LedgerConfig {
             policy: Some(PolicyDefaults {
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             graph_overrides: vec![GraphConfig {
                 target_graph: config_iris::DEFAULT_GRAPH.into(),
                 policy: Some(PolicyDefaults {
-                    override_control: OverrideControl::None, // tighter
+                    override_control: Some(OverrideControl::None), // tighter
                     ..Default::default()
                 }),
                 shacl: None,
@@ -2909,13 +3434,15 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
 
         let resolved = resolve_effective_config(&config, None);
         let p = resolved.policy.unwrap();
-        assert!(matches!(p.override_control, OverrideControl::None));
+        assert!(matches!(p.override_control, Some(OverrideControl::None)));
     }
 
     #[test]
@@ -2924,7 +3451,7 @@ mod tests {
         let config = LedgerConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             graph_overrides: vec![GraphConfig {
@@ -2938,6 +3465,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -2945,7 +3474,7 @@ mod tests {
         let resolved = resolve_effective_config(&config, None);
         let p = resolved.policy.unwrap();
         assert_eq!(p.default_allow, Some(false)); // ledger-wide wins
-        assert!(matches!(p.override_control, OverrideControl::None));
+        assert!(matches!(p.override_control, Some(OverrideControl::None)));
     }
 
     #[test]
@@ -2954,7 +3483,7 @@ mod tests {
         let config = LedgerConfig {
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["rdfs".into()]),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             graph_overrides: vec![GraphConfig {
@@ -2968,6 +3497,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -2983,7 +3514,7 @@ mod tests {
     fn merge_shacl_opts_gates_requested_mode() {
         use fluree_db_core::ledger_config::ShaclDefaults;
 
-        let resolved_with = |control: OverrideControl| ResolvedConfig {
+        let resolved_with = |control: Option<OverrideControl>| ResolvedConfig {
             shacl: Some(ShaclDefaults {
                 enabled: Some(true),
                 shapes_source: None,
@@ -2994,26 +3525,36 @@ mod tests {
             ..Default::default()
         };
 
-        // AllowAll (default): softening honored for anyone, identity or not.
-        let cfg = resolved_with(OverrideControl::AllowAll);
+        let mode = |cfg: &ResolvedConfig, requested, identity| {
+            merge_shacl_opts(cfg, Some(requested), identity)
+                .map(|shacl| shacl.expect("the config has a SHACL group").validation_mode)
+        };
+        let refused = |control| Err(ShaclSofteningRefused { control });
+        let alice = VerifiedIdentity::new("did:key:alice");
+        let remediator = VerifiedIdentity::new("did:key:remediator");
+        let intruder = VerifiedIdentity::new("did:key:intruder");
+
+        // No control named: softening refused for anyone, identity or not.
+        let cfg = resolved_with(None);
+        for identity in [None, Some(&alice)] {
+            assert_eq!(
+                mode(&cfg, ValidationMode::Warn, identity),
+                refused("not named")
+            );
+        }
+
+        // AllowAll: softening honored for anyone, identity or not.
+        let cfg = resolved_with(Some(OverrideControl::AllowAll));
         assert_eq!(
-            merge_shacl_opts(&cfg, Some(ValidationMode::Warn), None)
-                .unwrap()
-                .validation_mode,
-            ValidationMode::Warn
+            mode(&cfg, ValidationMode::Warn, None),
+            Ok(ValidationMode::Warn)
         );
 
-        // OverrideNone: softening denied, configured posture kept.
-        let cfg = resolved_with(OverrideControl::None);
+        // OverrideNone: softening refused.
+        let cfg = resolved_with(Some(OverrideControl::None));
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:alice"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Reject
+            mode(&cfg, ValidationMode::Warn, Some(&alice)),
+            refused("f:OverrideNone")
         );
         // ...but strengthening a Warn posture never needs permission.
         let warn_cfg = ResolvedConfig {
@@ -3022,46 +3563,36 @@ mod tests {
                 shapes_source: None,
                 additional_data_sources: Vec::new(),
                 validation_mode: Some(ValidationMode::Warn),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
             }),
             ..Default::default()
         };
         assert_eq!(
-            merge_shacl_opts(&warn_cfg, Some(ValidationMode::Reject), None)
-                .unwrap()
-                .validation_mode,
-            ValidationMode::Reject
+            mode(&warn_cfg, ValidationMode::Reject, None),
+            Ok(ValidationMode::Reject)
         );
 
         // IdentityRestricted: only the listed verified identity may soften.
-        let cfg = resolved_with(OverrideControl::IdentityRestricted {
+        let cfg = resolved_with(Some(OverrideControl::IdentityRestricted {
             allowed_identities: HashSet::from([std::sync::Arc::from("did:key:remediator")]),
-        });
+        }));
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:remediator"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Warn
+            mode(&cfg, ValidationMode::Warn, Some(&remediator)),
+            Ok(ValidationMode::Warn)
         );
+        for identity in [Some(&intruder), None] {
+            assert_eq!(
+                mode(&cfg, ValidationMode::Warn, identity),
+                refused("f:IdentityRestricted")
+            );
+        }
+
+        // Validation off: a requested warn changes nothing, and is not refused.
+        let mut off = resolved_with(None);
+        off.shacl.as_mut().unwrap().enabled = Some(false);
         assert_eq!(
-            merge_shacl_opts(
-                &cfg,
-                Some(ValidationMode::Warn),
-                Some(&VerifiedIdentity::new("did:key:intruder"))
-            )
-            .unwrap()
-            .validation_mode,
-            ValidationMode::Reject
-        );
-        assert_eq!(
-            merge_shacl_opts(&cfg, Some(ValidationMode::Warn), None)
-                .unwrap()
-                .validation_mode,
-            ValidationMode::Reject
+            mode(&off, ValidationMode::Warn, None),
+            Ok(ValidationMode::Reject)
         );
     }
 
@@ -3071,7 +3602,7 @@ mod tests {
         let config = LedgerConfig {
             shacl: Some(ShaclDefaults {
                 enabled: Some(false),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             graph_overrides: vec![GraphConfig {
@@ -3085,6 +3616,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -3100,12 +3633,12 @@ mod tests {
         let config = LedgerConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["rdfs".into()]),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             graph_overrides: vec![GraphConfig {
@@ -3122,6 +3655,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -3149,6 +3684,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -3175,6 +3712,8 @@ mod tests {
                 datalog: None,
                 transact: None,
                 full_text: None,
+                retention: None,
+                indexing: None,
             }],
             ..Default::default()
         };
@@ -3192,7 +3731,7 @@ mod tests {
             identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         assert_eq!(merged.identity.as_deref(), Some("did:key:alice"));
     }
 
@@ -3207,7 +3746,7 @@ mod tests {
             ..Default::default()
         };
         let opts = GovernanceOptions::default();
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         assert_eq!(merged.default_allow, Some(false));
         assert_eq!(
             merged.policy_class.as_deref(),
@@ -3220,7 +3759,7 @@ mod tests {
         let resolved = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3229,7 +3768,7 @@ mod tests {
             identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         // Query opts kept because AllowAll permits override
         assert_eq!(merged.identity.as_deref(), Some("did:key:alice"));
     }
@@ -3240,7 +3779,7 @@ mod tests {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
                 policy_class: Some(vec!["ex:Locked".into()]),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3250,7 +3789,7 @@ mod tests {
             server_identity: Some(VerifiedIdentity::new("did:key:alice")),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         // Config defaults applied despite query specifying identity
         assert_eq!(merged.default_allow, Some(false));
         assert_eq!(
@@ -3264,9 +3803,9 @@ mod tests {
         let resolved = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::IdentityRestricted {
+                override_control: Some(OverrideControl::IdentityRestricted {
                     allowed_identities: identity_set(&["did:key:admin"]),
-                },
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3276,7 +3815,7 @@ mod tests {
             server_identity: Some(VerifiedIdentity::new("did:key:admin")),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         // Server identity is admin → override permitted
         assert_eq!(merged.identity.as_deref(), Some("did:key:user"));
     }
@@ -3287,9 +3826,9 @@ mod tests {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
                 policy_class: Some(vec!["ex:Restricted".into()]),
-                override_control: OverrideControl::IdentityRestricted {
+                override_control: Some(OverrideControl::IdentityRestricted {
                     allowed_identities: identity_set(&["did:key:admin"]),
-                },
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3299,7 +3838,7 @@ mod tests {
             server_identity: Some(VerifiedIdentity::new("did:key:non-admin")),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         // Server identity is not admin → override denied
         assert_eq!(merged.default_allow, Some(false));
         assert_eq!(
@@ -3321,7 +3860,7 @@ mod tests {
         let resolved = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(true),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3330,7 +3869,7 @@ mod tests {
             identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         assert_eq!(merged.identity.as_deref(), Some("did:key:alice"));
         assert_eq!(
             merged.default_allow,
@@ -3346,7 +3885,7 @@ mod tests {
         let open_config = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(true),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3357,14 +3896,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            merge_policy_opts(&open_config, &deny).default_allow,
+            merge_policy_opts(&open_config, &deny)
+                .unwrap()
+                .default_allow,
             Some(false)
         );
 
         let closed_config = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3375,7 +3916,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            merge_policy_opts(&closed_config, &allow).default_allow,
+            merge_policy_opts(&closed_config, &allow)
+                .unwrap()
+                .default_allow,
             Some(true)
         );
     }
@@ -3395,7 +3938,7 @@ mod tests {
             identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
         assert_eq!(merged.default_allow, None);
         assert!(
             !merged.effective_default_allow(),
@@ -3411,7 +3954,10 @@ mod tests {
             identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        assert_eq!(merge_policy_opts(&resolved, &opts).default_allow, None);
+        assert_eq!(
+            merge_policy_opts(&resolved, &opts).unwrap().default_allow,
+            None
+        );
     }
 
     /// Either explicit default engages enforcement; absent remains no input.
@@ -3464,7 +4010,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            merge_policy_opts(&resolved, &opts).default_allow,
+            merge_policy_opts(&resolved, &opts).unwrap().default_allow,
             Some(false),
             "config f:defaultAllow true must not clobber an explicit request false"
         );
@@ -3496,19 +4042,26 @@ mod tests {
             "an explicit deny default engages enforcement"
         );
         assert_eq!(
-            merge_policy_opts(&resolved, &opts).default_allow,
+            merge_policy_opts(&resolved, &opts).unwrap().default_allow,
             Some(false)
         );
     }
 
-    /// Override control still overrules an explicit request value — that is the
-    /// one thing entitled to, and the documented truth table.
+    fn refused_options(result: crate::Result<GovernanceOptions>) -> Vec<&'static str> {
+        match result {
+            Err(crate::ApiError::PolicyOverrideRefused { options, .. }) => options,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Override control refuses an explicit request value it does not permit,
+    /// naming it, rather than answering under config's value instead.
     #[test]
-    fn override_control_none_still_forces_config_over_explicit_request() {
+    fn override_control_none_refuses_an_explicit_allow_default() {
         let resolved = ResolvedConfig {
             policy: Some(PolicyDefaults {
                 default_allow: Some(false),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3517,49 +4070,216 @@ mod tests {
             default_allow: Some(true),
             ..Default::default()
         };
-        assert_eq!(
-            merge_policy_opts(&resolved, &opts).default_allow,
-            Some(false)
+        let err = merge_policy_opts(&resolved, &opts).unwrap_err();
+        assert_eq!(err.status_code(), 400);
+        let message = err.to_string();
+        assert!(
+            message.contains("default-allow") && message.contains("f:OverrideNone"),
+            "{message}"
         );
     }
 
+    fn changing_request() -> GovernanceOptions {
+        GovernanceOptions {
+            identity: Some("did:key:alice".into()),
+            policy_class: Some(vec!["ex:Chosen".into()]),
+            policy: Some(serde_json::json!([{"f:allow": true}])),
+            policy_values: Some(std::collections::HashMap::from([(
+                "?$tenant".into(),
+                serde_json::json!("acme"),
+            )])),
+            default_allow: Some(true),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn denied_override_clears_inline_classes_values_and_permissive_defaults() {
+    fn a_refusal_names_every_changed_option() {
         let resolved = ResolvedConfig {
             policy: Some(PolicyDefaults {
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             ..Default::default()
         };
+        assert_eq!(
+            refused_options(merge_policy_opts(&resolved, &changing_request())),
+            ["policy-class", "policy", "policy-values", "default-allow"]
+        );
+    }
+
+    // --- merge_policy_opts: a group that names no override control ---
+
+    fn policy_naming_no_control(
+        default_allow: Option<bool>,
+        policy_class: Option<&str>,
+    ) -> ResolvedConfig {
+        ResolvedConfig {
+            policy: Some(PolicyDefaults {
+                default_allow,
+                policy_class: policy_class.map(|c| vec![c.to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The configured classes select; the identity binds `?$identity`.
+    #[test]
+    fn no_control_holds_the_configured_selection_for_an_identity() {
+        let resolved = policy_naming_no_control(Some(false), Some("ex:Configured"));
         let opts = GovernanceOptions {
-            identity: Some("did:key:employee".into()),
-            policy_class: Some(vec!["ex:Manager".into()]),
-            policy: Some(serde_json::json!([{"f:required": true, "f:allow": true}])),
-            policy_values: Some(std::collections::HashMap::from([(
-                "?$identity".into(),
-                serde_json::json!({"@id": "did:key:manager"}),
-            )])),
-            default_allow: Some(true),
+            identity: Some("did:key:alice".into()),
             ..Default::default()
         };
-        let merged = merge_policy_opts(&resolved, &opts);
-        assert_eq!(merged.identity, opts.identity);
-        assert!(
-            merged.policy_class.is_none()
-                && merged.policy.is_none()
-                && merged.policy_values.is_none()
-        );
-        assert!(!merged.effective_default_allow());
-        let anonymous = merge_policy_opts(
-            &resolved,
-            &GovernanceOptions {
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
+        assert_eq!(merged.identity.as_deref(), Some("did:key:alice"));
+        assert_eq!(merged.policy_class, Some(vec!["ex:Configured".to_string()]));
+        assert_eq!(merged.default_allow, Some(false));
+    }
+
+    /// With no configured class, selection stays with the identity's own.
+    #[test]
+    fn no_control_leaves_selection_to_the_identity_where_config_names_no_class() {
+        let resolved = policy_naming_no_control(Some(false), None);
+        let opts = GovernanceOptions {
+            identity: Some("did:key:alice".into()),
+            ..Default::default()
+        };
+        let merged = merge_policy_opts(&resolved, &opts).unwrap();
+        assert_eq!(merged.policy_class, None);
+        assert_eq!(merged.default_allow, Some(false));
+    }
+
+    /// Naming what config holds, narrowing the default, or an empty rule
+    /// list changes nothing the config guarantees.
+    #[test]
+    fn no_control_accepts_matching_values_and_narrowing() {
+        let resolved = policy_naming_no_control(Some(true), Some("ex:Configured"));
+        for opts in [
+            GovernanceOptions {
+                identity: Some("did:key:alice".into()),
+                policy_class: Some(vec!["ex:Configured".into(), "ex:Configured".into()]),
                 default_allow: Some(true),
                 ..Default::default()
             },
+            GovernanceOptions {
+                default_allow: Some(false),
+                ..Default::default()
+            },
+            GovernanceOptions {
+                policy: Some(serde_json::json!([])),
+                policy_values: Some(std::collections::HashMap::new()),
+                ..Default::default()
+            },
+        ] {
+            let merged =
+                merge_policy_opts(&resolved, &opts).unwrap_or_else(|e| panic!("{opts:?}: {e}"));
+            assert_eq!(merged.policy_class, Some(vec!["ex:Configured".to_string()]));
+            assert_eq!(merged.default_allow, opts.default_allow.or(Some(true)));
+        }
+    }
+
+    #[test]
+    fn no_control_refuses_each_change() {
+        let configured = policy_naming_no_control(Some(false), Some("ex:Configured"));
+        let cases: [(GovernanceOptions, &ResolvedConfig, &str); 5] = [
+            (
+                GovernanceOptions {
+                    policy_class: Some(vec!["ex:Chosen".into()]),
+                    ..Default::default()
+                },
+                &configured,
+                "policy-class",
+            ),
+            (
+                GovernanceOptions {
+                    identity: Some("did:key:alice".into()),
+                    policy_class: Some(vec![]),
+                    default_allow: Some(false),
+                    policy: Some(serde_json::json!({"f:allow": true})),
+                    ..Default::default()
+                },
+                &configured,
+                "policy-class",
+            ),
+            (
+                GovernanceOptions {
+                    policy: Some(serde_json::json!({"f:allow": true})),
+                    ..Default::default()
+                },
+                &configured,
+                "policy",
+            ),
+            (
+                GovernanceOptions {
+                    policy_values: Some(std::collections::HashMap::from([(
+                        "?$identity".into(),
+                        serde_json::json!({"@id": "did:key:admin"}),
+                    )])),
+                    ..Default::default()
+                },
+                &configured,
+                "policy-values",
+            ),
+            (
+                GovernanceOptions {
+                    identity: Some("did:key:alice".into()),
+                    default_allow: Some(true),
+                    ..Default::default()
+                },
+                &configured,
+                "default-allow",
+            ),
+        ];
+        for (opts, resolved, first) in cases {
+            let options = refused_options(merge_policy_opts(resolved, &opts));
+            assert_eq!(options.first(), Some(&first), "{opts:?}");
+        }
+        // An unset config default is the fail-closed deny: allow changes it.
+        let unset = policy_naming_no_control(None, None);
+        let opts = GovernanceOptions {
+            default_allow: Some(true),
+            server_identity: Some(VerifiedIdentity::new("did:key:anyone")),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_options(merge_policy_opts(&unset, &opts)),
+            ["default-allow"]
         );
-        assert!(anonymous.has_any_policy_inputs());
-        assert!(!anonymous.effective_default_allow());
+    }
+
+    /// A named control that lets the request override hands the selection
+    /// back to the request, as on a ledger with no policy defaults.
+    #[test]
+    fn a_named_control_lets_the_request_change_policy() {
+        let with = |control: OverrideControl| ResolvedConfig {
+            policy: Some(PolicyDefaults {
+                default_allow: Some(false),
+                policy_class: Some(vec!["ex:Configured".into()]),
+                override_control: Some(control),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opts = changing_request();
+        let merged = merge_policy_opts(&with(OverrideControl::AllowAll), &opts).unwrap();
+        assert_eq!(merged.policy_class, opts.policy_class);
+        assert_eq!(merged.policy, opts.policy);
+        assert_eq!(merged.policy_values, opts.policy_values);
+        assert_eq!(merged.default_allow, Some(true));
+
+        let restricted = with(OverrideControl::IdentityRestricted {
+            allowed_identities: HashSet::from([std::sync::Arc::from("did:key:app")]),
+        });
+        let err = merge_policy_opts(&restricted, &opts).unwrap_err();
+        assert!(err.to_string().contains("allow-list"), "{err}");
+        let mut app = opts.clone();
+        app.server_identity = Some(VerifiedIdentity::new("did:key:app"));
+        assert_eq!(
+            merge_policy_opts(&restricted, &app).unwrap().default_allow,
+            Some(true)
+        );
     }
 
     // --- merge_reasoning ---
@@ -3575,7 +4295,7 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["rdfs".into()]),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3590,7 +4310,7 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["owl2rl".into()]),
-                override_control: OverrideControl::AllowAll,
+                override_control: Some(OverrideControl::AllowAll),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3605,9 +4325,9 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["rdfs".into()]),
-                override_control: OverrideControl::IdentityRestricted {
+                override_control: Some(OverrideControl::IdentityRestricted {
                     allowed_identities: identity_set(&["did:key:admin"]),
-                },
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3622,9 +4342,9 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 modes: Some(vec!["rdfs".into()]),
-                override_control: OverrideControl::IdentityRestricted {
+                override_control: Some(OverrideControl::IdentityRestricted {
                     allowed_identities: identity_set(&["did:key:admin"]),
-                },
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3632,6 +4352,22 @@ mod tests {
         let (_modes, prec) =
             merge_reasoning(&resolved, Some(&VerifiedIdentity::new("did:key:user"))).unwrap();
         assert_eq!(prec, ReasoningModePrecedence::Force);
+    }
+
+    #[test]
+    fn config_reasoning_naming_no_control_gives_default_unless() {
+        let resolved = ResolvedConfig {
+            reasoning: Some(ReasoningDefaults {
+                modes: Some(vec!["rdfs".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_, precedence) = merge_reasoning(&resolved, None).unwrap();
+        assert_eq!(
+            precedence,
+            ReasoningModePrecedence::DefaultUnlessQueryOverrides
+        );
     }
 
     #[test]
@@ -3696,7 +4432,7 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 max_facts: Some(100),
-                override_control: OverrideControl::None,
+                override_control: Some(OverrideControl::None),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3710,9 +4446,9 @@ mod tests {
         let resolved = ResolvedConfig {
             reasoning: Some(ReasoningDefaults {
                 max_seconds: Some(60),
-                override_control: OverrideControl::IdentityRestricted {
+                override_control: Some(OverrideControl::IdentityRestricted {
                     allowed_identities: identity_set(&["did:key:admin"]),
-                },
+                }),
                 ..Default::default()
             }),
             ..Default::default()

@@ -36,17 +36,24 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod admin;
 pub mod authorization;
+#[cfg(not(target_arch = "wasm32"))]
+mod housekeeping;
 pub use authorization::PolicyAuthorization;
+#[cfg(not(target_arch = "wasm32"))]
+pub use housekeeping::{HousekeepingOptions, ABANDONED_CREATE_AFTER};
 pub mod advisory;
 pub mod block_fetch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bm25_worker;
 mod branch_validation;
+#[cfg(feature = "native")]
+pub mod collect;
 mod commit_data;
 pub mod commit_transfer;
 mod config_guard;
 pub mod config_resolver;
 mod config_vocab;
+mod content_hash;
 #[cfg(feature = "credential")]
 pub mod credential;
 pub mod cross_ledger;
@@ -64,6 +71,8 @@ pub mod export;
 pub mod export_annotations;
 pub mod export_builder;
 pub mod format;
+#[cfg(feature = "native")]
+pub mod garbage;
 pub mod graph;
 pub mod graph_commit_builder;
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,9 +86,9 @@ pub mod graphql;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod import;
 pub mod import_source;
-mod indexer_attachment_provider;
 #[cfg(not(target_arch = "wasm32"))]
-mod indexer_fulltext_provider;
+mod indexer_config_provider;
+mod indexer_warm_cache;
 mod inline_ontology;
 #[cfg(feature = "shacl")]
 mod inline_shapes;
@@ -101,10 +110,13 @@ pub mod policy_builder;
 pub mod policy_view;
 pub mod profile;
 pub mod query;
+pub mod rdf;
+pub mod reasoning_index;
 mod rebase;
 pub mod remote_service;
 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
 pub(crate) mod residency;
+pub mod retention;
 mod revert;
 mod revert_preview;
 pub(crate) mod runtime_dicts;
@@ -143,9 +155,16 @@ pub use admin::{
     DropNamedGraphReport,
     DropReport,
     DropStatus,
+    DroppedData,
+    DroppedLedgerInfo,
+    DroppedLedgerState,
     GraphSourceDropReport,
     // Index maintenance
     IndexStatusResult,
+    MaintainIndexOptions,
+    MaintainIndexResult,
+    OrphanInstance,
+    OrphanSweepReport,
     ReindexOptions,
     ReindexResult,
     SyncGraphOpts,
@@ -158,17 +177,19 @@ pub use block_fetch::{
     LedgerBlockContext,
 };
 pub use commit_transfer::{
-    Base64Bytes, BulkImportResult, CommitImportResult, ExportCommitsRequest, ExportCommitsResponse,
-    PushCommitsRequest, PushCommitsResponse, PushedHead, RestoreResult, StagedPush,
+    erasures_needed, Base64Bytes, BaseErasure, BulkImportResult, CommitImportResult,
+    ExportCommitsRequest, ExportCommitsResponse, PushAuthority, PushCommitsRequest,
+    PushCommitsResponse, PushedHead, RestoreResult, StagedPush, ERASURES_NEEDED,
 };
+pub use config_vocab::{list_storage_txn, list_storage_unrecorded};
 pub use dataset::{
-    sparql_dataset_ledger_ids, sparql_dataset_ledgers, sparql_has_dataset_clause,
-    DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource, TimeSpec,
-    ACCEPTED_TIME_SPEC_SPELLINGS,
+    parsed_sparql_dataset_ledgers, sparql_dataset_ledger_ids, sparql_dataset_ledgers,
+    sparql_has_dataset_clause, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource,
+    TimeSpec, ACCEPTED_TIME_SPEC_SPELLINGS,
 };
 pub use error::{ApiError, BuilderError, BuilderErrors, Result, TargetTally};
+pub use fluree_db_core::ledger_config::ListStorage;
 pub use fluree_db_core::ledger_id::format_ledger_id;
-pub use fluree_db_core::storage::ledger_id_prefix_for_path;
 pub use fluree_db_core::RemoteObject;
 pub use fluree_db_core::VerifiedIdentity;
 pub use fluree_db_core::{
@@ -178,19 +199,26 @@ pub use fluree_db_core::{
 pub use fluree_db_core::{
     CommitId, ContentId, LedgerId, LedgerIdParseError, LedgerName, LedgerRef,
 };
+pub use fluree_db_core::{StorageNamespace, StorageRoot};
 pub use format::{
     sparql_service_description, AgentJsonContext, FormatError, FormatterConfig, OutputFormat,
     QueryOutput,
 };
+#[cfg(feature = "native")]
+pub use garbage::{
+    CollectTimings, GarbageReason, GarbageReport, ReconcilePass, ReconcileReport, ReconcileTimings,
+};
 pub use graph::Graph;
-pub use graph_commit_builder::{CommitBuilder, CommitDetail, ResolvedFlake, ResolvedValue};
+pub use graph_commit_builder::{
+    CommitBuilder, CommitDetail, ResolvedFlake, ResolvedTriple, ResolvedValue,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use graph_import::graph_import_target;
 pub use graph_query_builder::{GraphQueryBuilder, GraphSnapshotQueryBuilder};
 pub use graph_snapshot::GraphSnapshot;
 pub use graph_source::{
-    Bm25CreateConfig, Bm25CreateResult, Bm25DropResult, Bm25StalenessCheck, Bm25SyncResult,
-    FlureeIndexProvider, SnapshotSelection,
+    index_is_suspended, Bm25CreateConfig, Bm25CreateResult, Bm25DropResult, Bm25StalenessCheck,
+    Bm25SyncResult, FlureeIndexProvider, SnapshotSelection,
 };
 pub use graph_transact_builder::{GraphTransactBuilder, StagedGraph};
 #[cfg(not(target_arch = "wasm32"))]
@@ -199,6 +227,7 @@ pub use import::{
     EffectiveImportSettings, GraphImportTarget, ImportBuilder, ImportConfig, ImportError,
     ImportPhase, ImportResult, ImportSummary, ImportedGraph, RemoteSource,
 };
+pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{
     redact_graph_source_config, redact_graph_source_record_config, LedgerInfoBuilder,
 };
@@ -227,7 +256,7 @@ pub use policy_view::{
 pub use query::builder::{
     DatasetQueryBuilder, FromQueryBuilder, GraphSourceMode, ViewQueryBuilder,
 };
-pub use query::helpers::sparql_pragma_tracking;
+pub use query::helpers::{sparql_pragma_tracking, SharedSparqlParse, SparqlParse};
 pub use query::nameservice_builder::NameserviceQueryBuilder;
 pub use query::result_cache::{
     jsonld_requests_result_cache, ResultCacheOutcome, ResultCacheStatus,
@@ -253,7 +282,7 @@ pub use tx::{
 pub use tx_builder::{GraphPayload, OwnedTransactBuilder, RefTransactBuilder, Staged};
 pub use verify::{LedgerVerifyReport, VerifyProblem, VerifySeverity};
 pub use view::{
-    ConfigReasoningBudget, DataSetDb, GraphDb, OwnedStreamQuery, QueryInput,
+    ConfigReasoningBudget, DataSetDb, GraphDb, OwnedStreamQuery, QueryInput, ReadView,
     ReasoningModePrecedence, StreamDatasetPlan, StreamQueryPlan,
 };
 
@@ -353,6 +382,10 @@ pub use fluree_db_iceberg::DeleteConvention;
 pub use bm25_worker::{
     Bm25MaintenanceWorker, Bm25WorkerConfig, Bm25WorkerHandle, Bm25WorkerState, Bm25WorkerStats,
 };
+pub use fluree_db_core::reasoning_index::ReasoningIndexes;
+pub use reasoning_index::GenerationRetention;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reasoning_index::{ReasoningIndexWorker, RefreshOutcome};
 
 #[cfg(feature = "iceberg")]
 pub use materialize_worker::{
@@ -377,6 +410,8 @@ pub use search::EmbeddedBm25SearchProvider;
 
 // Re-export indexer types for background indexing setup
 #[cfg(not(target_arch = "wasm32"))]
+pub use fluree_db_indexer::IndexFence;
+#[cfg(not(target_arch = "wasm32"))]
 pub use fluree_db_indexer::{
     current_index_request_correlation, with_index_request_correlation, BackgroundIndexerWorker,
     IndexCompletion, IndexOutcome, IndexPhase, IndexRequestCorrelation, IndexStatusSnapshot,
@@ -399,7 +434,7 @@ pub use fluree_db_ledger::{
 };
 pub use fluree_db_nameservice::{
     BranchLifecycle, ConfigCasResult, ConfigPayload, ConfigPublisher, ConfigValue,
-    GraphSourceLookup, GraphSourcePublisher, IndexPublisher, IndexingNameService, LedgerLifecycle,
+    GraphSourceLookup, GraphSourcePublisher, IndexPublisher, IndexingNameService,
     NameServiceLookup, NsRecord, Publisher,
 };
 pub use fluree_db_novelty::Novelty;
@@ -672,15 +707,6 @@ impl NameServiceMode {
         }
     }
 
-    /// Get the ledger-admin surface ([`LedgerLifecycle`] — init,
-    /// retract, purge). `None` for [`Self::ReadOnly`].
-    pub fn ledger_admin(&self) -> Option<&dyn LedgerLifecycle> {
-        match self {
-            Self::ReadWrite(ns) => Some(ns.as_ref()),
-            Self::ReadOnly(_) => None,
-        }
-    }
-
     /// Get the branch-admin surface ([`BranchLifecycle`] —
     /// create_branch, drop_branch, reset_head). `None` for
     /// [`Self::ReadOnly`].
@@ -759,6 +785,16 @@ impl fluree_db_nameservice::NameServiceLookup for NameServiceMode {
     > {
         self.reader().heads(ledger_id).await
     }
+
+    async fn live_head(
+        &self,
+        ledger_id: &str,
+    ) -> std::result::Result<
+        Option<fluree_db_nameservice::LiveHead>,
+        fluree_db_nameservice::NameServiceError,
+    > {
+        self.reader().live_head(ledger_id).await
+    }
 }
 
 // No `BranchLifecycle` impl for `NameServiceMode`: read-only modes can't
@@ -801,7 +837,7 @@ impl fluree_db_nameservice::GraphSourceLookup for NameServiceMode {
 // NOTE: `NameServiceMode` deliberately does NOT implement any of the
 // write traits (`GraphSourcePublisher`, `AdminPublisher`,
 // `ConfigPublisher`, `StatusPublisher`, `RefPublisher`,
-// `LedgerLifecycle`, `CommitPublisher`, `IndexPublisher`). The
+// `CommitPublisher`, `IndexPublisher`). The
 // `ReadOnly` variant has no writer to call, so any such impl would
 // have to fake the contract by returning an error on every call —
 // a runtime check for what is a compile-time guarantee, and a
@@ -823,6 +859,19 @@ impl fluree_db_nameservice::ConfigLookup for NameServiceMode {
         fluree_db_nameservice::NameServiceError,
     > {
         self.reader().get_config(ledger_id).await
+    }
+}
+
+#[async_trait]
+impl fluree_db_nameservice::ReasoningIndexesLookup for NameServiceMode {
+    async fn get_reasoning_indexes(
+        &self,
+        ledger_id: &str,
+    ) -> std::result::Result<
+        Option<fluree_db_nameservice::ReasoningIndexes>,
+        fluree_db_nameservice::NameServiceError,
+    > {
+        self.reader().get_reasoning_indexes(ledger_id).await
     }
 }
 
@@ -857,6 +906,7 @@ impl fluree_db_nameservice::RefLookup for NameServiceMode {
 ///
 /// This routes writes/reads based on the address path:
 /// - `.../commit/...` and `.../txn/...` -> commit storage
+/// - `@retention/...` -> commit storage
 /// - everything else -> index storage
 #[derive(Clone, Debug)]
 pub struct TieredStorage<S> {
@@ -878,8 +928,9 @@ fn tier_routes_to_commit(address: &str) -> bool {
     // Extract the path portion after :// if present (fluree:*://path)
     let path = address.split("://").nth(1).unwrap_or(address);
 
-    // Commit blobs + txn blobs go to commit storage.
-    path.contains("/commit/") || path.contains("/txn/")
+    // Commit blobs + txn blobs go to commit storage, as do retention
+    // records: index storage holds only what commits rebuild.
+    path.contains("/commit/") || path.contains("/txn/") || path.starts_with("@retention/")
 }
 
 /// Encryption admin for a [`TieredStorage`] whose tiers both encrypt: each
@@ -969,6 +1020,29 @@ where
         self.commit.supports_ranged_reads() && self.index.supports_ranged_reads()
     }
 
+    fn get_local(
+        &self,
+        address: &str,
+    ) -> std::result::Result<Option<fluree_db_core::ContentBytes>, fluree_db_core::Error> {
+        if Self::route_to_commit(address) {
+            self.commit.get_local(address)
+        } else {
+            self.index.get_local(address)
+        }
+    }
+
+    fn get_local_ranged(
+        &self,
+        address: &str,
+    ) -> std::result::Result<Option<Arc<dyn fluree_db_core::RangeSource>>, fluree_db_core::Error>
+    {
+        if Self::route_to_commit(address) {
+            self.commit.get_local_ranged(address)
+        } else {
+            self.index.get_local_ranged(address)
+        }
+    }
+
     fn permits_plaintext_cache(&self) -> bool {
         self.commit.permits_plaintext_cache() && self.index.permits_plaintext_cache()
     }
@@ -998,16 +1072,31 @@ where
         }
     }
 
+    /// A prefix naming commit or txn blobs lists the commit tier. Any other
+    /// prefix (a ledger's root, the whole store) can match blobs on both, so
+    /// both are listed, each keeping only the addresses it serves.
     async fn list_prefix(
         &self,
         prefix: &str,
     ) -> std::result::Result<Vec<String>, fluree_db_core::Error> {
-        // Route based on prefix - commit/txn prefixes go to commit storage
         if Self::route_to_commit(prefix) {
-            self.commit.list_prefix(prefix).await
-        } else {
-            self.index.list_prefix(prefix).await
+            return self.commit.list_prefix(prefix).await;
         }
+        let mut listed: Vec<String> = self
+            .commit
+            .list_prefix(prefix)
+            .await?
+            .into_iter()
+            .filter(|address| Self::route_to_commit(address))
+            .collect();
+        listed.extend(
+            self.index
+                .list_prefix(prefix)
+                .await?
+                .into_iter()
+                .filter(|address| !Self::route_to_commit(address)),
+        );
+        Ok(listed)
     }
 }
 
@@ -1036,6 +1125,18 @@ where
         }
     }
 
+    async fn delete_unlogged(
+        &self,
+        address: &str,
+        until: std::time::Instant,
+    ) -> std::result::Result<bool, fluree_db_core::Error> {
+        if Self::route_to_commit(address) {
+            self.commit.delete_unlogged(address, until).await
+        } else {
+            self.index.delete_unlogged(address, until).await
+        }
+    }
+
     async fn delete_many(&self, addresses: &[String]) -> Vec<(String, fluree_db_core::Error)> {
         let (commit, index): (Vec<String>, Vec<String>) = addresses
             .iter()
@@ -1060,7 +1161,7 @@ where
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> std::result::Result<ContentWriteResult, fluree_db_core::Error> {
@@ -1068,12 +1169,12 @@ where
         match kind {
             ContentKind::Commit | ContentKind::Txn => {
                 self.commit
-                    .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+                    .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
                     .await
             }
             _ => {
                 self.index
-                    .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+                    .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
                     .await
             }
         }
@@ -1082,17 +1183,17 @@ where
     async fn content_write_bytes(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         bytes: &[u8],
     ) -> std::result::Result<ContentWriteResult, fluree_db_core::Error> {
         // Commit blobs + txn blobs go to commit storage.
         match kind {
             ContentKind::Commit | ContentKind::Txn => {
                 self.commit
-                    .content_write_bytes(kind, ledger_id, bytes)
+                    .content_write_bytes(kind, namespace, bytes)
                     .await
             }
-            _ => self.index.content_write_bytes(kind, ledger_id, bytes).await,
+            _ => self.index.content_write_bytes(kind, namespace, bytes).await,
         }
     }
 }
@@ -1212,12 +1313,19 @@ impl StorageRead for AddressIdentifierResolverStorage {
         self.default.list_prefix(prefix).await
     }
 
-    fn resolve_local_path(&self, address: &str) -> Option<std::path::PathBuf> {
-        self.route(address).resolve_local_path(address)
+    fn get_local(
+        &self,
+        address: &str,
+    ) -> std::result::Result<Option<fluree_db_core::ContentBytes>, fluree_db_core::Error> {
+        self.route(address).get_local(address)
     }
 
-    fn resolve_local_bytes(&self, address: &str) -> Option<Arc<[u8]>> {
-        self.route(address).resolve_local_bytes(address)
+    fn get_local_ranged(
+        &self,
+        address: &str,
+    ) -> std::result::Result<Option<Arc<dyn fluree_db_core::RangeSource>>, fluree_db_core::Error>
+    {
+        self.route(address).get_local_ranged(address)
     }
 
     fn permits_plaintext_cache(&self) -> bool {
@@ -1262,6 +1370,14 @@ impl StorageWrite for AddressIdentifierResolverStorage {
         self.default.delete(address).await
     }
 
+    async fn delete_unlogged(
+        &self,
+        address: &str,
+        until: std::time::Instant,
+    ) -> std::result::Result<bool, fluree_db_core::Error> {
+        self.default.delete_unlogged(address, until).await
+    }
+
     async fn delete_many(&self, addresses: &[String]) -> Vec<(String, fluree_db_core::Error)> {
         self.default.delete_many(addresses).await
     }
@@ -1278,23 +1394,23 @@ impl ContentAddressedWrite for AddressIdentifierResolverStorage {
     async fn content_write_bytes_with_hash(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         content_hash_hex: &str,
         bytes: &[u8],
     ) -> std::result::Result<ContentWriteResult, fluree_db_core::Error> {
         self.default
-            .content_write_bytes_with_hash(kind, ledger_id, content_hash_hex, bytes)
+            .content_write_bytes_with_hash(kind, namespace, content_hash_hex, bytes)
             .await
     }
 
     async fn content_write_bytes(
         &self,
         kind: ContentKind,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         bytes: &[u8],
     ) -> std::result::Result<ContentWriteResult, fluree_db_core::Error> {
         self.default
-            .content_write_bytes(kind, ledger_id, bytes)
+            .content_write_bytes(kind, namespace, bytes)
             .await
     }
 }
@@ -1492,7 +1608,51 @@ fn is_indexing_enabled(config: &ConnectionConfig) -> bool {
         .unwrap_or(true)
 }
 
-/// Build IndexerConfig from connection defaults, falling back to defaults.
+/// Front `backend`'s remote stores with the disk artifact cache in the ledger
+/// cache config's directory (or the default one). Applied by every
+/// constructor that takes a backend, and again where one is handed to the
+/// indexer; applying it twice changes nothing, and every application over one
+/// directory shares one cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_artifact_cache(
+    backend: StorageBackend,
+    ledger_cache_config: Option<&LedgerManagerConfig>,
+) -> StorageBackend {
+    match ledger_cache_config {
+        Some(config) => backend.with_disk_cache(&config.cache_dir),
+        None => backend.with_disk_cache(&LedgerManagerConfig::default().cache_dir),
+    }
+}
+
+/// Index builds stage plaintext under the indexer's `data_dir`, the system
+/// temp directory when none is set. Over encrypted storage that copy sits
+/// outside the encryption, so say so.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn warn_if_staging_plaintext(
+    backend: &StorageBackend,
+    config: &fluree_db_indexer::IndexerConfig,
+) {
+    let encrypted = backend
+        .admin_storage()
+        .is_some_and(|storage| !storage.permits_plaintext_cache());
+    if encrypted && config.data_dir.is_none() {
+        tracing::warn!(
+            "encrypted storage: index build staging defaults to the system temp directory; \
+             set the index staging directory (the server's --index-staging-dir, or \
+             FlureeBuilder::with_index_staging_dir) to a directory on an encrypted volume"
+        );
+    }
+}
+
+/// wasm32 has no filesystem to cache to.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_artifact_cache(
+    backend: StorageBackend,
+    _ledger_cache_config: Option<&LedgerManagerConfig>,
+) -> StorageBackend {
+    backend
+}
+
 fn build_indexer_config(config: &ConnectionConfig) -> wasm_compat::IndexerConfig {
     let mut indexer_config = wasm_compat::IndexerConfig::default();
 
@@ -1581,16 +1741,27 @@ pub struct FlureeBuilder {
     #[cfg(feature = "native")]
     storage_wal_owner: Option<String>,
     /// Hold the file storage root's lock for the instance's lifetime.
-    /// See [`FlureeBuilder::with_storage_lock`].
+    /// See [`FlureeBuilder::without_storage_lock`].
     #[cfg(feature = "native")]
-    storage_lock: bool,
+    storage_unlocked: bool,
     /// Optional encryption key (base64-encoded or raw 32 bytes)
     encryption_key: Option<ConfiguredKey>,
+    /// How a file-backed instance proves permanent erasures.
+    #[cfg(feature = "native")]
+    erasure: Option<retention::erasure::ErasureConfig>,
+    /// How it checks erasure receipts without proving.
+    #[cfg(feature = "native")]
+    erasure_verifier: Option<Arc<retention::erasure::Verifier>>,
     /// Optional ledger cache configuration (enables LedgerManager)
     ledger_cache_config: Option<LedgerManagerConfig>,
     /// Optional background indexing configuration.
     /// When set, `build()` will spawn a `BackgroundIndexerWorker`.
     indexing_config: Option<IndexingBuilderConfig>,
+    /// Exclusion against other indexer workers on the same storage. Required
+    /// for a supplied nameservice to get a background indexer; see
+    /// [`FlureeBuilder::with_index_fence`].
+    #[cfg(not(target_arch = "wasm32"))]
+    index_fence: Option<Arc<dyn fluree_db_indexer::IndexFence>>,
     /// Optional novelty backpressure thresholds (independent of background indexing).
     ///
     /// When set, these override the thresholds from `indexing_config` for
@@ -1610,6 +1781,11 @@ pub struct FlureeBuilder {
     /// [`with_indexing_thresholds`]: FlureeBuilder::with_indexing_thresholds
     /// [`with_indexer_config`]: FlureeBuilder::with_indexer_config
     indexer_config_user_set: bool,
+    /// Where this instance's index builds stage; see
+    /// [`FlureeBuilder::with_index_staging_dir`]. Kept apart from
+    /// `indexing_config`, which `without_indexing` drops, because a reindex
+    /// runs with background indexing off too.
+    index_staging_dir: Option<std::path::PathBuf>,
     /// Open the storage as a reader of a root another process writes.
     /// See [`FlureeBuilder::read_only`].
     read_only: bool,
@@ -1667,12 +1843,30 @@ fn default_indexing_builder_config() -> IndexingBuilderConfig {
     }
 }
 
+/// The leaflet cache for `config`'s budget. On encrypted storage part of it
+/// starts reserved for the dictionary allowance and fenced reverse leaves,
+/// and goes back to the leaflet cache as far as the data opened cannot use
+/// them; unencrypted storage gives leaflets all of it.
 fn make_leaflet_cache(
     config: &fluree_db_connection::ConnectionConfig,
+    backend: &StorageBackend,
 ) -> std::sync::Arc<fluree_db_binary_index::LeafletCache> {
-    std::sync::Arc::new(fluree_db_binary_index::LeafletCache::with_max_mb(
-        config.cache.max_mb as u64,
-    ))
+    const MB: u64 = 1024 * 1024;
+    let budget = (config.cache.max_mb as u64).saturating_mul(MB);
+    let encrypted = backend
+        .admin_storage()
+        .is_some_and(|storage| storage.encryption_admin().is_some());
+    std::sync::Arc::new(if encrypted {
+        fluree_db_binary_index::LeafletCache::with_reservable_budget(
+            budget,
+            config
+                .cache
+                .dictionary_max_mb
+                .map(|mb| (mb as u64).saturating_mul(MB)),
+        )
+    } else {
+        fluree_db_binary_index::LeafletCache::with_max_bytes(budget)
+    })
 }
 
 /// Build a `RemoteServiceExecutor` from the connection registry, if any connections are registered.
@@ -1710,12 +1904,12 @@ struct RuntimeParts {
     event_bus: Arc<fluree_db_nameservice::LedgerEventBus>,
     indexing_mode: tx::IndexingMode,
     index_config: IndexConfig,
-    /// Late-binding cell for the api's `LedgerManager`, shared with
-    /// the background indexer's `AttachmentEventsProvider`. The cell
-    /// is filled in `finalize_with_backend` after `LedgerManager` is
-    /// constructed; until then, the provider returns `None` (the
-    /// indexer's "delta unknown" path).
-    attachment_provider_cell: indexer_attachment_provider::LedgerManagerCell,
+    /// Late-binding cell for the api's `LedgerManager`, shared with the
+    /// background indexer's warm-on-write cache source. Filled in
+    /// `finalize_with_backend` after `LedgerManager` is constructed.
+    ledger_manager_cell: indexer_warm_cache::LedgerManagerCell,
+    /// See [`FlureeBuilder::with_index_staging_dir`].
+    index_staging_dir: Option<std::path::PathBuf>,
 }
 
 /// Spawn a background task that subscribes to `event_bus` and refreshes
@@ -1770,12 +1964,28 @@ pub fn spawn_local_cache_event_listener(
                 }) => {
                     reconcile_cached_ledger(&ledger_manager, &ledger_id).await;
                 }
-                Ok(fluree_db_nameservice::NameServiceEvent::LedgerRetracted { ledger_id }) => {
+                // A branch shown again, or under a new ledger: a cached state
+                // of an earlier one is reloaded.
+                Ok(fluree_db_nameservice::NameServiceEvent::LedgerCreated {
+                    ledger_id, ..
+                }) => {
+                    if let Ok(id) = LedgerId::parse(&ledger_id) {
+                        ledger_manager.forget_root(&id);
+                    }
+                    reconcile_cached_ledger(&ledger_manager, &ledger_id).await;
+                }
+                Ok(fluree_db_nameservice::NameServiceEvent::LedgerRetracted {
+                    ledger_id, ..
+                }) => {
                     ledger_manager.disconnect(&ledger_id).await;
                     tracing::debug!(
                         alias = %ledger_id,
                         "local cache event listener disconnected retracted ledger"
                     );
+                }
+                // Its history changed in place: the cached state reloads.
+                Ok(fluree_db_nameservice::NameServiceEvent::LedgerRefresh { ledger_id }) => {
+                    ledger_manager.disconnect(&ledger_id).await;
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1794,6 +2004,7 @@ pub fn spawn_local_cache_event_listener(
                     // this could re-trigger Lagged. Not observed in
                     // practice; revisit with a bound or a provably-behind
                     // scope only if it proves to arise.
+                    ledger_manager.forget_roots();
                     let aliases = ledger_manager.cached_aliases().await;
                     tracing::warn!(
                         skipped,
@@ -1874,8 +2085,15 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_wal_owner: None,
             #[cfg(feature = "native")]
-            storage_lock: false,
+            erasure: None,
+            #[cfg(feature = "native")]
+            erasure_verifier: None,
+            #[cfg(feature = "native")]
+            storage_unlocked: false,
             indexer_config_user_set: false,
+            index_staging_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -1900,8 +2118,15 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_wal_owner: None,
             #[cfg(feature = "native")]
-            storage_lock: false,
+            erasure: None,
+            #[cfg(feature = "native")]
+            erasure_verifier: None,
+            #[cfg(feature = "native")]
+            storage_unlocked: false,
             indexer_config_user_set: false,
+            index_staging_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -1982,8 +2207,15 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_wal_owner: None,
             #[cfg(feature = "native")]
-            storage_lock: false,
+            erasure: None,
+            #[cfg(feature = "native")]
+            erasure_verifier: None,
+            #[cfg(feature = "native")]
+            storage_unlocked: false,
             indexer_config_user_set: false,
+            index_staging_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -2091,6 +2323,23 @@ impl FlureeBuilder {
     ///     .with_encryption_key(key)
     ///     .build()?;
     /// ```
+    /// Prove permanent erasures with `config` (file storage only; other
+    /// builds refuse erasure requests).
+    #[cfg(feature = "native")]
+    pub fn with_erasure(mut self, config: retention::erasure::ErasureConfig) -> Self {
+        self.erasure = Some(config);
+        self
+    }
+
+    /// Check the receipts of erasures this instance reads or receives with
+    /// `verifier`, without proving any (default: the pinned guest images).
+    /// A prover's configuration brings its own.
+    #[cfg(feature = "native")]
+    pub fn with_erasure_verifier(mut self, verifier: Arc<retention::erasure::Verifier>) -> Self {
+        self.erasure_verifier = Some(verifier);
+        self
+    }
+
     pub fn with_encryption_key(mut self, key: [u8; 32]) -> Self {
         self.encryption_key = Some(ConfiguredKey::from_bytes(key));
         self
@@ -2216,8 +2465,15 @@ impl FlureeBuilder {
             #[cfg(feature = "native")]
             storage_wal_owner: None,
             #[cfg(feature = "native")]
-            storage_lock: false,
+            erasure: None,
+            #[cfg(feature = "native")]
+            erasure_verifier: None,
+            #[cfg(feature = "native")]
+            storage_unlocked: false,
             indexer_config_user_set: false,
+            index_staging_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            index_fence: None,
             read_only: false,
             remote_connections: remote_service::RemoteConnectionRegistry::new(),
             event_bus: None,
@@ -2233,6 +2489,15 @@ impl FlureeBuilder {
     /// available system memory. Use this method to override with a specific MB limit.
     pub fn cache_max_mb(mut self, max_mb: usize) -> Self {
         self.config.cache.max_mb = max_mb;
+        self
+    }
+
+    /// On encrypted storage, set how many MB of the cache budget forward
+    /// dictionary packs may hold decrypted whole, by default 60% of it. Data
+    /// that cannot use it (version 1 envelopes, remote reads) gives it back
+    /// to the leaflet cache; unencrypted storage never reserves it.
+    pub fn cache_dictionary_max_mb(mut self, max_mb: usize) -> Self {
+        self.config.cache.dictionary_max_mb = Some(max_mb);
         self
     }
 
@@ -2337,15 +2602,15 @@ impl FlureeBuilder {
         self
     }
 
-    /// Hold an exclusive lock on the file storage root for as long as the
-    /// built instance is open, so nothing else opens the root meanwhile.
+    /// Open file storage without locking its root against a second open.
     ///
-    /// One instance owns a root: a second instance on it, in another
-    /// process or this one, does not see the first's commits, and both run
-    /// indexing and sweeps over the same files. With the lock, building that
-    /// second instance fails with [`ApiError::StorageInUse`]. Share the
-    /// built `Fluree` by cloning it within a process, and run a server to
-    /// share the root across processes.
+    /// A file-backed instance locks its storage root by default. One
+    /// instance owns a root: a second one on it, in another process or this
+    /// one, does not see the first's commits, and both run indexing and
+    /// sweeps over the same files. With the lock, building that second
+    /// instance fails with [`ApiError::StorageInUse`]. Share a built `Fluree`
+    /// by cloning it within a process, and run a server to share the root
+    /// across processes.
     ///
     /// The lock lasts as long as the instance: it is released once the
     /// instance and every clone of it are dropped, or its process exits,
@@ -2353,26 +2618,37 @@ impl FlureeBuilder {
     /// filesystem that cannot lock, unless
     /// [`fluree_db_core::ALLOW_UNLOCKED_ENV_VAR`] allows opening such a root
     /// unprotected. Only file storage is locked. A root shared on purpose
-    /// under per-process WALs ([`Self::with_storage_wal_owner`]) cannot take
-    /// it.
+    /// takes no lock: one journaled under per-process WALs
+    /// ([`Self::with_storage_wal_owner`]), and one opened through a read-only
+    /// nameservice. Opt out here for any other reader of a root that a
+    /// separate process owns, such as a shared-storage query peer.
     #[cfg(feature = "native")]
-    pub fn with_storage_lock(mut self) -> Self {
-        self.storage_lock = true;
+    pub fn without_storage_lock(mut self) -> Self {
+        self.storage_unlocked = true;
         self
     }
 
-    /// The root lock [`Self::with_storage_lock`] asked for, taken before the
-    /// root is swept or its WAL replayed.
+    /// Lock the file storage root, which is the default. Undoes
+    /// [`Self::without_storage_lock`].
+    #[cfg(feature = "native")]
+    pub fn with_storage_lock(mut self) -> Self {
+        self.storage_unlocked = false;
+        self
+    }
+
+    /// Whether `lock` keeps every other process out of the root: not a root
+    /// opened unprotected because its filesystem cannot lock.
+    #[cfg(feature = "native")]
+    fn excludes_others(lock: &Option<Arc<fluree_db_core::RootLock>>) -> bool {
+        lock.as_ref().is_some_and(|lock| lock.is_locked())
+    }
+
+    /// The root lock this build takes, before the root is swept or its WAL
+    /// replayed.
     #[cfg(feature = "native")]
     fn lock_storage_root(&self, path: &str) -> Result<Option<Arc<fluree_db_core::RootLock>>> {
-        if !self.storage_lock {
+        if self.storage_unlocked || self.storage_wal_owner.is_some() {
             return Ok(None);
-        }
-        if self.storage_wal_owner.is_some() {
-            return Err(ApiError::config(
-                "a storage lock cannot be combined with a shared WAL owner: \
-                 the owner exists for roots that several processes open",
-            ));
         }
         use fluree_db_core::RootLockError;
         match fluree_db_core::RootLock::acquire(std::path::Path::new(path)) {
@@ -2416,6 +2692,20 @@ impl FlureeBuilder {
     /// files. Those are the writer's to recover and clean up.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Exclude this instance's index builds and collector releases against
+    /// other indexer workers on the same storage through `fence`, as every
+    /// member of a Raft cluster must: see [`fluree_db_indexer::fence`].
+    ///
+    /// With [`build_client_with_nameservice`](Self::build_client_with_nameservice),
+    /// a supplied read-write nameservice gets a background indexer only when a
+    /// fence is set and indexing is configured. Without one, it indexes
+    /// nothing, and the embedder indexes as it chooses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_index_fence(mut self, fence: Arc<dyn fluree_db_indexer::IndexFence>) -> Self {
+        self.index_fence = Some(fence);
         self
     }
 
@@ -2465,7 +2755,9 @@ impl FlureeBuilder {
     /// `{system temp dir}/fluree-index`, usually a different filesystem
     /// from the ledger data and, on many Linux hosts, tmpfs — build
     /// artifacts staged in RAM, fast until a large build isn't. Set it
-    /// when build staging should land on a specific disk.
+    /// when build staging should land on a specific disk. A `data_dir` set
+    /// here is also [`with_index_staging_dir`]'s, so every build the instance
+    /// runs stages there, not only the background worker's.
     /// `incremental_max_commits` is two-sided rather than bigger-is-better:
     /// a commit gap above it falls back to a full rebuild, but larger
     /// windows touch more leaves and erode the incremental advantage.
@@ -2477,24 +2769,48 @@ impl FlureeBuilder {
     /// config is discarded) and is not honored by [`build_with`],
     /// [`Fluree::from_backend`], or [`Fluree::with_indexing_mode`], which
     /// construct without an in-process worker. Provider hooks set on the
-    /// supplied config (`fulltext_config_provider`,
-    /// `attachment_events_provider`, `warm_cache_source`) are replaced by
+    /// supplied config (`ledger_config_provider`, `warm_cache_source`)
+    /// are replaced by
     /// the API layer's own wiring at build time.
     ///
     /// [`with_indexing_thresholds`]: FlureeBuilder::with_indexing_thresholds
     /// [`build`]: FlureeBuilder::build
     /// [`build_memory`]: FlureeBuilder::build_memory
     /// [`build_with`]: FlureeBuilder::build_with
+    /// [`with_index_staging_dir`]: FlureeBuilder::with_index_staging_dir
     pub fn with_indexer_config(mut self, indexer_config: IndexerConfig) -> Self {
         let index_config = self
             .indexing_config
             .map(|c| c.index_config)
             .unwrap_or_else(server_defaults::default_index_config);
+        if let Some(dir) = &indexer_config.data_dir {
+            self.index_staging_dir = Some(dir.clone());
+        }
         self.indexing_config = Some(IndexingBuilderConfig {
             indexer_config,
             index_config,
         });
         self.indexer_config_user_set = true;
+        self
+    }
+
+    /// Stage this instance's index builds under `dir` instead of
+    /// `{system temp dir}/fluree-index`.
+    ///
+    /// A full rebuild is an external sort: it stages sorted commit runs,
+    /// dictionaries and leaves under `dir` while it runs, and removes them
+    /// when it ends. They are plaintext even over encrypted storage, so an
+    /// encrypted deployment puts `dir` on an encrypted volume. Every build
+    /// the instance runs stages here: the background worker's,
+    /// [`Fluree::reindex`], [`Fluree::build_index`], and a rebuild after an
+    /// erasure purge. A worker the embedder starts itself takes it through
+    /// [`Fluree::worker_indexer_config`].
+    ///
+    /// Unlike the rest of the indexer configuration, it survives
+    /// [`without_indexing`](Self::without_indexing): a reindex runs without
+    /// a background worker too.
+    pub fn with_index_staging_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.index_staging_dir = Some(dir.into());
         self
     }
 
@@ -2505,6 +2821,14 @@ impl FlureeBuilder {
     ///
     /// No-op unless background indexing is enabled, since it configures the
     /// worker; call it after `with_indexing*`.
+    /// Mint new commit and transaction CIDs with `alg` (SHA2-256 by
+    /// default). Index and other content stays SHA2-256, and existing
+    /// objects keep the hash they were written with.
+    pub fn with_content_hash(mut self, alg: fluree_db_core::HashAlgorithm) -> Self {
+        self.config.content_hash = alg;
+        self
+    }
+
     pub fn with_indexer_catchup_interval(mut self, interval: std::time::Duration) -> Self {
         if let Some(cfg) = self.indexing_config.take() {
             self.indexing_config = Some(IndexingBuilderConfig {
@@ -2731,7 +3055,13 @@ impl FlureeBuilder {
     pub fn build(mut self) -> Result<Fluree> {
         let (storage, root_lock) = self.open_file_storage()?;
         storage.recover_wal()?;
-        Ok(self.build_file(storage).holding(root_lock))
+        // A store from before name bindings moves to the current format.
+        let nameservice = FileNameService::with_storage(storage.clone());
+        nameservice.migrate_blocking()?;
+        let locked = Self::excludes_others(&root_lock);
+        Ok(self
+            .build_file(storage, nameservice, locked)
+            .holding(root_lock))
     }
 
     /// Build a file-backed Fluree instance, recovering the storage root's WAL
@@ -2741,23 +3071,34 @@ impl FlureeBuilder {
     #[cfg(feature = "native")]
     pub async fn build_async(mut self) -> Result<Fluree> {
         let (storage, root_lock) = self.open_file_storage()?;
-        let root_lock = Self::recover_holding(&storage, root_lock).await?;
-        Ok(self.build_file(storage).holding(root_lock))
+        let startup_storage = storage.clone();
+        let (nameservice, root_lock) = Self::holding_root(root_lock, async move {
+            startup_storage.recover_wal_async().await?;
+            // A store from before name bindings moves to the current format.
+            let nameservice = FileNameService::with_storage(startup_storage);
+            Box::pin(nameservice.migrate()).await?;
+            Ok(nameservice)
+        })
+        .await?;
+        let locked = Self::excludes_others(&root_lock);
+        Ok(self
+            .build_file(storage, nameservice, locked)
+            .holding(root_lock))
     }
 
-    /// Replay `storage`'s WAL in a task that holds `root_lock` until the
-    /// replay ends. The replay runs on the blocking pool and goes on when the
-    /// caller stops waiting, so the lock must not go with the caller's future.
+    /// Run a build's startup work on its root in a task that holds
+    /// `root_lock` until the work ends. The work goes on when the caller
+    /// stops waiting (WAL replay runs on the blocking pool, the nameservice
+    /// migration writes the store), so the lock must not go with the caller's
+    /// future.
     #[cfg(feature = "native")]
-    async fn recover_holding(
-        storage: &FileStorage,
+    async fn holding_root<T: Send + 'static>(
         root_lock: Option<Arc<fluree_db_core::RootLock>>,
-    ) -> Result<Option<Arc<fluree_db_core::RootLock>>> {
-        let storage = storage.clone();
-        tokio::spawn(async move { storage.recover_wal_async().await.map(|()| root_lock) })
+        work: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<(T, Option<Arc<fluree_db_core::RootLock>>)> {
+        tokio::spawn(async move { work.await.map(|done| (done, root_lock)) })
             .await
-            .map_err(|e| ApiError::internal(format!("WAL recovery task failed: {e}")))?
-            .map_err(Into::into)
+            .map_err(|e| ApiError::internal(format!("storage startup task failed: {e}")))?
     }
 
     /// Takes the builder's storage path and opens its file storage, with
@@ -2781,20 +3122,30 @@ impl FlureeBuilder {
         Ok((storage, root_lock))
     }
 
-    /// Assembles a file-backed instance over `storage`, whose WAL is already recovered.
+    /// Assembles a file-backed instance over `storage`, whose WAL is already
+    /// recovered, and its `nameservice`, already in the current format.
+    /// `locked`: the instance holds the root's lock, so it is the only writer
+    /// and may collect commit and transaction garbage.
     #[cfg(feature = "native")]
-    fn build_file(self, storage: FileStorage) -> Fluree {
-        let nameservice = FileNameService::with_storage(storage.clone());
+    fn build_file(
+        mut self,
+        storage: FileStorage,
+        nameservice: FileNameService,
+        locked: bool,
+    ) -> Fluree {
         let event_bus = self.resolve_event_bus();
         let notifying =
             fluree_db_nameservice::NotifyingNameService::new(nameservice, event_bus.clone());
-        let backend = StorageBackend::Managed(self.encrypt_if_configured(Arc::new(storage)));
+        let stored = self.encrypt_if_configured(Arc::new(storage));
+        let pins = locked.then(|| Arc::new(fluree_db_core::BlobPins::new()));
+        let (stored, erasure) = self.erasure_storage(stored, pins.clone());
+        let backend = StorageBackend::Managed(stored);
         let index_config = self.derive_indexing();
         let ns_mode = NameServiceMode::ReadWrite(Arc::new(notifying.clone()));
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
         let indexing_mode =
-            self.start_background_indexing(&backend, &notifying, &attachment_provider_cell);
-        Self::finalize_with_backend(
+            self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
+        let mut fluree = Self::finalize_with_backend(
             self.ledger_cache_config,
             self.config,
             RuntimeParts {
@@ -2803,12 +3154,55 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
             #[cfg(feature = "iceberg")]
             self.identity,
+        );
+        // The storage root's lock keeps every other process out.
+        if locked {
+            fluree.retention.watch.set_sole_writer();
+            erasure.index.set_sole_writer();
+        }
+        let _ = fluree.retention.erasure.set(erasure);
+        fluree.root.pins = pins;
+        fluree
+    }
+
+    /// Front file storage with erasure: every read of an erased commit
+    /// reads its verified replacement, whether or not this instance proves
+    /// erasures itself.
+    #[cfg(feature = "native")]
+    fn erasure_storage(
+        &mut self,
+        stored: Arc<dyn Storage>,
+        pins: Option<Arc<fluree_db_core::BlobPins>>,
+    ) -> (Arc<dyn Storage>, Arc<retention::erasure::ErasureRuntime>) {
+        let config = self.erasure.take();
+        let verifier = match (&config, self.erasure_verifier.take()) {
+            (Some(config), _) => config.verifier.clone(),
+            (None, Some(verifier)) => verifier,
+            (None, None) => Default::default(),
+        };
+        let index = Arc::new(retention::erasure::index::ErasureIndex::new(
+            stored.clone(),
+            verifier,
+        ));
+        let condemned = Arc::new(collect::Condemned::default());
+        let storage: Arc<dyn Storage> = Arc::new(retention::erasure::index::ErasureStorage::new(
+            stored,
+            index.clone(),
+            pins,
+            condemned.clone(),
+        ));
+        (
+            storage,
+            Arc::new(retention::erasure::ErasureRuntime::new(
+                index, condemned, config,
+            )),
         )
     }
 
@@ -2865,7 +3259,7 @@ impl FlureeBuilder {
         if self.indexer_config_user_set {
             tracing::warn!(
                 build_path,
-                "explicitly-set indexing configuration is ignored: this build path constructs with background indexing disabled"
+                "explicitly-set indexing configuration other than its data_dir is ignored: this build path constructs with background indexing disabled"
             );
         }
     }
@@ -2886,6 +3280,16 @@ impl FlureeBuilder {
             );
         }
         let event_bus = self.resolve_event_bus();
+        // A nameservice given without the bus it reports to reports to the
+        // one built here, which the ledger cache and retention follow.
+        let nameservice = match nameservice {
+            NameServiceMode::ReadWrite(ns) if self.event_bus.is_none() => {
+                NameServiceMode::ReadWrite(Arc::new(
+                    fluree_db_nameservice::NotifyingNameService::new(ns, Arc::clone(&event_bus)),
+                ))
+            }
+            given => given,
+        };
         let index_config = self.derive_indexing();
         Self::finalize_with_backend(
             self.ledger_cache_config,
@@ -2896,7 +3300,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode: tx::IndexingMode::Disabled,
                 index_config,
-                attachment_provider_cell: Self::new_attachment_provider_cell(),
+                ledger_manager_cell: Self::new_ledger_manager_cell(),
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3014,7 +3419,7 @@ impl FlureeBuilder {
             fluree_db_nameservice::NotifyingNameService::new(nameservice, event_bus.clone());
         let ns_mode = NameServiceMode::ReadWrite(Arc::new(notifying));
         let index_config = self.derive_indexing();
-        Self::finalize_with_backend(
+        let fluree = Self::finalize_with_backend(
             self.ledger_cache_config,
             self.config,
             RuntimeParts {
@@ -3023,13 +3428,17 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode: tx::IndexingMode::Disabled,
                 index_config,
-                attachment_provider_cell: Self::new_attachment_provider_cell(),
+                ledger_manager_cell: Self::new_ledger_manager_cell(),
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
             #[cfg(feature = "iceberg")]
             self.identity,
-        )
+        );
+        // Nothing else writes this nameservice.
+        fluree.retention.watch.set_sole_writer();
+        fluree
     }
 
     /// Build an IPFS-backed Fluree instance with an in-memory nameservice.
@@ -3073,16 +3482,21 @@ impl FlureeBuilder {
             api_url: api_url.into(),
             pin_on_put: true,
         });
-        let backend = StorageBackend::Permanent(Arc::new(ipfs_store));
+        // IPFS serves the bytes as published, so a disk copy is no exposure.
+        let cache_dir = self.ledger_cache_config.as_ref().map_or_else(
+            || LedgerManagerConfig::default().cache_dir,
+            |c| c.cache_dir.clone(),
+        );
+        let backend = StorageBackend::cached_permanent(Arc::new(ipfs_store), &cache_dir);
         let nameservice = MemoryNameService::new();
         let event_bus = self.resolve_event_bus();
         let notifying =
             fluree_db_nameservice::NotifyingNameService::new(nameservice, event_bus.clone());
         let ns_mode = NameServiceMode::ReadWrite(Arc::new(notifying.clone()));
         let index_config = self.derive_indexing();
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
         let indexing_mode =
-            self.start_background_indexing(&backend, &notifying, &attachment_provider_cell);
+            self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
         Ok(Self::finalize_with_backend(
             self.ledger_cache_config,
             self.config,
@@ -3092,7 +3506,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3134,15 +3549,16 @@ impl FlureeBuilder {
 
         // Empty prefix: S3Storage already applies its own key prefix.
         let nameservice = StorageNameService::new(storage.clone(), "");
+        Box::pin(nameservice.migrate()).await?;
         let event_bus = self.resolve_event_bus();
         let notifying =
             fluree_db_nameservice::NotifyingNameService::new(nameservice, event_bus.clone());
         let ns_mode = NameServiceMode::ReadWrite(Arc::new(notifying.clone()));
         let index_config = self.derive_indexing();
         let backend = StorageBackend::Managed(self.encrypt_if_configured(Arc::new(storage)));
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
         let indexing_mode =
-            self.start_background_indexing(&backend, &notifying, &attachment_provider_cell);
+            self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
         Ok(Self::finalize_with_backend(
             self.ledger_cache_config,
             self.config,
@@ -3152,7 +3568,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3216,6 +3633,7 @@ impl FlureeBuilder {
             .ensure_table()
             .await
             .map_err(|e| ApiError::config(format!("Failed to ensure DynamoDB table: {e}")))?;
+        Box::pin(dynamo_ns.migrate()).await?;
 
         let event_bus = self.resolve_event_bus();
         let notifying =
@@ -3223,9 +3641,9 @@ impl FlureeBuilder {
         let ns_mode = NameServiceMode::ReadWrite(Arc::new(notifying.clone()));
         let index_config = self.derive_indexing();
         let backend = StorageBackend::Managed(self.encrypt_if_configured(Arc::new(storage)));
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
         let indexing_mode =
-            self.start_background_indexing(&backend, &notifying, &attachment_provider_cell);
+            self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
         Ok(Self::finalize_with_backend(
             self.ledger_cache_config,
             self.config,
@@ -3235,7 +3653,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3301,7 +3720,7 @@ impl FlureeBuilder {
         &self,
         backend: &StorageBackend,
         nameservice: &N,
-        attachment_provider_cell: &indexer_attachment_provider::LedgerManagerCell,
+        ledger_manager_cell: &indexer_warm_cache::LedgerManagerCell,
     ) -> tx::IndexingMode
     where
         N: NameServiceLookup + BranchLifecycle + fluree_db_nameservice::Publisher + Clone + 'static,
@@ -3309,14 +3728,39 @@ impl FlureeBuilder {
         self.start_background_indexing_dyn(
             backend,
             Arc::new(nameservice.clone()),
-            attachment_provider_cell,
+            ledger_manager_cell,
         )
     }
 
-    /// Construct an empty late-binding cell for the api-side
-    /// `AttachmentEventsProvider`. Filled in `finalize_with_backend`
-    /// after `LedgerManager` is built.
-    fn new_attachment_provider_cell() -> indexer_attachment_provider::LedgerManagerCell {
+    /// [`Self::start_background_indexing`] for a nameservice the embedder
+    /// supplied: a read-write one indexes as a backend-owned one does, when
+    /// indexing is configured and an index fence is set. A Raft member builds
+    /// the branches it owns and publishes through the replicated nameservice.
+    /// Without a fence the embedder owns indexing, as it did before members
+    /// built.
+    fn start_supplied_background_indexing(
+        &self,
+        backend: &StorageBackend,
+        nameservice: &NameServiceMode,
+        ledger_manager_cell: &indexer_warm_cache::LedgerManagerCell,
+    ) -> tx::IndexingMode {
+        match nameservice {
+            #[cfg(not(target_arch = "wasm32"))]
+            NameServiceMode::ReadWrite(publisher) if self.index_fence.is_some() => {
+                let nameservice: Arc<dyn fluree_db_nameservice::ReadWriteNameService> =
+                    publisher.clone();
+                self.start_background_indexing_dyn(backend, nameservice, ledger_manager_cell)
+            }
+            _ => {
+                let _ = (backend, ledger_manager_cell);
+                tx::IndexingMode::Disabled
+            }
+        }
+    }
+
+    /// Construct an empty late-binding `LedgerManager` cell. Filled in
+    /// `finalize_with_backend` after `LedgerManager` is built.
+    fn new_ledger_manager_cell() -> indexer_warm_cache::LedgerManagerCell {
         Arc::new(std::sync::OnceLock::new())
     }
 
@@ -3327,7 +3771,7 @@ impl FlureeBuilder {
         &self,
         _backend: &StorageBackend,
         _nameservice: &N,
-        _cell: &indexer_attachment_provider::LedgerManagerCell,
+        _cell: &indexer_warm_cache::LedgerManagerCell,
     ) -> tx::IndexingMode
     where
         N: NameServiceLookup + BranchLifecycle + fluree_db_nameservice::Publisher + Clone + 'static,
@@ -3335,64 +3779,50 @@ impl FlureeBuilder {
         tx::IndexingMode::Disabled
     }
 
-    /// Spawn the background indexer with an already-`Arc`'d nameservice.
-    ///
-    /// Used by AWS paths where the nameservice is already type-erased behind
-    /// an `Arc<dyn ReadWriteNameService>`.
+    /// [`start_background_indexing`](Self::start_background_indexing) over a
+    /// type-erased nameservice. Pass one wrapped in `NotifyingNameService`:
+    /// cached ledgers install a new index only when its publish is announced.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_background_indexing_dyn(
         &self,
         backend: &StorageBackend,
         nameservice: Arc<dyn fluree_db_nameservice::ReadWriteNameService>,
-        attachment_provider_cell: &indexer_attachment_provider::LedgerManagerCell,
+        ledger_manager_cell: &indexer_warm_cache::LedgerManagerCell,
     ) -> tx::IndexingMode {
+        let backend = &with_artifact_cache(backend.clone(), self.ledger_cache_config.as_ref());
         if let Some(ref idx_config) = self.indexing_config {
-            // Attach an api-side full-text config provider so each index
-            // build refreshes `fulltext_configured_properties` from the
-            // live ledger. Without this, background / CLI incremental
+            // Attach an api-side ledger config provider so each index build
+            // refreshes its full-text properties and graph placement from
+            // the live ledger. Without this, background / CLI incremental
             // runs would silently drop configured plain-string values
             // committed after the connection started. 64MB cache matches
             // the default `LeafletCache` budget in `load_per_graph_arenas`.
             let ns_for_provider: Arc<dyn fluree_db_nameservice::NameServiceLookup> =
                 Arc::clone(&nameservice) as _;
-            let provider = Arc::new(
-                crate::indexer_fulltext_provider::ApiFulltextConfigProvider {
-                    backend: backend.clone(),
-                    nameservice: ns_for_provider,
-                    leaflet_cache: Arc::new(fluree_db_binary_index::LeafletCache::with_max_mb(64)),
-                    cache_dir: self
-                        .ledger_cache_config
-                        .as_ref()
-                        .map(|config| config.cache_dir.clone())
-                        .unwrap_or_else(|| LedgerManagerConfig::default().cache_dir),
-                },
-            ) as Arc<dyn fluree_db_indexer::FulltextConfigProvider>;
-            // Attach an api-side attachment-events provider so the
-            // background indexer can seal authoritative arenas with
-            // the running ledger's overlay state. The cell is filled
-            // by `finalize_with_backend` after `LedgerManager` is
-            // built; until then the provider returns `None`
-            // (delta-unknown → defensive arena drop in the indexer).
-            let ann_provider = Arc::new(
-                crate::indexer_attachment_provider::ApiAttachmentEventsProvider {
-                    manager: Arc::clone(attachment_provider_cell),
-                },
-            )
-                as Arc<dyn fluree_db_indexer::AttachmentEventsProvider>;
+            let provider = Arc::new(crate::indexer_config_provider::ApiLedgerConfigProvider {
+                backend: backend.clone(),
+                nameservice: ns_for_provider,
+                leaflet_cache: Arc::new(fluree_db_binary_index::LeafletCache::with_max_mb(64)),
+            }) as Arc<dyn fluree_db_indexer::LedgerConfigProvider>;
             // Warm-on-write (co-located only): let the background build seed the
             // query server's shared read cache with the leaflets it just wrote.
-            // Resolved late from the same LedgerManager cell used above, so the
-            // worker warms the exact cache readers use.
-            let warm_cache_source =
-                Arc::new(crate::indexer_attachment_provider::LedgerManagerWarmCache {
-                    manager: Arc::clone(attachment_provider_cell),
-                }) as Arc<dyn fluree_db_indexer::WarmCacheSource>;
-            let indexer_config = idx_config
+            // Resolved late from the LedgerManager cell, so the worker warms the
+            // exact cache readers use.
+            let warm_cache_source = Arc::new(crate::indexer_warm_cache::LedgerManagerWarmCache {
+                manager: Arc::clone(ledger_manager_cell),
+            }) as Arc<dyn fluree_db_indexer::WarmCacheSource>;
+            let mut indexer_config = idx_config
                 .indexer_config
                 .clone()
-                .with_fulltext_config_provider(provider)
-                .with_attachment_events_provider(ann_provider)
+                .with_ledger_config_provider(provider)
                 .with_warm_cache_source(warm_cache_source);
+            if self.index_staging_dir.is_some() {
+                indexer_config.data_dir.clone_from(&self.index_staging_dir);
+            }
+            warn_if_staging_plaintext(backend, &indexer_config);
+            if let Some(fence) = &self.index_fence {
+                indexer_config = indexer_config.with_fence(Arc::clone(fence));
+            }
             // BackgroundIndexerWorker takes an
             // `Arc<dyn IndexingNameService>` — the combined lookup
             // + index-publish surface. `ReadWriteNameService`
@@ -3435,10 +3865,12 @@ impl FlureeBuilder {
             event_bus,
             indexing_mode,
             index_config,
-            attachment_provider_cell,
+            ledger_manager_cell,
+            index_staging_dir,
         } = parts;
         let (backend, nameservice) = apply_remote_mounts(backend, nameservice, remote_mounts);
-        let leaflet_cache = make_leaflet_cache(&config);
+        let backend = with_artifact_cache(backend, ledger_cache_config.as_ref());
+        let leaflet_cache = make_leaflet_cache(&config, &backend);
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
@@ -3460,18 +3892,21 @@ impl FlureeBuilder {
             ))
         });
 
-        // Fill the late-binding cell so the background indexer's
-        // attachment-events provider can resolve running ledgers.
+        // Fill the late-binding cell so the background indexer can warm
+        // the running ledgers' read cache.
         // Failure to set is silent — happens if `finalize_with_backend`
         // ran twice somehow; the first set wins.
         if let Some(ref mgr) = ledger_manager {
-            let _ = attachment_provider_cell.set(Arc::clone(mgr));
+            let _ = ledger_manager_cell.set(Arc::clone(mgr));
         }
 
         if let Some(manager) = &ledger_manager {
             spawn_local_cache_event_listener(Arc::clone(&event_bus), Arc::clone(manager));
         }
+        let retention = Arc::<retention::RetentionRuntime>::default();
+        retention.watch.track(&event_bus);
 
+        let config_content_hash = config.content_hash;
         Fluree {
             config,
             backend,
@@ -3481,6 +3916,7 @@ impl FlureeBuilder {
             result_cache,
             indexing_mode,
             index_config,
+            index_staging_dir,
             r2rml_cache: std::sync::Arc::new(graph_source::R2rmlCache::with_defaults()),
             event_bus,
             ledger_manager,
@@ -3488,6 +3924,11 @@ impl FlureeBuilder {
             #[cfg(feature = "iceberg")]
             identity,
             key_rotation: Arc::new(key_rotation::KeyRotationSlot::default()),
+            reasoning_index_state: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            leader_indexer: Arc::default(),
+            retention,
+            content_hash: Arc::new(content_hash::ContentHashPolicy::new(config_content_hash)),
             #[cfg(feature = "native")]
             root: RootHold::default(),
         }
@@ -3520,10 +3961,11 @@ impl FlureeBuilder {
     /// committed log state rather than its local backend.
     ///
     /// The supplied nameservice fully replaces the per-backend
-    /// nameservice the default `build_client` path would build:
-    /// `NotifyingNameService` wrapping and the background indexer
-    /// are both skipped, because both presume a backend-owned
-    /// `ReadWrite` nameservice that the embedder controls.
+    /// nameservice the default `build_client` path would build, and
+    /// is not wrapped in a `NotifyingNameService`: it emits its own
+    /// events. A read-write one gets the background indexer, which
+    /// publishes through it, when indexing is configured and
+    /// [`with_index_fence`](Self::with_index_fence) set a fence.
     pub async fn build_client_with_nameservice(
         self,
         nameservice: NameServiceMode,
@@ -3573,16 +4015,20 @@ impl FlureeBuilder {
         let backend = StorageBackend::Managed(storage);
         let event_bus = self.resolve_event_bus();
         let index_config = self.derive_indexing();
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
 
         let (ns_mode, indexing_mode) = match nameservice {
-            Some(ns) => (ns, tx::IndexingMode::Disabled),
+            Some(ns) => {
+                let indexing_mode =
+                    self.start_supplied_background_indexing(&backend, &ns, &ledger_manager_cell);
+                (ns, indexing_mode)
+            }
             None => {
                 let ns = MemoryNameService::new();
                 let notifying =
                     fluree_db_nameservice::NotifyingNameService::new(ns, event_bus.clone());
                 let indexing_mode =
-                    self.start_background_indexing(&backend, &notifying, &attachment_provider_cell);
+                    self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
                 (
                     NameServiceMode::ReadWrite(Arc::new(notifying)),
                     indexing_mode,
@@ -3598,7 +4044,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3611,7 +4058,10 @@ impl FlureeBuilder {
     /// is `Some`, it replaces the default `FileNameService` (and
     /// the notifying wrapper + background indexer that ride along
     /// with it).
-    async fn build_client_file(self, nameservice: Option<NameServiceMode>) -> Result<FlureeClient> {
+    async fn build_client_file(
+        #[cfg_attr(not(feature = "native"), allow(unused_mut))] mut self,
+        nameservice: Option<NameServiceMode>,
+    ) -> Result<FlureeClient> {
         #[cfg(not(feature = "native"))]
         {
             let _ = nameservice;
@@ -3629,15 +4079,20 @@ impl FlureeBuilder {
                 .ok_or_else(|| ApiError::config("File storage requires filePath"))?
                 .clone();
 
-            let root_lock = self.lock_storage_root(path.as_ref())?;
-            let mut file_storage = self.file_storage(path.as_ref());
-            let reader =
+            // A reader takes no lock on the root: it is the writer's.
+            let read_only =
                 self.read_only || matches!(&nameservice, Some(NameServiceMode::ReadOnly(_)));
+            let root_lock = if read_only {
+                None
+            } else {
+                self.lock_storage_root(path.as_ref())?
+            };
+            let mut file_storage = self.file_storage(path.as_ref());
             // A client given a read-only nameservice recovers the preceding
             // writer's tail without retaining its WAL lock. Any incidental
             // storage writes remain durable through per-write flushing and
             // cannot reacquire the WAL.
-            if reader && file_storage.durability() == fluree_db_core::Durability::Wal {
+            if read_only && file_storage.durability() == fluree_db_core::Durability::Wal {
                 file_storage = file_storage.with_durability(fluree_db_core::Durability::Sync);
             }
             // Client build is startup: take the explicit sweep of
@@ -3648,7 +4103,12 @@ impl FlureeBuilder {
                 root_lock
             } else {
                 file_storage.sweep_orphaned_staging();
-                Self::recover_holding(&file_storage, root_lock).await?
+                let startup_storage = file_storage.clone();
+                let ((), root_lock) = Self::holding_root(root_lock, async move {
+                    Ok(startup_storage.recover_wal_async().await?)
+                })
+                .await?;
+                root_lock
             };
             let ns_storage = file_storage.clone();
             let base_storage = self.encrypt_if_configured(Arc::new(file_storage));
@@ -3657,33 +4117,44 @@ impl FlureeBuilder {
             let storage = self
                 .wrap_address_identifiers(base_storage, &self.config)
                 .await?;
+            let pins = Self::excludes_others(&root_lock)
+                .then(|| Arc::new(fluree_db_core::BlobPins::new()));
+            let (storage, erasure) = self.erasure_storage(storage, pins.clone());
             let backend = StorageBackend::Managed(storage);
             let event_bus = self.resolve_event_bus();
             let index_config = self.derive_indexing();
-            let attachment_provider_cell = Self::new_attachment_provider_cell();
+            let ledger_manager_cell = Self::new_ledger_manager_cell();
+            // The root's lock keeps every other process out, and its own
+            // nameservice reports every write this instance makes.
+            let sole_writer = nameservice.is_none() && Self::excludes_others(&root_lock);
 
             let (ns_mode, indexing_mode) = match nameservice {
-                Some(ns) => (ns, tx::IndexingMode::Disabled),
+                Some(ns) => {
+                    let indexing_mode = self.start_supplied_background_indexing(
+                        &backend,
+                        &ns,
+                        &ledger_manager_cell,
+                    );
+                    (ns, indexing_mode)
+                }
                 None if self.read_only => (
                     NameServiceMode::ReadOnly(Arc::new(FileNameService::with_storage(ns_storage))),
                     tx::IndexingMode::Disabled,
                 ),
                 None => {
                     let ns = FileNameService::with_storage(ns_storage);
+                    ns.migrate_blocking()?;
                     let notifying =
                         fluree_db_nameservice::NotifyingNameService::new(ns, event_bus.clone());
-                    let indexing_mode = self.start_background_indexing(
-                        &backend,
-                        &notifying,
-                        &attachment_provider_cell,
-                    );
+                    let indexing_mode =
+                        self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
                     (
                         NameServiceMode::ReadWrite(Arc::new(notifying)),
                         indexing_mode,
                     )
                 }
             };
-            Ok(Self::finalize_with_backend(
+            let mut fluree = Self::finalize_with_backend(
                 self.ledger_cache_config,
                 self.config,
                 RuntimeParts {
@@ -3692,14 +4163,21 @@ impl FlureeBuilder {
                     event_bus,
                     indexing_mode,
                     index_config,
-                    attachment_provider_cell,
+                    ledger_manager_cell,
+                    index_staging_dir: self.index_staging_dir,
                 },
                 self.remote_connections,
                 self.remote_mounts,
                 #[cfg(feature = "iceberg")]
                 self.identity,
-            )
-            .holding(root_lock))
+            );
+            if sole_writer {
+                fluree.retention.watch.set_sole_writer();
+                erasure.index.set_sole_writer();
+            }
+            let _ = fluree.retention.erasure.set(erasure);
+            fluree.root.pins = pins;
+            Ok(fluree.holding(root_lock))
         }
     }
 
@@ -3738,21 +4216,29 @@ impl FlureeBuilder {
         let backend = StorageBackend::Managed(storage);
         let event_bus = self.resolve_event_bus();
         let index_config = self.derive_indexing();
-        let attachment_provider_cell = Self::new_attachment_provider_cell();
+        let ledger_manager_cell = Self::new_ledger_manager_cell();
 
         let (ns_mode, indexing_mode) = match nameservice {
-            Some(ns) => (ns, tx::IndexingMode::Disabled),
+            Some(ns) => {
+                let indexing_mode =
+                    self.start_supplied_background_indexing(&backend, &ns, &ledger_manager_cell);
+                (ns, indexing_mode)
+            }
             None if self.read_only => {
                 let ns: Arc<dyn NameServiceLookup> = aws_handle.nameservice_arc().clone();
                 (NameServiceMode::ReadOnly(ns), tx::IndexingMode::Disabled)
             }
             None => {
-                let ns_arc: Arc<dyn NameServicePublisher> = aws_handle.nameservice_arc().clone();
-                let ns_rw: Arc<dyn fluree_db_nameservice::ReadWriteNameService> =
-                    aws_handle.nameservice_arc().clone();
+                let notifying = fluree_db_nameservice::NotifyingNameService::new(
+                    aws_handle.nameservice_arc().clone(),
+                    event_bus.clone(),
+                );
                 let indexing_mode =
-                    self.start_background_indexing_dyn(&backend, ns_rw, &attachment_provider_cell);
-                (NameServiceMode::ReadWrite(ns_arc), indexing_mode)
+                    self.start_background_indexing(&backend, &notifying, &ledger_manager_cell);
+                (
+                    NameServiceMode::ReadWrite(Arc::new(notifying)),
+                    indexing_mode,
+                )
             }
         };
         Ok(Self::finalize_with_backend(
@@ -3764,7 +4250,8 @@ impl FlureeBuilder {
                 event_bus,
                 indexing_mode,
                 index_config,
-                attachment_provider_cell,
+                ledger_manager_cell,
+                index_staging_dir: self.index_staging_dir,
             },
             self.remote_connections,
             self.remote_mounts,
@@ -3838,6 +4325,9 @@ pub struct Fluree {
     /// Set from `FlureeBuilder::with_indexing_thresholds()` for builder paths,
     /// or derived from `ConnectionConfig::defaults.indexing` for JSON-LD paths.
     index_config: IndexConfig,
+    /// Where builds stage, from [`FlureeBuilder::with_index_staging_dir`];
+    /// read through [`Fluree::index_staging_dir`].
+    index_staging_dir: Option<std::path::PathBuf>,
     /// R2RML cache for compiled mappings and table metadata
     r2rml_cache: std::sync::Arc<graph_source::R2rmlCache>,
     /// In-process event bus for ledger/graph-source change notifications.
@@ -3863,6 +4353,16 @@ pub struct Fluree {
     identity: fluree_db_iceberg::IdentityContext,
     /// The key-rotation sweep running in this process, if any.
     key_rotation: Arc<key_rotation::KeyRotationSlot>,
+    /// Reasoning indexes being refreshed, and generations loaded for serving.
+    reasoning_index_state: Arc<reasoning_index::ReasoningIndexState>,
+    /// On a cluster member: the indexer its leader role builds with.
+    #[cfg(not(target_arch = "wasm32"))]
+    leader_indexer: Arc<admin::LeaderIndexer>,
+    /// The retention worker's in-process state: the branches it knows are
+    /// active, and how to wake it.
+    retention: Arc<retention::RetentionRuntime>,
+    /// The hash new commit and transaction CIDs are minted with.
+    content_hash: Arc<content_hash::ContentHashPolicy>,
     /// What this instance holds of its file storage root.
     #[cfg(feature = "native")]
     root: RootHold,
@@ -3878,6 +4378,17 @@ struct RootHold {
     /// Set for an instance [`SharedFluree`] handles own. Its lifecycle is
     /// theirs, so [`Fluree::disconnect`] leaves it alone.
     owned_by_shared_handles: bool,
+    /// Pins on the commit and transaction blobs writers have not yet
+    /// published. Only an instance holding the lock collects garbage.
+    pins: Option<Arc<fluree_db_core::BlobPins>>,
+    /// The ledger the next garbage collection starts with: the first the
+    /// last ran out of time for.
+    collect_from: Arc<parking_lot::Mutex<Option<String>>>,
+    /// On a cluster's leader: when it first saw each open intent, which
+    /// begins deleting a settle period later.
+    intents_seen: Arc<parking_lot::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    /// On a cluster member: held through each collection pass.
+    cluster_pass: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Fluree {
@@ -3902,26 +4413,47 @@ impl Fluree {
         backend: StorageBackend,
         nameservice: NameServiceMode,
     ) -> Self {
-        let leaflet_cache = make_leaflet_cache(&config);
+        let leaflet_cache = make_leaflet_cache(&config, &backend);
+        let config_content_hash = config.content_hash;
+        let event_bus = Arc::new(fluree_db_nameservice::LedgerEventBus::new(1024));
+        let retention = Arc::<retention::RetentionRuntime>::default();
+        // Writes made through this instance reach its bus, so what it keeps
+        // of a branch follows them. A writer it does not see (another
+        // process on the same storage) is learned in the background.
+        let nameservice = match nameservice {
+            NameServiceMode::ReadWrite(ns) => {
+                retention.watch.track(&event_bus);
+                NameServiceMode::ReadWrite(Arc::new(
+                    fluree_db_nameservice::NotifyingNameService::new(ns, Arc::clone(&event_bus)),
+                ))
+            }
+            read_only => read_only,
+        };
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
         Self {
             config,
-            backend,
+            backend: with_artifact_cache(backend, None),
             nameservice_mode: nameservice,
             leaflet_cache,
             governance_cache: std::sync::Arc::new(cross_ledger::GovernanceCache::new()),
             result_cache,
             indexing_mode: tx::IndexingMode::Disabled,
             index_config: server_defaults::default_index_config(),
+            index_staging_dir: None,
             r2rml_cache: std::sync::Arc::new(graph_source::R2rmlCache::with_defaults()),
-            event_bus: Arc::new(fluree_db_nameservice::LedgerEventBus::new(1024)),
+            event_bus,
             ledger_manager: None,
             remote_service: None,
             #[cfg(feature = "iceberg")]
             identity: default_identity_context(),
             key_rotation: Arc::new(key_rotation::KeyRotationSlot::default()),
+            reasoning_index_state: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            leader_indexer: Arc::default(),
+            retention,
+            content_hash: Arc::new(content_hash::ContentHashPolicy::new(config_content_hash)),
             #[cfg(feature = "native")]
             root: RootHold::default(),
         }
@@ -3934,29 +4466,9 @@ impl Fluree {
         nameservice: NameServiceMode,
         indexing_mode: tx::IndexingMode,
     ) -> Self {
-        let leaflet_cache = make_leaflet_cache(&config);
-        let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
-            config.cache.query_result_mb(),
-        ));
-        Self {
-            config,
-            backend: StorageBackend::Managed(Arc::new(storage)),
-            nameservice_mode: nameservice,
-            leaflet_cache,
-            governance_cache: std::sync::Arc::new(cross_ledger::GovernanceCache::new()),
-            result_cache,
-            indexing_mode,
-            index_config: server_defaults::default_index_config(),
-            r2rml_cache: std::sync::Arc::new(graph_source::R2rmlCache::with_defaults()),
-            event_bus: Arc::new(fluree_db_nameservice::LedgerEventBus::new(1024)),
-            ledger_manager: None,
-            remote_service: None,
-            #[cfg(feature = "iceberg")]
-            identity: default_identity_context(),
-            key_rotation: Arc::new(key_rotation::KeyRotationSlot::default()),
-            #[cfg(feature = "native")]
-            root: RootHold::default(),
-        }
+        let mut fluree = Self::new(config, storage, nameservice);
+        fluree.indexing_mode = indexing_mode;
+        fluree
     }
 
     #[cfg(feature = "native")]
@@ -3989,6 +4501,49 @@ impl Fluree {
     /// [`IndexingMode::Disabled`]: tx::IndexingMode::Disabled
     pub fn indexer_handle(&self) -> Option<&IndexerHandle> {
         self.indexing_mode.handle()
+    }
+
+    /// Where this instance's index builds stage: the builder's
+    /// [`with_index_staging_dir`](FlureeBuilder::with_index_staging_dir), else
+    /// the background worker's `data_dir`. `None` stages under
+    /// `{system temp dir}/fluree-index`.
+    pub fn index_staging_dir(&self) -> Option<&std::path::Path> {
+        self.index_staging_dir
+            .as_deref()
+            .or_else(|| self.indexer_handle().and_then(IndexerHandle::data_dir))
+    }
+
+    /// The configuration this instance's background worker runs with, for a
+    /// worker the embedder starts beside it, such as a Raft leader's: the
+    /// staging directory, GC retention, run budget, catch-up interval, and the
+    /// providers that refresh a ledger's config and warm its read cache. With
+    /// no background worker it is the defaults with this instance's staging
+    /// directory and ledger-config provider. The caller sets what belongs to
+    /// its own worker, such as whether it sweeps and its fence.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn worker_indexer_config(&self) -> fluree_db_indexer::IndexerConfig {
+        match self.indexer_handle() {
+            Some(handle) => handle.config().clone(),
+            None => self.fill_index_staging_dir(
+                fluree_db_indexer::IndexerConfig::default()
+                    .with_ledger_config_provider(self.ledger_config_provider()),
+            ),
+        }
+    }
+
+    /// `config` with [`Self::index_staging_dir`] filled in, unless it names a
+    /// directory of its own. Warns when that staging is plaintext beside
+    /// encrypted storage.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fill_index_staging_dir(
+        &self,
+        mut config: fluree_db_indexer::IndexerConfig,
+    ) -> fluree_db_indexer::IndexerConfig {
+        if config.data_dir.is_none() {
+            config.data_dir = self.index_staging_dir().map(std::path::Path::to_path_buf);
+        }
+        warn_if_staging_plaintext(&self.backend, &config);
+        config
     }
 
     /// Return a clone of this `Fluree` carrying `resolver`, used to hydrate
@@ -4118,15 +4673,6 @@ impl Fluree {
             .ok_or_else(|| ApiError::internal("write operations require a read-write nameservice"))
     }
 
-    /// Get the ledger-admin write surface ([`LedgerLifecycle`] —
-    /// init, retract, purge). Available from both `ReadWrite` and
-    /// `Replicated` nameservices; errors only from `ReadOnly` proxies.
-    pub fn ledger_admin(&self) -> Result<&dyn LedgerLifecycle> {
-        self.nameservice_mode
-            .ledger_admin()
-            .ok_or_else(|| ApiError::internal("ledger admin requires a writable nameservice"))
-    }
-
     /// Get the branch-admin write surface ([`BranchLifecycle`] —
     /// create_branch, drop_branch, reset_head). Available from both
     /// `ReadWrite` and `Replicated` nameservices.
@@ -4164,9 +4710,42 @@ impl Fluree {
         &self.backend
     }
 
-    /// Get a content store scoped to the given namespace/ledger ID.
-    pub fn content_store(&self, namespace_id: &str) -> Arc<dyn ContentStore> {
-        self.backend.content_store(namespace_id)
+    /// Get a content store scoped to one branch's storage namespace.
+    ///
+    /// Take the namespace from the branch's nameservice record
+    /// ([`NsRecord::storage_namespace`](fluree_db_nameservice::NsRecord::storage_namespace))
+    /// or loaded state ([`LedgerState::storage_namespace`]); a ledger id alone
+    /// does not say where its artifacts live.
+    pub fn content_store(&self, namespace: &StorageNamespace) -> Arc<dyn ContentStore> {
+        self.backend.content_store(namespace)
+    }
+
+    /// Where blobs written under `namespace` are pinned against the garbage
+    /// collector: by the storage, so every instance writing to it pins.
+    pub(crate) fn blob_pinner(
+        &self,
+        namespace: &StorageNamespace,
+    ) -> Option<fluree_db_core::BlobPinner> {
+        self.admin_storage()?
+            .blob_pins()
+            .map(|pins| fluree_db_core::BlobPinner::new(pins, namespace.clone()))
+    }
+
+    /// Where `ledger_id`'s artifacts live, from its nameservice record.
+    pub async fn storage_namespace(&self, ledger_id: &str) -> Result<StorageNamespace> {
+        Ok(self
+            .nameservice()
+            .lookup(ledger_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Ledger not found: {ledger_id}")))?
+            .storage_namespace())
+    }
+
+    /// Get a content store for a graph source's artifacts, which always live
+    /// under its own id.
+    pub fn graph_source_store(&self, graph_source_id: &str) -> Result<Arc<dyn ContentStore>> {
+        let namespace = StorageNamespace::parse_graph_source(graph_source_id)?;
+        Ok(self.backend.content_store(&namespace))
     }
 
     /// Get a content store for `ledger_id` that walks branch ancestry on
@@ -4192,8 +4771,7 @@ impl Fluree {
     }
 
     /// Resolve a content store from an `Option<NsRecord>`, falling back
-    /// to the flat namespace store keyed by `fallback_id` when no record
-    /// is present.
+    /// to the flat store for `fallback` when no record is present.
     ///
     /// This collapses the recurring `match record { Some(...) => ..., None
     /// => ... }` pattern at every site that wants a branch-aware store
@@ -4201,13 +4779,13 @@ impl Fluree {
     pub(crate) async fn content_store_for_record_or_id(
         &self,
         record: Option<&fluree_db_nameservice::NsRecord>,
-        fallback_id: &str,
+        fallback: &StorageNamespace,
     ) -> Result<Arc<dyn ContentStore>> {
         Ok(fluree_db_nameservice::content_store_for_record_or_id(
             &self.backend,
             self.nameservice_mode.reader(),
             record,
-            fallback_id,
+            fallback,
         )
         .await?)
     }
@@ -4228,62 +4806,50 @@ impl Fluree {
         .await?)
     }
 
-    /// Build a [`fluree_db_indexer::FulltextConfigProvider`] backed by this
-    /// connection's storage + nameservice. Attach it to the indexer's
-    /// `IndexerConfig` (via `with_fulltext_config_provider`) so every index
-    /// build — including CLI-driven incremental runs — refreshes the
-    /// configured full-text property set from the live ledger's
-    /// `f:fullTextDefaults`.
-    ///
-    /// The background indexer constructed at `FlureeBuilder::build()` time
-    /// already attaches one of these automatically; external callers
-    /// invoking `fluree_db_indexer::build_index_for_ledger` directly should
-    /// attach their own by calling this method.
+    /// Build `ledger_id`'s index in this process: incremental over the
+    /// commits since the last index when possible, a full rebuild otherwise.
+    /// The caller publishes the result. A branch whose built commits carry
+    /// retention input is registered for retention first, and the build
+    /// leaves out the history its `f:noHistory` rules dropped.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn fulltext_config_provider(&self) -> Arc<dyn fluree_db_indexer::FulltextConfigProvider> {
-        Arc::new(
-            crate::indexer_fulltext_provider::ApiFulltextConfigProvider {
-                backend: self.backend.clone(),
-                nameservice: self.nameservice_mode.as_arc_reader(),
-                leaflet_cache: Arc::clone(&self.leaflet_cache),
-                cache_dir: self.binary_store_cache_dir(),
-            },
+    pub async fn build_index(&self, ledger_id: &str) -> Result<fluree_db_indexer::IndexResult> {
+        let mut config = fluree_db_indexer::IndexerConfig::default()
+            .with_ledger_config_provider(self.ledger_config_provider());
+        config.history_suppression = self
+            .suppressed_history_for_index(fluree_db_core::LedgerId::parse(ledger_id)?.as_str())
+            .await?;
+        let config = self.fill_index_staging_dir(config);
+        let content_store = self.branched_content_store(ledger_id).await?;
+        let built = fluree_db_indexer::build_index_for_ledger(
+            content_store,
+            self.nameservice(),
+            ledger_id,
+            config,
         )
+        .await?;
+        self.register_built_retention(&built).await?;
+        Ok(built)
     }
 
-    /// Build a [`fluree_db_indexer::AttachmentEventsProvider`] backed by
-    /// this connection's running `LedgerManager`. Attach it to the
-    /// indexer's `IndexerConfig` (via
-    /// `with_attachment_events_provider`) so every index build —
-    /// including CLI-driven incremental runs and direct `reindex`
-    /// calls — picks up the live attachment overlay and seals an
-    /// authoritative annotation arena.
+    /// Build a [`fluree_db_indexer::LedgerConfigProvider`] backed by this
+    /// connection's storage + nameservice. Attach it to the indexer's
+    /// `IndexerConfig` (via `with_ledger_config_provider`) so every index
+    /// build — including CLI-driven incremental runs — refreshes its
+    /// configured full-text properties and named-graph placement from the
+    /// live ledger's config graph.
     ///
-    /// Returns `None` when ledger caching is disabled — without a
-    /// `LedgerManager`, the provider has nowhere to read the running
-    /// attachment overlay from. The indexer routes that case through
-    /// the defensive arena drop, which is correct.
-    ///
-    /// The background indexer constructed at `FlureeBuilder::build()`
-    /// time already attaches one of these automatically. External
-    /// callers invoking `fluree_db_indexer::build_index_for_ledger`
-    /// directly (e.g. the CLI's `index` command) need to attach
-    /// theirs by calling this method.
+    /// The background indexer constructed at `FlureeBuilder::build()` time
+    /// already attaches one of these automatically, as does
+    /// [`Self::build_index`]; callers invoking
+    /// `fluree_db_indexer::build_index_for_ledger` directly should attach
+    /// their own by calling this method.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn attachment_events_provider(
-        &self,
-    ) -> Option<Arc<dyn fluree_db_indexer::AttachmentEventsProvider>> {
-        use std::sync::OnceLock;
-        let manager = Arc::clone(self.ledger_manager.as_ref()?);
-        // The provider's late-binding cell is overkill here (manager
-        // already exists), but reusing the same provider type keeps
-        // one source of truth for `RunningCoverage` →
-        // `AttachmentEventCoverage` translation.
-        let cell = Arc::new(OnceLock::new());
-        let _ = cell.set(manager);
-        Some(Arc::new(
-            crate::indexer_attachment_provider::ApiAttachmentEventsProvider { manager: cell },
-        ))
+    pub fn ledger_config_provider(&self) -> Arc<dyn fluree_db_indexer::LedgerConfigProvider> {
+        Arc::new(crate::indexer_config_provider::ApiLedgerConfigProvider {
+            backend: self.backend.clone(),
+            nameservice: self.nameservice_mode.as_arc_reader(),
+            leaflet_cache: Arc::clone(&self.leaflet_cache),
+        })
     }
 
     /// Per-instance cache for cross-ledger governance artifacts.
@@ -4293,6 +4859,17 @@ impl Fluree {
     /// for callers that want to introspect occupancy in tests.
     pub fn governance_cache(&self) -> &Arc<cross_ledger::GovernanceCache> {
         &self.governance_cache
+    }
+
+    /// Run `write`, which stores what it then publishes, in a write scope:
+    /// on a cluster member what it stores is checked against what the
+    /// cluster's collection condemned; elsewhere it runs as is.
+    pub(crate) async fn write_scope<F: std::future::Future>(&self, write: F) -> F::Output {
+        #[cfg(feature = "native")]
+        if let Some(condemned) = self.condemned() {
+            return condemned.scoped(write).await;
+        }
+        write.await
     }
 
     /// Get the raw address-based storage for admin/GC operations.
@@ -4341,11 +4918,10 @@ impl Fluree {
 }
 
 impl Fluree {
-    /// Resolve the binary-store disk cache directory for this instance.
-    ///
-    /// When ledger caching is enabled, binary-store reloads must use the
-    /// manager's configured cache dir so post-commit namespace repair attaches
-    /// into the same on-disk layout as normal ledger loads.
+    /// The disk artifact cache directory for this instance: the one its
+    /// remote content stores read through, which the Iceberg graph sources
+    /// share for their data files and catalog cache.
+    #[cfg(feature = "iceberg")]
     pub(crate) fn binary_store_cache_dir(&self) -> std::path::PathBuf {
         self.ledger_manager
             .as_ref()
@@ -5160,17 +5736,7 @@ impl Fluree {
     /// `FlureeBuilder::without_ledger_caching()`, returns an ephemeral
     /// handle that wraps a fresh load.
     pub async fn ledger_cached(&self, ledger_id: &str) -> Result<LedgerHandle> {
-        // Not a call to `ledger_handle`: awaiting it would nest one more future
-        // in every caller's, and some test futures sit at the type-layout
-        // depth limit.
-        let ledger_id = LedgerId::parse(ledger_id)?;
-        match &self.ledger_manager {
-            Some(mgr) => mgr.get_or_load(&ledger_id).await,
-            None => Ok(Self::ephemeral_handle(
-                &ledger_id,
-                self.ledger(&ledger_id).await?,
-            )),
-        }
+        self.ledger_handle(&LedgerId::parse(ledger_id)?).await
     }
 
     /// [`ledger_cached`](Self::ledger_cached) for an id the caller has
@@ -5179,9 +5745,11 @@ impl Fluree {
     pub async fn ledger_handle(&self, ledger_id: &LedgerId) -> Result<LedgerHandle> {
         match &self.ledger_manager {
             Some(mgr) => mgr.get_or_load(ledger_id).await,
+            // Boxed like the manager's own load path
+            // ([`LedgerManager::get_or_load`]), and as rare: every call loads.
             None => Ok(Self::ephemeral_handle(
                 ledger_id,
-                self.ledger(ledger_id).await?,
+                Box::pin(self.ledger(ledger_id)).await?,
             )),
         }
     }
@@ -5234,6 +5802,60 @@ impl Fluree {
         // If caching is disabled, this is a no-op
     }
 
+    /// Drop what this instance holds of `ledger_id`, whose stored history
+    /// another instance changed in place (see
+    /// [`fluree_db_nameservice::NameServiceEvent::LedgerRefresh`]): its
+    /// cached state reloads on next use, after the erasure maps are listed
+    /// again, and decoded leaves are read again.
+    pub async fn refresh_ledger(&self, ledger_id: &str) {
+        self.retention.watch.forget(ledger_id);
+        self.expire_erasures();
+        self.disconnect_ledger(ledger_id).await;
+        self.clear_decoded();
+    }
+
+    /// After installing erasures over `holders`: as [`Self::refresh_ledger`]
+    /// for each, then wait until every read of a commit or transaction
+    /// document begun before this has finished, since one may still return
+    /// an original.
+    #[cfg(feature = "native")]
+    pub(crate) async fn evict_erased(&self, holders: &[String]) {
+        self.expire_erasures();
+        for holder in holders {
+            self.disconnect_ledger(holder).await;
+            self.reasoning_index_state.forget_loaded(holder);
+        }
+        self.clear_decoded();
+        if let Some(runtime) = self.retention.erasure.get() {
+            runtime.index.drain().await;
+        }
+    }
+
+    /// [`Self::refresh_ledger`] for every ledger cached here: a follower
+    /// that may have missed a refresh.
+    pub async fn refresh_ledgers(&self) {
+        self.retention.watch.forget_all();
+        self.expire_erasures();
+        if let Some(mgr) = &self.ledger_manager {
+            for ledger_id in mgr.cached_aliases().await {
+                mgr.disconnect(&ledger_id).await;
+            }
+        }
+        self.clear_decoded();
+    }
+
+    fn expire_erasures(&self) {
+        #[cfg(feature = "native")]
+        if let Some(runtime) = self.retention.erasure.get() {
+            runtime.index.expire();
+        }
+    }
+
+    fn clear_decoded(&self) {
+        self.leaflet_cache().clear();
+        crate::ontology_imports::global_schema_bundle_cache().clear();
+    }
+
     /// Disconnect the Fluree system, performing best-effort cleanup
     ///
     /// Callers should stop issuing new queries and transactions before calling
@@ -5248,8 +5870,8 @@ impl Fluree {
     /// 3. Clears the R2RML mapping cache
     /// 4. Retires a file storage root's WAL
     ///
-    /// It does not release a lock `FlureeBuilder::with_storage_lock` took:
-    /// that lasts until the instance's last clone is dropped. An instance
+    /// It does not release the storage root's lock: that lasts until the
+    /// instance's last clone is dropped. An instance
     /// that `SharedFluree` handles own is theirs to shut down, so this
     /// does nothing to it; close the handles instead.
     ///
@@ -5315,12 +5937,14 @@ impl Fluree {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` - Nameservice lookup returned no record (ledger doesn't exist)
+    /// - `Ok(None)` - Nameservice lookup returned no record (ledger doesn't
+    ///   exist); a cached state of it is removed
     /// - `Ok(Some(NotifyResult::NotLoaded))` - Record exists but ledger not cached
     /// - `Ok(Some(NotifyResult::Current))` - Ledger is already up to date
     /// - `Ok(Some(NotifyResult::IndexUpdated))` - Index was refreshed incrementally
     /// - `Ok(Some(NotifyResult::CommitsApplied { count }))` - Commits applied incrementally
-    /// - `Ok(Some(NotifyResult::Reloaded))` - Full reload was performed
+    /// - `Ok(Some(NotifyResult::Reloaded))` - Full reload was performed, as
+    ///   when the record belongs to a ledger created under the name since
     ///
     /// # Use Cases
     ///
@@ -5383,24 +6007,19 @@ impl Fluree {
 
         let ledger_id = LedgerId::parse(ledger_id)?;
 
-        // Fast path: if min_t is set, check current cached t before hitting NS
-        if let Some(min_t) = opts.min_t {
-            if let Some(current_t) = mgr.current_t(&ledger_id).await {
-                if current_t >= min_t {
-                    return Ok(Some(RefreshResult {
-                        t: current_t,
-                        action: NotifyResult::Current,
-                    }));
-                }
-            }
-        }
-
-        // Step B: Lookup nameservice record. The cached line is taken first:
-        // an index this record names is not installed over a reload since.
+        // Step B: Lookup nameservice record. Always, even when the cached `t`
+        // already meets `min_t`: a ledger created under the name since starts
+        // again at `t` 1, so only the record tells the two apart. The cached
+        // line is taken first: an index this record names is not installed
+        // over a reload since.
         let planned_on = mgr.line_of(&ledger_id).await;
         let ns_record = match self.nameservice().lookup(&ledger_id).await? {
             Some(record) => record,
-            None => return Ok(None), // Ledger doesn't exist in nameservice
+            // Gone, or never there: a cached state of it must not outlive it.
+            None => {
+                mgr.disconnect(&ledger_id).await;
+                return Ok(None);
+            }
         };
         // Step C: Use NsRecord.ledger_id as the cache key
         let canonical_alias = ns_record.ledger_id.clone();
@@ -5484,7 +6103,7 @@ fn cypher_delete_predicate_is_relationship(
         _ => return Ok(false),
     };
 
-    Ok(!fluree_db_core::is_rdf_type(&sid) && !fluree_db_core::is_reserved_reifies_predicate(&sid))
+    Ok(!fluree_db_core::is_rdf_type(&sid) && !fluree_db_core::is_annotation_predicate(&sid))
 }
 
 // ============================================================================
@@ -5610,6 +6229,11 @@ impl Fluree {
         // when present — `stream_archive` keys blob inclusion off this field.
         if let Some(ctx_cid) = record.default_context.as_ref() {
             manifest["default_context_id"] = serde_json::Value::String(ctx_cid.to_string());
+        }
+        // The removal journal, so the restored ledger serves no history this
+        // one no longer serves.
+        if let Some(retention) = self.retention_archive_section(&canonical_id).await? {
+            manifest["retention"] = retention;
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<pack::PackChunk>(64);
@@ -5826,13 +6450,24 @@ impl Fluree {
             .lookup(ledger_id)
             .await?
             .ok_or_else(|| ApiError::NotFound(ledger_id.to_string()))?;
+        self.push_default_context(&record, context).await
+    }
+
+    /// [`Self::set_default_context`] for the branch `record` describes,
+    /// which need not be visible yet.
+    pub(crate) async fn push_default_context(
+        &self,
+        record: &NsRecord,
+        context: &serde_json::Value,
+    ) -> Result<SetContextResult> {
         let canonical_id = &record.ledger_id;
+        let namespace = record.storage_namespace();
 
         // Serialize and write context blob to CAS
         let context_bytes = serde_json::to_vec(context)
             .map_err(|e| ApiError::internal(format!("failed to serialize context: {e}")))?;
 
-        let cs = self.content_store(canonical_id);
+        let cs = self.content_store(&namespace);
         let new_cid = cs
             .put(ContentKind::LedgerConfig, &context_bytes)
             .await
@@ -5860,7 +6495,12 @@ impl Fluree {
 
             match self
                 .publisher()?
-                .push_config(canonical_id, current_config.as_ref(), &new_config)
+                .push_config_fenced(
+                    canonical_id,
+                    record.fence,
+                    current_config.as_ref(),
+                    &new_config,
+                )
                 .await?
             {
                 ConfigCasResult::Updated => {
@@ -5873,7 +6513,7 @@ impl Fluree {
                     // GC old blob if CID changed.
                     if let Some(old) = old_cid {
                         if old != new_cid {
-                            let cs = self.content_store(canonical_id);
+                            let cs = self.content_store(&namespace);
                             if let Err(e) = cs.release(&old).await {
                                 tracing::debug!(
                                     %e,
@@ -5901,7 +6541,7 @@ impl Fluree {
         }
 
         // All retries exhausted — best-effort GC the orphan blob we wrote.
-        let cs = self.content_store(canonical_id);
+        let cs = self.content_store(&namespace);
         if let Err(e) = cs.release(&new_cid).await {
             tracing::debug!(
                 %e,
@@ -5934,6 +6574,80 @@ pub fn fluree_memory() -> Fluree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_nameservice::testing::CurrentFence;
+
+    /// Local reads route like every other read: commit blobs to the commit
+    /// tier, everything else to the index tier.
+    #[tokio::test]
+    async fn tiered_storage_serves_local_bytes_from_the_owning_tier() {
+        let commit = MemoryStorage::new();
+        let index = MemoryStorage::new();
+        let commit_addr = "fluree:memory://l/main/commit/abc.fcv2";
+        let index_addr = "fluree:memory://l/main/index/objects/leaves/def.fli";
+        commit.insert(commit_addr, b"commit".to_vec());
+        index.insert(index_addr, b"leaf".to_vec());
+        let tiered = TieredStorage::new(commit.clone(), index.clone());
+
+        assert_eq!(tiered.get_local(commit_addr).unwrap().unwrap(), b"commit");
+        assert_eq!(tiered.get_local(index_addr).unwrap().unwrap(), b"leaf");
+        // Each address only in the other tier: not found where it routes.
+        commit.insert(index_addr, b"misplaced".to_vec());
+        index.remove(index_addr);
+        assert!(tiered.get_local(index_addr).unwrap().is_none());
+    }
+
+    /// Retention records go with the commits: nothing rebuilds them.
+    #[tokio::test]
+    async fn tiered_storage_keeps_retention_records_with_the_commits() {
+        let commit = MemoryStorage::new();
+        let index = MemoryStorage::new();
+        let tiered = TieredStorage::new(commit.clone(), index.clone());
+        let record = "fluree:memory://@retention/journal/abc/def.json";
+        tiered.write_bytes(record, b"journal").await.unwrap();
+
+        assert_eq!(commit.read_bytes(record).await.unwrap(), b"journal");
+        assert!(!index.exists(record).await.unwrap());
+        assert_eq!(
+            tiered.list_prefix("fluree:memory://").await.unwrap(),
+            [record]
+        );
+    }
+
+    /// Every constructor that takes a storage fronts a remote one with the
+    /// disk cache, as the builder does; local storage is left as it is.
+    #[test]
+    #[cfg(feature = "native")]
+    fn every_constructor_fronts_remote_storage_with_the_disk_cache() {
+        let ns = || {
+            NameServiceMode::ReadWrite(Arc::new(
+                fluree_db_nameservice::memory::MemoryNameService::new(),
+            ))
+        };
+        let remote = || MemoryStorage::new().simulating_remote();
+        let built = [
+            Fluree::new(ConnectionConfig::default(), remote(), ns()),
+            Fluree::from_backend(
+                ConnectionConfig::default(),
+                StorageBackend::Managed(Arc::new(remote())),
+                ns(),
+            ),
+            Fluree::with_indexing_mode(
+                ConnectionConfig::default(),
+                remote(),
+                ns(),
+                tx::IndexingMode::Disabled,
+            ),
+        ];
+        for fluree in built {
+            assert!(
+                matches!(fluree.backend(), StorageBackend::Cached(_)),
+                "{:?}",
+                fluree.backend()
+            );
+        }
+        let local = Fluree::new(ConnectionConfig::default(), MemoryStorage::new(), ns());
+        assert!(matches!(local.backend(), StorageBackend::Managed(_)));
+    }
 
     #[tokio::test]
     async fn test_fluree_builder_memory() {
@@ -6139,7 +6853,8 @@ mod tests {
         (buf, guard)
     }
 
-    const DISCARD_WARNING: &str = "explicitly-set indexing configuration is ignored";
+    const DISCARD_WARNING: &str =
+        "explicitly-set indexing configuration other than its data_dir is ignored";
 
     #[tokio::test]
     async fn test_explicit_indexer_config_into_build_memory_warns() {
@@ -6297,9 +7012,11 @@ mod tests {
         let cid = ContentId::new(ContentKind::Commit, b"commit-1");
 
         // Publish a record to nameservice directly (without caching the ledger)
-        fluree
-            .publisher()
-            .unwrap()
+        let publisher = fluree.publisher().unwrap();
+        fluree_db_nameservice::testing::create(publisher, "mydb:main")
+            .await
+            .unwrap();
+        publisher
             .publish_commit("mydb:main", 5, &cid)
             .await
             .unwrap();
@@ -6335,9 +7052,11 @@ mod tests {
         let cid = ContentId::new(ContentKind::Commit, b"commit-1");
 
         // Publish with canonical alias
-        fluree
-            .publisher()
-            .unwrap()
+        let publisher = fluree.publisher().unwrap();
+        fluree_db_nameservice::testing::create(publisher, "mydb:main")
+            .await
+            .unwrap();
+        publisher
             .publish_commit("mydb:main", 5, &cid)
             .await
             .unwrap();
@@ -6645,9 +7364,9 @@ mod tests {
         let fluree = FlureeBuilder::memory()
             .build_ipfs("http://127.0.0.1:5001")
             .expect("build_ipfs");
-        // Backend should be Permanent (IPFS), not Managed.
+        // Under the disk cache, the backend should be Permanent (IPFS), not Managed.
         assert!(matches!(
-            fluree.backend(),
+            fluree.backend().without_disk_cache(),
             fluree_db_core::StorageBackend::Permanent(_)
         ));
         // Admin storage should be None for IPFS (no raw Storage interface).
@@ -6672,6 +7391,47 @@ mod shacl_tests;
 #[cfg(all(test, feature = "native"))]
 mod storage_lock_tests {
     use super::*;
+
+    fn file(dir: &std::path::Path) -> FlureeBuilder {
+        FlureeBuilder::file(dir.to_str().unwrap()).without_indexing()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_build_locks_its_root_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = file(dir.path()).build().unwrap();
+
+        let second = file(dir.path()).build();
+
+        assert!(
+            matches!(second, Err(ApiError::StorageInUse { .. })),
+            "a second instance opened the root"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlocked_build_opens_beside_a_holder_and_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let unlocked = file(dir.path()).without_storage_lock().build().unwrap();
+
+        let locked = file(dir.path()).build().expect("nothing held the root");
+        let _beside = file(dir.path()).without_storage_lock().build().unwrap();
+        drop((unlocked, locked));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn builds_journaling_under_their_own_wal_take_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |id: &str| {
+            file(dir.path())
+                .with_storage_durability(fluree_db_core::Durability::Wal)
+                .with_storage_wal_owner(id)
+        };
+        let _one = node("node-1").build().unwrap();
+
+        let _two = node("node-2").build().expect("a shared payload root");
+    }
 
     /// One blocking thread, held busy, queues the build's WAL replay behind
     /// it; the build is then dropped mid-replay.

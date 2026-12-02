@@ -575,6 +575,7 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::Nameservice(_)
         | QueryError::CatalogCredentialsNotVended { .. }
         | QueryError::CatalogAccessDenied { .. }
+        | QueryError::GraphSourceSuspended(_)
         | QueryError::CatalogQuotaProjectRequired { .. }
         | QueryError::GoogleTokenExchange { .. }
         | QueryError::GoogleCredentialsInvalid(_)
@@ -691,7 +692,6 @@ async fn run_sparql_constraint(
         .parsed
         .as_ref()
         .map_err(|e| constraint_failure(e.clone()))?;
-
     // Lower against the staged registry when one is provided, else the data
     // snapshot — a fresh `VarRegistry` per call keeps compiled shapes
     // snapshot-independent (the shapes cache can outlive namespace
@@ -946,6 +946,7 @@ mod tests {
             QueryError::CatalogAccessDenied { .. } => true, [
                 QueryError::CatalogAccessDenied { table: s(), message: s() },
             ];
+            QueryError::GraphSourceSuspended(_) => true, [QueryError::GraphSourceSuspended(s())];
             QueryError::CatalogQuotaProjectRequired { .. } => true, [
                 QueryError::CatalogQuotaProjectRequired { table: s(), message: s() },
             ];

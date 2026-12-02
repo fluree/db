@@ -270,7 +270,7 @@ async fn upsert_typed_string_retract_and_assert_use_same_datatype_sid() {
     });
     let result = fluree.upsert(ledger1, &upsert_txn).await.unwrap();
 
-    let content_store = fluree.content_store(ledger_id);
+    let content_store = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
     let commit = load_commit_by_id(&content_store, &result.receipt.commit_id)
         .await
         .expect("load upsert commit");
@@ -987,7 +987,8 @@ async fn upsert_on_a_rebuilt_state_retracts_the_value_novelty_holds() {
         )
         .await
         .unwrap();
-    let commit = load_commit_by_id(&fluree.content_store(ledger_id), &result.receipt.commit_id)
+    let namespace = fluree.storage_namespace(ledger_id).await.unwrap();
+    let commit = load_commit_by_id(&fluree.content_store(&namespace), &result.receipt.commit_id)
         .await
         .expect("load upsert commit");
     let names: Vec<(bool, String)> = commit

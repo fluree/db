@@ -87,7 +87,7 @@ fn subject_is_persisted(novelty: &DictNovelty, s_id: u64) -> bool {
 }
 
 /// (store instance id, graph, expression hash, encoded binding).
-type EncodedBoolPredicateKey = (u64, u16, u64, EncodedBindingCacheKey);
+type EncodedBoolPredicateKey = (u64, fluree_db_core::GraphId, u64, EncodedBindingCacheKey);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheableBoolPredicate {
@@ -310,7 +310,7 @@ fn eval_cached_bool_predicate_with_spec<R: RowAccess>(
 /// answer for a different dictionary (an ABA misread).
 fn encoded_bool_predicate_key(
     store: &fluree_db_binary_index::BinaryIndexStore,
-    g_id: u16,
+    g_id: fluree_db_core::GraphId,
     expr_hash: u64,
     binding_key: EncodedBindingCacheKey,
 ) -> EncodedBoolPredicateKey {
@@ -739,6 +739,7 @@ fn hash_flake_value(value: &FlakeValue, state: &mut impl Hasher) {
         }
         FlakeValue::Json(v) => v.hash(state),
         FlakeValue::GeoPoint(v) => v.0.hash(state),
+        FlakeValue::TripleTerm(t) => t.hash(state),
         FlakeValue::Null => {}
     }
 }
@@ -1071,12 +1072,12 @@ mod tests {
         use fluree_db_binary_index::BinaryIndexStore;
 
         let binding = EncodedBindingCacheKey::Pid { p_id: 1 };
-        let dropped = BinaryIndexStore::empty(std::env::temp_dir());
+        let dropped = BinaryIndexStore::empty();
         let dropped_key = encoded_bool_predicate_key(&dropped, 0, 7, binding);
         assert_eq!(dropped_key.0, dropped.store_id());
         drop(dropped);
 
-        let rebuilt = BinaryIndexStore::empty(std::env::temp_dir());
+        let rebuilt = BinaryIndexStore::empty();
         let rebuilt_key = encoded_bool_predicate_key(&rebuilt, 0, 7, binding);
         assert_eq!(rebuilt_key.0, rebuilt.store_id());
         assert_ne!(rebuilt_key, dropped_key);

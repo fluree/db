@@ -4,13 +4,13 @@
 //! cardinality estimates. When a `StatsView` is provided, uses HLL-derived
 //! property statistics; otherwise falls back to heuristic defaults.
 //!
-//! The main entry point is `reorder_patterns`, called from
-//! `build_where_operators_seeded` in `execute/where_plan.rs`.
+//! The main entry point is `reorder_patterns_with_seed`, called from
+//! `build_where_operators_seeded_with_needed` in `execute/where_plan.rs`.
 
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{CompareOp, Function, Grouping, OrderRole, Pattern, SubqueryPattern};
 use crate::var_registry::VarId;
-use fluree_db_core::{FlakeValue, PropertyStatData, StatsView};
+use fluree_db_core::{FlakeValue, PropertyStatData, Sid, StatsView};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -226,6 +226,78 @@ pub(crate) fn estimate_projected_distinct_rows(
     Some(rows)
 }
 
+/// [`estimate_triple_row_count`] for a triple whose object variable a
+/// FILTER bounds: an equality bound as that constant object; a range over
+/// numbers or temporals as the rows of the predicate's tabled values inside
+/// it; any other bound (strings, no tables) as the bare triple.
+pub(crate) fn estimate_bounded_triple_row_count(
+    pattern: &TriplePattern,
+    bounds: &fluree_db_core::ObjectBounds,
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> f64 {
+    if let (Some((lo, true)), Some((hi, true))) = (&bounds.lower, &bounds.upper) {
+        if lo == hi {
+            let constant = TriplePattern {
+                o: Term::Value(lo.clone()),
+                ..pattern.clone()
+            };
+            return estimate_triple_row_count(&constant, bound_vars, stats);
+        }
+    }
+    let bare = estimate_triple_row_count(pattern, bound_vars, stats);
+    let unbound_object = pattern.o.as_var().is_some_and(|v| !bound_vars.contains(&v));
+    let orderable = [&bounds.lower, &bounds.upper]
+        .into_iter()
+        .flatten()
+        .all(|(v, _)| !matches!(v, fluree_db_core::FlakeValue::String(_)));
+    if !unbound_object
+        || !orderable
+        || !bounds.has_value_bounds()
+        || bounds.string_datatype.is_some()
+    {
+        return bare;
+    }
+    let Some(stats) = stats else {
+        return bare;
+    };
+    let pred = match &pattern.p {
+        Ref::Sid(sid) => sid.clone(),
+        Ref::Iri(iri) => match stats.iri_encoder.as_ref() {
+            Some(e) => e.encode(iri),
+            None => return bare,
+        },
+        Ref::Var(_) => return bare,
+    };
+    let Some(counts) = stats.value_counts_of(&pred) else {
+        return bare;
+    };
+    let rows: u64 = counts
+        .iter()
+        .filter(|(value, _)| bounds.matches_number(value))
+        .map(|(_, &n)| n)
+        .sum();
+    (rows as f64).max(HIGHLY_SELECTIVE).min(bare)
+}
+
+/// The live rows of a pattern whose object is a constant, from the
+/// predicate's value tables: the published index's, so an estimate.
+fn constant_object_rows(stats: &StatsView, pattern: &TriplePattern) -> Option<u64> {
+    let encode = |iri: &str| stats.iri_encoder.as_ref().map(|e| e.encode(iri));
+    let pred = match &pattern.p {
+        Ref::Sid(sid) => sid.clone(),
+        Ref::Iri(iri) => encode(iri)?,
+        Ref::Var(_) => return None,
+    };
+    let value = match &pattern.o {
+        Term::Sid(sid) => fluree_db_core::FlakeValue::Ref(sid.clone()),
+        Term::Iri(iri) => fluree_db_core::FlakeValue::Ref(encode(iri)?),
+        Term::Value(v) => v.clone(),
+        Term::Var(_) => return None,
+    };
+    stats.value_count(&pred, &value)
+}
+
 fn property_known_absent(stats: &StatsView, pred: &Ref) -> bool {
     stats.has_property_stats()
         && match pred {
@@ -315,6 +387,9 @@ pub(crate) fn estimate_triple_row_count(
 
         PatternType::BoundObject => {
             if let Some(s) = stats {
+                if let Some(rows) = constant_object_rows(s, pattern) {
+                    return (rows as f64).max(HIGHLY_SELECTIVE);
+                }
                 if let Some(prop) = property_stats(s, &pattern.p) {
                     if prop.ndv_values > 0 {
                         return (prop.count as f64 / prop.ndv_values as f64).max(HIGHLY_SELECTIVE);
@@ -992,6 +1067,9 @@ pub fn extract_object_bounds_for_var(
     filter: &Expression,
     object_var: VarId,
 ) -> Option<ObjectBounds> {
+    if let Some(bounds) = term_component_constraint(filter, object_var) {
+        return Some(bounds);
+    }
     // Only proceed if filter is range-safe
     let constraints = extract_range_constraints(filter)?;
 
@@ -1013,11 +1091,70 @@ pub fn extract_object_bounds_for_var(
 // Generalized Selectivity Scoring for All Pattern Types
 // =============================================================================
 
+/// A constant on one component of a triple-term variable — `PREDICATE(?t) =
+/// <p>`, `sameTerm(SUBJECT(?t), <s>)`, `sameTerm(OBJECT(?t), "v"^^dt)` —
+/// in either operand order, as bounds the scan enforces on the handle: the
+/// predicate as one handle interval, the subject and object against the
+/// handle's dictionary key. An object literal must come as a resolved
+/// binding under `sameTerm`, which carries its datatype or tag; a plain
+/// `=` on a literal is value equality and stays a filter.
+fn term_component_constraint(filter: &Expression, object_var: VarId) -> Option<ObjectBounds> {
+    let Expression::Call { func, args } = filter else {
+        return None;
+    };
+    let same_term = match func {
+        Function::SameTerm => true,
+        Function::Eq => false,
+        _ => return None,
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let accessor = |e: &Expression| match e {
+        Expression::Call { func, args }
+            if args.len() == 1 && args[0] == Expression::Var(object_var) =>
+        {
+            match func {
+                Function::TripleSubject | Function::TriplePredicate | Function::TripleObject => {
+                    Some(func.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let (func, constant) = accessor(&args[0])
+        .map(|f| (f, &args[1]))
+        .or_else(|| accessor(&args[1]).map(|f| (f, &args[0])))?;
+    match (func, constant) {
+        (Function::TriplePredicate, Expression::Const(FlakeValue::Ref(sid))) => {
+            Some(ObjectBounds::term_predicate(sid.clone()))
+        }
+        (Function::TripleSubject, Expression::Const(FlakeValue::Ref(sid))) => {
+            Some(ObjectBounds::term_subject(sid.clone()))
+        }
+        (Function::TripleObject, Expression::Const(FlakeValue::Ref(sid))) => {
+            Some(ObjectBounds::term_object(
+                FlakeValue::Ref(sid.clone()),
+                fluree_db_core::DatatypeConstraint::Explicit(
+                    fluree_db_core::edge::id_datatype_sid(),
+                ),
+            ))
+        }
+        (Function::TripleObject, Expression::Resolved(b)) if same_term => match b.as_ref() {
+            crate::binding::Binding::Lit { val, dtc, .. } => {
+                Some(ObjectBounds::term_object(val.clone(), dtc.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Cardinality estimate for a generalized pattern.
 ///
 /// Each variant carries only the data meaningful for that category:
 /// - `Source`: estimated row count
-/// - `Reducer`: fraction of rows surviving (< 1.0)
 /// - `Expander`: expansion factor (>= 1.0)
 /// - `Deferred`: no numeric payload
 #[derive(Debug, Clone, PartialEq)]
@@ -1026,11 +1163,9 @@ pub enum PatternEstimate {
     /// IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
     /// R2rml, Service)
     Source { row_count: f64 },
-    /// Shrinks the stream — fraction of rows surviving (< 1.0) (MINUS, EXISTS, NOT EXISTS)
-    Reducer { multiplier: f64 },
     /// Grows the stream via left-join — expansion factor (>= 1.0) (OPTIONAL)
     Expander { multiplier: f64 },
-    /// FILTER/BIND — deferred, no cardinality effect
+    /// FILTER, BIND, MINUS, EXISTS, NOT EXISTS — placed once ready
     Deferred,
 }
 
@@ -1043,12 +1178,10 @@ impl PatternEstimate {
         }
     }
 
-    /// Row multiplier (meaningful for Reducer/Expander; returns 1.0 otherwise).
+    /// Row multiplier (meaningful for Expander; returns 1.0 otherwise).
     fn multiplier(&self) -> f64 {
         match self {
-            PatternEstimate::Reducer { multiplier } | PatternEstimate::Expander { multiplier } => {
-                *multiplier
-            }
+            PatternEstimate::Expander { multiplier } => *multiplier,
             _ => 1.0,
         }
     }
@@ -1234,6 +1367,26 @@ pub fn estimate_pattern(
             row_count: estimate_branch_cardinality(patterns, stats),
         },
 
+        // A bound term is one dictionary decode; a bound subject or object is
+        // a reverse-tree prefix range. Otherwise the link scan should bind the
+        // term first, so this ranks after any real scan.
+        Pattern::TermComponents(tc) => {
+            let anchors = |c: &crate::ir::Component| match c {
+                crate::ir::Component::Var(v) => bound_vars.contains(v),
+                crate::ir::Component::Node(_) | crate::ir::Component::Literal(..) => true,
+                crate::ir::Component::Any => false,
+            };
+            let anchored = anchors(&tc.subject) || anchors(&tc.object);
+            let row_count = if bound_vars.contains(&tc.term) {
+                HIGHLY_SELECTIVE
+            } else if anchored {
+                MODERATELY_SELECTIVE
+            } else {
+                FULL_SCAN
+            };
+            PatternEstimate::Source { row_count }
+        }
+
         Pattern::PropertyPath(pp) => {
             // Anchored at a bound endpoint => a bounded closure from a fixed node,
             // not a full predicate scan. Estimating it as a world scan made reorder
@@ -1285,104 +1438,18 @@ pub fn estimate_pattern(
             row_count: DEFAULT_SERVICE_ROW_COUNT,
         },
 
-        // Edge-annotation patterns (M0): treated as a `Source` with the
-        // wrapped edge's cardinality as a first approximation. Real
-        // cost-based selection between edge-first and annotation-first
-        // scans arrives in M3 alongside `AnnotationStats`.
-        Pattern::EdgeAnnotation { edge, .. } | Pattern::AnnotationTarget { edge, .. } => {
-            PatternEstimate::Source {
-                row_count: estimate_triple_row_count(edge, bound_vars, stats),
-            }
-        }
+        // Edge-annotation patterns expand before planning; estimated by the
+        // wrapped edge's cardinality as a first approximation.
+        Pattern::EdgeAnnotation { edge, .. } => PatternEstimate::Source {
+            row_count: estimate_triple_row_count(edge, bound_vars, stats),
+        },
 
         // DefaultGraphSource wraps an expanded edge-annotation chain and
-        // runs it once per default-graph source. The chain has its own
-        // cardinality model (one reifier per matching base edge); anything
-        // the chain recognizer rejects falls back to the branch model.
+        // runs it once per default-graph source.
         Pattern::DefaultGraphSource { patterns, .. } => PatternEstimate::Source {
-            row_count: estimate_annotation_chain_cardinality(patterns, bound_vars, stats)
-                .unwrap_or_else(|| estimate_branch_cardinality_from(patterns, bound_vars, stats)),
+            row_count: estimate_branch_cardinality_from(patterns, bound_vars, stats),
         },
     }
-}
-
-/// The two entry points of an expanded edge-annotation chain, costed with
-/// `bound_vars` already bound: rows the base-edge scan yields (edge-first)
-/// and rows the cheaper of the `f:reifiesSubject` / `f:reifiesObject`
-/// lookups yields (reifier-first). `f:reifiesPredicate` is left out on
-/// purpose: its bound-object estimate divides the arena evenly across
-/// predicates, which put `TREATS` at 31k reifiers when it has 1.1M and
-/// made the lane choice sweep 952k edges per reifier probe the wrong way
-/// round; the endpoint lookups only get small when a binding makes them
-/// small. `None` when `patterns` is not a recognized chain. Shared by the
-/// wrapper's cardinality estimate and by the delegate's lane choice.
-pub(crate) fn annotation_chain_entry_rows(
-    patterns: &[Pattern],
-    bound_vars: &HashSet<VarId>,
-    stats: Option<&StatsView>,
-) -> Option<(f64, f64)> {
-    let shape = crate::annotation_edge_probe::recognize_annotation_edge(patterns)?;
-    let triple_rows = |p: &Pattern| match p {
-        Pattern::Triple(tp) => Some(estimate_triple_row_count(tp, bound_vars, stats)),
-        _ => None,
-    };
-    let edge_first = triple_rows(&shape.base)?;
-    let reifier_first = [&patterns[1], &patterns[3]]
-        .into_iter()
-        .filter_map(triple_rows)
-        .fold(f64::INFINITY, f64::min);
-    Some((edge_first, reifier_first))
-}
-
-/// Reifier candidates the chain's cheapest `f:reifies*` lookup yields with
-/// the child's variables bound — the rows a per-reifier chain must point-check
-/// before the body runs. Unlike [`annotation_chain_entry_rows`] this includes
-/// `f:reifiesPredicate`: its uniform per-predicate estimate is too coarse to
-/// size the wrapper's OUTPUT by, but as a lane entry it is exactly the POST
-/// range a predicate-only chain drives from, and it is never larger than the
-/// truth by more than the endpoint lookups already are.
-pub(crate) fn annotation_chain_probe_rows(
-    patterns: &[Pattern],
-    bound_vars: &HashSet<VarId>,
-    stats: Option<&StatsView>,
-) -> Option<f64> {
-    crate::annotation_edge_probe::recognize_annotation_edge(patterns)?;
-    let rows = patterns[1..=3]
-        .iter()
-        .filter_map(|p| match p {
-            Pattern::Triple(tp) => Some(estimate_triple_row_count(tp, bound_vars, stats)),
-            _ => None,
-        })
-        .fold(f64::INFINITY, f64::min);
-    rows.is_finite().then_some(rows)
-}
-
-/// Cardinality of an expanded edge-annotation chain — `[base edge, three
-/// `f:reifies*` triples, body…]`, the only shape `Pattern::DefaultGraphSource`
-/// wraps. The generic branch model multiplies the chain's triples in
-/// standalone-selectivity order with no regard for connectivity, so
-/// `<< ?s :P ?o >>` came out as reifiesPredicate × base edge (3,846 × 102,555
-/// ≈ 4e8 on StarBench P11) and the wrapper sorted behind its own 6.5M-row
-/// body triple, which then drove the chain once per row. The chain binds one
-/// reifier per matching base edge, so its cardinality is the cheaper of its
-/// two entry points — the base edge, or the most selective `f:reifies*`
-/// lookup — times the body's expansion with the edge and reifier bound.
-pub(crate) fn estimate_annotation_chain_cardinality(
-    patterns: &[Pattern],
-    bound_vars: &HashSet<VarId>,
-    stats: Option<&StatsView>,
-) -> Option<f64> {
-    let shape = crate::annotation_edge_probe::recognize_annotation_edge(patterns)?;
-    let (edge_first, reifier_first) = annotation_chain_entry_rows(patterns, bound_vars, stats)?;
-    let reifiers = edge_first.min(reifier_first).max(HIGHLY_SELECTIVE);
-    if shape.body.is_empty() {
-        return Some(reifiers);
-    }
-    let mut bound = bound_vars.clone();
-    bound.extend(shape.base.produced_vars());
-    bound.insert(shape.ann_var);
-    let body = estimate_branch_cardinality_from(&shape.body, &bound, stats);
-    Some((reifiers * body).max(HIGHLY_SELECTIVE))
 }
 
 /// Estimate cardinality for a sequence of patterns (UNION branch or subquery body).
@@ -1429,18 +1496,13 @@ pub(crate) fn estimate_branch_cardinality_from(
                 // Filters/binds don't change cardinality estimate significantly
             }
             other => {
-                let card = estimate_pattern(other, &bound_vars, stats);
-                match card {
-                    PatternEstimate::Source { row_count } => {
-                        non_triple_estimate *= row_count.max(HIGHLY_SELECTIVE);
-                        if !matches!(other, Pattern::Service(_)) {
-                            has_sized_source = true;
-                        }
+                if let PatternEstimate::Source { row_count } =
+                    estimate_pattern(other, &bound_vars, stats)
+                {
+                    non_triple_estimate *= row_count.max(HIGHLY_SELECTIVE);
+                    if !matches!(other, Pattern::Service(_)) {
+                        has_sized_source = true;
                     }
-                    PatternEstimate::Reducer { multiplier } => {
-                        non_triple_estimate *= multiplier;
-                    }
-                    _ => {}
                 }
                 for v in other.produced_vars() {
                     bound_vars.insert(v);
@@ -1595,6 +1657,97 @@ struct RankedPattern {
     /// left-join ordering barrier (see [`left_join_order_barriers`]). Empty
     /// unless an OPTIONAL in the group shares a not-yet-certain variable with it.
     after_indices: Vec<usize>,
+    /// The inner predicate a sibling filter pins on this link triple's term
+    /// (see [`link_triple_pin`]).
+    link_pin: Option<Sid>,
+}
+
+impl RankedPattern {
+    fn estimate(&self, bound_vars: &HashSet<VarId>, stats: Option<&StatsView>) -> PatternEstimate {
+        estimate_pinned(&self.pattern, self.link_pin.as_ref(), bound_vars, stats)
+    }
+}
+
+/// [`estimate_pattern`], except that a link scan `?r rdf:reifies ?t` whose
+/// term a filter pins to inner predicate `pin` reads only that predicate's
+/// handle interval: its live links, not every link.
+fn estimate_pinned(
+    pattern: &Pattern,
+    pin: Option<&Sid>,
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> PatternEstimate {
+    if let (Some(pin), Some(stats), Pattern::Triple(tp)) = (pin, stats, pattern) {
+        if classify_pattern(tp, bound_vars) == PatternType::PropertyScan {
+            if let Some(links) = stats.link_count(pin) {
+                return PatternEstimate::Source {
+                    row_count: links as f64,
+                };
+            }
+        }
+    }
+    estimate_pattern(pattern, bound_vars, stats)
+}
+
+/// The inner predicates a group's filters pin on its term variables.
+pub fn link_pins(patterns: &[Pattern]) -> HashMap<VarId, Sid> {
+    patterns
+        .iter()
+        .filter_map(|p| match p {
+            Pattern::Filter(expr) => term_predicate_pin(expr),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`estimate_pattern`] for a pattern of a group whose filters pin `pins`.
+pub fn estimate_in_group(
+    pattern: &Pattern,
+    pins: &HashMap<VarId, Sid>,
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> PatternEstimate {
+    estimate_pinned(
+        pattern,
+        link_triple_pin(pattern, pins).as_ref(),
+        bound_vars,
+        stats,
+    )
+}
+
+/// The inner predicate `sameTerm(PREDICATE(?t), <p>)` pins on term variable
+/// `?t`, as the link lowering writes it.
+fn term_predicate_pin(filter: &Expression) -> Option<(VarId, Sid)> {
+    let Expression::Call { args, .. } = filter else {
+        return None;
+    };
+    let var = args.iter().find_map(|arg| match arg {
+        Expression::Call {
+            func: Function::TriplePredicate,
+            args,
+        } => match args.as_slice() {
+            [Expression::Var(v)] => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    term_component_constraint(filter, var)?
+        .term_predicate
+        .map(|p| (var, p))
+}
+
+/// The pinned inner predicate of a link triple `?r rdf:reifies ?t`.
+fn link_triple_pin(pattern: &Pattern, pins: &HashMap<VarId, Sid>) -> Option<Sid> {
+    let Pattern::Triple(tp) = pattern else {
+        return None;
+    };
+    let Ref::Sid(p) = &tp.p else {
+        return None;
+    };
+    if !fluree_db_core::is_rdf_reifies(p) {
+        return None;
+    }
+    pins.get(&tp.o.as_var()?).cloned()
 }
 
 /// A deferred pattern (FILTER/BIND) with pre-computed input variables.
@@ -1807,16 +1960,13 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
             edge,
             annotation,
             body,
-        }
-        | Pattern::AnnotationTarget {
-            annotation,
-            edge,
-            body,
+            term,
         } => {
             let mut vars: HashSet<VarId> = edge.produced_vars().into_iter().collect();
             if let Ref::Var(v) = annotation {
                 vars.insert(*v);
             }
+            vars.insert(*term);
             vars.extend(all(body));
             vars
         }
@@ -1888,7 +2038,7 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
             let body = must_bind_vars(pattern, BindTargets::Bound);
             out.extend(sq.select.iter().copied().filter(|v| !body.contains(v)));
         }
-        Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
+        Pattern::EdgeAnnotation { body, .. } => {
             for p in body {
                 left_join_introduced_vars(p, out);
             }
@@ -2061,9 +2211,11 @@ fn unpark(list: &mut Vec<RankedPattern>, parked: Vec<RankedPattern>) {
 /// (IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
 /// R2rml, Service). Uses a priority-based greedy algorithm:
 ///
-/// 1. **Eligible reducers** first (lowest multiplier) — shrink the stream ASAP
-/// 2. **Sources** next (lowest estimate) — same greedy logic as triple reorder
-/// 3. **Eligible expanders** last (lowest multiplier) — defer row expansion
+/// 1. **Sources** first (lowest estimate) — same greedy logic as triple reorder
+/// 2. **Eligible expanders** next (lowest multiplier) — defer row expansion
+///
+/// Deferred patterns (FILTER, BIND, MINUS, EXISTS) are drained as soon as
+/// they are ready.
 pub fn reorder_patterns(
     patterns: &[Pattern],
     stats: Option<&StatsView>,
@@ -2103,11 +2255,323 @@ pub fn reorder_patterns_with_seed(
     stats: Option<&StatsView>,
     seed: &SeedVars,
 ) -> Vec<Pattern> {
+    reorder_patterns_for_goal(patterns, stats, seed, None)
+}
+
+/// The greedy order alone, as a group that the seed look-ahead does not run
+/// on is reordered.
+pub(crate) fn reorder_patterns_greedy(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+) -> Vec<Pattern> {
+    reorder_greedy(patterns, stats, seed)
+}
+
+/// [`reorder_patterns_with_seed`] for a plan that needs only its first
+/// `row_goal` rows ([`crate::temporal_mode::PlanningContext::row_goal`]). A
+/// goal small enough to prefer startup latency
+/// ([`crate::hash_join::ROW_GOAL_MAX`]) keeps the greedy start: the seed
+/// look-ahead weighs every row the plan produces, not the first ones.
+pub fn reorder_patterns_for_goal(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+    row_goal: Option<usize>,
+) -> Vec<Pattern> {
+    let greedy = reorder_greedy(patterns, stats, seed);
+    let small_goal = row_goal.is_some_and(|goal| goal <= crate::hash_join::ROW_GOAL_MAX);
+    match stats {
+        Some(stats) if seed.schema.is_empty() && !small_goal => {
+            look_ahead_seed(patterns, greedy, stats)
+        }
+        _ => greedy,
+    }
+}
+
+/// The most starting triples [`look_ahead_seed`] completes and scores.
+const SEED_LOOKAHEAD_CANDIDATES: usize = 4;
+/// How many times fewer rows an alternative start must be estimated to
+/// produce before [`look_ahead_seed`] takes it over today's: a near-tie is
+/// estimate noise, not a better plan.
+const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
+/// The group sizes [`look_ahead_seed`] considers: a short chain, where
+/// completing each candidate costs little beside the plan it can save.
+const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
+const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
+
+/// The greedy order picks its first triple by the smallest estimate alone,
+/// blind to what that start costs the steps after it: a small class whose
+/// members fan out can lose to a larger but selective start. For a short,
+/// connected group of triples, FILTERs at most beside them
+/// ([`seed_look_ahead_group`]), with nothing
+/// bound on entry, complete the greedy order from each of the cheapest
+/// anchored starting triples ([`anchored`]), today's among them, and keep the
+/// order whose steps are estimated to produce the fewest rows in all
+/// ([`chain_rows`]), when that is at most half of today's
+/// ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
+///
+/// Each candidate completes from the query's own order without it, so the
+/// greedy tie-breaks read the written positions, as they do for today's, and
+/// the FILTERs land where the greedy places them.
+fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
+    let Some(triples) = look_ahead_triples(patterns) else {
+        return greedy;
+    };
+    let tps: Vec<&TriplePattern> = triples.iter().map(|&(_, tp)| tp).collect();
+    if !connected(&tps) || !tps.iter().all(|tp| has_stats(tp, stats)) {
+        return greedy;
+    }
+    let today = chain_rows(&greedy, stats);
+    let today_start = greedy.iter().find_map(|p| match p {
+        Pattern::Triple(tp) => Some(tp),
+        _ => None,
+    });
+    let none = HashSet::new();
+    let mut starts: Vec<(f64, usize)> = triples
+        .iter()
+        .filter(|&&(_, tp)| Some(tp) != today_start && anchored(tp))
+        .map(|&(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
+        .collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut best: Option<(f64, Vec<Pattern>)> = None;
+    for &(_, start) in starts.iter().take(SEED_LOOKAHEAD_CANDIDATES - 1) {
+        let rest: Vec<Pattern> = patterns
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != start)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let mut order = vec![patterns[start].clone()];
+        order.extend(reorder_greedy(
+            &rest,
+            Some(stats),
+            &SeedVars::all_bound(patterns[start].produced_vars().into_iter().collect()),
+        ));
+        let rows = chain_rows(&order, stats);
+        if beats_today(rows, today) && best.as_ref().is_none_or(|(b, _)| rows < *b) {
+            best = Some((rows, order));
+        }
+    }
+    best.map_or(greedy, |(_, order)| order)
+}
+
+/// Whether the seed look-ahead may reorder a group of `patterns`: 3 to 8
+/// triples with only FILTERs beside them. Execution and EXPLAIN both ask
+/// this, so EXPLAIN looks ahead exactly where execution does. Whether the
+/// look-ahead then changes the start rests on the statistics.
+pub fn seed_look_ahead_group(patterns: &[Pattern]) -> bool {
+    look_ahead_triples(patterns).is_some()
+}
+
+/// The triples of a [`seed_look_ahead_group`], each with its position in
+/// `patterns`.
+///
+/// A FILTER the greedy order places once its variables are bound, and the
+/// chain's estimate leaves out, for every candidate alike. Not one that
+/// bounds a triple's object: execution pushes that into the scan and moves
+/// the bounded triple to the front when its bounded estimate is no larger
+/// than the first triple's, which would undo a start the look-ahead chose.
+/// A BIND binds a variable later triples can join on, so the chain would not
+/// start with nothing bound.
+fn look_ahead_triples(patterns: &[Pattern]) -> Option<Vec<(usize, &TriplePattern)>> {
+    let mut triples = Vec::new();
+    let mut filters = Vec::new();
+    for (i, p) in patterns.iter().enumerate() {
+        match p {
+            Pattern::Triple(tp) => triples.push((i, tp)),
+            Pattern::Filter(expr) => filters.push(expr),
+            _ => return None,
+        }
+    }
+    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len()) {
+        return None;
+    }
+    let bounds_an_object = filters.iter().any(|expr| {
+        triples
+            .iter()
+            .filter_map(|(_, tp)| tp.o.as_var())
+            .any(|o| extract_object_bounds_for_var(expr, o).is_some())
+    });
+    (!bounds_an_object).then_some(triples)
+}
+
+/// Whether `tp` is anchored by a constant subject or object, so its own
+/// estimate comes from a value table or a class count. Only such a start may
+/// replace today's: an unanchored scan is weighed by averages (rows per
+/// class, types per edge) that a typed chain can miss several times over in
+/// either direction, past [`SEED_LOOKAHEAD_MIN_GAIN`].
+fn anchored(tp: &TriplePattern) -> bool {
+    tp.s.as_var().is_none() || !matches!(tp.o, Term::Var(_))
+}
+
+/// Whether a start estimated to produce `rows` in all replaces today's,
+/// estimated at `today`: at most `1 / SEED_LOOKAHEAD_MIN_GAIN` of it.
+fn beats_today(rows: f64, today: f64) -> bool {
+    rows <= today / SEED_LOOKAHEAD_MIN_GAIN
+}
+
+/// The estimated rows each step of `order` produces, summed: each step's
+/// [`corrected_step_rows`] where it applies, elsewhere the running estimate
+/// the physical join choice weighs it against
+/// ([`crate::hash_join::HashJoinPlanner`]).
+fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
+    let mut bound = HashSet::new();
+    let mut reached = Reached::default();
+    let (mut rows, mut total) = (1.0, 0.0);
+    for p in order {
+        if let Pattern::Triple(tp) = p {
+            let corrected = corrected_step_rows(tp, &bound, &reached, stats);
+            reached.record(tp, &bound, stats);
+            rows *= corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
+            total += rows;
+        }
+        bound.extend(p.produced_vars());
+    }
+    total
+}
+
+/// What [`corrected_step_rows`] knows of each variable bound so far.
+#[derive(Default)]
+struct Reached {
+    /// Distinct values of the population the variable was first bound from:
+    /// the subjects or the objects of a property other than `rdf:type`.
+    domain: HashMap<VarId, f64>,
+    /// The latest property other than `rdf:type` the variable is a subject of.
+    subject_of: HashMap<VarId, Sid>,
+}
+
+impl Reached {
+    fn record(&mut self, tp: &TriplePattern, bound: &HashSet<VarId>, stats: &StatsView) {
+        if tp.p.is_rdf_type() {
+            return;
+        }
+        let prop = property_stats(stats, &tp.p);
+        let fresh = |v: &VarId| !bound.contains(v);
+        if let Some(s) = tp.s.as_var() {
+            if let Some(n) = prop.map(|p| p.ndv_subjects).filter(|&n| n > 0 && fresh(&s)) {
+                self.domain.insert(s, n as f64);
+            }
+            if let Some(sid) = predicate_sid(stats, &tp.p) {
+                self.subject_of.insert(s, sid);
+            }
+        }
+        if let Some(o) = tp.o.as_var() {
+            if let Some(n) = prop.map(|p| p.ndv_values).filter(|&n| n > 0 && fresh(&o)) {
+                self.domain.insert(o, n as f64);
+            }
+        }
+    }
+}
+
+/// A predicate's SID, encoding an IRI with the stats' namespace table.
+fn predicate_sid(stats: &StatsView, pred: &Ref) -> Option<Sid> {
+    match pred {
+        Ref::Sid(sid) => Some(sid.clone()),
+        Ref::Iri(iri) => stats.iri_encoder.as_ref().map(|e| e.encode(iri)),
+        Ref::Var(_) => None,
+    }
+}
+
+/// The rows per input row of a step the running estimate misjudges in a
+/// chain, from what earlier steps bound its variables to. `None` where the
+/// population a variable ranges over, or its overlap with the step's
+/// property, is unknown: the running estimate stands there.
+///
+/// - **A constant-object check** `?x p C` on a bound `?x`: the share of
+///   `p`'s subjects with `C` (`C`'s value count over `p`'s distinct subjects,
+///   since one subject holds a value at most once however many values it has),
+///   times the share of `?x`'s population that has `p` at all (contained when
+///   it is no larger than `p`'s subjects). The running estimate counts one row.
+/// - **A bound-object join** `?s p ?o` from a bound `?o`: `p`'s facts per
+///   distinct object, times the share of `?o`'s population that are objects of
+///   `p`. The running estimate assumes every `?o` is one.
+/// - **The types of a bound subject** `?s rdf:type ?t`: the types per edge of
+///   the property `?s` was last reached as a subject of
+///   ([`StatsView::types_per_subject_edge`]), not the average over every
+///   typed subject.
+///
+/// Containment assumes the smaller population lies inside the larger; the
+/// check share assumes `?x`'s population holds `C` as often as `p`'s
+/// subjects do. Classes are excluded: a variable bound from `rdf:type` is a
+/// class, whose share of a property's values says nothing of other subjects.
+fn corrected_step_rows(
+    tp: &TriplePattern,
+    bound: &HashSet<VarId>,
+    reached: &Reached,
+    stats: &StatsView,
+) -> Option<f64> {
+    let bound_var = |v: Option<VarId>| v.filter(|v| bound.contains(v));
+    let fresh_var = |v: Option<VarId>| v.is_some_and(|v| !bound.contains(&v));
+    if tp.p.is_rdf_type() {
+        let s = bound_var(tp.s.as_var())?;
+        if !fresh_var(tp.o.as_var()) {
+            return None;
+        }
+        return stats
+            .types_per_subject_edge
+            .get(reached.subject_of.get(&s)?);
+    }
+    let prop = property_stats(stats, &tp.p)?;
+    let share = |part: f64, whole: f64| (part / whole).min(1.0);
+    if let Some(s) = bound_var(tp.s.as_var()) {
+        let value_rows = constant_object_rows(stats, tp)?;
+        if prop.ndv_subjects == 0 {
+            return None;
+        }
+        let subjects = prop.ndv_subjects as f64;
+        let has_property = share(subjects, *reached.domain.get(&s)?);
+        return Some(share(value_rows as f64, subjects) * has_property);
+    }
+    let o = bound_var(tp.o.as_var())?;
+    if !fresh_var(tp.s.as_var()) || prop.ndv_values == 0 {
+        return None;
+    }
+    let objects = prop.ndv_values as f64;
+    Some(prop.count as f64 / objects * share(objects, *reached.domain.get(&o)?))
+}
+
+/// Whether `tp`'s estimate reads statistics, not a fallback guess: its
+/// predicate is a property with statistics, or it checks membership of a
+/// class that has them.
+fn has_stats(tp: &TriplePattern, stats: &StatsView) -> bool {
+    property_stats(stats, &tp.p).is_some()
+        || (tp.p.is_rdf_type() && class_count(stats, &tp.o).is_some())
+}
+
+/// Whether the triples form one group joined through shared variables.
+fn connected(triples: &[&TriplePattern]) -> bool {
+    let mut reached: HashSet<VarId> = triples[0].referenced_vars().into_iter().collect();
+    let mut joined = vec![false; triples.len()];
+    joined[0] = true;
+    loop {
+        let mut grew = false;
+        for (i, tp) in triples.iter().enumerate() {
+            if !joined[i] && tp.referenced_vars().iter().any(|v| reached.contains(v)) {
+                joined[i] = true;
+                reached.extend(tp.referenced_vars());
+                grew = true;
+            }
+        }
+        if !grew {
+            return joined.iter().all(|&j| j);
+        }
+    }
+}
+
+/// [`reorder_patterns_with_seed`]'s greedy order, without the seed
+/// look-ahead.
+fn reorder_greedy(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    seed: &SeedVars,
+) -> Vec<Pattern> {
     if patterns.len() <= 1 {
         return patterns.to_vec();
     }
 
     let mut bound_vars = seed.schema.clone();
+    let link_pins = link_pins(patterns);
 
     // PIPELINE outputs of UNCORRELATED sibling subqueries (Cypher WITH-pipeline
     // producers). A pattern consuming one of these must be placed AFTER the
@@ -2175,7 +2639,6 @@ pub fn reorder_patterns_with_seed(
 
     // Classify each pattern by its cardinality category.
     let mut sources: Vec<RankedPattern> = Vec::new();
-    let mut reducers: Vec<RankedPattern> = Vec::new();
     let mut expanders: Vec<RankedPattern> = Vec::new();
     let mut deferred: Vec<DeferredPattern> = Vec::new();
 
@@ -2321,21 +2784,19 @@ pub fn reorder_patterns_with_seed(
             }
         }
 
-        match estimate_pattern(pattern, &bound_vars, stats) {
+        let link_pin = link_triple_pin(pattern, &link_pins);
+        match estimate_pinned(pattern, link_pin.as_ref(), &bound_vars, stats) {
             PatternEstimate::Source { .. } => sources.push(RankedPattern {
                 orig_index: i,
                 pattern: pattern.clone(),
                 after_indices: barriers[i].clone(),
-            }),
-            PatternEstimate::Reducer { .. } => reducers.push(RankedPattern {
-                orig_index: i,
-                pattern: pattern.clone(),
-                after_indices: barriers[i].clone(),
+                link_pin,
             }),
             PatternEstimate::Expander { .. } => expanders.push(RankedPattern {
                 orig_index: i,
                 pattern: pattern.clone(),
                 after_indices: barriers[i].clone(),
+                link_pin,
             }),
             PatternEstimate::Deferred => {
                 let mut required_vars: HashSet<VarId> =
@@ -2408,17 +2869,10 @@ pub fn reorder_patterns_with_seed(
     );
 
     // Greedy loop: place patterns by priority
-    while !sources.is_empty() || !reducers.is_empty() || !expanders.is_empty() {
+    while !sources.is_empty() || !expanders.is_empty() {
         let parked_sources = park_blocked(&mut sources, &placed_indices);
-        let parked_reducers = park_blocked(&mut reducers, &placed_indices);
         let parked_expanders = park_blocked(&mut expanders, &placed_indices);
-        let placed = try_place_reducer(
-            &mut reducers,
-            &mut bound_vars,
-            stats,
-            &mut result,
-            &mut placed_indices,
-        ) || try_place_source(
+        let placed = try_place_source(
             &mut sources,
             &mut bound_vars,
             stats,
@@ -2434,11 +2888,8 @@ pub fn reorder_patterns_with_seed(
             &mut placed_indices,
         );
 
-        let barrier_bound = !(parked_sources.is_empty()
-            && parked_reducers.is_empty()
-            && parked_expanders.is_empty());
+        let barrier_bound = !(parked_sources.is_empty() && parked_expanders.is_empty());
         unpark(&mut sources, parked_sources);
-        unpark(&mut reducers, parked_reducers);
         unpark(&mut expanders, parked_expanders);
 
         if !placed {
@@ -2450,7 +2901,7 @@ pub fn reorder_patterns_with_seed(
                 let ready = |rp: &RankedPattern| {
                     rp.after_indices.iter().all(|i| placed_indices.contains(i))
                 };
-                let pick = [&sources, &reducers, &expanders]
+                let pick = [&sources, &expanders]
                     .into_iter()
                     .enumerate()
                     .flat_map(|(li, list)| {
@@ -2462,12 +2913,11 @@ pub fn reorder_patterns_with_seed(
                     .min();
                 match pick {
                     Some((_, 0, idx)) => sources.remove(idx),
-                    Some((_, 1, idx)) => reducers.remove(idx),
                     Some((_, _, idx)) => expanders.remove(idx),
                     None => {
                         if let Some(dp) = release_barrier_blocker(
                             &mut deferred,
-                            [&sources, &reducers, &expanders],
+                            [&sources, &expanders],
                             &placed_indices,
                         ) {
                             for v in dp.pattern.produced_vars() {
@@ -2488,8 +2938,6 @@ pub fn reorder_patterns_with_seed(
                         debug_assert!(false, "left-join barrier stalled with no deferred blocker");
                         if !sources.is_empty() {
                             sources.remove(0)
-                        } else if !reducers.is_empty() {
-                            reducers.remove(0)
                         } else {
                             expanders.remove(0)
                         }
@@ -2497,8 +2945,6 @@ pub fn reorder_patterns_with_seed(
                 }
             } else if !sources.is_empty() {
                 sources.remove(0)
-            } else if !reducers.is_empty() {
-                reducers.remove(0)
             } else if !expanders.is_empty() {
                 expanders.remove(0)
             } else {
@@ -2542,7 +2988,7 @@ pub fn reorder_patterns_with_seed(
 /// and satisfies every barrier.
 fn release_barrier_blocker(
     deferred: &mut Vec<DeferredPattern>,
-    candidates: [&Vec<RankedPattern>; 3],
+    candidates: [&Vec<RankedPattern>; 2],
     placed: &HashSet<usize>,
 ) -> Option<DeferredPattern> {
     let blockers: HashSet<usize> = candidates
@@ -2560,42 +3006,6 @@ fn release_barrier_blocker(
         .min_by_key(|(_, dp)| dp.orig_index)
         .map(|(idx, _)| idx)?;
     Some(deferred.remove(idx))
-}
-
-/// Try to place the best eligible reducer. Returns true if one was placed.
-fn try_place_reducer(
-    remaining: &mut Vec<RankedPattern>,
-    bound_vars: &mut HashSet<VarId>,
-    stats: Option<&StatsView>,
-    result: &mut Vec<Pattern>,
-    placed: &mut HashSet<usize>,
-) -> bool {
-    // Find eligible reducers (at least one variable already bound)
-    let eligible_idx = remaining
-        .iter()
-        .enumerate()
-        .filter(|(_, rp)| pattern_shares_variables(&rp.pattern, bound_vars))
-        .min_by(|(_, a), (_, b)| {
-            let ca = estimate_pattern(&a.pattern, bound_vars, stats);
-            let cb = estimate_pattern(&b.pattern, bound_vars, stats);
-            ca.multiplier()
-                .partial_cmp(&cb.multiplier())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.orig_index.cmp(&b.orig_index))
-        })
-        .map(|(idx, _)| idx);
-
-    if let Some(idx) = eligible_idx {
-        let rp = remaining.remove(idx);
-        for v in rp.pattern.produced_vars() {
-            bound_vars.insert(v);
-        }
-        placed.insert(rp.orig_index);
-        result.push(rp.pattern);
-        true
-    } else {
-        false
-    }
 }
 
 /// Tie-break signal for join ordering: if the candidate source is placed (binding
@@ -2774,8 +3184,8 @@ fn rank_seed_candidates(
         | Pattern::S2Search(_) => 0_u8,
         _ => 1_u8,
     };
-    let ci = estimate_pattern(&remaining[i].pattern, bound_vars, stats);
-    let cj = estimate_pattern(&remaining[j].pattern, bound_vars, stats);
+    let ci = remaining[i].estimate(bound_vars, stats);
+    let cj = remaining[j].estimate(bound_vars, stats);
 
     // 1. Search sources seed first — but only before anything is bound.
     let by_search = if has_bound {
@@ -3019,8 +3429,8 @@ fn try_place_expander(
         .enumerate()
         .filter(|(_, rp)| pattern_shares_variables(&rp.pattern, bound_vars))
         .min_by(|(_, a), (_, b)| {
-            let ca = estimate_pattern(&a.pattern, bound_vars, stats);
-            let cb = estimate_pattern(&b.pattern, bound_vars, stats);
+            let ca = a.estimate(bound_vars, stats);
+            let cb = b.estimate(bound_vars, stats);
             ca.multiplier()
                 .partial_cmp(&cb.multiplier())
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -3560,6 +3970,631 @@ mod tests {
         }
     }
 
+    /// A constant object's estimate is its value's live rows when the
+    /// predicate has value tables, not the property's mean rows per value: a
+    /// skewed property ranks a rare value and a common one apart.
+    #[test]
+    fn a_constant_object_reads_its_value_count() {
+        let country = Sid::new(100, "country");
+        let mut stats = StatsView::default();
+        stats.properties.insert(
+            country.clone(),
+            PropertyStatData {
+                count: 1_000,
+                ndv_values: 10,
+                ndv_subjects: 1_000,
+            },
+        );
+        let pattern =
+            |o: Term| TriplePattern::new(Ref::Var(VarId(0)), Ref::Sid(country.clone()), o);
+        let us = Term::Sid(Sid::new(200, "US"));
+        let mean = estimate_triple_row_count(&pattern(us.clone()), &HashSet::new(), Some(&stats));
+        assert_eq!(mean, 100.0, "count / ndv without tables");
+
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            country.clone(),
+            HashMap::from([
+                (FlakeValue::Ref(Sid::new(200, "US")), 400),
+                (FlakeValue::Ref(Sid::new(200, "DE")), 7),
+                (FlakeValue::Ref(Sid::new(200, "CN")), 593),
+            ]),
+        )])));
+        let rows = |o: Term| estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&stats));
+        assert_eq!(rows(us), 400.0);
+        assert_eq!(rows(Term::Sid(Sid::new(200, "DE"))), 7.0);
+        assert_eq!(
+            rows(Term::Sid(Sid::new(200, "FR"))),
+            HIGHLY_SELECTIVE,
+            "a value the tables lack"
+        );
+        let bound = HashSet::from([VarId(1)]);
+        assert_eq!(
+            estimate_triple_row_count(&pattern(Term::Var(VarId(1))), &bound, Some(&stats)),
+            100.0,
+            "a runtime-bound object keeps the mean"
+        );
+
+        // Novelty that grows the property well past the rows the tables
+        // count (a value written in bulk since the index) sets them aside.
+        let with_count = |count: u64, o: Term| {
+            let mut grown = stats.clone();
+            grown.properties.get_mut(&country).unwrap().count = count;
+            estimate_triple_row_count(&pattern(o), &HashSet::new(), Some(&grown))
+        };
+        assert_eq!(
+            with_count(1_249, Term::Sid(Sid::new(200, "DE"))),
+            7.0,
+            "within a quarter"
+        );
+        assert_eq!(
+            with_count(1_251, Term::Sid(Sid::new(200, "FR"))),
+            125.1,
+            "count / ndv once novelty outgrows the tables"
+        );
+    }
+
+    /// The seed look-ahead starts a short chain where its steps are
+    /// estimated to produce the fewest rows, not at its smallest triple: a
+    /// rare kind whose members fan out loses to a selective country check,
+    /// unless the country is common enough that the kind's chain is cheaper.
+    #[test]
+    fn the_seed_look_ahead_starts_where_the_chain_produces_fewest_rows() {
+        let sid = |n: &str| Sid::new(100, n);
+        let prop = |count, ndv_values, ndv_subjects| PropertyStatData {
+            count,
+            ndv_values,
+            ndv_subjects,
+        };
+        let mut stats = StatsView::default();
+        stats.properties.insert(sid("kind"), prop(100, 10, 100));
+        stats
+            .properties
+            .insert(sid("ptype"), prop(10_000, 10, 10_000));
+        stats
+            .properties
+            .insert(sid("maker"), prop(10_000, 1_000, 10_000));
+        stats
+            .properties
+            .insert(sid("country"), prop(5_000, 10, 5_000));
+        let with_counts = |kind_rows: u64, country_rows: u64| {
+            let mut stats = stats.clone();
+            stats.value_counts = Some(Arc::new(HashMap::from([
+                (
+                    sid("kind"),
+                    HashMap::from([(FlakeValue::Ref(sid("Big")), kind_rows)]),
+                ),
+                (
+                    sid("country"),
+                    HashMap::from([(FlakeValue::Ref(sid("JP")), country_rows)]),
+                ),
+            ])));
+            complete_tables(&mut stats);
+            stats
+        };
+        let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
+        let triple = |s: VarId, pred: &str, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(sid(pred)), o))
+        };
+        let patterns = vec![
+            triple(pt, "kind", Term::Sid(sid("Big"))),
+            triple(p, "ptype", Term::Var(pt)),
+            triple(p, "maker", Term::Var(m)),
+            triple(m, "country", Term::Sid(sid("JP"))),
+        ];
+        let first =
+            |stats: &StatsView| match &reorder_patterns(&patterns, Some(stats), &HashSet::new())[0]
+            {
+                Pattern::Triple(tp) => tp.p.clone(),
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(
+            first(&with_counts(10, 50)),
+            Ref::Sid(sid("country")),
+            "50 makers in JP make far fewer rows than 10 kinds' 10,000 products"
+        );
+        assert_eq!(
+            first(&with_counts(10, 4_000)),
+            Ref::Sid(sid("kind")),
+            "4,000 makers in JP outrun the kind's chain"
+        );
+        let small_goal = crate::hash_join::ROW_GOAL_MAX;
+        let first_for_goal = |goal| match &reorder_patterns_for_goal(
+            &patterns,
+            Some(&with_counts(10, 50)),
+            &SeedVars::default(),
+            Some(goal),
+        )[0]
+        {
+            Pattern::Triple(tp) => tp.p.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            first_for_goal(small_goal),
+            Ref::Sid(sid("kind")),
+            "a small row goal keeps the greedy start"
+        );
+        assert_eq!(
+            first_for_goal(small_goal + 1),
+            Ref::Sid(sid("country")),
+            "a goal past the startup cutoff looks ahead"
+        );
+        let greedy = reorder_greedy(&patterns, Some(&with_counts(10, 50)), &SeedVars::default());
+        assert!(
+            matches!(&greedy[0], Pattern::Triple(tp) if tp.p == Ref::Sid(sid("kind"))),
+            "without the look-ahead the smallest triple seeds"
+        );
+    }
+
+    /// A class named by IRI is as eligible for the look-ahead as one named by
+    /// SID: both read the class count, with no `rdf:type` property entry.
+    #[test]
+    fn the_seed_look_ahead_reads_a_class_named_by_iri() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        stats.classes.insert(sid("Big"), 10);
+        for (p, count, ndv_values) in [
+            ("ptype", 10_000, 10),
+            ("maker", 10_000, 1_000),
+            ("country", 5_000, 10),
+        ] {
+            stats.properties.insert(
+                sid(p),
+                PropertyStatData {
+                    count,
+                    ndv_values,
+                    ndv_subjects: count,
+                },
+            );
+        }
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            sid("country"),
+            HashMap::from([(FlakeValue::Ref(sid("JP")), 50)]),
+        )])));
+        complete_tables(&mut stats);
+        let prefixes = HashMap::from([(100u16, "http://ex.org/".to_string())]);
+        stats.iri_encoder = Some(
+            fluree_db_core::stats_view::StatsIriEncoder::from_namespace_codes(
+                &prefixes,
+                fluree_db_core::ns_encoding::NsSplitMode::default(),
+            ),
+        );
+        let (pt, p, m) = (VarId(0), VarId(1), VarId(2));
+        let triple = |s: VarId, pred: &str, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(sid(pred)), o))
+        };
+        let rest = [
+            triple(p, "ptype", Term::Var(pt)),
+            triple(p, "maker", Term::Var(m)),
+            triple(m, "country", Term::Sid(sid("JP"))),
+        ];
+        let by_iri = Pattern::Triple(TriplePattern::new(
+            Ref::Var(pt),
+            Ref::Sid(Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::predicates::RDF_TYPE,
+            )),
+            Term::Iri("http://ex.org/Big".into()),
+        ));
+        for (form, class) in [("SID", type_anchor(pt, "Big")), ("IRI", by_iri)] {
+            let mut patterns = vec![class];
+            patterns.extend(rest.iter().cloned());
+            let ordered = reorder_patterns(&patterns, Some(&stats), &HashSet::new());
+            assert!(
+                matches!(&ordered[0], Pattern::Triple(tp) if tp.p == Ref::Sid(sid("country"))),
+                "{form}: {ordered:?}"
+            );
+        }
+    }
+
+    /// An alternative start replaces today's at exactly half its rows, and
+    /// not above.
+    #[test]
+    fn the_seed_look_ahead_takes_a_start_at_half_of_todays_rows() {
+        assert!(beats_today(50.0, 100.0));
+        assert!(!beats_today(50.001, 100.0));
+    }
+
+    fn rdf_type() -> Sid {
+        Sid::new(
+            fluree_vocab::namespaces::RDF,
+            fluree_vocab::predicates::RDF_TYPE,
+        )
+    }
+
+    /// BSBM's published statistics for BI Q1's inner join, with the producer
+    /// and reviewer countries' value counts and six types per producer edge.
+    fn bsbm_q1_stats() -> StatsView {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for (p, count, ndv_values, ndv_subjects) in [
+            ("country", 154_607, 10, 149_594),
+            ("producer", 284_826, 5_970, 283_619),
+            ("reviewer", 2_848_260, 125_441, 3_150_025),
+            ("reviewFor", 2_848_260, 308_677, 3_150_025),
+        ] {
+            let data = PropertyStatData {
+                count,
+                ndv_values,
+                ndv_subjects,
+            };
+            stats.properties.insert(sid(p), data);
+        }
+        stats.properties.insert(
+            rdf_type(),
+            PropertyStatData {
+                count: 10_458_238,
+                ndv_values: 2_005,
+                ndv_subjects: 8_867_906,
+            },
+        );
+        stats.classes.insert(sid("ProductType"), 2_011);
+        let countries = [
+            ("AT", 7_684),
+            ("US", 61_847),
+            ("JP", 15_471),
+            ("GB", 15_225),
+            ("KR", 7_596),
+        ];
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            sid("country"),
+            countries
+                .iter()
+                .map(|&(c, n)| (FlakeValue::Ref(sid(c)), n))
+                .collect(),
+        )])));
+        stats.types_per_subject_edge =
+            fluree_db_core::stats_view::TypesPerSubjectEdge::from_ratios(HashMap::from([
+                (sid("producer"), 6.0),
+                (sid("reviewFor"), 1.0),
+                (sid("reviewer"), 1.0),
+                (sid("country"), 1.0),
+            ]));
+        complete_tables(&mut stats);
+        stats
+    }
+
+    /// BI Q1's inner join as written, products of `producer_country` reviewed
+    /// from `reviewer_country`.
+    fn bsbm_q1(producer_country: &str, reviewer_country: &str) -> Vec<Pattern> {
+        let sid = |n: &str| Sid::new(100, n);
+        let (pt, product, producer, review, reviewer) =
+            (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        let triple = |s: VarId, p: Sid, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(p), o))
+        };
+        vec![
+            triple(pt, rdf_type(), Term::Sid(sid("ProductType"))),
+            triple(product, rdf_type(), Term::Var(pt)),
+            triple(product, sid("producer"), Term::Var(producer)),
+            triple(producer, sid("country"), Term::Sid(sid(producer_country))),
+            triple(review, sid("reviewFor"), Term::Var(product)),
+            triple(review, sid("reviewer"), Term::Var(reviewer)),
+            triple(reviewer, sid("country"), Term::Sid(sid(reviewer_country))),
+        ]
+    }
+
+    fn seed_start(patterns: &[Pattern], stats: &StatsView) -> String {
+        let greedy = reorder_greedy(patterns, Some(stats), &SeedVars::default());
+        match &look_ahead_seed(patterns, greedy, stats)[0] {
+            Pattern::Triple(tp) => {
+                let o = match &tp.o {
+                    Term::Sid(o) => format!(" {}", o.name),
+                    _ => String::new(),
+                };
+                format!("{}{o}", tp.p.as_sid().map_or("?", |p| p.name.as_ref()))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The rows per input row [`corrected_step_rows`] gives the last of
+    /// `steps`, after the ones before it bind their variables.
+    fn corrected_last_step(steps: &[TriplePattern], stats: &StatsView) -> Option<f64> {
+        let (last, before) = steps.split_last().expect("a step");
+        let mut bound = HashSet::new();
+        let mut reached = Reached::default();
+        for tp in before {
+            reached.record(tp, &bound, stats);
+            bound.extend(tp.referenced_vars());
+        }
+        corrected_step_rows(last, &bound, &reached, stats)
+    }
+
+    /// `stats`' value tables completed as a build writes them, counting
+    /// every row of their property: the rows the test does not name, under
+    /// one other value. A table counting far fewer rows than its property
+    /// reads as outgrown by novelty and is set aside.
+    fn complete_tables(stats: &mut StatsView) {
+        let Some(tables) = stats.value_counts.as_deref() else {
+            return;
+        };
+        let mut tables = tables.clone();
+        for (p, counts) in &mut tables {
+            let tabled: u64 = counts.values().sum();
+            let rest = stats
+                .properties
+                .get(p)
+                .map_or(0, |d| d.count.saturating_sub(tabled));
+            if rest > 0 {
+                counts.insert(FlakeValue::String("rest".into()), rest);
+            }
+        }
+        stats.value_counts = Some(Arc::new(tables));
+    }
+
+    fn stat(count: u64, ndv_values: u64, ndv_subjects: u64) -> PropertyStatData {
+        PropertyStatData {
+            count,
+            ndv_values,
+            ndv_subjects,
+        }
+    }
+
+    /// A subject holds a value at most once however many values it has, so a
+    /// check's share is the value's count over the property's distinct
+    /// subjects, not over its facts: with ten tags per subject, half of the
+    /// subjects carry `C`, not a twentieth. A population larger than the
+    /// property's subjects is assumed to hold it only in their proportion.
+    #[test]
+    fn a_corrected_check_divides_by_distinct_subjects() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        stats.properties.insert(sid("tag"), stat(1_000, 20, 100));
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            sid("tag"),
+            HashMap::from([(FlakeValue::Ref(sid("C")), 50)]),
+        )])));
+        complete_tables(&mut stats);
+        let (y, x) = (VarId(0), VarId(1));
+        let knows = |p: &str| TriplePattern::new(Ref::Var(y), Ref::Sid(sid(p)), Term::Var(x));
+        let check = TriplePattern::new(Ref::Var(x), Ref::Sid(sid("tag")), Term::Sid(sid("C")));
+        for (objects, expected) in [(100, 0.5), (400, 0.125)] {
+            stats
+                .properties
+                .insert(sid("knows"), stat(1_000, objects, 1_000));
+            assert_eq!(
+                corrected_last_step(&[knows("knows"), check.clone()], &stats),
+                Some(expected),
+                "{objects} known objects"
+            );
+        }
+    }
+
+    /// Where a variable's population or its overlap with the step's property
+    /// is unknown, the running estimate stands: a class's members, a class
+    /// itself, and a property without statistics.
+    #[test]
+    fn a_corrected_step_needs_the_population_it_reads() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        stats.properties.insert(sid("country"), stat(100, 10, 100));
+        stats.properties.insert(rdf_type(), stat(1_000, 20, 500));
+        stats.classes.insert(sid("Person"), 50);
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            sid("country"),
+            HashMap::from([(FlakeValue::Ref(sid("JP")), 10)]),
+        )])));
+        let (x, t) = (VarId(0), VarId(1));
+        let check = |s: VarId, p: Sid, o: &str| {
+            TriplePattern::new(Ref::Var(s), Ref::Sid(p), Term::Sid(sid(o)))
+        };
+        let members = check(x, rdf_type(), "Person");
+        assert_eq!(
+            corrected_last_step(&[members, check(x, sid("country"), "JP")], &stats),
+            None,
+            "a class's members have no property population"
+        );
+        let typed = TriplePattern::new(Ref::Var(x), Ref::Sid(rdf_type()), Term::Var(t));
+        assert_eq!(
+            corrected_last_step(&[typed, check(t, rdf_type(), "Person")], &stats),
+            None,
+            "a variable bound to classes"
+        );
+        let unknown = TriplePattern::new(Ref::Var(t), Ref::Sid(sid("unseen")), Term::Var(x));
+        assert_eq!(
+            corrected_last_step(&[unknown, check(x, sid("country"), "JP")], &stats),
+            None,
+            "an edge without statistics"
+        );
+    }
+
+    /// A bound subject's types follow the edge it was last reached as a
+    /// subject of: six per product edge, one and a half per labelled subject.
+    /// Reached only as an object, it keeps the running estimate.
+    #[test]
+    fn corrected_types_follow_the_subjects_edge() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for p in ["producer", "label", "reviewFor"] {
+            stats.properties.insert(sid(p), stat(100, 10, 100));
+        }
+        stats.properties.insert(rdf_type(), stat(1_000, 20, 500));
+        stats.types_per_subject_edge =
+            fluree_db_core::stats_view::TypesPerSubjectEdge::from_ratios(HashMap::from([
+                (sid("producer"), 6.0),
+                (sid("label"), 1.5),
+            ]));
+        let (s, o, t, r) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let edge = |p: &str| TriplePattern::new(Ref::Var(s), Ref::Sid(sid(p)), Term::Var(o));
+        let types = TriplePattern::new(Ref::Var(s), Ref::Sid(rdf_type()), Term::Var(t));
+        assert_eq!(
+            corrected_last_step(&[edge("producer"), types.clone()], &stats),
+            Some(6.0)
+        );
+        assert_eq!(
+            corrected_last_step(&[edge("label"), types.clone()], &stats),
+            Some(1.5)
+        );
+        let review = TriplePattern::new(Ref::Var(r), Ref::Sid(sid("reviewFor")), Term::Var(s));
+        assert_eq!(corrected_last_step(&[review, types], &stats), None);
+    }
+
+    /// Measured on BSBM: products of a small producer country reviewed from
+    /// the US run 2.4-2.6x faster from the producer side, every other pair
+    /// from the reviewer's country. Scored by the running estimate alone,
+    /// every pair started at the reviewer's country; the corrected step
+    /// estimates find the producer start where it wins and keep the reviewer
+    /// start elsewhere.
+    #[test]
+    fn seed_look_ahead_starts_q1_where_bsbm_ran_fastest() {
+        let stats = bsbm_q1_stats();
+        for (pair, start) in [
+            (("AT", "US"), "country AT"),
+            (("KR", "US"), "country KR"),
+            (("US", "US"), "country US"),
+            (("JP", "GB"), "country GB"),
+            (("JP", "JP"), "country JP"),
+        ] {
+            let q = bsbm_q1(pair.0, pair.1);
+            assert_eq!(seed_start(&q, &stats), start, "{pair:?}");
+        }
+    }
+
+    /// A FILTER beside the triples keeps the look-ahead's start: the greedy
+    /// order places it, and Q1 with a no-op FILTER ran 4.5x slower from the
+    /// greedy start. A FILTER bounding a triple's object does not, since
+    /// execution moves the bounded triple to the front, and neither does a
+    /// BIND, which binds a variable before the chain starts.
+    #[test]
+    fn seed_look_ahead_admits_a_filter_that_bounds_no_object() {
+        use crate::ir::Expression;
+        use fluree_db_core::FlakeValue;
+        let stats = bsbm_q1_stats();
+        let (producer, reviewer) = (VarId(2), VarId(4));
+        let with = |p: Pattern| {
+            let mut q = bsbm_q1("JP", "GB");
+            q.insert(5, p);
+            q
+        };
+        let nobody = Expression::Const(FlakeValue::Ref(Sid::new(100, "nobody")));
+        let no_op = Pattern::Filter(Expression::ne(Expression::Var(reviewer), nobody));
+        assert_eq!(seed_start(&with(no_op), &stats), "country GB");
+
+        let greedy = reorder_greedy(&bsbm_q1("JP", "GB"), Some(&stats), &SeedVars::default());
+        let Pattern::Triple(greedy_start) = &greedy[0] else {
+            panic!("{greedy:?}")
+        };
+        let range = Pattern::Filter(Expression::gt(
+            Expression::Var(producer),
+            Expression::Const(FlakeValue::Long(5)),
+        ));
+        let bind = Pattern::Bind {
+            var: VarId(9),
+            expr: Expression::Const(FlakeValue::Long(1)),
+        };
+        for (shape, p) in [("range FILTER", range), ("BIND", bind)] {
+            let q = with(p);
+            let order = look_ahead_seed(
+                &q,
+                reorder_greedy(&q, Some(&stats), &SeedVars::default()),
+                &stats,
+            );
+            let start = order.iter().find_map(|p| match p {
+                Pattern::Triple(tp) => Some(tp),
+                _ => None,
+            });
+            assert_eq!(start, Some(greedy_start), "{shape}");
+        }
+    }
+
+    /// A start no constant anchors is estimated from averages a typed chain
+    /// can miss by several times either way: members of a bound class
+    /// variable by `rdf:type` facts per class, types of a subject reached as
+    /// an object by the global ratio. On BSBM 100M this chain ran 3.6x
+    /// slower from the vendor scan the look-ahead estimated cheaper than
+    /// today's `rdfs:subClassOf` start, so only an anchored start may
+    /// replace today's.
+    #[test]
+    fn seed_look_ahead_keeps_todays_start_over_an_unanchored_scan() {
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for (p, count, ndv_values, ndv_subjects) in [
+            ("vendor", 5_696_520, 2_935, 5_193_770),
+            ("product", 5_696_520, 319_507, 5_193_770),
+            ("subClassOf", 2_010, 810, 1_921),
+        ] {
+            stats.properties.insert(
+                sid(p),
+                PropertyStatData {
+                    count,
+                    ndv_values,
+                    ndv_subjects,
+                },
+            );
+        }
+        stats.properties.insert(
+            rdf_type(),
+            PropertyStatData {
+                count: 10_458_238,
+                ndv_values: 2_005,
+                ndv_subjects: 8_948_288,
+            },
+        );
+        stats.classes.insert(sid("ProductType"), 2_011);
+        let (v0, v1, v2, v3, v4) = (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        let triple = |s: VarId, p: Sid, o: Term| {
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(p), o))
+        };
+        let chain = vec![
+            triple(v1, sid("vendor"), Term::Var(v0)),
+            triple(v3, rdf_type(), Term::Sid(sid("ProductType"))),
+            triple(v1, sid("product"), Term::Var(v2)),
+            triple(v3, sid("subClassOf"), Term::Var(v4)),
+            triple(v4, rdf_type(), Term::Sid(sid("ProductType"))),
+            triple(v2, rdf_type(), Term::Var(v3)),
+        ];
+        assert_eq!(seed_start(&chain, &stats), "subClassOf");
+    }
+
+    /// A FILTER-bounded object estimates from the tabled values the bounds
+    /// admit; a string range keeps the bare triple's estimate.
+    #[test]
+    fn a_bounded_object_reads_the_tabled_values_in_range() {
+        use fluree_db_core::ObjectBounds;
+        let age = Sid::new(100, "age");
+        let mut stats = StatsView::default();
+        stats.properties.insert(
+            age.clone(),
+            PropertyStatData {
+                count: 100,
+                ndv_values: 3,
+                ndv_subjects: 100,
+            },
+        );
+        stats.value_counts = Some(Arc::new(HashMap::from([(
+            age.clone(),
+            HashMap::from([
+                (FlakeValue::Long(10), 70),
+                (FlakeValue::Long(20), 20),
+                (FlakeValue::Double(30.5), 10),
+            ]),
+        )])));
+        let tp = TriplePattern::new(Ref::Var(VarId(0)), Ref::Sid(age), Term::Var(VarId(1)));
+        let est = |b: ObjectBounds| {
+            estimate_bounded_triple_row_count(&tp, &b, &HashSet::new(), Some(&stats))
+        };
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::Long(18), true)),
+            30.0
+        );
+        assert_eq!(
+            est(ObjectBounds::new()
+                .with_lower(FlakeValue::Long(20), true)
+                .with_upper(FlakeValue::Long(20), true)),
+            20.0,
+            "an equality bound"
+        );
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::Long(99), true)),
+            HIGHLY_SELECTIVE
+        );
+        assert_eq!(
+            est(ObjectBounds::new().with_lower(FlakeValue::String("a".into()), true)),
+            100.0,
+            "a string range keeps the bare estimate"
+        );
+    }
+
     #[test]
     fn populated_stats_treat_missing_predicate_as_empty() {
         let mut stats = StatsView::default();
@@ -3938,16 +4973,19 @@ mod tests {
                 orig_index: 0,
                 pattern: Pattern::Triple(make_pattern(product, "vendor", vendor)),
                 after_indices: Vec::new(),
+                link_pin: None,
             },
             RankedPattern {
                 orig_index: 1,
                 pattern: Pattern::Triple(make_pattern(product, "numeric", numeric)),
                 after_indices: Vec::new(),
+                link_pin: None,
             },
             RankedPattern {
                 orig_index: 2,
                 pattern: Pattern::Triple(make_pattern(VarId(3), "reviewer", vendor)),
                 after_indices: Vec::new(),
+                link_pin: None,
             },
         ];
         let bound = HashSet::from([product]);
@@ -4488,89 +5526,6 @@ mod tests {
             Some("http://example.org/z"),
             "expected stats-driven ordering to pick the most selective predicate first; got ordered[0]={:?}",
             ordered[0]
-        );
-    }
-
-    #[test]
-    fn estimate_uses_merged_annotation_stats_for_reifies_predicates() {
-        // After `StatsView::merge_annotation_stats` runs with per-slot
-        // NDVs, the planner's classifier should produce arena-aligned
-        // BoundObject estimates: `count / ndv_values` for the matching
-        // slot's NDV, not the conservative fallback.
-
-        use fluree_db_core::AnnotationStats;
-        use fluree_vocab::db as p;
-        use fluree_vocab::namespaces::FLUREE_DB;
-
-        let mut stats = StatsView::default();
-        let ann = AnnotationStats {
-            forward_rows: 1_000,
-            reverse_rows: 1_000,
-            distinct_edges: 200,
-            distinct_annotations: 800,
-            live_attachment_pairs: 800,
-            distinct_reified_subjects: 50,
-            distinct_reified_predicates: 4,
-            distinct_reified_objects: 200,
-            ..Default::default()
-        };
-        let mut ns = std::collections::HashMap::new();
-        ns.insert(FLUREE_DB, "https://ns.flur.ee/db#".to_string());
-        stats.merge_annotation_stats(&ann, &ns);
-
-        // PropertyScan: `?ann f:reifiesObject ?o` — total annotations.
-        let scan = TriplePattern::new(
-            Ref::Var(VarId(0)),
-            Ref::Sid(Sid::new(FLUREE_DB, p::REIFIES_OBJECT)),
-            Term::Var(VarId(1)),
-        );
-        let scan_est = estimate_triple_row_count(&scan, &HashSet::new(), Some(&stats));
-        assert_eq!(
-            scan_est, 800.0,
-            "PropertyScan should equal annotation count"
-        );
-
-        // BoundObject: `?ann f:reifiesObject <some_object>`. With per-
-        // slot NDV the estimate is `800 / 200 = 4` — annotations per
-        // pinned object.
-        let bound_o = TriplePattern::new(
-            Ref::Var(VarId(0)),
-            Ref::Sid(Sid::new(FLUREE_DB, p::REIFIES_OBJECT)),
-            Term::Sid(Sid::new(7, "obj1")),
-        );
-        let bound_o_est = estimate_triple_row_count(&bound_o, &HashSet::new(), Some(&stats));
-        assert_eq!(
-            bound_o_est, 4.0,
-            "BoundObject on reifiesObject should be distinct_annotations / distinct_reified_objects"
-        );
-
-        // BoundSubject: a known annotation subject probing its slot.
-        let mut bound_subj_ctx = HashSet::new();
-        bound_subj_ctx.insert(VarId(0));
-        let bound_s = TriplePattern::new(
-            Ref::Var(VarId(0)),
-            Ref::Sid(Sid::new(FLUREE_DB, p::REIFIES_SUBJECT)),
-            Term::Var(VarId(2)),
-        );
-        let bound_s_est = estimate_triple_row_count(&bound_s, &bound_subj_ctx, Some(&stats));
-        assert_eq!(
-            bound_s_est, 1.0,
-            "BoundSubject on reifiesSubject should be ~1 row per known annotation"
-        );
-
-        // BoundObject on reifiesPredicate: 800 / 4 = 200 annotations
-        // per pinned predicate. Larger than reifiesObject's
-        // selectivity here, which is realistic — predicates are
-        // typically a small set even at scale.
-        let bound_p = TriplePattern::new(
-            Ref::Var(VarId(0)),
-            Ref::Sid(Sid::new(FLUREE_DB, p::REIFIES_PREDICATE)),
-            Term::Sid(Sid::new(7, "worksFor")),
-        );
-        let bound_p_est = estimate_triple_row_count(&bound_p, &HashSet::new(), Some(&stats));
-        assert_eq!(
-            bound_p_est, 200.0,
-            "BoundObject on reifiesPredicate should be distinct_annotations / distinct_reified_predicates"
         );
     }
 
@@ -5922,7 +6877,7 @@ mod tests {
 
     #[test]
     fn test_reorder_expander_after_sources() {
-        // OPTIONAL should be placed after all sources and reducers. A required
+        // OPTIONAL should be placed after all sources. A required
         // triple binds ?s ahead of it, so the OPTIONAL only restricts ?s and the
         // later triple may join ahead of it. (An OPTIONAL written FIRST is a
         // different query — `LeftJoin({}, O)` — and must stay first; see
@@ -5948,7 +6903,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reorder_reducer_waits_for_dependencies() {
+    fn test_reorder_minus_waits_for_dependencies() {
         // MINUS cannot be placed until a correlation variable is bound.
         // If ?x is only bound by the second triple, MINUS waits.
         let s = VarId(0);
@@ -7156,91 +8111,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_wrapper_estimate_is_one_reifier_per_edge() {
-        // StarBench P11: the wrapper's cardinality must not multiply the
-        // reifiesPredicate lookup by the base edge (3,846 × 102,555 ≈ 4e8),
-        // which sorted the wrapper behind its own 6.5M-row body triple so
-        // that triple drove the chain once per row.
-        use fluree_vocab::db::{REIFIES_OBJECT, REIFIES_PREDICATE, REIFIES_SUBJECT};
-        let (s, o, ann, x) = (VarId(0), VarId(1), VarId(2), VarId(3));
-        let fsid = |name| Ref::Sid(Sid::new(fluree_vocab::namespaces::FLUREE_DB, name));
-        let chain = vec![
-            Pattern::Triple(make_pattern(s, "TREATS", o)),
-            Pattern::Triple(TriplePattern::new(
-                Ref::Var(ann),
-                fsid(REIFIES_SUBJECT),
-                Term::Var(s),
-            )),
-            Pattern::Triple(TriplePattern::new(
-                Ref::Var(ann),
-                fsid(REIFIES_PREDICATE),
-                Term::Sid(Sid::new(100, "TREATS")),
-            )),
-            Pattern::Triple(TriplePattern::new(
-                Ref::Var(ann),
-                fsid(REIFIES_OBJECT),
-                Term::Var(o),
-            )),
-        ];
-        let body = Pattern::Triple(make_pattern(ann, "derives_from", x));
-        let mut stats = stats_with(&[
-            ("TREATS", 102_555, 6_000),
-            ("derives_from", 6_500_000, 300_000),
-        ]);
-        for (name, ndv_values) in [
-            (REIFIES_SUBJECT, 34_000),
-            (REIFIES_PREDICATE, 78),
-            (REIFIES_OBJECT, 32_000),
-        ] {
-            stats.properties.insert(
-                Sid::new(fluree_vocab::namespaces::FLUREE_DB, name),
-                PropertyStatData {
-                    count: 300_000,
-                    ndv_values,
-                    ndv_subjects: 300_000,
-                },
-            );
-        }
-        let row_count = |patterns: Vec<Pattern>| match estimate_pattern(
-            &Pattern::DefaultGraphSource { patterns },
-            &HashSet::new(),
-            Some(&stats),
-        ) {
-            PatternEstimate::Source { row_count } => row_count,
-            other => panic!("wrapper must be a Source: {other:?}"),
-        };
-
-        // Bare chain: the base edge (102,555 TREATS rows) bounds the reifier
-        // count — the endpoint lookups estimate the whole 300k arena and the
-        // reifiesPredicate lookup is deliberately not consulted (its uniform
-        // per-predicate split said 3,846 where the slice has 98,641).
-        let bare = row_count(chain.clone());
-        assert!(
-            (100_000.0..110_000.0).contains(&bare),
-            "bare chain ≈ 102,555 reifiers, got {bare}"
-        );
-        // With the body nested: reifiers × ~22 derives_from rows each, still
-        // well under the 6.5M-row body triple on its own.
-        let mut with_body = chain.clone();
-        with_body.push(body.clone());
-        let nested = row_count(with_body);
-        assert!(
-            (2_000_000.0..2_500_000.0).contains(&nested),
-            "chain × body ≈ 2.26M, got {nested}"
-        );
-        // And the wrapper drives its body triple, not the other way round.
-        let ordered = reorder_patterns(
-            &[Pattern::DefaultGraphSource { patterns: chain }, body],
-            Some(&stats),
-            &HashSet::new(),
-        );
-        assert!(
-            matches!(&ordered[0], Pattern::DefaultGraphSource { .. }),
-            "the annotation wrapper must seed before its 6.5M-row body triple: {ordered:?}"
-        );
-    }
-
-    #[test]
     fn producer_then_consumer_order_not_regressed() {
         // IC9 shape: the WITH producer seeds, then its consumer (`HAS_CREATOR`,
         // which references `friend`) drains immediately after.
@@ -7562,5 +8432,63 @@ mod tests {
         // producer estimate does not apply, so it is not a trustworthy seed.
         let sq = SubqueryPattern::new(vec![VarId(0)], unanchored_body()).with_distinct();
         assert!(!subquery_output_estimate_is_bounded(&sq));
+    }
+
+    /// S7's shape: a link scan whose term a filter pins to a rare inner
+    /// predicate drives the join once the stats count that predicate's live
+    /// links; ranked at every link, it loses to a smaller scan.
+    #[test]
+    fn a_pinned_link_scan_is_ranked_by_its_inner_predicates_links() {
+        let (source, ty, ann, term) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let reifies = fluree_db_core::rdf_reifies_sid().clone();
+        let part_of = Sid::new(100, "PART_OF");
+        let patterns = vec![
+            triple(source, "type", ty),
+            triple(ann, "derives_from", source),
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(ann),
+                Ref::Sid(reifies.clone()),
+                Term::Var(term),
+            )),
+            Pattern::Filter(Expression::Call {
+                func: Function::SameTerm,
+                args: vec![
+                    Expression::Call {
+                        func: Function::TriplePredicate,
+                        args: vec![Expression::Var(term)],
+                    },
+                    Expression::Const(FlakeValue::Ref(part_of.clone())),
+                ],
+            }),
+        ];
+        let mut stats = stats_with(&[("type", 600_000, 100), ("derives_from", 3_000_000, 1_000)]);
+        stats.properties.insert(
+            reifies.clone(),
+            PropertyStatData {
+                count: 2_000_000,
+                ndv_values: 2_000_000,
+                ndv_subjects: 2_000_000,
+            },
+        );
+        let first =
+            |stats: &StatsView| match &reorder_patterns(&patterns, Some(stats), &HashSet::new())[0]
+            {
+                Pattern::Triple(tp) => tp.p.clone(),
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(first(&stats), Ref::Sid(Sid::new(100, "type")));
+
+        stats.links = Some(HashMap::from([(part_of.clone(), 120_000)]));
+        assert_eq!(first(&stats), Ref::Sid(reifies));
+        let pins = link_pins(&patterns);
+        assert_eq!(
+            estimate_in_group(&patterns[2], &pins, &HashSet::new(), Some(&stats)).row_count(),
+            120_000.0
+        );
+        // Once the reifier is bound the scan is a probe, pinned or not.
+        assert!(
+            estimate_in_group(&patterns[2], &pins, &HashSet::from([ann]), Some(&stats)).row_count()
+                < 10.0
+        );
     }
 }

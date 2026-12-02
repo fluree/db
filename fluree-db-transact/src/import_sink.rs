@@ -32,6 +32,7 @@ mod inner {
     use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
     use fluree_db_binary_index::RunRecord;
     use fluree_db_core::commit::codec::CommitCodecError;
+    use fluree_db_core::ledger_config::ListStorage;
     use fluree_db_core::subject_id::SubjectId;
     use fluree_db_core::value_id::{ObjKey, ObjKind};
     use fluree_db_core::vector::VectorError;
@@ -44,7 +45,7 @@ mod inner {
     use fluree_graph_ir::syntax::reserved_blank_label;
     use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, TermId};
     use rustc_hash::FxHashMap;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     /// An import sink's deferred failure as the import reports it: a value
@@ -83,7 +84,8 @@ mod inner {
         pub o: &'a FlakeValue,
         pub dt: &'a Sid,
         pub lang: Option<&'a str>,
-        pub list_index: Option<i32>,
+        /// The list and position of a list member (`FlakeMeta::place`).
+        pub place: Option<(u32, i32)>,
         pub t: i64,
     }
 
@@ -109,6 +111,10 @@ mod inner {
         pub vector_pool: Arc<SharedVectorArenaPool>,
         /// Shared namespace allocator (for prefix lookup).
         pub ns_alloc: Arc<SharedNamespaceAllocator>,
+        /// Decimal-encoding policy for the index this import builds. Must match
+        /// the version of the root written for the import (same source) so inline
+        /// decimals and the root format agree.
+        pub decimal_encoding: fluree_db_core::DecimalEncoding,
         /// Sticky: some record written through this config carried an RDF-list
         /// position. Set once per chunk at [`SpoolContext::finish`] /
         /// [`SpoolContext::finish_buffered`] from a plain per-chunk bool, so
@@ -119,14 +125,16 @@ mod inner {
         ///
         /// Only ever set to `true`; the caller starts it `false` per import.
         pub saw_list_meta: Arc<std::sync::atomic::AtomicBool>,
-        /// The owners whose list some chunk has stored compactly, so a
-        /// second list on one property, in any chunk, is stored as a chain
-        /// (see [`crate::lists`]).
+        /// The next list id of each owner some chunk has stored a list on,
+        /// so a second list on one property, in any chunk, takes an id of
+        /// its own (see [`crate::lists`]).
         pub list_owners: crate::lists::ClaimedOwners,
         /// The named graph a chunk writes its default-graph statements into
         /// instead, when the import fills one graph of an existing ledger
         /// (see [`ImportSink::set_target_graph`]).
         pub target_graph: Option<Arc<str>>,
+        /// How the ledger stores lists (see [`ImportSink::set_list_storage`]).
+        pub list_storage: ListStorage,
     }
 
     /// Result of finishing a [`SpoolContext`] via [`SpoolContext::finish`] —
@@ -139,6 +147,9 @@ mod inner {
         pub subjects: ChunkSubjectDict,
         /// Chunk-local string dictionary (chunk-local ID → string bytes).
         pub strings: ChunkStringDict,
+        /// Triple-term table: one pseudo-record per reified base edge, in
+        /// ordinal order (see [`SpoolContext::write_term_record`]).
+        pub terms: Vec<RunRecord>,
     }
 
     /// Result of finishing a [`SpoolContext`] via [`SpoolContext::finish_buffered`] —
@@ -155,6 +166,9 @@ mod inner {
         pub languages: rustc_hash::FxHashMap<String, u16>,
         /// Chunk index (for deterministic ordering in merge phase).
         pub chunk_idx: usize,
+        /// Triple-term table: one pseudo-record per reified base edge, in
+        /// ordinal order (see [`SpoolContext::write_term_record`]).
+        pub terms: Vec<RunRecord>,
     }
 
     /// Per-chunk context for writing spool records during parse (Phase B).
@@ -171,6 +185,13 @@ mod inner {
     pub struct SpoolContext {
         /// Buffered records (insertion-order, chunk-local IDs).
         records: Vec<RunRecord>,
+        /// Reified base edges as pseudo-records, indexed by the ordinal a
+        /// link record's `o_key` carries until the build interns them.
+        terms: Vec<RunRecord>,
+        /// Global predicate id of `rdf:reifies`, assigned on first link.
+        rdf_reifies_pid: Option<u32>,
+        /// Global datatype id of `f:tripleTerm`, assigned on first link.
+        triple_term_dt: Option<u16>,
         /// Path for writing spool file (used by `finish()` backward-compat path).
         spool_path: std::path::PathBuf,
         chunk_idx: usize,
@@ -194,6 +215,9 @@ mod inner {
         next_lang_id: u16,
         /// Graph ID for all records in this chunk (0 = default).
         g_id: GraphId,
+        /// Decimal-encoding policy (from `SpoolConfig`): under `InlineWhenFits`,
+        /// small exact decimals encode inline instead of via the numbig pool.
+        decimal_encoding: fluree_db_core::DecimalEncoding,
         /// Per-chunk mirror of `SpoolConfig::saw_list_meta` — a plain bool so
         /// `write_record` never touches the shared atomic. Folded in at
         /// finish.
@@ -204,6 +228,8 @@ mod inner {
         list_owners: crate::lists::ClaimedOwners,
         /// `SpoolConfig::target_graph`, applied by the sink it is attached to.
         target_graph: Option<Arc<str>>,
+        /// `SpoolConfig::list_storage`, applied by the sink it is attached to.
+        list_storage: ListStorage,
     }
 
     impl SpoolContext {
@@ -219,6 +245,9 @@ mod inner {
         ) -> std::io::Result<Self> {
             Ok(Self {
                 records: Vec::new(),
+                terms: Vec::new(),
+                rdf_reifies_pid: None,
+                triple_term_dt: None,
                 spool_path: spool_path.into(),
                 chunk_idx,
                 subjects: ChunkSubjectDict::new(),
@@ -231,12 +260,14 @@ mod inner {
                 ns_alloc: Arc::clone(&config.ns_alloc),
                 ns_prefix_cache: FxHashMap::default(),
                 languages: FxHashMap::default(),
+                decimal_encoding: config.decimal_encoding,
                 next_lang_id: 1, // 0 = no language tag
                 g_id,
                 saw_list_meta: false,
                 saw_list_meta_shared: Arc::clone(&config.saw_list_meta),
                 list_owners: Arc::clone(&config.list_owners),
                 target_graph: config.target_graph.clone(),
+                list_storage: config.list_storage,
             })
         }
 
@@ -261,6 +292,7 @@ mod inner {
                 spool_info,
                 subjects: self.subjects,
                 strings: self.strings,
+                terms: self.terms,
             })
         }
 
@@ -277,6 +309,7 @@ mod inner {
                 strings: self.strings,
                 languages: self.languages,
                 chunk_idx: self.chunk_idx,
+                terms: self.terms,
             }
         }
 
@@ -415,13 +448,13 @@ mod inner {
         /// during merge). For BigInt/Decimal/Vector, uses shared global pools.
         ///
         /// Fails when the shared vector pool cannot store a vector, which stops
-        /// the import.
+        /// the import. `None` for a value with no spool encoding.
         fn resolve_object_value(
             &mut self,
             value: &FlakeValue,
             p_id: u32,
-        ) -> Result<(u8, u64), VectorError> {
-            Ok(match value {
+        ) -> Result<Option<(u8, u64)>, VectorError> {
+            Ok(Some(match value {
                 FlakeValue::Ref(sid) => {
                     let local_id = self.assign_subject_id(sid);
                     (ObjKind::REF_ID.as_u8(), local_id)
@@ -491,6 +524,9 @@ mod inner {
                     (ObjKind::JSON_ID.as_u8(), ObjKey::encode_u32_id(id).as_u64())
                 }
                 FlakeValue::GeoPoint(bits) => (ObjKind::GEO_POINT.as_u8(), bits.0),
+                // Only the link path produces term objects, through the
+                // chunk's term table; a materialized term here has no encoding.
+                FlakeValue::TripleTerm(_) => return Ok(None),
                 FlakeValue::BigInt(bi) => {
                     use num_bigint::BigInt;
                     use std::convert::TryFrom;
@@ -508,14 +544,29 @@ mod inner {
                     }
                 }
                 FlakeValue::Decimal(dec) => {
-                    // Use shared numbig pool for global handle.
-                    let handle =
-                        self.numbig_pool
-                            .get_or_insert_bigdec(self.g_id, p_id, dec.as_ref());
-                    (
-                        ObjKind::NUM_BIG.as_u8(),
-                        ObjKey::encode_u32_id(handle).as_u64(),
-                    )
+                    // Under InlineWhenFits, a small exact decimal encodes inline —
+                    // no numbig-pool handle, avoiding the shared-pool insert on the
+                    // import hot path. Large/high-precision decimals (and every
+                    // decimal under ArenaOnly) fall back to the pool.
+                    let inline = self
+                        .decimal_encoding
+                        .inlines()
+                        .then(|| ObjKey::encode_decimal(dec.as_ref()))
+                        .flatten();
+                    match inline {
+                        Some(key) => (ObjKind::NUM_DEC.as_u8(), key.as_u64()),
+                        None => {
+                            let handle = self.numbig_pool.get_or_insert_bigdec(
+                                self.g_id,
+                                p_id,
+                                dec.as_ref(),
+                            );
+                            (
+                                ObjKind::NUM_BIG.as_u8(),
+                                ObjKey::encode_u32_id(handle).as_u64(),
+                            )
+                        }
+                    }
                 }
                 FlakeValue::Vector(v) => {
                     // Use shared vector pool for global handle.
@@ -525,7 +576,7 @@ mod inner {
                         ObjKey::encode_u32_id(handle).as_u64(),
                     )
                 }
-            })
+            }))
         }
 
         /// Write a spool record for one default-graph flake.
@@ -550,26 +601,34 @@ mod inner {
                 o,
                 dt,
                 lang,
-                list_index,
+                place,
                 t,
             } = rec;
+            crate::ttl_input::refuse_imported_lifetime(p.namespace_code, &p.name)?;
             let s_id = self.assign_subject_id(s);
             let p_id = self.assign_predicate_id(p);
             let dt_id = self.assign_datatype_id(dt)?;
-            let (o_kind, o_key) = self
+            let Some((o_kind, o_key)) = self
                 .resolve_object_value(o, p_id)
-                .map_err(|e| self.invalid_vector(p, graph, &e))?;
+                .map_err(|e| self.invalid_vector(p, graph, &e))?
+            else {
+                return Ok(()); // a triple term is spooled through the term table
+            };
             let lang_id = lang.map(|l| self.assign_lang_id(l)).unwrap_or(0);
-            let i = list_index
-                .map(|idx| {
+            let i = place
+                .map(|(list, idx)| {
                     debug_assert!(idx >= 0, "negative list index {idx} in import data");
-                    u32::try_from(idx).unwrap_or(LIST_INDEX_NONE)
+                    if idx < 0 {
+                        LIST_INDEX_NONE
+                    } else {
+                        fluree_db_core::list_index::pack(list, idx)
+                    }
                 })
                 .unwrap_or(LIST_INDEX_NONE);
             // Observe the position on the branch that actually records one:
-            // an out-of-range `list_index` coerces to the sentinel above and
-            // is not a list row in the index, so gate on `i`, not on
-            // `list_index.is_some()`.
+            // an out-of-range position coerces to the sentinel above and is
+            // not a list row in the index, so gate on `i`, not on
+            // `place.is_some()`.
             self.saw_list_meta |= i != LIST_INDEX_NONE;
 
             let record = RunRecord {
@@ -586,6 +645,112 @@ mod inner {
             };
 
             self.records.push(record);
+            Ok(())
+        }
+
+        /// A term's term-table entry, written after its inner term's when it
+        /// nests one (whose ordinal is then its object): the entry's ordinal,
+        /// or `None` when its object has no spool encoding.
+        fn spool_term(
+            &mut self,
+            term: &fluree_db_core::TripleTermValue,
+            t: i64,
+        ) -> Result<Option<u64>, TransactError> {
+            let s_id = self.assign_subject_id(&term.s);
+            let p_id = self.assign_predicate_id(&term.p);
+            let dt_id = self.assign_datatype_id(&term.dt)?;
+            // An arena handle names a value only within one graph and
+            // predicate; a term keys the object by its canonical form.
+            let resolved = if let FlakeValue::TripleTerm(inner) = &term.o {
+                self.spool_term(inner, t)?
+                    .map(|ordinal| (ObjKind::TRIPLE_TERM.as_u8(), ordinal))
+            } else if let Some((o_type, form)) =
+                fluree_db_core::triple_term::lexical_term_object(&term.o, &term.dt)
+            {
+                let o_kind = if o_type == fluree_db_core::o_type::OType::VECTOR {
+                    ObjKind::VECTOR_ID
+                } else {
+                    ObjKind::NUM_BIG
+                };
+                let id = self.assign_string_id(&form);
+                Some((o_kind.as_u8(), ObjKey::encode_u32_id(id).as_u64()))
+            } else {
+                self.resolve_object_value(&term.o, p_id)
+                    .map_err(|e| self.invalid_vector(&term.p, None, &e))?
+            };
+            let Some((o_kind, o_key)) = resolved else {
+                return Ok(None);
+            };
+            let lang_id = term
+                .lang
+                .as_deref()
+                .map(|l| self.assign_lang_id(l))
+                .unwrap_or(0);
+            let ordinal = self.terms.len() as u64;
+            self.terms.push(RunRecord {
+                g_id: self.g_id,
+                s_id: SubjectId::from_u64(s_id),
+                p_id,
+                dt: dt_id,
+                o_kind,
+                op: 1,
+                o_key,
+                t: t as u32,
+                lang_id,
+                i: LIST_INDEX_NONE,
+            });
+            Ok(Some(ordinal))
+        }
+
+        /// Spool `s p <<( … )>>`, an RDF 1.2 link when `p` is `rdf:reifies`
+        /// (or `None`).
+        ///
+        /// The term becomes a pseudo-record in the chunk's term table,
+        /// resolved as the base triple's own record would be, except that a
+        /// decimal, big-integer or vector object holds the string id of its
+        /// canonical form. The statement's `o_key` is that entry's ordinal;
+        /// the build remaps the entry to global ids and interns it, replacing
+        /// the ordinal with the term handle.
+        fn write_term_record(
+            &mut self,
+            s: &Sid,
+            p: Option<&Sid>,
+            term: &fluree_db_core::TripleTermValue,
+            t: i64,
+        ) -> Result<(), TransactError> {
+            let Some(ordinal) = self.spool_term(term, t)? else {
+                return Ok(());
+            };
+            let link_p = match (p, self.rdf_reifies_pid) {
+                (Some(p), _) => self.assign_predicate_id(p),
+                (None, Some(p)) => p,
+                (None, None) => {
+                    let p = self.assign_predicate_id(fluree_db_core::rdf_reifies_sid());
+                    self.rdf_reifies_pid = Some(p);
+                    p
+                }
+            };
+            let link_dt = match self.triple_term_dt {
+                Some(d) => d,
+                None => {
+                    let d = self.assign_datatype_id(fluree_db_core::triple_term_datatype_sid())?;
+                    self.triple_term_dt = Some(d);
+                    d
+                }
+            };
+            let stmt_s_id = self.assign_subject_id(s);
+            self.records.push(RunRecord {
+                g_id: self.g_id,
+                s_id: SubjectId::from_u64(stmt_s_id),
+                p_id: link_p,
+                dt: link_dt,
+                o_kind: ObjKind::TRIPLE_TERM.as_u8(),
+                op: 1,
+                o_key: ordinal,
+                t: t as u32,
+                lang_id: 0,
+                i: LIST_INDEX_NONE,
+            });
             Ok(())
         }
 
@@ -636,6 +801,23 @@ mod inner {
             self.g_id = saved;
             result
         }
+
+        /// Spool `s p <<( … )>>` in an explicit named graph (`g_id`); see
+        /// [`Self::write_term_record`].
+        pub fn push_named_graph_term(
+            &mut self,
+            g_id: GraphId,
+            s: &Sid,
+            p: Option<&Sid>,
+            term: &fluree_db_core::TripleTermValue,
+            t: i64,
+        ) -> Result<(), TransactError> {
+            let saved = self.g_id;
+            self.g_id = g_id;
+            let result = self.write_term_record(s, p, term, t);
+            self.g_id = saved;
+            result
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -679,8 +861,8 @@ mod inner {
         /// ledger refuses, typed as a transaction's refusal, or else a
         /// `CommitCodec` failure.
         encode_error: Option<TransactError>,
-        /// Refuse a statement whose predicate is one of the `f:reifies*`
-        /// predicates (see [`Self::refuse_reserved_predicates`]).
+        /// Refuse a statement whose predicate is `rdf:reifies` or one of the
+        /// `f:reifies*` predicates (see [`Self::refuse_reserved_predicates`]).
         refuse_reserved: bool,
         /// Turtle @prefix short names: IRI → short prefix (e.g., "http://example.org/" → "ex").
         /// Captured from `on_prefix()` calls during parse.
@@ -693,9 +875,26 @@ mod inner {
         lists: Vec<(Vec<Flake>, String)>,
         /// The list each graph, subject and predicate is adding items to.
         open_lists: HashMap<crate::lists::Owner, usize>,
+        /// The anonymous blank nodes this chunk minted, which nothing
+        /// outside their statement names: a nested `( … )`'s cells among
+        /// them.
+        anon: HashSet<Sid>,
+        /// By term id, whether the term is an anonymous node that may still
+        /// be a list's cell: checked per triple without hashing its subject.
+        anon_terms: Vec<bool>,
+        /// The chunk's `rdf:first` and `rdf:rest` triples about an anonymous
+        /// node, held until it ends so a list's inner `( … )` is folded into
+        /// it ([`crate::lists::nest_lists`]).
+        held: Vec<Flake>,
         /// The owners whose list another chunk of the import has stored
         /// compactly, when not the spool context's.
         list_owners: Option<crate::lists::ClaimedOwners>,
+        /// How the ledger stores lists: under [`ListStorage::Rdf`] each list
+        /// is written as its cells.
+        list_storage: ListStorage,
+        /// Each reifier's `f:reifies*` slots seen so far, when its triple
+        /// arrives as slots (see [`Self::absorb_slot`]).
+        pending_links: HashMap<Sid, PendingLink>,
         /// The named graphs this sink wrote statements to, in first-use
         /// order, and the graph SID of each.
         named_graphs: Vec<(Sid, NamedGraphUse)>,
@@ -707,6 +906,16 @@ mod inner {
         /// The `named_graphs` slot default-graph statements go to instead
         /// (see [`Self::set_target_graph`]).
         target_graph: Option<usize>,
+    }
+
+    /// A reifier's slots, collected until all three are in, and the
+    /// `named_graphs` slot of the graph they were written to.
+    #[derive(Default)]
+    struct PendingLink {
+        s: Option<Sid>,
+        p: Option<Sid>,
+        o: Option<(FlakeValue, DatatypeConstraint)>,
+        graph: Option<usize>,
     }
 
     /// A named graph an [`ImportSink`] wrote statements to (JSON-LD `@graph`
@@ -764,7 +973,12 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
+                anon: HashSet::new(),
+                anon_terms: Vec::new(),
+                held: Vec::new(),
                 list_owners: None,
+                list_storage: ListStorage::Compact,
+                pending_links: HashMap::new(),
                 named_graphs: Vec::new(),
                 named_graph_slots: HashMap::new(),
                 last_graph: None,
@@ -795,7 +1009,12 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
+                anon: HashSet::new(),
+                anon_terms: Vec::new(),
+                held: Vec::new(),
                 list_owners: None,
+                list_storage: ListStorage::Compact,
+                pending_links: HashMap::new(),
                 named_graphs: Vec::new(),
                 named_graph_slots: HashMap::new(),
                 last_graph: None,
@@ -809,12 +1028,20 @@ mod inner {
             if let Some(iri) = ctx.target_graph.clone() {
                 self.set_target_graph(&iri);
             }
+            self.list_storage = ctx.list_storage;
             self.spool_ctx = Some(ctx);
         }
 
-        /// Refuse a statement whose predicate is one of the `f:reifies*`
-        /// predicates, as a JSON-LD transaction refuses a key that resolves
-        /// to one: for a JSON-LD document no annotation lowering wrote. Each
+        /// Store lists as `list_storage` says, for a chunk that does not
+        /// spool (a spooled chunk takes its spool config's).
+        pub fn set_list_storage(&mut self, list_storage: ListStorage) {
+            self.list_storage = list_storage;
+        }
+
+        /// Refuse a statement whose predicate is `rdf:reifies` or one of the
+        /// `f:reifies*` predicates, as a JSON-LD transaction refuses a key
+        /// that resolves to one: for a JSON-LD document no annotation
+        /// lowering wrote. Each
         /// statement's predicate is tested by its Sid, so the check makes no
         /// pass of its own. A lowered document writes those predicates
         /// itself, and a Turtle import carries them as exported.
@@ -900,6 +1127,26 @@ mod inner {
                 .into_iter()
                 .map(|(members, cells)| crate::lists::PendingList::new(members, cells))
                 .collect();
+            if sink.list_storage == ListStorage::Rdf {
+                for flake in std::mem::take(&mut sink.held) {
+                    sink.write_flake(&flake);
+                }
+                for flake in lists
+                    .into_iter()
+                    .flat_map(crate::lists::PendingList::into_chain)
+                {
+                    sink.write_flake(&flake);
+                }
+                return sink.finish_output();
+            }
+            let anon = std::mem::take(&mut sink.anon);
+            let (held, lists) =
+                crate::lists::nest_lists(lists, std::mem::take(&mut sink.held), |sid| {
+                    anon.contains(sid)
+                });
+            for flake in &held {
+                sink.write_flake(flake);
+            }
             if !lists.is_empty() {
                 let owners = sink
                     .list_owners
@@ -910,14 +1157,18 @@ mod inner {
                     sink.write_flake(&flake);
                 }
             }
-            if let Some(err) = sink.encode_error {
+            sink.finish_output()
+        }
+
+        fn finish_output(self) -> Result<ImportSinkOutput, TransactError> {
+            if let Some(err) = self.encode_error {
                 return Err(err);
             }
             Ok(ImportSinkOutput {
-                writer: sink.writer,
-                prefix_map: sink.prefix_map,
-                spool_ctx: sink.spool_ctx,
-                named_graphs: sink.named_graphs.into_iter().map(|(_, g)| g).collect(),
+                writer: self.writer,
+                prefix_map: self.prefix_map,
+                spool_ctx: self.spool_ctx,
+                named_graphs: self.named_graphs.into_iter().map(|(_, g)| g).collect(),
             })
         }
 
@@ -1009,7 +1260,7 @@ mod inner {
             let Some(p) = self.resolve_sid(predicate) else {
                 return;
             };
-            if self.refuse_reserved && fluree_db_core::is_reserved_reifies_predicate(&p) {
+            if self.refuse_reserved && fluree_db_core::is_annotation_predicate(&p) {
                 if self.encode_error.is_none() {
                     self.encode_error =
                         crate::parse::edge_annotations::refuse_reserved_predicate(&self.ns.iri(&p))
@@ -1021,6 +1272,28 @@ mod inner {
                 return;
             };
             let graph = graph.or(self.target_graph);
+
+            if fluree_db_core::is_reserved_reifies_predicate(&p) {
+                self.absorb_slot(s, &p, o, dtc, graph);
+                return;
+            }
+
+            // `rdf:reifies` names a triple term; the reified-triple forms
+            // arrive through `emit_reified_triple`, so an ordinary object
+            // here is a data error the link lowering would read as a
+            // reifier of nothing. Same rule as the transactional sink.
+            if fluree_db_core::is_rdf_reifies(&p) && !matches!(o, FlakeValue::TripleTerm(_)) {
+                if self.encode_error.is_none() {
+                    let msg = "'rdf:reifies' takes a triple term as its object; write the \
+                               reified-triple form (`<< s p o >>` or `~ <reifier>`) rather \
+                               than an ordinary object"
+                        .to_string();
+                    tracing::error!("ImportSink: {msg}");
+                    self.encode_error =
+                        Some(TransactError::CommitCodec(CommitCodecError::InvalidOp(msg)));
+                }
+                return;
+            }
 
             let dt = dtc.datatype().clone();
             let lang = dtc.lang_tag().map(std::string::ToString::to_string);
@@ -1069,7 +1342,11 @@ mod inner {
                 ),
             };
             if list_index.is_none() {
-                self.write_flake(&flake);
+                if self.holds_for_lists(subject, &flake) {
+                    self.held.push(flake);
+                } else {
+                    self.write_flake(&flake);
+                }
                 return;
             }
             let owner = (flake.g.clone(), flake.s.clone(), flake.p.clone());
@@ -1091,6 +1368,44 @@ mod inner {
             self.lists[list].0.push(flake);
         }
 
+        /// Whether `flake`, about `subject`, waits for the chunk's end to be
+        /// folded into a list: an `rdf:first` or `rdf:rest` of an anonymous
+        /// node of this chunk. Any other triple about one, or a triple term
+        /// naming one, rules it out as a cell, and is written straight away.
+        fn holds_for_lists(&mut self, subject: TermId, flake: &Flake) -> bool {
+            // A ledger of RDF lists folds nothing: every triple is written as
+            // it comes.
+            if self.list_storage == ListStorage::Rdf {
+                return false;
+            }
+            if let FlakeValue::TripleTerm(term) = &flake.o {
+                if !self.anon.is_empty() {
+                    self.anon.remove(&term.s);
+                    if let FlakeValue::Ref(o) = &term.o {
+                        self.anon.remove(o);
+                    }
+                }
+            }
+            let Some(anon) = self.anon_terms.get_mut(subject.index() as usize) else {
+                return false;
+            };
+            if !*anon {
+                return false;
+            }
+            let p = &flake.p;
+            if p.namespace_code == fluree_vocab::namespaces::RDF
+                && matches!(
+                    p.name.as_ref(),
+                    fluree_vocab::predicates::RDF_FIRST | fluree_vocab::predicates::RDF_REST
+                )
+            {
+                return true;
+            }
+            *anon = false;
+            self.anon.remove(&flake.s);
+            false
+        }
+
         /// Write `flake` to the commit, and to the spool once encoded.
         fn write_flake(&mut self, flake: &Flake) {
             if let Err(e) = self.writer.push_flake(flake) {
@@ -1103,6 +1418,30 @@ mod inner {
 
             // Write spool record only after commit encoding succeeded
             if let Some(ctx) = &mut self.spool_ctx {
+                if let FlakeValue::TripleTerm(term) = &flake.o {
+                    let written = match &flake.g {
+                        None => ctx.write_term_record(&flake.s, Some(&flake.p), term, flake.t),
+                        Some(graph) => match named_graph_g_id(
+                            &mut self.named_graphs,
+                            &self.named_graph_slots,
+                            ctx,
+                            graph,
+                        ) {
+                            Ok((g_id, _)) => ctx.push_named_graph_term(
+                                g_id,
+                                &flake.s,
+                                Some(&flake.p),
+                                term,
+                                flake.t,
+                            ),
+                            Err(e) => Err(e),
+                        },
+                    };
+                    if let Err(e) = written {
+                        self.encode_error.get_or_insert(e);
+                    }
+                    return;
+                }
                 let meta = flake.m.as_ref();
                 let record = FlakeRecord {
                     s: &flake.s,
@@ -1110,37 +1449,91 @@ mod inner {
                     o: &flake.o,
                     dt: &flake.dt,
                     lang: meta.and_then(|m| m.lang.as_deref()),
-                    list_index: meta.and_then(|m| m.i),
+                    place: meta.and_then(FlakeMeta::place),
                     t: flake.t,
                 };
                 let written = match &flake.g {
                     None => ctx.write_record(record),
-                    // A named graph's record goes under its `g_id` from the
-                    // shared graph allocator, as TriG's named-graph flakes do.
-                    Some(graph) => match self.named_graph_slots.get(graph) {
-                        Some(&slot) => {
-                            let graph = &mut self.named_graphs[slot].1;
-                            let g_id = match graph.g_id {
-                                Some(g_id) => g_id,
-                                None => {
-                                    let g_id = ctx.graph_g_id_for_iri(&graph.iri);
-                                    graph.g_id = Some(g_id);
-                                    g_id
-                                }
-                            };
-                            ctx.push_named_graph_record(g_id, &graph.iri, record)
-                        }
-                        None => Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
-                            format!(
-                                "a flake names the graph {graph:?}, which this sink never opened"
-                            ),
-                        ))),
+                    Some(graph) => match named_graph_g_id(
+                        &mut self.named_graphs,
+                        &self.named_graph_slots,
+                        ctx,
+                        graph,
+                    ) {
+                        Ok((g_id, iri)) => ctx.push_named_graph_record(g_id, &iri, record),
+                        Err(e) => Err(e),
                     },
                 };
                 if let Err(e) = written {
                     self.encode_error.get_or_insert(e);
                 }
             }
+        }
+
+        /// The JSON-LD annotation lowering, and exports written before
+        /// links, describe a reified triple by its `f:reifies*` slots; a
+        /// reifier's slots become its `rdf:reifies` link once its subject,
+        /// predicate and object are in. The object slot carries the
+        /// triple's datatype and tag, so the other slots add nothing. The
+        /// link goes to the graph the slots were written to.
+        fn absorb_slot(
+            &mut self,
+            ann: Sid,
+            slot: &Sid,
+            o: FlakeValue,
+            dtc: DatatypeConstraint,
+            graph: Option<usize>,
+        ) {
+            use fluree_vocab::db;
+            let entry = self.pending_links.entry(ann.clone()).or_default();
+            entry.graph = graph;
+            match (slot.name.as_ref(), o) {
+                (db::REIFIES_SUBJECT, FlakeValue::Ref(s)) => entry.s = Some(s),
+                (db::REIFIES_PREDICATE, FlakeValue::Ref(p)) => entry.p = Some(p),
+                (db::REIFIES_OBJECT, o) => entry.o = Some((o, dtc)),
+                _ => return,
+            }
+            if entry.s.is_none() || entry.p.is_none() || entry.o.is_none() {
+                return;
+            }
+            let Some(PendingLink {
+                s: Some(s),
+                p: Some(p),
+                o: Some((o, dtc)),
+                graph,
+            }) = self.pending_links.remove(&ann)
+            else {
+                unreachable!("all three slots checked above");
+            };
+            self.push_link(s, p, o, &dtc, &ann, graph);
+        }
+
+        /// Write `ann rdf:reifies <<( s p o )>>` to the commit and the spool,
+        /// in the graph of `named_graphs` slot `graph`, or the default graph.
+        fn push_link(
+            &mut self,
+            s: Sid,
+            p: Sid,
+            o: FlakeValue,
+            dtc: &DatatypeConstraint,
+            ann: &Sid,
+            graph: Option<usize>,
+        ) {
+            let g = graph.map(|slot| self.named_graphs[slot].0.clone());
+            let link =
+                match crate::generate::flakes::reified_triple_link(g, s, p, o, dtc, ann, self.t) {
+                    Ok(link) => link,
+                    Err(e) => {
+                        if self.encode_error.is_none() {
+                            let msg = format!("invariant violation in reified triple: {e}");
+                            tracing::error!("ImportSink: {msg}");
+                            self.encode_error =
+                                Some(TransactError::CommitCodec(CommitCodecError::InvalidOp(msg)));
+                        }
+                        return;
+                    }
+                };
+            self.write_flake(&link);
         }
     }
 
@@ -1198,7 +1591,14 @@ mod inner {
                         format_args!("{}-{}", self.sub_chunk, self.blank_counter),
                     );
                     let sid = self.skolemize(&label);
-                    self.add_term(ResolvedTerm::Sid(sid))
+                    self.anon.insert(sid.clone());
+                    let id = self.add_term(ResolvedTerm::Sid(sid));
+                    let i = id.index() as usize;
+                    if self.anon_terms.len() <= i {
+                        self.anon_terms.resize(i + 1, false);
+                    }
+                    self.anon_terms[i] = true;
+                    id
                 }
             }
         }
@@ -1304,13 +1704,32 @@ mod inner {
             true
         }
 
-        /// Turtle-star reifier attachment → the durable `f:reifies*` bundle,
-        /// built by the shared
-        /// [`crate::generate::flakes::reified_triple_bundle`] (bit-identical
-        /// with the JSON-LD `@annotation` lowering and with `FlakeSink`'s
-        /// transactional path) and streamed through the commit writer (and
-        /// spool, when attached) exactly like ordinary triples. The base
-        /// triple has already been emitted by the parser via `emit_triple`.
+        fn supports_triple_terms(&self) -> bool {
+            true
+        }
+
+        fn term_triple(
+            &mut self,
+            subject: TermId,
+            predicate: TermId,
+            object: TermId,
+        ) -> Result<TermId, SinkError> {
+            let term = crate::flake_sink::triple_term_value(
+                self.resolve_sid(subject),
+                self.resolve_sid(predicate),
+                self.resolve_object(object),
+            )?;
+            Ok(self.add_term(ResolvedTerm::Literal {
+                value: term,
+                dtc: DatatypeConstraint::Explicit(
+                    fluree_db_core::triple_term_datatype_sid().clone(),
+                ),
+            }))
+        }
+
+        /// The reified triple's link, written to the commit and the spool
+        /// like any triple; the parser has already emitted the base triple
+        /// through `emit_triple`.
         fn emit_reified_triple(
             &mut self,
             subject: TermId,
@@ -1331,31 +1750,63 @@ mod inner {
                 return Ok(());
             };
 
-            let graph = self
-                .target_graph
-                .map(|slot| self.named_graphs[slot].0.clone());
-            let bundle = match crate::generate::flakes::reified_triple_bundle(
-                graph, s, p, o, &dtc, &ann, self.t,
-            ) {
-                Ok(bundle) => bundle,
-                Err(e) => {
-                    if self.encode_error.is_none() {
-                        let msg = format!("invariant violation in reifier bundle: {e}");
-                        tracing::error!("ImportSink: {msg}");
-                        self.encode_error =
-                            Some(TransactError::CommitCodec(CommitCodecError::InvalidOp(msg)));
-                    }
-                    return Ok(());
-                }
-            };
-            for flake in bundle {
-                self.write_flake(&flake);
-                if self.encode_error.is_some() {
-                    break;
-                }
-            }
+            self.push_link(s, p, o, &dtc, &ann, self.target_graph);
             Ok(())
         }
+
+        /// [`Self::emit_reified_triple`] with the link in the named graph
+        /// `graph`.
+        fn emit_quad_reified_triple(
+            &mut self,
+            subject: TermId,
+            predicate: TermId,
+            object: TermId,
+            reifier: TermId,
+            graph: TermId,
+        ) -> SinkResult {
+            let slot = self.named_graph_slot(graph)?;
+            let Some(s) = self.resolve_sid(subject) else {
+                return Ok(());
+            };
+            let Some(p) = self.resolve_sid(predicate) else {
+                return Ok(());
+            };
+            let Some((o, dtc)) = self.resolve_object(object) else {
+                return Ok(());
+            };
+            let Some(ann) = self.resolve_sid(reifier) else {
+                return Ok(());
+            };
+
+            self.push_link(s, p, o, &dtc, &ann, Some(slot));
+            Ok(())
+        }
+    }
+
+    /// The spool `g_id` and IRI of the named graph `graph`, which a flake
+    /// names: its `g_id` from the shared graph allocator, as TriG's
+    /// named-graph flakes have, assigned on first use.
+    fn named_graph_g_id(
+        named_graphs: &mut [(Sid, NamedGraphUse)],
+        slots: &HashMap<Sid, usize>,
+        ctx: &mut SpoolContext,
+        graph: &Sid,
+    ) -> Result<(GraphId, String), TransactError> {
+        let Some(&slot) = slots.get(graph) else {
+            return Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
+                format!("a flake names the graph {graph:?}, which this sink never opened"),
+            )));
+        };
+        let graph = &mut named_graphs[slot].1;
+        let g_id = match graph.g_id {
+            Some(g_id) => g_id,
+            None => {
+                let g_id = ctx.graph_g_id_for_iri(&graph.iri);
+                graph.g_id = Some(g_id);
+                g_id
+            }
+        };
+        Ok((g_id, graph.iri.clone()))
     }
 
     // -----------------------------------------------------------------------
@@ -1405,9 +1856,11 @@ mod inner {
                 numbig_pool: Arc::new(SharedNumBigPool::new()),
                 vector_pool: Arc::new(SharedVectorArenaPool::new()),
                 ns_alloc: Arc::new(SharedNamespaceAllocator::from_registry(ns)),
+                decimal_encoding: fluree_db_core::DecimalEncoding::InlineWhenFits,
                 saw_list_meta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 list_owners: Default::default(),
                 target_graph: None,
+                list_storage: ListStorage::Compact,
             }
         }
 
@@ -1460,7 +1913,7 @@ mod inner {
                 o: &o,
                 dt,
                 lang: None,
-                list_index: None,
+                place: None,
                 t: 1,
             };
 
@@ -1496,13 +1949,13 @@ mod inner {
             let p = Sid::new(fluree_vocab::namespaces::RDF, "pred");
             let dt = Sid::new(fluree_vocab::namespaces::XSD, "string");
             let o = FlakeValue::String("v".to_string());
-            let rec = |list_index| FlakeRecord {
+            let rec = |place| FlakeRecord {
                 s: &s,
                 p: &p,
                 o: &o,
                 dt: &dt,
                 lang: None,
-                list_index,
+                place,
                 t: 1,
             };
 
@@ -1517,7 +1970,7 @@ mod inner {
 
             let mut ctx = SpoolContext::new(dir.join("fluree-list-meta-b.spool"), 1, 0, &config)
                 .expect("spool ctx");
-            ctx.write_record(rec(Some(0))).unwrap();
+            ctx.write_record(rec(Some((0, 0)))).unwrap();
             let _ = ctx.finish_buffered();
             assert!(
                 config.saw_list_meta.load(Ordering::Relaxed),
@@ -1649,7 +2102,7 @@ mod inner {
                 .expect("a spooled graph has a g_id");
             assert_eq!(
                 config.graph_alloc.get_or_insert("http://example.org/g") + 1,
-                u32::from(g_id)
+                g_id
             );
             let spool = output.spool_ctx.expect("spool");
             let g_ids: Vec<_> = spool.records.iter().map(|r| r.g_id).collect();
@@ -1693,7 +2146,7 @@ mod inner {
                 }]
             );
             let spool = output.spool_ctx.as_ref().expect("spool");
-            assert!(spool.records.iter().all(|r| u32::from(r.g_id) == g_id));
+            assert!(spool.records.iter().all(|r| r.g_id == g_id));
             let result = output.writer.finish(&make_envelope(1)).unwrap();
             let flakes = read_commit(&result.bytes).unwrap().flakes;
             assert_eq!(flakes.len(), spool.records.len());
@@ -1826,13 +2279,10 @@ mod inner {
         }
 
         #[test]
-        fn test_reified_triple_streams_jsonld_compatible_bundle() {
-            // The import path must write the SAME bundle shape as the
-            // transactional FlakeSink / JSON-LD lowering: base triple +
-            // S/P/O bundle, no f:reifiesDatatype, decodable to the base
-            // edge's EdgeKey.
-            use fluree_db_core::edge::EdgeKey;
-            use fluree_db_core::namespaces::is_reifies_datatype;
+        fn test_reified_triple_streams_its_link() {
+            // Import writes the same record as the transactional FlakeSink:
+            // the base triple plus `r rdf:reifies <<( s p o )>>`.
+            use fluree_db_core::FlakeValue;
 
             let mut ns = NamespaceRegistry::new();
             let mut sink = make_sink_and_parse(&mut ns, 1).unwrap();
@@ -1845,19 +2295,22 @@ mod inner {
             sink.emit_reified_triple(s, p, o, r).unwrap();
 
             let (writer, _prefix_map, _spool) = sink.into_parts().unwrap();
-            assert_eq!(writer.op_count(), 4, "base + 3 bundle flakes");
+            assert_eq!(writer.op_count(), 2, "base + link");
 
             let result = writer.finish(&make_envelope(1)).unwrap();
             let decoded = read_commit(&result.bytes).unwrap();
-            assert_eq!(decoded.flakes.len(), 4);
-            let base = &decoded.flakes[0];
-            let bundle = &decoded.flakes[1..];
-            assert!(
-                !bundle.iter().any(|f| is_reifies_datatype(&f.p)),
-                "import bundle must omit f:reifiesDatatype: {bundle:?}"
+            let [base, link] = decoded.flakes.as_slice() else {
+                panic!("expected base + link: {:?}", decoded.flakes);
+            };
+            assert!(fluree_db_core::is_rdf_reifies(&link.p));
+            let FlakeValue::TripleTerm(term) = &link.o else {
+                panic!("link object is not a triple term: {link:?}");
+            };
+            assert_eq!(
+                (&term.s, &term.p, &term.o),
+                (&base.s, &base.p, &base.o),
+                "the link names the base edge"
             );
-            let key = EdgeKey::from_reifies_facts(bundle).expect("bundle decodes");
-            assert_eq!(key, EdgeKey::from_flake(base));
         }
 
         #[test]

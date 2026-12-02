@@ -53,7 +53,8 @@ fluree query 'SELECT ?name WHERE { ?s <http://example.org/name> ?name }'
 | [`use`](use.md) | Set the active ledger |
 | [`list`](list.md) | List all ledgers |
 | [`info`](info.md) | Show detailed information about a ledger |
-| [`drop`](drop.md) | Drop (delete) a ledger |
+| [`drop`](drop.md) | Drop a ledger, keeping its data restorable (`--hard` deletes it) |
+| [`dropped`](dropped.md) | List, restore or purge dropped ledgers |
 | [`graph`](graph.md) | Manage named graphs within a ledger (list, drop) |
 | [`branch`](branch.md) | Branches: create, list, drop, rebase, merge, diff, revert |
 | [`insert`](insert.md) | Insert data into a ledger |
@@ -73,6 +74,7 @@ fluree query 'SELECT ?name WHERE { ?s <http://example.org/name> ?name }'
 | [`show`](show.md) | Show decoded commit contents (flakes with resolved IRIs) |
 | [`index`](index.md) | Build or update the binary index (incremental) |
 | [`reindex`](reindex.md) | Full reindex from commit history |
+| [`reasoning-indexes`](reasoning-indexes.md) | Register reasoning programs and manage their reasoning indexes |
 | [`sweep`](sweep.md) | Reclaim index artifacts no index chain references |
 | [`encryption`](encryption.md) | Held encryption keys and key rotation (status, rotate, resume, pause, cancel, verify, generate-key) |
 | [`iceberg`](iceberg.md) | Map and manage Iceberg tables as graph sources (map, list, info, drop) |
@@ -106,6 +108,7 @@ fluree query 'SELECT ?name WHERE { ?s <http://example.org/name> ?name }'
 |---------|-------------|
 | [`server`](server.md) | Manage the Fluree HTTP server (run, start, stop, status, restart, logs) |
 | [`cluster`](cluster.md) | Raft cluster administration (init, add, promote, status) |
+| [`prover`](prover.md) | Install and check the prover that permanent erasure needs (install, status) |
 
 Start a server directly from a project directory — it inherits the same `.fluree/` context (config, storage) as the CLI. See [`server`](server.md) for details.
 

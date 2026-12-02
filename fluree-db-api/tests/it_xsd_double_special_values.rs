@@ -285,7 +285,7 @@ const ALL_VALUES: &[(&str, &str)] = &[
 #[tokio::test]
 async fn special_values_are_written_and_indexed() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:write";
+    let ledger_id = "special-doubles-write:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     let ledger = fluree.ledger(ledger_id).await.expect("load");
@@ -318,7 +318,7 @@ async fn special_values_are_written_and_indexed() {
     assert_eq!(big, ["INF"], "an overflowing numeral, full rebuild");
 
     // A ledger that was never indexed reads them from novelty.
-    let novelty_id = "special-doubles:write-novelty";
+    let novelty_id = "special-doubles-write-novelty:main";
     fluree.create_ledger(novelty_id).await.expect("create");
     write_finite(&fluree, novelty_id).await;
     write_special(&fluree, novelty_id, false).await;
@@ -333,7 +333,7 @@ async fn special_values_are_written_and_indexed() {
 #[tokio::test]
 async fn special_values_commit_among_every_numeric_type() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:numeric-mix";
+    let ledger_id = "special-doubles-numeric-mix:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     let huge_decimal = format!("1{}.0", "0".repeat(390));
     let turtle = format!(
@@ -386,7 +386,7 @@ async fn special_values_commit_among_every_numeric_type() {
 #[tokio::test]
 async fn retracted_special_values_read_back_on_every_lane() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:retract";
+    let ledger_id = "special-doubles-retract:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     reindexed(&fluree, ledger_id).await;
@@ -446,7 +446,7 @@ async fn imported_special_values_stay_numeric() {
     let fluree = FlureeBuilder::file(db.path().to_string_lossy().to_string())
         .build()
         .expect("file-backed Fluree");
-    let ledger_id = "special-doubles:import";
+    let ledger_id = "special-doubles-import:main";
     fluree
         .create(ledger_id)
         .import(&turtle)
@@ -759,14 +759,14 @@ async fn special_values_read_with_sparql_value_semantics() {
     let fluree = memory_fluree();
     let mut failures = Vec::new();
 
-    let novelty_id = "special-doubles:semantics-novelty";
+    let novelty_id = "special-doubles-semantics-novelty:main";
     fluree.create_ledger(novelty_id).await.expect("create");
     write_finite(&fluree, novelty_id).await;
     write_special(&fluree, novelty_id, false).await;
     let novelty = fluree.ledger(novelty_id).await.expect("load");
     failures.extend(check_cases(&fluree, "novelty", &novelty, cases()).await);
 
-    let ledger_id = "special-doubles:semantics";
+    let ledger_id = "special-doubles-semantics:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     reindexed(&fluree, ledger_id).await;
@@ -912,7 +912,7 @@ async fn special_values_group_and_join_as_one_value() {
     let fluree = memory_fluree();
     let mut failures = Vec::new();
 
-    let novelty_id = "special-doubles:one-value-novelty";
+    let novelty_id = "special-doubles-one-value-novelty:main";
     fluree.create_ledger(novelty_id).await.expect("create");
     write_finite(&fluree, novelty_id).await;
     write_special(&fluree, novelty_id, false).await;
@@ -920,7 +920,7 @@ async fn special_values_group_and_join_as_one_value() {
     let novelty = fluree.ledger(novelty_id).await.expect("load");
     failures.extend(check_cases(&fluree, "novelty", &novelty, cases_one_value()).await);
 
-    let ledger_id = "special-doubles:one-value";
+    let ledger_id = "special-doubles-one-value:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     write_special(&fluree, ledger_id, false).await;
@@ -1065,7 +1065,7 @@ async fn special_values_order_among_integers_beyond_i64() {
         "double", "double",
     ];
 
-    let novelty_id = "special-doubles:big-novelty";
+    let novelty_id = "special-doubles-big-novelty:main";
     fluree.create_ledger(novelty_id).await.expect("create");
     write_finite(&fluree, novelty_id).await;
     write_big_integers(&fluree, novelty_id).await;
@@ -1074,7 +1074,7 @@ async fn special_values_order_among_integers_beyond_i64() {
     failures.extend(check_cases(&fluree, "novelty", &novelty, cases_with_big_integers()).await);
     assert_eq!(datatypes_of(&fluree, &novelty).await, datatypes, "novelty");
 
-    let ledger_id = "special-doubles:big";
+    let ledger_id = "special-doubles-big:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     write_big_integers(&fluree, ledger_id).await;
@@ -1137,7 +1137,7 @@ async fn special_values_order_among_integers_beyond_i64() {
 #[tokio::test]
 async fn special_values_copy_and_retract_through_a_where_clause() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:where";
+    let ledger_id = "special-doubles-where:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     write_finite(&fluree, ledger_id).await;
     write_special(&fluree, ledger_id, false).await;
@@ -1371,7 +1371,7 @@ fn cases_inf_text() -> Vec<Case> {
 async fn inf_text_reads_as_infinity_in_arithmetic_and_aggregates() {
     let fluree = memory_fluree();
     let mut failures = Vec::new();
-    let ledger_id = "special-doubles:inf-text";
+    let ledger_id = "special-doubles-inf-text:main";
     write_inf_text(&fluree, ledger_id).await;
     let novelty = fluree.ledger(ledger_id).await.expect("load");
     failures.extend(check_cases(&fluree, "novelty", &novelty, cases_inf_text()).await);
@@ -1562,13 +1562,13 @@ async fn export_writes_the_special_values() {
     };
 
     let fluree = memory_fluree();
-    let novelty = "special-doubles:export-novelty";
+    let novelty = "special-doubles-export-novelty:main";
     fluree.create_ledger(novelty).await.expect("create");
     write_finite(&fluree, novelty).await;
     write_special(&fluree, novelty, false).await;
     check(fluree.clone(), novelty, "novelty").await;
 
-    let indexed = "special-doubles:export-indexed";
+    let indexed = "special-doubles-export-indexed:main";
     fluree.create_ledger(indexed).await.expect("create");
     write_finite(&fluree, indexed).await;
     reindexed(&fluree, indexed).await;
@@ -1578,13 +1578,13 @@ async fn export_writes_the_special_values() {
     check(fluree, indexed, "index").await;
 }
 
-/// An `xsd:float` literal keeps its double value when stored, so a numeral
-/// beyond the float range but within the double range is not `INF`; the
-/// cast to `xsd:float` gives `INF` for the same numeral.
+/// An `xsd:float` literal is stored at single precision (#1776), so a numeral
+/// beyond the float range but within the double range is stored as `INF`,
+/// the value the cast to `xsd:float` gives the same numeral.
 #[tokio::test]
-async fn a_float_beyond_its_range_is_stored_at_double_precision() {
+async fn a_float_beyond_its_range_is_stored_as_inf() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:float-range";
+    let ledger_id = "special-doubles-float-range:main";
     fluree.create_ledger(ledger_id).await.expect("create");
     fluree
         .graph(ledger_id)
@@ -1598,14 +1598,9 @@ async fn a_float_beyond_its_range_is_stored_at_double_precision() {
         .expect("insert");
     let ledger = fluree.ledger(ledger_id).await.expect("load");
     assert_eq!(
-        sparql_tokens(
-            &fluree,
-            &ledger,
-            "SELECT (?v > 3.3e39 AS ?x) WHERE { ex:f ex:v ?v }"
-        )
-        .await,
-        ["true"],
-        "the stored value is finite"
+        sparql_tokens(&fluree, &ledger, "SELECT ?v WHERE { ex:f ex:v ?v }").await,
+        ["INF"],
+        "the stored value"
     );
     assert_eq!(
         sparql_tokens(
@@ -1673,7 +1668,7 @@ async fn a_reindex_stores_the_text_of_a_previous_bulk_import_as_numbers() {
 #[tokio::test]
 async fn non_xsd_spellings_are_not_doubles() {
     let fluree = memory_fluree();
-    let ledger_id = "special-doubles:lexical";
+    let ledger_id = "special-doubles-lexical:main";
     fluree.create_ledger(ledger_id).await.expect("create");
 
     for dt in ["double", "float"] {

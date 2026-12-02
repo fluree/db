@@ -282,7 +282,6 @@ ex:bob a ex:User ;
         .import(&ttl_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -298,7 +297,7 @@ ex:bob a ex:User ;
     // Stats should be present in the loaded LedgerSnapshot
     assert!(
         ledger.snapshot.stats.is_some(),
-        "stats should be populated after import with collect_id_stats=true"
+        "stats should be populated after import"
     );
     let stats = ledger.snapshot.stats.as_ref().unwrap();
     assert!(stats.flakes > 0, "should have flake count in stats");
@@ -633,10 +632,16 @@ async fn import_jsonld_directory_then_query() {
     std::fs::write(
         data_dir.path().join("01_alice.jsonld"),
         r#"{
-            "@context": {"ex": "http://example.org/ns/", "schema": "http://schema.org/"},
+            "@context": {
+                "ex": "http://example.org/ns/",
+                "schema": "http://schema.org/",
+                "name": "schema:name",
+                "field": {"@id": "urn:field", "@prefix": true}
+            },
             "@id": "ex:alice",
             "@type": "ex:Person",
-            "schema:name": "Alice"
+            "name": "Alice",
+            "field:x": 1
         }"#,
     )
     .unwrap();
@@ -670,6 +675,17 @@ async fn import_jsonld_directory_then_query() {
         .ledger("test/import-jsonld-dir:main")
         .await
         .expect("load ledger");
+
+    let defaults = fluree
+        .get_default_context("test/import-jsonld-dir:main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(defaults["field"], json!({"@id":"urn:field","@prefix":true}));
+    assert!(
+        defaults.get("name").is_none(),
+        "an exact term was persisted as a prefix"
+    );
 
     let query = json!({
         "@context": {
@@ -1149,16 +1165,17 @@ ex:alice ex:items ( 'a' 'b' 'c' ) .
     // And it is not merely reported: a filtered DELETE of one entry has to
     // land, which needs hydration to have run.
     let ctx = json!({"ex": "http://example.org/"});
+    // The projection writes the list as an `@list` object.
     let items = |v: &serde_json::Value| -> Vec<String> {
         v.as_array()
             .and_then(|a| a.first())
             .and_then(|node| node.get("ex:items"))
-            .map(|v| match v {
-                serde_json::Value::Array(a) => a
-                    .iter()
+            .and_then(|v| v.get("@list"))
+            .and_then(|list| list.as_array())
+            .map(|a| {
+                a.iter()
                     .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect(),
-                other => other.as_str().map(str::to_string).into_iter().collect(),
+                    .collect()
             })
             .unwrap_or_default()
     };
@@ -1266,15 +1283,15 @@ async fn refused_import(file_name: &str, contents: &str) -> String {
 }
 
 /// A reserved predicate the file never spells out is refused by the IRI the
-/// expander resolves: one assembled from a prefix, and one an NDJSON
-/// file's shared context defines as a term. Neither file contains the text
-/// `reifies`.
+/// expander resolves: an `f:reifies*` slot or `rdf:reifies` assembled from a
+/// prefix, and a slot an NDJSON file's shared context defines as a term. No
+/// file contains the text `reifies`.
 #[tokio::test]
 async fn import_refuses_a_reserved_predicate_however_it_is_spelled() {
     let assembled = refused_import(
         "prefix.jsonld",
         r#"{
-            "@context": {"fx": "https://ns.flur.ee/db#rei"},
+            "@context": {"fx": {"@id": "https://ns.flur.ee/db#rei", "@prefix": true}},
             "@id": "http://example.org/ns/alice",
             "fx:fiesSubject": {"@id": "http://example.org/ns/bob"}
         }"#,
@@ -1282,49 +1299,51 @@ async fn import_refuses_a_reserved_predicate_however_it_is_spelled() {
     .await;
     assert!(assembled.contains("system-controlled"), "{assembled}");
 
+    let link = refused_import(
+        "link.jsonld",
+        r#"{
+            "@context": {"rx": {"@id": "http://www.w3.org/1999/02/22-rdf-syntax-ns#rei", "@prefix": true}},
+            "@id": "http://example.org/ns/r",
+            "rx:fies": {"@id": "http://example.org/ns/bob"}
+        }"#,
+    )
+    .await;
+    assert!(link.contains("system-controlled"), "{link}");
+
     let ndjson = concat!(
-        "{\"@context\":{\"fx\":\"https://ns.flur.ee/db#rei\",\"x\":\"fx:fiesSubject\"}}\n",
+        "{\"@context\":{\"fx\":{\"@id\":\"https://ns.flur.ee/db#rei\",\"@prefix\":true},\"x\":\"fx:fiesSubject\"}}\n",
         "{\"@id\":\"http://example.org/ns/alice\",\"x\":{\"@id\":\"http://example.org/ns/bob\"}}\n",
     );
     let scoped = refused_import("shared.jsonl", ndjson).await;
     assert!(scoped.contains("system-controlled"), "{scoped}");
 }
 
-/// End-to-end: imported annotation-bearing ledger → follow-up
-/// `fluree.reindex(...)` (the same call the CLI's
-/// `fluree create --import` auto-seal step makes) seals the
-/// annotation arena.
-///
-/// Closes the bulk-import seal gap. `ApiAttachmentEventsProvider`
-/// scans the base index for `f:reifies*` flakes when the running
-/// `AttachmentNovelty` overlay is empty but the snapshot's sticky
-/// bit says annotations exist — so the freshly-imported state
-/// (where the f:reifies* flakes live in the base index, not the
-/// overlay) still produces a complete `Authoritative` event set
-/// for the indexer's arena builder.
+/// An export written before links carries each annotation as `f:reifies*`
+/// triples; importing it stores the annotation's `rdf:reifies` link and not
+/// the slots.
 #[tokio::test]
-async fn import_then_reindex_seals_annotation_arena() {
+async fn import_of_reifies_slots_writes_the_link() {
     let db_dir = tempfile::tempdir().expect("db tmpdir");
     let data_dir = tempfile::tempdir().expect("data tmpdir");
 
-    let ttl = r"
+    let ttl = r#"
 @prefix ex: <http://example.org/> .
 @prefix f:  <https://ns.flur.ee/db#> .
 
 ex:alice ex:worksFor ex:acme .
 
-_:ann1 f:reifiesSubject   ex:alice ;
-       f:reifiesPredicate ex:worksFor ;
-       f:reifiesObject    ex:acme .
-";
+ex:ann1 f:reifiesSubject   ex:alice ;
+        f:reifiesPredicate ex:worksFor ;
+        f:reifiesObject    ex:acme ;
+        ex:role            "Engineer" .
+"#;
     let ttl_path = write_ttl(data_dir.path(), "annotated.ttl", ttl);
 
     let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
-        .with_ledger_cache_config(fluree_db_api::LedgerManagerConfig::default())
         .build()
         .expect("build file-backed Fluree");
 
-    let ledger_id = "test/import-then-reindex:main";
+    let ledger_id = "test/import-reifies-slots:main";
     let result = fluree
         .create(ledger_id)
         .import(&ttl_path)
@@ -1332,26 +1351,47 @@ _:ann1 f:reifiesSubject   ex:alice ;
         .execute()
         .await
         .expect("import should succeed");
-
     assert!(result.has_annotations, "annotation import must signal");
 
-    // Auto-seal step: same call the CLI's run_bulk_import makes when
-    // `result.has_annotations` is true.
-    fluree
-        .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
+    let ledger = fluree.ledger(ledger_id).await.expect("reload");
+    let sparql = "PREFIX ex: <http://example.org/>\n\
+                  PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
+                  SELECT ?r ?o ?role WHERE { ?r rdf:reifies <<( ex:alice ex:worksFor ?o )>> ; ex:role ?role }";
+    let json = support::query_sparql(&fluree, &ledger, sparql)
         .await
-        .expect("reindex must succeed");
+        .expect("link query")
+        .to_sparql_json(&ledger.snapshot)
+        .expect("sparql json");
+    let bindings = json["results"]["bindings"].as_array().expect("bindings");
+    assert_eq!(bindings.len(), 1, "{json:#}");
+    assert_eq!(bindings[0]["r"]["value"], "http://example.org/ann1");
+    assert_eq!(bindings[0]["o"]["value"], "http://example.org/acme");
+    assert_eq!(bindings[0]["role"]["value"], "Engineer");
 
-    let post = fluree.ledger(ledger_id).await.expect("reload");
+    let slots = fluree_db_core::range_with_overlay(
+        &ledger.snapshot,
+        0,
+        ledger.novelty.as_ref(),
+        fluree_db_core::comparator::IndexType::Spot,
+        fluree_db_core::range::RangeTest::Eq,
+        fluree_db_core::range::RangeMatch::subject(
+            ledger
+                .snapshot
+                .encode_iri("http://example.org/ann1")
+                .expect("ann1"),
+        ),
+        fluree_db_core::range::RangeOptions::new().with_to_t(ledger.t()),
+    )
+    .await
+    .expect("scan ann1");
     assert!(
-        post.snapshot.has_annotations,
-        "sticky bit must survive the seal pass"
-    );
-    assert!(
-        post.snapshot.annotation_index.is_some(),
-        "annotation arena must be sealed after the auto-seal reindex"
+        !slots
+            .iter()
+            .any(|f| fluree_db_core::is_reserved_reifies_predicate(&f.p)),
+        "the slots are not stored: {slots:#?}"
     );
 }
+
 // N-Triples (.nt) import tests
 //
 // N-Triples is a strict subset of Turtle, so `.nt` files dispatch to the same
@@ -2953,10 +2993,100 @@ GRAPH <http://example.org/graphs/g1> {
 }
 
 // ============================================================================
-// Incremental index over an imported (sketch-less) base preserves stats
+// Incremental index over an imported (store-less) base preserves stats
 // ============================================================================
 
-/// Bulk import writes `sketch_ref: None`, so the first incremental index
+/// `ex:val`'s ledger-wide NDV estimate in the ledger's current index.
+async fn val_ndv(fluree: &fluree_db_api::Fluree, ledger_id: &str) -> (u64, u64) {
+    let db = fluree.db(ledger_id).await.expect("db");
+    let stats = db.snapshot.stats.as_ref().expect("index stats");
+    let prop = stats
+        .properties
+        .as_ref()
+        .expect("aggregate properties")
+        .iter()
+        .find(|p| p.sid.1 == "val")
+        .expect("ex:val");
+    (prop.count, prop.ndv_values)
+}
+
+/// An import writes every entry's HLL registers to the statistics store, as
+/// a full rebuild does. The first incremental build reads them, so its NDV
+/// matches a rebuild's exactly (integer values hash the same in both); before
+/// the store, it reseeded from the root and held NDV at the import's floor.
+/// The same holds from a second process over the same files.
+#[tokio::test]
+async fn incremental_ndv_after_import_matches_a_rebuild() {
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let ttl: String = std::iter::once("@prefix ex: <http://example.org/ns/> .\n".to_string())
+        .chain((0..300).map(|i| format!("ex:s{i} ex:val {i} .\n")))
+        .collect();
+    let ttl_path = write_ttl(data_dir.path(), "values.ttl", &ttl);
+    let path = db_dir.path().to_string_lossy().to_string();
+    let ledger_id = "test/import-store:main";
+    let ctx = json!({"ex": "http://example.org/ns/"});
+    let insert = |range: std::ops::Range<u32>| {
+        json!({
+            "@context": ctx,
+            "@graph": range.map(|i| json!({"@id": format!("ex:s{i}"), "ex:val": i})).collect::<Vec<_>>()
+        })
+    };
+
+    let fluree = FlureeBuilder::file(path.clone()).build().expect("build");
+    fluree
+        .create(ledger_id)
+        .import(&ttl_path)
+        .threads(2)
+        .memory_budget_mb(256)
+        .cleanup(false)
+        .execute()
+        .await
+        .expect("import");
+
+    let ledger = fluree.ledger(ledger_id).await.expect("load after import");
+    fluree
+        .insert(ledger, &insert(300..400))
+        .await
+        .expect("insert");
+    support::build_and_publish_index(&fluree, ledger_id).await;
+    let incremental = val_ndv(&fluree, ledger_id).await;
+    fluree
+        .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let rebuilt = val_ndv(&fluree, ledger_id).await;
+    assert_eq!(incremental.0, 400);
+    assert_eq!(
+        incremental, rebuilt,
+        "incremental after import vs a rebuild"
+    );
+    drop(fluree);
+
+    let restarted = FlureeBuilder::file(path).build().expect("restart");
+    let ledger = restarted
+        .ledger(ledger_id)
+        .await
+        .expect("load after restart");
+    restarted
+        .insert(ledger, &insert(400..450))
+        .await
+        .expect("insert");
+    support::build_and_publish_index(&restarted, ledger_id).await;
+    let incremental = val_ndv(&restarted, ledger_id).await;
+    restarted
+        .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
+        .await
+        .expect("reindex");
+    assert_eq!(incremental.0, 450);
+    assert_eq!(
+        incremental,
+        val_ndv(&restarted, ledger_id).await,
+        "after a restart"
+    );
+}
+
+/// Bulk import writes no statistics store, so the first incremental index
 /// cannot merge base property stats from HLL registers. It must fall back to
 /// seeding from the base root's persisted per-graph property stats —
 /// previously it started from zero and persisted DELTA-ONLY stats (base
@@ -3162,7 +3292,6 @@ async fn import_deduplicates_repeated_statements_across_chunks() {
         .threads(2)
         .chunk_size_mb(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -3576,20 +3705,16 @@ GRAPH <urn:fluree:{ledger_id}#txn-meta> {{
         "expected the same refusal every other write surface emits, got: {msg}"
     );
 
-    // A refused import leaves a *registered but empty* ledger — pre-existing
-    // behavior shared by every import refusal (the `f:reifies` firewall does
-    // the same), not something this guard introduces. What matters is that the
-    // chunk is aborted whole: t stays 0, so not one flake of the forged block
-    // reached storage.
-    let ledger = fluree
-        .ledger(ledger_id)
-        .await
-        .expect("create registers the ledger even when the import is refused");
-    assert_eq!(
-        ledger.t(),
-        0,
-        "a refused chunk must commit nothing at all, not even its default-graph triples"
+    // A refused import publishes nothing: the ledger never becomes visible
+    // and the name is free again.
+    assert!(
+        !fluree.ledger_exists(ledger_id).await.unwrap(),
+        "a refused import must not leave a ledger behind"
     );
+    fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("a refused import releases the name");
 }
 
 /// The variant the issue never tested. `#config` has the identical defect —
@@ -3778,7 +3903,7 @@ GRAPH <urn:fluree:{ledger_id}#txn-meta> {{
     // Drop the index ref, reproducing a commits-only replica.
     let index_ref = db_dir
         .path()
-        .join("ns@v2")
+        .join("ns@v3")
         .join("test/unindexed-forgery")
         .join("main.index.json");
     if index_ref.exists() {
@@ -3861,7 +3986,7 @@ GRAPH <#txn-meta> {
     // where the forgery filter runs.
     let index_ref = db_dir
         .path()
-        .join("ns@v2")
+        .join("ns@v3")
         .join("test/sentinel-survives")
         .join("main.index.json");
     if index_ref.exists() {
@@ -4031,6 +4156,61 @@ async fn import_trig_blocks_named_by_the_ledger_address() {
     assert_eq!(registered, ["http://example.org/g1"]);
 }
 
+/// A bulk import folds an anonymous cell into its list only when it says
+/// nothing more, whichever order its triples are written in: one with a
+/// triple of its own stays a node, its triples kept.
+#[tokio::test]
+async fn import_folds_only_a_plain_anonymous_cell() {
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build file-backed Fluree");
+    let ttl = write_ttl(
+        data_dir.path(),
+        "cells.ttl",
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         ex:a ex:p ( [ rdf:first 1 ; rdf:rest rdf:nil ] 3 ) .\n\
+         ex:b ex:p ( [ rdf:first 1 ; rdf:rest rdf:nil ; ex:note 0 ] 3 ) .\n\
+         ex:c ex:p ( [ ex:note 0 ; rdf:first 1 ; rdf:rest rdf:nil ] 3 ) .\n\
+         ex:d ex:p ( [ ex:k 1 ] [ ex:k 2 ] ) .\n",
+    );
+    let id = "test/import-plain-cells:main";
+    fluree
+        .create(id)
+        .import(&ttl)
+        .execute()
+        .await
+        .expect("import");
+    let ledger = fluree.ledger(id).await.expect("load");
+    let run = |query: &'static str| {
+        let fluree = &fluree;
+        let ledger = &ledger;
+        async move {
+            support::query_sparql(fluree, ledger, query)
+                .await
+                .expect(query)
+                .to_jsonld(&ledger.snapshot)
+                .expect("to_jsonld")
+        }
+    };
+    let crawl = json!({"@context": {"ex": "http://example.org/"}, "select": {"ex:a": ["*"]}});
+    let out = support::query_jsonld_formatted(&fluree, &ledger, &crawl)
+        .await
+        .expect("crawl");
+    assert_eq!(out[0]["ex:p"], json!({"@list": [{"@list": [1]}, 3]}));
+    let kept = run("PREFIX ex: <http://example.org/>
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         SELECT ?s ?note WHERE { ?s ex:p ?c . ?c rdf:first 1 ; ex:note ?note } ORDER BY ?s")
+    .await;
+    assert_eq!(kept, json!([["ex:b", 0], ["ex:c", 0]]));
+    let nodes = run("PREFIX ex: <http://example.org/>
+         SELECT ?k WHERE { ex:d ex:p ?n . ?n ex:k ?k } ORDER BY ?k")
+    .await;
+    assert_eq!(nodes, json!([[1], [2]]));
+}
+
 /// Two lists on one property stay two lists through bulk import — in one
 /// chunk, and in two chunks parsed by different workers, which share the
 /// owners of the lists stored compactly.
@@ -4100,4 +4280,90 @@ async fn import_keeps_two_lists_on_one_property_apart() {
         support::stored_int_lists(&ledger, "http://example.org/s", "http://example.org/p").await,
         [[1, 2], [3, 4]]
     );
+}
+
+/// A nested list imports as one compact tree, from Turtle and from JSON-LD,
+/// in one chunk and in a file split into several: its values are values of
+/// the property, and no `rdf:first` triple is stored.
+#[tokio::test]
+async fn import_stores_a_nested_list_as_one_list() {
+    use std::fmt::Write as _;
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build file-backed Fluree");
+    let tree = json!({"@list": [{"@list": [1, 2]}, 3]});
+    let check = |id: &'static str| {
+        let fluree = &fluree;
+        let tree = &tree;
+        async move {
+            let ledger = fluree.ledger(id).await.expect("load");
+            let crawl =
+                json!({"@context": {"ex": "http://example.org/"}, "select": {"ex:s": ["*"]}});
+            let out = support::query_jsonld_formatted(fluree, &ledger, &crawl)
+                .await
+                .expect("crawl");
+            assert_eq!(&out[0]["ex:p"], tree, "{id}");
+            let cells = support::query_sparql(
+                fluree,
+                &ledger,
+                "SELECT ?c WHERE { ?c <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?v }",
+            )
+            .await
+            .expect("cells")
+            .to_jsonld(&ledger.snapshot)
+            .expect("to_jsonld");
+            assert_eq!(cells, json!([]), "{id}");
+        }
+    };
+
+    let ttl = write_ttl(
+        data_dir.path(),
+        "nested.ttl",
+        "@prefix ex: <http://example.org/> .\nex:s ex:p ((1 2) 3) .\n",
+    );
+    fluree
+        .create("test/import-nested-ttl:main")
+        .import(&ttl)
+        .execute()
+        .await
+        .expect("import");
+    check("test/import-nested-ttl:main").await;
+
+    let jsonld = data_dir.path().join("nested.jsonld");
+    std::fs::write(
+        &jsonld,
+        r#"{"@context": {"ex": "http://example.org/"},
+            "@id": "ex:s", "ex:p": {"@list": [{"@list": [1, 2]}, 3]}}"#,
+    )
+    .unwrap();
+    fluree
+        .create("test/import-nested-jsonld:main")
+        .import(&jsonld)
+        .execute()
+        .await
+        .expect("import");
+    check("test/import-nested-jsonld:main").await;
+
+    let mut big = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..30_000 {
+        let _ = writeln!(
+            big,
+            "ex:filler{i} ex:description \"padding that splits the file into chunks\" ."
+        );
+    }
+    big.push_str("ex:s ex:p ((1 2) 3) .\n");
+    let big = write_ttl(data_dir.path(), "nested-big.ttl", &big);
+    let result = fluree
+        .create("test/import-nested-chunks:main")
+        .import(&big)
+        .threads(2)
+        .chunk_size_mb(1)
+        .memory_budget_mb(256)
+        .execute()
+        .await
+        .expect("chunked import");
+    assert!(result.t > 1, "the file was split: {} chunk(s)", result.t);
+    check("test/import-nested-chunks:main").await;
 }

@@ -30,7 +30,7 @@ import asyncio
 import datetime as _dt
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Mapping
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import fluree
 from fluree import _connection as _sync
@@ -49,6 +49,8 @@ from fluree._connection import (
     SelectLanguage,
 )
 from fluree._params import _params
+from fluree._rdf import RdfFormat
+from fluree._terms import Quad
 from fluree._results import Record, Result
 from fluree._sources import MaterializeResult
 from fluree._records import (
@@ -67,7 +69,17 @@ from fluree._records import (
     VerifyReport,
 )
 
-__all__ = ["Connection", "GraphSource", "Ledger", "RowStream", "Snapshot", "Transaction", "connect"]
+__all__ = [
+    "Connection",
+    "GraphSource",
+    "Ledger",
+    "RowStream",
+    "Snapshot",
+    "Transaction",
+    "connect",
+    "parse",
+    "serialize",
+]
 
 T = TypeVar("T")
 
@@ -121,6 +133,34 @@ def connect(
     return _Opening(open)
 
 
+async def parse(
+    data: str | os.PathLike[str] | dict[str, Any] | list[Any],
+    format: RdfFormat | None = None,
+    *,
+    base: str | None = None,
+    literals: Literal["value", "lexical"] = "value",
+    blank_prefix: str | None = None,
+    reject_unmapped_terms: bool = False,
+) -> list[Quad]:
+    """The quads of an RDF document; see :func:`fluree.parse`. The file is
+    read and the document parsed on a worker thread, which releases the GIL
+    while it parses but holds it while it builds the quads, so a large
+    document still slows the event loop."""
+    return await _call(fluree.parse, data, format, base=base, literals=literals,
+                       blank_prefix=blank_prefix, reject_unmapped_terms=reject_unmapped_terms)
+
+
+async def serialize(
+    quads: Iterable[Quad | tuple[Any, ...]],
+    format: RdfFormat,
+    *,
+    prefixes: dict[str, str] | None = None,
+) -> str:
+    """Quads written as an RDF document; see :func:`fluree.serialize`. The
+    document is written on a worker thread."""
+    return await _call(fluree.serialize, quads, format, prefixes=prefixes)
+
+
 class Connection:
     """A connection to a Fluree database; see :class:`fluree.Connection`."""
 
@@ -143,10 +183,16 @@ class Connection:
         """Whether ``ledger`` exists (``ledger in conn`` for the sync API)."""
         return await _call(self._sync.__contains__, ledger)
 
-    async def create(self, ledger: str, *, source: str | os.PathLike[str] | None = None) -> Ledger:
+    async def create(
+        self,
+        ledger: str,
+        *,
+        source: str | os.PathLike[str] | None = None,
+        lists: Literal["compact", "rdf"] = "compact",
+    ) -> Ledger:
         """Create a ledger, optionally bulk-loading RDF files into it; see
         :meth:`fluree.Connection.create`."""
-        return Ledger(self, await _call(self._sync.create, ledger, source=source))
+        return Ledger(self, await _call(self._sync.create, ledger, source=source, lists=lists))
 
     async def ledger(self, ledger: str) -> Ledger:
         """An existing ledger; see :meth:`fluree.Connection.ledger`."""

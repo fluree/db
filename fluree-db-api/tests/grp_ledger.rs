@@ -12,10 +12,16 @@ mod it_branch_shacl;
 mod it_branch_time_travel;
 #[path = "it_commit_contention.rs"]
 mod it_commit_contention;
+#[path = "it_content_hash.rs"]
+mod it_content_hash;
 #[path = "it_drop_ledger.rs"]
 mod it_drop_ledger;
 #[path = "it_drop_named_graph.rs"]
 mod it_drop_named_graph;
+#[path = "it_dropped_ledgers.rs"]
+mod it_dropped_ledgers;
+#[path = "it_garbage.rs"]
+mod it_garbage;
 #[path = "it_graph_drop.rs"]
 mod it_graph_drop;
 #[path = "it_graph_scoped_writes.rs"]
@@ -26,6 +32,10 @@ mod it_json_canonicalization;
 mod it_ledger_info_named_graphs;
 #[path = "it_ledger_lifecycle.rs"]
 mod it_ledger_lifecycle;
+#[path = "it_legacy_store.rs"]
+mod it_legacy_store;
+#[path = "it_lifecycle_housekeeping.rs"]
+mod it_lifecycle_housekeeping;
 #[path = "it_merge.rs"]
 mod it_merge;
 #[path = "it_merge_preview.rs"]

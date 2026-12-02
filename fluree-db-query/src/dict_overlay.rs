@@ -26,7 +26,6 @@ use fluree_db_core::value::FlakeValue;
 use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::vec_bi_dict::VecBiDict;
 use fluree_db_core::GraphId;
-use fluree_db_core::ListIndex;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -103,7 +102,7 @@ impl DictOverlay {
     pub fn new(graph_view: BinaryGraphView, dict_novelty: Arc<DictNovelty>) -> Self {
         let store = graph_view.store();
         let base_p_count = store.predicate_count();
-        let base_g_count = store.graph_ids().len() as GraphId;
+        let base_g_count = store.graph_count() as GraphId;
         let base_lang_count = store.language_tag_count();
         let base_str_count = store.string_count();
 
@@ -295,17 +294,22 @@ impl DictOverlay {
 
     /// Look up or assign a string dictionary ID.
     ///
-    /// Tries: persisted tree → DictNovelty → ephemeral fallback.
+    /// Tries: DictNovelty → persisted tree → ephemeral fallback. DictNovelty
+    /// holds only strings the persisted tree doesn't (it is populated against
+    /// the tree, and rebuilt when an index is installed), so the order
+    /// changes no answer. Asking it first spares each novelty string the
+    /// persisted lookup, which for a long string hashes it to probe for a
+    /// key the tree can't hold.
     pub fn assign_string_id(&mut self, value: &str) -> io::Result<u32> {
-        // 1. Persisted tree
-        if let Some(id) = self.graph_view.store().find_string_id(value)? {
-            return Ok(id);
-        }
-        // 2. DictNovelty (populated during commit)
+        // 1. DictNovelty (populated during commit)
         if self.dict_novelty.is_initialized() {
             if let Some(id) = self.dict_novelty.strings.find_string(value) {
                 return Ok(id);
             }
+        }
+        // 2. Persisted tree
+        if let Some(id) = self.graph_view.store().find_string_id(value)? {
+            return Ok(id);
         }
         // 3. Ephemeral fallback (for range provider path)
         Ok(self.ext_strings.assign_or_lookup(value))
@@ -565,6 +569,9 @@ impl DictOverlay {
             FlakeValue::Vector(v) => Ok(self.assign_vector_handle(v)),
 
             FlakeValue::GeoPoint(bits) => Ok((ObjKind::GEO_POINT, ObjKey::from_u64(bits.as_u64()))),
+            FlakeValue::TripleTerm(_) => Err(io::Error::other(
+                "triple-term objects are interned by the index build, not the dictionary overlay",
+            )),
         }
     }
 
@@ -653,36 +660,22 @@ impl DictOverlay {
     ///
     /// Handles both persisted lang_ids (delegated to store) and ephemeral
     /// lang_ids allocated by `assign_lang_id()`.
-    pub fn decode_meta(&self, lang_id: u16, i_val: i32) -> Option<FlakeMeta> {
-        let has_lang = lang_id != 0;
-        let has_idx = i_val != ListIndex::none().as_i32();
-
-        if !has_lang && !has_idx {
-            return None;
-        }
-
-        let mut meta = FlakeMeta::new();
-        if has_lang {
-            let tag = if lang_id < self.ext_lang_tags.base_id() {
-                // Persisted lang_id — delegate to store
-                self.graph_view
-                    .store()
-                    .decode_meta(lang_id, ListIndex::none().as_i32())
-                    .and_then(|m| m.lang)
-            } else {
-                // Ephemeral lang_id
-                self.ext_lang_tags
-                    .resolve(lang_id)
-                    .map(std::string::ToString::to_string)
-            };
-            if let Some(tag) = tag {
-                meta = FlakeMeta::with_lang(tag);
-            }
-        }
-        if has_idx {
-            meta.i = Some(i_val);
-        }
-        Some(meta)
+    pub fn decode_meta(&self, lang_id: u16, i_val: u64) -> Option<FlakeMeta> {
+        let tag = if lang_id == 0 {
+            None
+        } else if lang_id < self.ext_lang_tags.base_id() {
+            // Persisted lang_id — delegate to store
+            self.graph_view
+                .store()
+                .decode_meta(lang_id, fluree_db_core::list_index::NONE)
+                .and_then(|m| m.lang)
+        } else {
+            // Ephemeral lang_id
+            self.ext_lang_tags
+                .resolve(lang_id)
+                .map(std::string::ToString::to_string)
+        };
+        FlakeMeta::from_packed(tag.as_deref(), i_val)
     }
 
     /// Check if a value needs early materialization.

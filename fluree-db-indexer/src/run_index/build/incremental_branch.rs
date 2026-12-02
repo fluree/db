@@ -25,7 +25,8 @@ use fluree_db_core::ContentId;
 use rayon::prelude::*;
 
 use super::incremental_leaf::{
-    update_leaf, LeafUpdateInput, LeafUpdateOutput, NewLeafBlob, StreamSlices,
+    update_leaf, GraphDeltas, LeafUpdateInput, LeafUpdateOutput, NewLeafBlob, PoolMerge,
+    StreamSlices,
 };
 
 /// Minimum number of *touched* leaves before fanning the per-leaf CoW out across
@@ -44,7 +45,7 @@ pub struct BranchUpdateConfig {
     /// Sort order.
     pub order: RunSortOrder,
     /// Graph id.
-    pub g_id: u16,
+    pub g_id: fluree_db_core::GraphId,
     /// Zstd compression level for re-encoded leaflets.
     pub zstd_level: i32,
     /// Target rows per leaflet.
@@ -55,6 +56,21 @@ pub struct BranchUpdateConfig {
     /// [`BranchUpdateMeta::matched`]. Fact identity is order-independent, so
     /// callers running all four sort orders enable this for one order only.
     pub collect_matched: bool,
+    /// History entries retention leaves out of this graph.
+    pub history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+    /// Pooled tree only: what the update does besides merging novelty.
+    pub pool: PoolUpdate,
+}
+
+/// What a pooled-tree branch update does besides merging novelty.
+#[derive(Debug, Clone, Default)]
+pub struct PoolUpdate {
+    /// Graphs leaving the pool, sorted (see [`PoolMerge::purge`]).
+    pub purge: Vec<fluree_db_core::GraphId>,
+    /// Report each graph's change in rows and history in
+    /// [`BranchUpdateMeta::graph_deltas`]. Like matches, one order suffices.
+    pub tally: bool,
 }
 
 /// Result of a branch update.
@@ -74,6 +90,9 @@ pub struct BranchUpdateResult {
     /// Novelty ops whose identity matched an existing base row (empty unless
     /// [`BranchUpdateConfig::collect_matched`] is set).
     pub matched: Vec<RunRecordV2>,
+    /// Each graph's change in rows and history (empty unless
+    /// [`PoolUpdate::tally`] is set).
+    pub graph_deltas: GraphDeltas,
 }
 
 /// Branch-assembly metadata from a streaming update — everything the caller
@@ -96,6 +115,9 @@ pub struct BranchUpdateMeta {
     /// Novelty ops whose identity matched an existing base row (empty unless
     /// [`BranchUpdateConfig::collect_matched`] is set).
     pub matched: Vec<RunRecordV2>,
+    /// Each graph's change in rows and history (empty unless
+    /// [`PoolUpdate::tally`] is set).
+    pub graph_deltas: GraphDeltas,
 }
 
 // ============================================================================
@@ -110,7 +132,7 @@ pub struct BranchUpdateMeta {
 /// Leaves are processed sequentially. The caller is responsible for prefetching
 /// touched leaves if parallelism is desired.
 #[allow(clippy::too_many_arguments)]
-pub fn update_branch<F, G>(
+pub fn update_branch<B, F, G>(
     existing_branch_bytes: &[u8],
     novelty: &[RunRecordV2],
     novelty_ops: &[u8],
@@ -121,8 +143,9 @@ pub fn update_branch<F, G>(
     fetch_sidecar: &G,
 ) -> io::Result<BranchUpdateResult>
 where
-    F: Fn(&ContentId) -> io::Result<Vec<u8>>,
-    G: Fn(&ContentId) -> io::Result<Option<Vec<u8>>>,
+    B: AsRef<[u8]> + Send,
+    F: Fn(&ContentId) -> io::Result<B>,
+    G: Fn(&ContentId) -> io::Result<Option<B>>,
 {
     // Non-streaming convenience wrapper: collect the emitted blobs into a Vec.
     // The byte-for-byte output is identical to the streaming core, so CIDs and
@@ -135,6 +158,7 @@ where
         novelty_ops,
         superseded,
         superseded_ops,
+        &[],
         config,
         fetch_leaf,
         fetch_sidecar,
@@ -151,6 +175,7 @@ where
         branch_bytes: meta.branch_bytes,
         branch_cid: meta.branch_cid,
         matched: meta.matched,
+        graph_deltas: meta.graph_deltas,
     })
 }
 
@@ -162,20 +187,22 @@ where
 /// The leaf *encoding* is identical to [`update_branch`] — only when bytes are
 /// released differs — so the resulting branch/root CIDs are bit-identical.
 #[allow(clippy::too_many_arguments)]
-pub fn update_branch_streaming<F, G, S>(
+pub fn update_branch_streaming<B, F, G, S>(
     existing_branch_bytes: &[u8],
     novelty: &[RunRecordV2],
     novelty_ops: &[u8],
     superseded: &[RunRecordV2],
     superseded_ops: &[u8],
+    erase: &[RunRecordV2],
     config: &BranchUpdateConfig,
     fetch_leaf: &F,
     fetch_sidecar: &G,
     sink: &mut S,
 ) -> io::Result<BranchUpdateMeta>
 where
-    F: Fn(&ContentId) -> io::Result<Vec<u8>>,
-    G: Fn(&ContentId) -> io::Result<Option<Vec<u8>>>,
+    B: AsRef<[u8]> + Send,
+    F: Fn(&ContentId) -> io::Result<B>,
+    G: Fn(&ContentId) -> io::Result<Option<B>>,
     S: FnMut(NewLeafBlob) -> io::Result<()>,
 {
     let order = config.order;
@@ -196,6 +223,7 @@ where
         novelty_ops,
         superseded,
         superseded_ops,
+        erase,
         &manifest,
         cmp,
     )?;
@@ -207,7 +235,7 @@ where
     // we run the byte-identical serial loop. Either path produces leaf_entries /
     // replaced-CID lists / sink emissions in ascending manifest index, so the
     // assembled branch bytes (and CID) are bit-identical to the serial version.
-    let touched_count = leaf_slices.iter().filter(|s| !s.novelty.is_empty()).count();
+    let touched_count = leaf_slices.iter().filter(|s| s.touched()).count();
     let ncpu = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -235,28 +263,59 @@ fn slice_streams_to_leaves<'a>(
     novelty_ops: &'a [u8],
     superseded: &'a [RunRecordV2],
     superseded_ops: &'a [u8],
+    erase: &'a [RunRecordV2],
     manifest: &BranchManifest,
     cmp: fn(&RunRecordV2, &RunRecordV2) -> std::cmp::Ordering,
 ) -> io::Result<Vec<StreamSlices<'a>>> {
     let novelty_slices = slice_novelty_to_leaves(novelty, novelty_ops, manifest, cmp)?;
     let superseded_slices = slice_novelty_to_leaves(superseded, superseded_ops, manifest, cmp)?;
+    let erase_slices = slice_keys_to_leaves(erase, manifest, cmp);
     Ok(novelty_slices
         .into_iter()
         .zip(superseded_slices)
-        .map(|((novelty, novelty_ops), (superseded, superseded_ops))| {
-            debug_assert!(
-                !novelty.is_empty() || superseded.is_empty(),
-                "a leaf without novelty cannot hold superseded events: every \
+        .zip(erase_slices)
+        .map(
+            |(((novelty, novelty_ops), (superseded, superseded_ops)), erase)| {
+                debug_assert!(
+                    !novelty.is_empty() || superseded.is_empty(),
+                    "a leaf without novelty cannot hold superseded events: every \
                      superseded identity routes with its winner"
-            );
-            StreamSlices {
-                novelty,
-                novelty_ops,
-                superseded,
-                superseded_ops,
-            }
-        })
+                );
+                StreamSlices {
+                    novelty,
+                    novelty_ops,
+                    superseded,
+                    superseded_ops,
+                    erase,
+                }
+            },
+        )
         .collect())
+}
+
+/// Slice keys alone to leaves, by the boundaries [`slice_novelty_to_leaves`]
+/// uses.
+fn slice_keys_to_leaves<'a>(
+    keys: &'a [RunRecordV2],
+    manifest: &BranchManifest,
+    cmp: fn(&RunRecordV2, &RunRecordV2) -> std::cmp::Ordering,
+) -> Vec<&'a [RunRecordV2]> {
+    let n_leaves = manifest.leaves.len();
+    let mut result = Vec::with_capacity(n_leaves);
+    let mut remaining = keys;
+    for i in 0..n_leaves {
+        if i + 1 < n_leaves {
+            let next_first = &manifest.leaves[i + 1].first_key;
+            let split =
+                remaining.partition_point(|rec| cmp(rec, next_first) == std::cmp::Ordering::Less);
+            let (this, rest) = remaining.split_at(split);
+            result.push(this);
+            remaining = rest;
+        } else {
+            result.push(remaining);
+        }
+    }
+    result
 }
 
 /// Which per-leaf CoW drain to run. Split out so tests can force either path and
@@ -271,7 +330,7 @@ enum DrainMode {
 /// shared `BranchAcc` in ascending manifest index, so the branch bytes/CID are
 /// independent of the mode.
 #[allow(clippy::too_many_arguments)]
-fn drain_branch<F, G, S>(
+fn drain_branch<B, F, G, S>(
     manifest: &BranchManifest,
     leaf_slices: &[StreamSlices<'_>],
     config: &BranchUpdateConfig,
@@ -281,8 +340,9 @@ fn drain_branch<F, G, S>(
     sink: &mut S,
 ) -> io::Result<BranchUpdateMeta>
 where
-    F: Fn(&ContentId) -> io::Result<Vec<u8>>,
-    G: Fn(&ContentId) -> io::Result<Option<Vec<u8>>>,
+    B: AsRef<[u8]> + Send,
+    F: Fn(&ContentId) -> io::Result<B>,
+    G: Fn(&ContentId) -> io::Result<Option<B>>,
     S: FnMut(NewLeafBlob) -> io::Result<()>,
 {
     let mut acc = BranchAcc::with_capacity(manifest.leaves.len() + 4, config.collect_matched);
@@ -316,6 +376,7 @@ where
         new_leaf_count,
         collect_matched: _,
         matched,
+        graph_deltas,
     } = acc;
 
     let branch_bytes = build_branch_bytes(config.order, config.g_id, &leaf_entries);
@@ -329,6 +390,7 @@ where
         branch_cid,
         new_leaf_count,
         matched,
+        graph_deltas,
     })
 }
 
@@ -348,6 +410,7 @@ struct BranchAcc {
     /// `matched`; otherwise they are dropped at drain time.
     collect_matched: bool,
     matched: Vec<RunRecordV2>,
+    graph_deltas: GraphDeltas,
 }
 
 impl BranchAcc {
@@ -359,6 +422,7 @@ impl BranchAcc {
             new_leaf_count: 0,
             collect_matched,
             matched: Vec::new(),
+            graph_deltas: GraphDeltas::new(),
         }
     }
 }
@@ -387,7 +451,7 @@ fn make_leaf_update_input<'a>(
     leaf_bytes: &'a [u8],
     sidecar_bytes: Option<&'a [u8]>,
     slices: StreamSlices<'a>,
-    config: &BranchUpdateConfig,
+    config: &'a BranchUpdateConfig,
 ) -> io::Result<LeafUpdateInput<'a>> {
     let existing_header = decode_leaf_header_v3(leaf_bytes)?;
     let estimated_rows = (existing_header.total_rows as usize).saturating_add(slices.novelty.len());
@@ -415,6 +479,12 @@ fn make_leaf_update_input<'a>(
         leaflet_target_rows: config.leaflet_target_rows,
         leaf_target_rows,
         sidecar_bytes,
+        history_drop: config.history_drop.clone(),
+        rewrite_history: !slices.erase.is_empty(),
+        pool: PoolMerge {
+            purge: &config.pool.purge,
+            tally: config.pool.tally,
+        },
     })
 }
 
@@ -438,6 +508,11 @@ where
     }
     if acc.collect_matched {
         acc.matched.extend(output.matched);
+    }
+    for (g, d) in output.graph_deltas {
+        let total = acc.graph_deltas.entry(g).or_default();
+        total.rows += d.rows;
+        total.history += d.history;
     }
 
     for mut new_leaf in output.leaves {
@@ -463,7 +538,7 @@ where
 /// Serial per-leaf CoW: the original loop. Untouched leaves carry forward; touched
 /// leaves are fetched, updated, and drained in manifest order.
 #[allow(clippy::too_many_arguments)]
-fn update_branch_serial<F, G, S>(
+fn update_branch_serial<B, F, G, S>(
     manifest: &BranchManifest,
     leaf_slices: &[StreamSlices<'_>],
     config: &BranchUpdateConfig,
@@ -473,13 +548,14 @@ fn update_branch_serial<F, G, S>(
     sink: &mut S,
 ) -> io::Result<()>
 where
-    F: Fn(&ContentId) -> io::Result<Vec<u8>>,
-    G: Fn(&ContentId) -> io::Result<Option<Vec<u8>>>,
+    B: AsRef<[u8]> + Send,
+    F: Fn(&ContentId) -> io::Result<B>,
+    G: Fn(&ContentId) -> io::Result<Option<B>>,
     S: FnMut(NewLeafBlob) -> io::Result<()>,
 {
     for (i, slices) in leaf_slices.iter().enumerate() {
         let existing = &manifest.leaves[i];
-        if slices.novelty.is_empty() {
+        if !slices.touched() {
             acc.leaf_entries.push(existing.clone());
             continue;
         }
@@ -489,7 +565,12 @@ where
             Some(cid) => fetch_sidecar(cid)?,
             None => None,
         };
-        let input = make_leaf_update_input(&leaf_bytes, sidecar_bytes.as_deref(), *slices, config)?;
+        let input = make_leaf_update_input(
+            leaf_bytes.as_ref(),
+            sidecar_bytes.as_ref().map(AsRef::as_ref),
+            *slices,
+            config,
+        )?;
         let output = update_leaf(&input)?;
         drain_touched_output(config.order, existing, output, acc, sink)?;
     }
@@ -499,10 +580,10 @@ where
 /// A touched-leaf work unit: owns the prefetched leaf/sidecar bytes so the rayon
 /// closure can build a `LeafUpdateInput` over read-only data and call `update_leaf`
 /// off-thread. `manifest_index` keeps the result reassemblable in branch order.
-struct LeafWorkUnit<'a> {
+struct LeafWorkUnit<'a, B> {
     manifest_index: usize,
-    leaf_bytes: Vec<u8>,
-    sidecar_bytes: Option<Vec<u8>>,
+    leaf_bytes: B,
+    sidecar_bytes: Option<B>,
     slices: StreamSlices<'a>,
 }
 
@@ -524,7 +605,7 @@ struct LeafWorkUnit<'a> {
 ///   to available_parallelism and shared across all branch tasks, so the four
 ///   concurrent Phase 2 tasks cannot collectively exceed ~ncpu busy threads.
 #[allow(clippy::too_many_arguments)]
-fn update_branch_parallel<F, G, S>(
+fn update_branch_parallel<B, F, G, S>(
     manifest: &BranchManifest,
     leaf_slices: &[StreamSlices<'_>],
     config: &BranchUpdateConfig,
@@ -535,8 +616,9 @@ fn update_branch_parallel<F, G, S>(
     sink: &mut S,
 ) -> io::Result<()>
 where
-    F: Fn(&ContentId) -> io::Result<Vec<u8>>,
-    G: Fn(&ContentId) -> io::Result<Option<Vec<u8>>>,
+    B: AsRef<[u8]> + Send,
+    F: Fn(&ContentId) -> io::Result<B>,
+    G: Fn(&ContentId) -> io::Result<Option<B>>,
     S: FnMut(NewLeafBlob) -> io::Result<()>,
 {
     let window = window.max(1);
@@ -551,13 +633,13 @@ where
         // for each touched leaf in this window. Fetches read the in-memory maps
         // only. Untouched leaves are handled in the post-pass to keep a single
         // ascending push order.
-        let mut units: Vec<LeafWorkUnit<'_>> = Vec::with_capacity(window_end - i);
+        let mut units: Vec<LeafWorkUnit<'_, B>> = Vec::with_capacity(window_end - i);
         for (offset, (slices, existing)) in leaf_slices[i..window_end]
             .iter()
             .zip(&manifest.leaves[i..window_end])
             .enumerate()
         {
-            if slices.novelty.is_empty() {
+            if !slices.touched() {
                 continue;
             }
             let leaf_bytes = fetch_leaf(&existing.leaf_cid)?;
@@ -581,8 +663,8 @@ where
             .map(|unit| {
                 let _guard = span.enter();
                 let input = make_leaf_update_input(
-                    &unit.leaf_bytes,
-                    unit.sidecar_bytes.as_deref(),
+                    unit.leaf_bytes.as_ref(),
+                    unit.sidecar_bytes.as_ref().map(AsRef::as_ref),
                     unit.slices,
                     config,
                 )?;
@@ -630,14 +712,16 @@ pub fn touched_leaf_refs(
     existing_branch_bytes: &[u8],
     novelty: &[RunRecordV2],
     novelty_ops: &[u8],
+    erase: &[RunRecordV2],
     order: RunSortOrder,
 ) -> io::Result<Vec<(ContentId, Option<ContentId>)>> {
     let manifest = read_branch_from_bytes(existing_branch_bytes)?;
     let cmp = cmp_v2_for_order(order);
     let slices = slice_novelty_to_leaves(novelty, novelty_ops, &manifest, cmp)?;
+    let erase_slices = slice_keys_to_leaves(erase, &manifest, cmp);
     let mut refs = Vec::new();
-    for (i, (nov_slice, _ops)) in slices.iter().enumerate() {
-        if !nov_slice.is_empty() {
+    for (i, ((nov_slice, _ops), erase)) in slices.iter().zip(&erase_slices).enumerate() {
+        if !nov_slice.is_empty() || !erase.is_empty() {
             let leaf = &manifest.leaves[i];
             refs.push((leaf.leaf_cid.clone(), leaf.sidecar_cid.clone()));
         }
@@ -708,7 +792,7 @@ fn slice_novelty_to_leaves<'a>(
 
 fn compute_branch_cid(bytes: &[u8]) -> ContentId {
     let hex_digest = fluree_db_core::sha256_hex(bytes);
-    ContentId::from_hex_digest(
+    ContentId::from_address_digest(
         fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
         &hex_digest,
     )
@@ -724,7 +808,7 @@ mod parity_tests {
     use fluree_db_core::value_id::ObjKey;
     use std::collections::HashMap;
 
-    const OI_NONE: u32 = u32::MAX;
+    const OI_NONE: u64 = fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 
     fn rec(s_id: u64, p_id: u32, val: i64, t: u32) -> RunRecordV2 {
         RunRecordV2 {
@@ -751,7 +835,7 @@ mod parity_tests {
     ) -> (BranchUpdateMeta, Vec<NewLeafBlob>) {
         let manifest = read_branch_from_bytes(branch_bytes).unwrap();
         let cmp = cmp_v2_for_order(config.order);
-        let slices = slice_streams_to_leaves(novelty, ops, &[], &[], &manifest, cmp).unwrap();
+        let slices = slice_streams_to_leaves(novelty, ops, &[], &[], &[], &manifest, cmp).unwrap();
         let mut blobs: Vec<NewLeafBlob> = Vec::new();
         let meta = drain_branch(
             &manifest,
@@ -824,12 +908,14 @@ mod parity_tests {
         assert!(novelty.len() >= PARALLEL_BRANCH_MIN_TOUCHED_LEAVES);
 
         let config = BranchUpdateConfig {
+            pool: Default::default(),
             order: RunSortOrder::Spot,
             g_id: 0,
             zstd_level: 1,
             leaflet_target_rows: 50,
             leaf_target_rows: 200,
             collect_matched: false,
+            history_drop: None,
         };
 
         let (serial_meta, serial_blobs) = run_mode(
@@ -924,12 +1010,14 @@ mod parity_tests {
             ops.push(1u8);
         }
         let config = BranchUpdateConfig {
+            pool: Default::default(),
             order: RunSortOrder::Spot,
             g_id: 0,
             zstd_level: 1,
             leaflet_target_rows: 50,
             leaf_target_rows: 200,
             collect_matched: false,
+            history_drop: None,
         };
 
         let serial = run_mode(

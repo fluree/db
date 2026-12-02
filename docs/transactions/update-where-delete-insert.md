@@ -10,6 +10,13 @@ The WHERE/DELETE/INSERT pattern has three clauses:
 2. **DELETE**: Triples to retract (using variables from WHERE)
 3. **INSERT**: Triples to assert (using variables from WHERE)
 
+The JSON-LD update accepts `@context`, `ledger`, `graph`, `from`, `fromNamed`
+(also spelled `from-named`), `where`, `values`, `delete`, `insert`, `txn-meta`,
+and `opts` at the top level. An unknown key returns HTTP 400 before the update
+commits. To limit how many matches an update changes, put `limit` inside a
+`["query", …]` subquery in `where`. Use `orderBy` there to choose which
+matches to change.
+
 ```json
 {
   "@context": {
@@ -39,6 +46,14 @@ a different pattern) retracts nothing, and cannot cancel an INSERT of the same
 triple: `DELETE { x } INSERT { x } WHERE {}` inserts `x` when it is absent.
 See [Retraction Semantics](retractions.md#retraction-semantics).
 
+In DELETE and INSERT, a value that starts with `?` is a variable when WHERE or
+`values` mentions it, and otherwise the string itself: `"ex:note": "?hello"`
+writes the string `?hello` unless WHERE binds `?hello`. A node, property, type
+or graph that starts with `?` is a variable that WHERE or `values` must
+mention, since an IRI cannot start with `?`; one they never mention is refused
+rather than silently writing nothing. In an insert or upsert, which has no
+WHERE, every value is the string written.
+
 ## WHERE clause capabilities
 
 The update transaction `where` clause uses the **same pattern grammar as JSON-LD queries**, so you can use rich patterns like OPTIONAL, UNION, FILTER, VALUES, and subqueries.
@@ -64,6 +79,8 @@ Expression format for `filter`/`bind` supports either:
 
 - **Data expressions** like `["+", "?x", 1]`, `["and", [">=", "?age", 18], ["=", "?status", "pending"]]`
 - **S-expressions** like `"(+ ?x 1)"`
+
+**Reasoning:** a write does not evaluate reasoning. An update's `where` matches stored facts only, never facts that RDFS, OWL or datalog rules derive at query time. The reasoning keys a query accepts (`reasoning`, `rules`, `ontology`, `reasoningBudget`, `reasoningTime`, `reasoningFreshness`) are refused with a `400` rather than ignored: at the top level of an update, and in `opts` on any write (update, insert, upsert). Any value is refused, `"reasoning": "none"` included. A SPARQL update likewise refuses the `reasoning*` pragmas, whatever their value.
 
 ## Graph scoping (named graphs)
 
@@ -759,7 +776,7 @@ Good:
 }
 ```
 
-Bad (deletes all ages):
+Bad (`?age` is not in WHERE, so it is the string `"?age"`, which matches nothing):
 ```json
 {
   "where": [{ "@id": "ex:alice", "schema:age": "?oldAge" }],

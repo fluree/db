@@ -102,7 +102,7 @@ const WALK_ROWS_PER_DRIVING_ROW: usize = 16;
 const MAX_WALKS_PER_CONDITION: usize = 4;
 
 fn walkable_numeric(o_type: OType) -> bool {
-    o_type.is_numeric() || o_type == OType::NUM_BIG_OVERFLOW
+    o_type.is_numeric() || o_type.is_num_big()
 }
 
 fn walk_row_floor() -> usize {
@@ -200,7 +200,9 @@ impl Envelope {
 
 /// A value of the probed predicate as the semi-join keeps it: inline numerics
 /// stay raw so the row check is a comparison, anything else keeps its binding
-/// for the expression path.
+/// for the expression path. An `xsd:float` is stored as the double nearest
+/// its shortest decimal form but compares widened from single precision, so
+/// it takes the expression path too.
 #[derive(Clone, Debug)]
 enum WalkValue {
     Int(i64),
@@ -214,7 +216,14 @@ impl WalkValue {
             Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_INT.as_u8() => {
                 WalkValue::Int(ObjKey::from_u64(*o_key).decode_i64())
             }
-            Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_F64.as_u8() => {
+            Binding::EncodedLit {
+                o_kind,
+                o_key,
+                dt_id,
+                ..
+            } if *o_kind == ObjKind::NUM_F64.as_u8()
+                && *dt_id != fluree_db_core::ids::DatatypeDictId::FLOAT.as_u16() =>
+            {
                 WalkValue::Float(ObjKey::from_u64(*o_key).decode_f64())
             }
             Binding::Lit {
@@ -223,8 +232,9 @@ impl WalkValue {
             } => WalkValue::Int(*n),
             Binding::Lit {
                 val: FlakeValue::Double(d),
+                dtc,
                 ..
-            } => WalkValue::Float(*d),
+            } if !crate::eval::is_xsd_float(dtc) => WalkValue::Float(*d),
             other => WalkValue::Other(Box::new(other.clone())),
         }
     }
@@ -236,6 +246,13 @@ impl WalkValue {
             WalkValue::Other(_) => None,
         }
     }
+}
+
+/// What a batch's subject probe returned: the subjects with a value inside
+/// the batch's one window, or every probed value for the rows to check.
+enum Probed {
+    Subjects(Vec<u64>),
+    Values(ValueIndex),
 }
 
 /// Values of one condition's predicate for a set of subjects, in one flat
@@ -411,7 +428,8 @@ pub struct RangeSemiJoinOperator {
     indexes: Vec<Option<RangeIndex>>,
     /// Per condition: the walk capped out or declined once, so later batches
     /// go straight to probes instead of re-walking an envelope that only grows
-    /// (the decline conditions hold for the whole query).
+    /// (the decline conditions hold for the whole query). Its index is dropped
+    /// at the same time: a condition with walking off has none.
     walk_off: Vec<bool>,
     walk_attempts: Vec<usize>,
     fallback_batches: usize,
@@ -635,6 +653,7 @@ impl RangeSemiJoinOperator {
             || ctx.is_history_range()
             || !ctx.overlay_free_single_graph()
             || ctx.to_t < store.max_t()
+            || store.is_pooled(ctx.binary_g_id)
         {
             return Ok(WalkOutcome::Declined);
         }
@@ -679,7 +698,7 @@ impl RangeSemiJoinOperator {
         for leaf_entry in leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id) {
             ctx.check_cancelled()?;
             let leaf = prepare_leaf_for_scan(store, leaf_entry, false)?;
-            for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+            for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
                 if entry.row_count == 0 || entry.p_const.is_some_and(|p| p != p_id) {
                     continue;
                 }
@@ -691,18 +710,30 @@ impl RangeSemiJoinOperator {
                         if !walkable_numeric(o_type) {
                             continue;
                         }
-                        match key_bounds(envelope, o_type.decode_kind()) {
-                            Some((lo, hi)) => {
-                                let first =
-                                    read_ordered_key_v2(RunSortOrder::Post, &entry.first_key).o_key;
-                                let last =
-                                    read_ordered_key_v2(RunSortOrder::Post, &entry.last_key).o_key;
-                                if last < lo || first > hi {
-                                    continue;
+                        // A float's key orders its stored double, not the
+                        // single-precision value a FILTER compares, so its
+                        // rows are checked one by one, as a mixed leaflet's.
+                        if o_type == OType::XSD_FLOAT {
+                            None
+                        } else {
+                            match key_bounds(envelope, o_type.decode_kind()) {
+                                Some((lo, hi)) => {
+                                    // The routing keys bound the rows, but history
+                                    // can widen them into another o_type, whose
+                                    // o_key does not compare with `lo`/`hi`.
+                                    let bounds = crate::join::post_o_key_bounds(
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.first_key),
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.last_key),
+                                        (p_id, ot),
+                                    );
+                                    match bounds {
+                                        Some((first, last)) if last >= lo && first <= hi => {}
+                                        _ => continue,
+                                    }
+                                    Some((ot, lo, hi))
                                 }
-                                Some((ot, lo, hi))
+                                None => None,
                             }
-                            None => None,
                         }
                     }
                     _ => None,
@@ -799,7 +830,9 @@ impl RangeSemiJoinOperator {
                         }
                         let value = match val {
                             FlakeValue::Long(n) => WalkValue::Int(n),
-                            FlakeValue::Double(d) => WalkValue::Float(d),
+                            FlakeValue::Double(d) if OType::from_u16(ot) != OType::XSD_FLOAT => {
+                                WalkValue::Float(d)
+                            }
                             other => WalkValue::Other(Box::new(materialized_object_binding(
                                 store, ot, p_id, other, None, None,
                             ))),
@@ -847,7 +880,16 @@ impl RangeSemiJoinOperator {
             }
             _ => ProbeLanePlan::Decline,
         };
-        let mut probed: Option<ValueIndex> = None;
+        // One numeric window for the whole batch (BSBM Q5's anchor bounds
+        // every row alike): the probe compares each value against it and
+        // returns only the subjects with a value inside, no values. Its bound
+        // check is the one `value_passes` makes on a numeric value, and a
+        // non-numeric value fails it as the filter's type error does.
+        let batch_bounds = match distinct {
+            [only] if only.numeric => Some(&only.exact),
+            _ => None,
+        };
+        let mut probed: Option<Probed> = None;
         if let (Some(store), Some(pred_sid), false) =
             (&store, &pred_sid, matches!(lane, ProbeLanePlan::Decline))
         {
@@ -873,23 +915,30 @@ impl RangeSemiJoinOperator {
                 &SubjectProbeParams {
                     pred_sid,
                     subject_ids: &subject_ids,
-                    object_bounds: None,
+                    object_bounds: batch_bounds,
                     bound_object: None,
-                    emit_object: true,
+                    emit_object: batch_bounds.is_none(),
                     dict_overlay: dict_overlay.as_ref(),
                 },
                 probe_ops.as_mut(),
             )?;
-            let mut values = ValueIndex::with_capacity(matches.len());
-            for m in &matches {
-                if let Some(object) = &m.object {
-                    values.push(
-                        GroupKeyOwned::Sid(m.subject_id),
-                        WalkValue::from_binding(object),
-                    );
+            probed = Some(if batch_bounds.is_some() {
+                let mut subjects: Vec<u64> = matches.iter().map(|m| m.subject_id).collect();
+                subjects.sort_unstable();
+                subjects.dedup();
+                Probed::Subjects(subjects)
+            } else {
+                let mut values = ValueIndex::with_capacity(matches.len());
+                for m in &matches {
+                    if let Some(object) = &m.object {
+                        values.push(
+                            GroupKeyOwned::Sid(m.subject_id),
+                            WalkValue::from_binding(object),
+                        );
+                    }
                 }
-            }
-            probed = Some(values);
+                Probed::Values(values)
+            });
         }
 
         let mut fallback_rows = Vec::new();
@@ -902,7 +951,10 @@ impl RangeSemiJoinOperator {
                 continue;
             };
             let passes = match (batch.get(row, self.subject_var), &probed) {
-                (Some(Binding::EncodedSid { s_id, .. }), Some(values)) => {
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Subjects(subjects))) => {
+                    subjects.binary_search(s_id).is_ok()
+                }
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Values(values))) => {
                     let mut any = false;
                     for value in values.values_of(&GroupKeyOwned::Sid(*s_id)) {
                         if self.value_passes(c, interval, batch, row, value, ctx)? {
@@ -982,13 +1034,16 @@ impl RangeSemiJoinOperator {
             Pattern::Triple(cond.probe(self.subject_var)),
             Pattern::Filter(cond.filter.clone()),
         ];
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &patterns,
-            None,
-            Some(&[row_var]),
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &patterns,
+                None,
+                Some(&[row_var]),
+                &self.planning,
+            )?,
+            0,
+        );
         for row in rows {
             keep[*row] = false;
         }
@@ -1054,6 +1109,14 @@ fn decoded_binding(
 impl Operator for RangeSemiJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.input())]
+    }
+
+    /// The child, while no dedup stage built at `open()` holds it.
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match self.fallback_dedup {
+            Some(_) => Vec::new(),
+            None => self.child.iter_mut().collect(),
+        }
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -1162,46 +1225,42 @@ impl Operator for RangeSemiJoinOperator {
 
             let mut keep = vec![true; batch.len()];
             for c in 0..self.conditions.len() {
-                // Per-row intervals and the batch envelope they union to.
+                // Per-row intervals, as indexes into `distinct`. Every interval
+                // there belongs to a row still kept.
                 let mut intervals: Vec<Option<u32>> = Vec::with_capacity(batch.len());
                 let mut distinct: Vec<RowInterval> = Vec::new();
-                let mut batch_envelope: Option<Envelope> = None;
-                let mut all_numeric = true;
                 let mut memo = None;
                 for (row, keep_row) in keep.iter_mut().enumerate() {
-                    if !*keep_row {
-                        intervals.push(None);
-                        continue;
-                    }
-                    let interval = self.row_interval(c, &batch, row, ctx, &mut memo, &mut distinct);
-                    match interval {
-                        None => *keep_row = false,
-                        Some(idx) => {
-                            let RowInterval {
-                                numeric, envelope, ..
-                            } = &distinct[idx as usize];
-                            all_numeric &= *numeric;
-                            batch_envelope = Some(match batch_envelope {
-                                None => envelope.clone(),
-                                Some(current) => current.union(envelope),
-                            });
-                        }
+                    let interval = if *keep_row {
+                        self.row_interval(c, &batch, row, ctx, &mut memo, &mut distinct)
+                    } else {
+                        None
+                    };
+                    if interval.is_none() {
+                        *keep_row = false;
                     }
                     intervals.push(interval);
                 }
-                let Some(batch_envelope) = batch_envelope else {
+                if distinct.is_empty() {
                     continue;
-                };
+                }
 
-                // A non-numeric bound has no key range and its rows are not
-                // in a walked index: this batch goes to probes, the index
-                // stays for later numeric batches.
+                // Once walking is off there is no index, so the batch goes to
+                // probes and its envelope has no use. A non-numeric bound has
+                // no key range and its rows are not in a walked index: this
+                // batch goes to probes, the index stays for later numeric
+                // batches.
                 let mut use_index = false;
-                if all_numeric {
+                if !self.walk_off[c] && distinct.iter().all(|interval| interval.numeric) {
+                    let batch_envelope = distinct[1..]
+                        .iter()
+                        .fold(distinct[0].envelope.clone(), |envelope, interval| {
+                            envelope.union(&interval.envelope)
+                        });
                     let covered = self.indexes[c]
                         .as_ref()
                         .is_some_and(|index| index.envelope.covers(&batch_envelope));
-                    if !covered && !self.walk_off[c] {
+                    if !covered {
                         let target = match &self.indexes[c] {
                             Some(index) => index.envelope.union(&batch_envelope),
                             None => batch_envelope.clone(),

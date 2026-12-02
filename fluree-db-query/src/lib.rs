@@ -22,7 +22,7 @@
 
 pub mod aggregate;
 pub(crate) mod aggregate_complement_fold;
-pub mod annotation_edge_probe;
+pub mod analyze;
 pub mod binary_history;
 pub mod binary_range;
 pub mod binary_scan;
@@ -49,6 +49,7 @@ pub(crate) mod fast_count;
 pub(crate) mod fast_exists_join_count_distinct_object;
 pub(crate) mod fast_group_count_firsts;
 pub(crate) mod fast_label_regex_type;
+pub(crate) mod fast_lead_walk;
 pub(crate) mod fast_min_max_string;
 pub(crate) mod fast_path_common;
 pub mod fast_path_outcome;
@@ -95,6 +96,7 @@ pub mod policy;
 pub mod project;
 pub mod property_join;
 pub mod property_path;
+pub mod quad_block;
 pub mod r2rml;
 pub mod range_semijoin;
 pub mod reasoning;
@@ -114,9 +116,11 @@ pub(crate) mod sid_iri;
 pub mod sort;
 pub mod sparql_results;
 pub(crate) mod stats_cache;
+pub use stats_cache::value_counts_for_root;
 pub mod stats_query;
 pub mod subquery;
 pub mod temporal_mode;
+pub mod term_components;
 pub mod union;
 pub(crate) mod union_fact;
 pub mod union_group_count;
@@ -128,7 +132,7 @@ pub mod vector;
 // Re-exports
 pub use aggregate::AggregateOperator;
 pub use binary_history::BinaryHistoryScanOperator;
-pub use binary_range::BinaryRangeProvider;
+pub use binary_range::{BinaryRangeProvider, IndexAttachments};
 pub use binary_scan::BinaryScanOperator;
 pub use bind::BindOperator;
 pub use binding::{
@@ -140,13 +144,15 @@ pub use dataset_operator::{DatasetBuilder, DatasetOperator, ScanDatasetBuilder};
 pub use distinct::DistinctOperator;
 pub use error::{QueryError, Result};
 pub use execute::{
-    build_operator_tree, execute, expand_edge_annotation_patterns, fast_paths_disabled,
-    run_operator, set_fast_paths_disabled, ContextConfig, ExecutableQuery,
+    build_operator_tree, execute, expand_edge_annotation_patterns,
+    expand_edge_annotation_patterns_for, fast_paths_disabled, root_row_goal, run_operator,
+    set_fast_paths_disabled, ContextConfig, ExecutableQuery,
 };
 pub use exists::ExistsOperator;
 pub use explain::{
-    explain_execution_hints, explain_patterns, ExecutionStrategyHint, ExplainPlan, FallbackReason,
-    OptimizationStatus, PatternDisplay, SelectivityInputs,
+    explain_execution_hints, explain_execution_hints_for_goal, explain_patterns,
+    explain_patterns_for_goal, explain_patterns_of_group, ExecutionStrategyHint, ExplainPlan,
+    FallbackReason, OptimizationStatus, PatternDisplay, SelectivityInputs,
 };
 pub use filter::FilterOperator;
 pub use geo_rewrite::rewrite_geo_patterns;
@@ -169,8 +175,8 @@ pub use operator::{BoxedOperator, Operator, OperatorState};
 pub use optional::OptionalOperator;
 pub use plan_node::{PlanEdge, PlanEdgeRel, PlanNode};
 pub use planner::{
-    extract_object_bounds_for_var, extract_range_constraints, is_property_join, PatternType,
-    RangeConstraint, RangeValue,
+    extract_object_bounds_for_var, extract_range_constraints, is_property_join,
+    seed_look_ahead_group, PatternType, RangeConstraint, RangeValue,
 };
 pub use policy::{QueryPolicyEnforcer, QueryPolicyExecutor};
 pub use project::ProjectOperator;
@@ -207,6 +213,18 @@ use execute::build_where_operators_seeded;
 pub fn planner_stats_view(db: GraphDbRef<'_>) -> Option<Arc<fluree_db_core::StatsView>> {
     let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
     stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), false)
+}
+
+/// The planner stats a query over `db` plans from, as execution reads them:
+/// the cached view with `allow_semantic_elision` as the query's planning
+/// context carries it. EXPLAIN plans from this so its orders are the ones
+/// that run.
+pub fn query_planner_stats_view(
+    db: GraphDbRef<'_>,
+    allow_semantic_elision: bool,
+) -> Option<Arc<fluree_db_core::StatsView>> {
+    let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
+    stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), allow_semantic_elision)
 }
 use fluree_db_core::GraphDbRef;
 use std::sync::Arc;
@@ -378,6 +396,24 @@ pub async fn execute_where_streaming<'a>(
             },
         });
     }
+
+    // A `p/rdf:rest*/rdf:first` walk reads lists as RDF cells, as a query's
+    // does (`crate::list_view::rewrite_list_walks`), unless the caller read
+    // every list so (`crate::list_view::rewrite_patterns`).
+    let walked;
+    let walks = list_view::has_list_walk(patterns) && !list_view::has_list_view(patterns);
+    let patterns = match walks {
+        true => match list_view::view_for(db.snapshot, db.overlay, None)? {
+            Some(view) => {
+                walked = list_view::rewrite_list_walks(patterns.to_vec(), &view, &|iri| {
+                    db.snapshot.encode_iri(iri)
+                });
+                &walked[..]
+            }
+            None => patterns,
+        },
+        false => patterns,
+    };
 
     // Plan with the same cached stats view the read path uses — without it,
     // `reorder_patterns` falls back to default selectivities, where a bound-

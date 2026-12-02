@@ -308,13 +308,15 @@ fn read_configured_storage_path(config_dir: &Path) -> Option<String> {
     }
 }
 
-/// Indexing thresholds read from the config file.
+/// Indexing settings read from the config file.
 pub struct IndexingThresholds {
     pub reindex_min_bytes: Option<usize>,
     pub reindex_max_bytes: Option<usize>,
+    /// `index_staging_dir`: where index builds and imports stage.
+    pub index_staging_dir: Option<PathBuf>,
 }
 
-/// Read `[server.indexing]` thresholds from the config file.
+/// Read `[server.indexing]` settings from the config file.
 ///
 /// Returns `None` values for fields that are absent or commented-out;
 /// callers fall back to compiled defaults.
@@ -322,6 +324,7 @@ pub fn read_indexing_thresholds(config_dir: &Path) -> IndexingThresholds {
     let empty = IndexingThresholds {
         reindex_min_bytes: None,
         reindex_max_bytes: None,
+        index_staging_dir: None,
     };
 
     let Some((path, format)) = detect_config_file(config_dir) else {
@@ -347,6 +350,10 @@ pub fn read_indexing_thresholds(config_dir: &Path) -> IndexingThresholds {
                     .and_then(|i| i.get("reindex_max_bytes"))
                     .and_then(toml::Value::as_integer)
                     .map(|v| v as usize),
+                index_staging_dir: indexing
+                    .and_then(|i| i.get("index_staging_dir"))
+                    .and_then(toml::Value::as_str)
+                    .map(PathBuf::from),
             }
         }
         ConfigFileFormat::JsonLd => {
@@ -364,6 +371,10 @@ pub fn read_indexing_thresholds(config_dir: &Path) -> IndexingThresholds {
                     .and_then(|i| i.get("reindex_max_bytes"))
                     .and_then(serde_json::Value::as_u64)
                     .map(|v| v as usize),
+                index_staging_dir: indexing
+                    .and_then(|i| i.get("index_staging_dir"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from),
             }
         }
     }
@@ -464,7 +475,7 @@ pub fn prefixes_to_context(fluree_dir: &Path) -> serde_json::Value {
     serde_json::Value::Object(
         prefixes
             .into_iter()
-            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .map(|(k, v)| (k, fluree_graph_json_ld::context::prefix_definition(&v)))
             .collect(),
     )
 }
@@ -528,6 +539,8 @@ struct RemoteConfigToml {
     #[serde(default)]
     auth: RemoteAuth,
     fetch_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    erasure_authority: bool,
 }
 
 impl From<RemoteConfig> for RemoteConfigToml {
@@ -537,6 +550,7 @@ impl From<RemoteConfig> for RemoteConfigToml {
             endpoint: c.endpoint,
             auth: c.auth,
             fetch_interval_secs: c.fetch_interval_secs,
+            erasure_authority: c.erasure_authority,
         }
     }
 }
@@ -548,6 +562,7 @@ impl From<RemoteConfigToml> for RemoteConfig {
             endpoint: c.endpoint,
             auth: c.auth,
             fetch_interval_secs: c.fetch_interval_secs,
+            erasure_authority: c.erasure_authority,
         }
     }
 }
@@ -742,6 +757,9 @@ impl TomlSyncConfigStore {
 
             if let Some(interval) = remote.fetch_interval_secs {
                 table.insert("fetch_interval_secs", Value::from(interval as i64).into());
+            }
+            if remote.erasure_authority {
+                table.insert("erasure_authority", Value::from(true).into());
             }
 
             remotes_aot.push(table);
@@ -969,6 +987,33 @@ mod tests {
         std::env::remove_var(key);
     }
 
+    /// The CLI reads the staging directory from the section the server reads
+    /// it from, in either config format.
+    #[test]
+    fn the_index_staging_dir_is_read_from_server_indexing() {
+        let toml_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            toml_dir.path().join("config.toml"),
+            "[server.indexing]\nindex_staging_dir = \"/from/toml\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_indexing_thresholds(toml_dir.path()).index_staging_dir,
+            Some(PathBuf::from("/from/toml"))
+        );
+
+        let jsonld_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            jsonld_dir.path().join("config.jsonld"),
+            r#"{"server": {"indexing": {"index_staging_dir": "/from/jsonld"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_indexing_thresholds(jsonld_dir.path()).index_staging_dir,
+            Some(PathBuf::from("/from/jsonld"))
+        );
+    }
+
     #[test]
     fn resolve_init_dirs_local_returns_unified() {
         let dirs = resolve_init_dirs(false).unwrap();
@@ -1119,6 +1164,7 @@ mod tests {
                 },
                 auth: auth.clone(),
                 fetch_interval_secs: Some(30),
+                erasure_authority: false,
             })
             .await
             .unwrap();

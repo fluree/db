@@ -88,6 +88,12 @@ export FLUREE_ENCRYPTION_KEY=$(openssl rand -base64 32)
 fluree server run --connection-config config.jsonld
 ```
 
+Encryption covers the storage only. Some data stays on local disk in
+plaintext: index build and import scratch (`--index-staging-dir`,
+`FLUREE_IMPORT_DIR`), uploaded import files (`--import-staging-dir`), and a
+Raft cluster's log (`--raft-storage-path`). See
+[What Stays Plaintext](#what-stays-plaintext) before going to production.
+
 ## Configuration
 
 ### JSON-LD Configuration
@@ -323,8 +329,12 @@ The record reports:
 
 - `state`: `running`, `paused`, `cancelled`, `failed`, `swept` or `completed`.
 - The holder, `dry_run`, `ledger_scope`, and progress: `units_done` of
-  `units_total` (each ledger branch, then each ledger's shared dictionaries,
-  then graph sources), the unit in progress and the last address done.
+  `units_total` (each ledger branch, dropped ledgers included, each ledger's
+  shared dictionaries, and graph sources, swept in storage-prefix order),
+  the unit in progress, the last address done, and `done_through`, the
+  prefix of the last unit finished. A resumed sweep continues after that
+  prefix, so ledgers created or purged while it was paused do not move its
+  place.
 - Counters: `scanned`, `rewritten`, `already_current`, `on_other_keys`,
   `not_enveloped` (lock files and any blob written before encryption was
   enabled), `on_retired` (blobs found on the retiring key; in a
@@ -362,8 +372,13 @@ different key id than the record's replaces the record.
   encryption was enabled has no envelope, and the sweep counts it as not
   enveloped and leaves it alone. To encrypt an existing plaintext store, see
   [Enabling Encryption on Existing Data](#enabling-encryption-on-existing-data).
+- **Dropped ledgers are rotated.** A dropped ledger keeps its data until it
+  is purged, and a restore must be able to read it, so the sweep covers every
+  ledger in the dropped list, whether dropped, restoring or purging, and any
+  ledger part way through a create or drop.
 - **`--ledger` narrows the sweep, not the verification.** A ledger name
-  covers every branch of that ledger, a branch-qualified id only that branch;
+  covers every branch of that ledger and of any dropped ledger of that name,
+  a branch-qualified id only that branch;
   either way the ledger's shared dictionaries are included and graph sources
   are not. The scoped sweep's closing verification still counts the whole
   store, so it ends `swept` while anything else is still on the retiring key;
@@ -391,12 +406,39 @@ different key id than the record's replaces the record.
 
 - **Cipher**: AES-256-GCM (Galois/Counter Mode)
 - **Key Size**: 256 bits (32 bytes)
-- **Nonce Size**: 96 bits (12 bytes), randomly generated per write
-- **Tag Size**: 128 bits (16 bytes)
+- **Per-object key**: HKDF-SHA256 of the configured key, with a random 32-byte
+  salt per write and the envelope header as context
+- **Segments**: 64 KiB of plaintext each, each with its own 96-bit nonce and
+  128-bit tag
 
 ### Ciphertext Envelope Format
 
-All encrypted data uses a portable envelope format:
+New writes use a segmented envelope (version 2), so a reader can decrypt the
+part of an object it needs:
+
+```
+offset  len  field
+     0    4  magic "FLU\0"
+     4    1  version = 0x02
+     5    1  algorithm = 0x02 (AES-256-GCM, HKDF-SHA256 object key)
+     6    4  key id, u32 LE
+    10    1  log2 of the segment size (16 = 64 KiB)
+    11    1  reserved, 0
+    12    8  plaintext length, u64 LE
+    20   32  salt, random per write
+    52    7  nonce prefix, random per write
+    59    5  reserved, 0
+    64       segment 0 ‖ segment 1 ‖ … (ciphertext + 16-byte tag each)
+```
+
+Segment `i`'s nonce is the nonce prefix, `i` as a big-endian u32, and a byte
+marking the last segment. Changing any header byte changes the object key and
+fails every segment; the nonce binds each segment to its position and to
+whether it ends the object, so segments cannot be reordered, truncated or
+spliced between objects.
+
+Releases before segmented envelopes wrote version 1, one AES-GCM message per
+object. This release still reads it:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -413,7 +455,7 @@ All encrypted data uses a portable envelope format:
 ```
 
 - **Magic bytes**: `FLU\0` (0x46 0x4C 0x55 0x00) for format detection
-- **Version**: Format version (currently 0x01)
+- **Version**: 0x01
 - **Algorithm**: 0x01 = AES-256-GCM
 - **Key ID**: Identifier for key rotation support, little-endian
 - **Nonce**: Randomly generated per encryption operation
@@ -422,9 +464,12 @@ All encrypted data uses a portable envelope format:
 ### Security Properties
 
 1. **Confidentiality**: AES-256 encryption protects data content
-2. **Integrity**: GCM authentication tag detects tampering
-3. **Authenticity**: Header is included in AAD (Additional Authenticated Data)
-4. **Non-deterministic**: Random nonces mean same plaintext → different ciphertext
+2. **Integrity**: GCM authentication tags detect tampering. A full read verifies
+   every segment and the exact length; a partial read verifies the segments it
+   returns bytes from
+3. **Authenticity**: The header is bound through the object key (version 2) or
+   as associated data (version 1)
+4. **Non-deterministic**: Random salts and nonces mean same plaintext → different ciphertext
 
 Integrity is per blob. The tag detects a modified blob, but the envelope is not
 bound to its address, so it does not detect one valid blob substituted for
@@ -452,14 +497,18 @@ Encryption covers every blob written through the storage layer: commits,
 transactions, index roots, branches, leaves, dictionaries and arenas. These
 are outside it by design:
 
-- **The nameservice.** The file nameservice under `ns@v2/` and the DynamoDB or
+- **The nameservice.** The file nameservice under `ns@v3/` and the DynamoDB or
   S3 storage-backed nameservice hold, in plaintext: ledger and branch names,
   head commit and index root ids, default-context and config ids, and
   graph-source definitions including their configuration (for example a BM25
   index's query, or an Iceberg or R2RML source's settings). They hold no
-  flakes or commit data. Under Raft the same state is also in each node's Raft
-  log and snapshots under `--raft-storage-path`; put that directory on an
-  encrypted volume ([#1955](https://github.com/fluree/db/issues/1955)).
+  flakes or commit data.
+- **The Raft log and snapshots.** Under Raft the same state is also in each
+  node's Raft log and snapshots under `--raft-storage-path`, which Fluree does
+  not encrypt. Transactions and commits are written to the encrypted storage
+  and the log names them by content id, but the log and snapshots can still
+  hold values that came from writes. On an encrypted cluster, put
+  `--raft-storage-path` on an encrypted volume.
 - **Nothing else on local disk, once a build is done.** Readers of remote
   storage (S3, a peer's upstream) keep a read-through disk cache of index
   artifacts (`$TMPDIR/fluree_binary_cache` by default, or
@@ -497,22 +546,38 @@ commit runs, dictionaries and leaves in plaintext under per-session
 directories, `{data_dir}/{ledger}/tmp_import/{session}` and
 `{data_dir}/{ledger}/index/{session}`. Those directories are removed on every
 exit — success, error, or a panic in the build task — so nothing outlives the
-build. Only a process killed mid-build leaves its session directories behind;
-nothing removes those automatically, so after a crash clear both
-`{data_dir}/{ledger}/tmp_import/` and `{data_dir}/{ledger}/index/`.
+build. Only a process killed mid-build leaves its session directories behind.
+The ledger's next rebuild clears them, as does an erasure purge of the ledger;
+to remove them sooner, clear both `{data_dir}/{ledger}/tmp_import/` and
+`{data_dir}/{ledger}/index/` while the server is stopped.
 
-`data_dir` defaults to `$TMPDIR/fluree-index`. Embedders set it with
-`IndexerConfig::data_dir` through `FlureeBuilder::with_indexer_config`. The
-server has no setting for it, so its rebuilds always stage under
-`$TMPDIR/fluree-index`: for an encrypted server, set `TMPDIR` in the server's
-environment to a directory on an encrypted volume
-([#1955](https://github.com/fluree/db/issues/1955)). The rebuild logs a warning
-when encryption is on and `data_dir` is unset.
+`data_dir` defaults to `$TMPDIR/fluree-index`. On an encrypted deployment, set
+it to a directory on an encrypted volume:
 
-A bulk import stages the same kind of plaintext, but not under `data_dir`: it
-uses `$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`, or the directory
-named by `FLUREE_IMPORT_DIR`. For an encrypted deployment, point
-`FLUREE_IMPORT_DIR` at an encrypted volume too. Import removes its session
+- **Server:** `--index-staging-dir` (`FLUREE_INDEX_STAGING_DIR`, or
+  `index_staging_dir` under `[server.indexing]` in the config file).
+  Background indexing, an admin reindex, a bulk import, and under Raft the
+  leader's catch-up sweeps all stage there.
+- **Embedded:** `FlureeBuilder::with_index_staging_dir`, which also reaches
+  `Fluree::reindex`, `Fluree::build_index` and a bulk import. A `data_dir` in
+  the `IndexerConfig` given to `FlureeBuilder::with_indexer_config` does the
+  same.
+
+A build logs a warning when storage is encrypted and no directory is set.
+
+Make the directory readable only by the server's user, and give each instance
+a directory of its own, not one shared by containers or hosts on one volume.
+Crash cleanup tells a live session from a dead one by its process id, which
+only means something on one host, so on a shared directory it can keep
+another instance's crash residue or remove another host's live session.
+
+A bulk import stages the same kind of plaintext, under
+`{data_dir}/{ledger}/import/{session}` when the instance has a staging
+directory, and otherwise under
+`$TMPDIR/fluree-import/{ledger}/tmp_import/{session}`. `FLUREE_IMPORT_DIR`
+takes precedence over both: when it is set, imports stage under
+`{FLUREE_IMPORT_DIR}/{ledger}/tmp_import/{session}`, so on an encrypted
+deployment that directory must be on an encrypted volume too. Import removes its session
 directory when it finishes, on success or error, unless `cleanup_local_files`
 is turned off. Unlike a rebuild, an import that panics or is cancelled leaves
 its session directory behind
@@ -520,15 +585,54 @@ its session directory behind
 
 ## Performance Considerations
 
-- **CPU overhead**: ~5-15% for encryption/decryption (depends on hardware AES support)
-- **Storage overhead**: 22 bytes header + 16 bytes tag per object
+- **CPU overhead**: AES-GCM with hardware AES support decrypts on the order of
+  1 GB/s per core
+- **Storage overhead**: 64 bytes of header per object plus 16 bytes per 64 KiB
+  segment (about 0.025%)
 - **Memory**: Keys are kept in memory while the connection is open
+- **Partial reads on file storage**: index leaves and dictionaries are read by
+  range. Only the 64 KiB segments a query touches are decrypted, and they are
+  kept in the in-memory leaflet cache, so a leaf or dictionary is not decrypted
+  whole to answer a lookup.
+- **Cache budget on encrypted storage**: by default 60% of `cacheMaxMb` is a
+  *dictionary allowance*: forward dictionary packs (up to 16 MiB each) that
+  queries keep missing are promoted into it and held decrypted whole, and
+  evicted in least-recently-used order when others need the room. A
+  thirty-second of the rest holds the indexes that let reverse-dictionary
+  lookups scan 4 KiB instead of a whole leaf. Data that cannot use them —
+  version 1 envelopes and remote reads, which are decrypted whole — gives
+  them back to the leaflet cache when it is first read: the allowance keeps
+  only enough for what it already holds and the packs read by range before.
+  What is given back stays with the leaflet cache for the life of the
+  connection, so after reindexing such data, restart to have the allowance
+  again. Set the allowance with `cacheDictionaryMaxMb` (or
+  `FlureeBuilder::cache_dictionary_max_mb`); one smaller than a pack or two
+  holds none, and one above 90% of `cacheMaxMb` is capped at 90%, with a
+  warning, so the leaflet cache keeps the rest. Unencrypted storage gives all
+  of `cacheMaxMb` to the leaflet cache.
+- **Warm-up**: a dictionary pack starts out read by range and is promoted only
+  after its misses have decrypted about its own size, so the first passes over
+  a working set are slower than later ones. After a workload moves away and
+  comes back, its packs earn their place again over a pass or two.
 - **No disk cache**: because the read-through disk cache is bypassed (see above),
-  a remote backend such as S3 re-fetches an index artifact whenever it falls out
-  of the in-memory leaflet cache. Concurrent readers of the same artifact still
-  share one fetch. Size that cache (`cacheMaxMb`) for the working set. File
-  storage has no network round trip, but each cache miss re-reads and
-  decrypts the whole file rather than mapping it.
+  a remote backend such as S3 fetches each index leaf whole on its first open
+  and keeps the decrypted leaf in the in-memory leaflet cache until it falls
+  out. Concurrent readers of the same artifact still share one fetch. Size that
+  cache (`cacheMaxMb`) for the working set: decrypted leaves count against it
+  in full.
+- **Data written by earlier releases**: version 1 envelopes are read whole, as
+  those releases read them. A reindex writes a new index, its leaves and
+  dictionaries, as version 2; commits and other objects it does not rewrite
+  stay version 1. A key rotation rewrites each blob on the retiring key as
+  version 2. Releases before this one cannot read version 2, so:
+  - After a key rotation, an earlier release cannot read the ledger's history
+    either, commits from before the upgrade included: a rollback that
+    reindexes from those commits ([Rolling
+    back](../operations/upgrading-from-4.2.md#rolling-back)) no longer works.
+  - On a store several processes share (Raft nodes, which write commits from
+    whichever node owns the branch, and query peers), every process reading
+    it must run this release before any process writes to it with this
+    release.
 
 Modern CPUs with AES-NI instructions provide hardware acceleration, minimizing the performance impact.
 
@@ -588,7 +692,7 @@ xxd -l 4 /var/lib/fluree/data/<ledger>/<branch>/commit/<file>
 # Unencrypted: another format's magic, for example FCV2, FLI3 or FIR6, or JSON
 ```
 
-Compare all four bytes: `FLI3` also starts with `46 4c`. Files under `ns@v2/`
+Compare all four bytes: `FLI3` also starts with `46 4c`. Files under `ns@v3/`
 and lock files are plaintext by design. After every start, confirm with
 `fluree encryption status`, which lists the key ids a node holds, or
 `GET /v1/fluree/encryption`, which returns `encrypted: true`.

@@ -36,7 +36,7 @@ use serde_json::json;
 async fn owl2rl_same_as_symmetry() {
     // Test: owl:sameAs(a, b) => owl:sameAs(b, a)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/same-as-sym");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/same-as-sym").await;
 
     let data = json!({
         "@context": {
@@ -78,7 +78,7 @@ async fn owl2rl_same_as_symmetry() {
 async fn owl2rl_same_as_transitivity() {
     // Test: sameAs(a,b) ∧ sameAs(b,c) => sameAs(a,c)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/same-as-trans");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/same-as-trans").await;
 
     let data = json!({
         "@context": {
@@ -126,6 +126,141 @@ async fn owl2rl_same_as_transitivity() {
     );
 }
 
+/// Rows of an owl2rl query, sorted.
+async fn owl2rl_rows(
+    fluree: &fluree_db_api::Fluree,
+    ledger: &fluree_db_api::LedgerState,
+    select: serde_json::Value,
+    where_: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let q = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "select": select,
+        "where": where_,
+        "reasoning": "owl2rl"
+    });
+    normalize_rows(
+        &support::query_jsonld(fluree, ledger, &q)
+            .await
+            .unwrap()
+            .to_jsonld(&ledger.snapshot)
+            .unwrap(),
+    )
+}
+
+/// eq-rep-s and eq-rep-o with no other ontology: each member holds every
+/// member's facts, a language-tagged value keeps its tag, and every pair of a
+/// three-member set is `owl:sameAs`.
+#[tokio::test]
+async fn owl2rl_same_as_members_hold_each_other_s_facts() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/eq-rep").await;
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@graph": [
+            {"@id": "ex:a", "owl:sameAs": {"@id": "ex:b"}},
+            {"@id": "ex:b", "owl:sameAs": {"@id": "ex:c"}},
+            {"@id": "ex:c", "ex:age": 30, "ex:name": {"@value": "Cee", "@language": "en"}},
+            {"@id": "ex:x", "ex:knows": {"@id": "ex:a"}}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    for member in ["ex:a", "ex:b", "ex:c"] {
+        let others: Vec<_> = ["ex:a", "ex:b", "ex:c"]
+            .into_iter()
+            .filter(|m| *m != member)
+            .map(|m| json!(m))
+            .collect();
+        assert_eq!(
+            owl2rl_rows(
+                &fluree,
+                &ledger,
+                json!("?o"),
+                json!({"@id": member, "owl:sameAs": "?o"})
+            )
+            .await,
+            others,
+            "{member} sameAs"
+        );
+        assert_eq!(
+            owl2rl_rows(
+                &fluree,
+                &ledger,
+                json!("?v"),
+                json!({"@id": member, "ex:age": "?v"})
+            )
+            .await,
+            vec![json!(30)],
+            "{member} age"
+        );
+    }
+    let stated = owl2rl_rows(
+        &fluree,
+        &ledger,
+        json!("?v"),
+        json!({"@id": "ex:c", "ex:name": "?v"}),
+    )
+    .await;
+    assert_eq!(
+        owl2rl_rows(
+            &fluree,
+            &ledger,
+            json!("?v"),
+            json!({"@id": "ex:a", "ex:name": "?v"})
+        )
+        .await,
+        stated,
+        "the copy keeps the language tag"
+    );
+    assert_eq!(
+        owl2rl_rows(
+            &fluree,
+            &ledger,
+            json!("?o"),
+            json!({"@id": "ex:x", "ex:knows": "?o"})
+        )
+        .await,
+        vec![json!("ex:a"), json!("ex:b"), json!("ex:c")],
+        "objects too"
+    );
+}
+
+/// Equality the rules derive (prp-fp) gives its members each other's facts.
+#[tokio::test]
+async fn owl2rl_derived_equality_shares_facts() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/eq-rep-derived").await;
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@graph": [
+            {"@id": "ex:mother", "@type": "owl:FunctionalProperty"},
+            {"@id": "ex:brian", "ex:mother": [{"@id": "ex:carol"}, {"@id": "ex:carol2"}]},
+            {"@id": "ex:carol2", "ex:age": 60}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+    assert_eq!(
+        owl2rl_rows(
+            &fluree,
+            &ledger,
+            json!("?v"),
+            json!({"@id": "ex:carol", "ex:age": "?v"})
+        )
+        .await,
+        vec![json!(60)]
+    );
+}
+
 // =============================================================================
 // Property Rules (prp-*)
 // =============================================================================
@@ -134,7 +269,7 @@ async fn owl2rl_same_as_transitivity() {
 async fn owl2rl_symmetric_property() {
     // Test: SymmetricProperty(P) ∧ P(x,y) => P(y,x)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-symp");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-symp").await;
 
     // Define livesWith as symmetric and assert person-a livesWith person-b
     let data = json!({
@@ -174,7 +309,7 @@ async fn owl2rl_symmetric_property() {
 async fn owl2rl_transitive_property() {
     // Test: TransitiveProperty(P) ∧ P(x,y) ∧ P(y,z) => P(x,z)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-trp");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-trp").await;
 
     let data = json!({
         "@context": {
@@ -215,7 +350,7 @@ async fn owl2rl_transitive_property() {
 async fn owl2rl_inverse_of() {
     // Test: inverseOf(P1, P2) ∧ P1(x,y) => P2(y,x)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-inv");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-inv").await;
 
     let data = json!({
         "@context": {
@@ -263,7 +398,7 @@ async fn owl2rl_inverse_of() {
 async fn owl2rl_domain_rule() {
     // Test: domain(P, C) ∧ P(x, y) => type(x, C)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-dom");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-dom").await;
 
     let data = json!({
         "@context": {
@@ -308,7 +443,7 @@ async fn owl2rl_domain_rule() {
 async fn owl2rl_range_rule() {
     // Test: range(P, C) ∧ P(x, y) => type(y, C) [when y is Ref]
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-rng");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-rng").await;
 
     let data = json!({
         "@context": {
@@ -353,7 +488,7 @@ async fn owl2rl_range_rule() {
 async fn owl2rl_functional_property() {
     // Test: FunctionalProperty(P) ∧ P(x, y1) ∧ P(x, y2) => sameAs(y1, y2)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-fp");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-fp").await;
 
     // First, declare the property as functional
     let schema = json!({
@@ -405,7 +540,7 @@ async fn owl2rl_functional_property() {
 async fn owl2rl_inverse_functional_property() {
     // Test: InverseFunctionalProperty(P) ∧ P(x1, y) ∧ P(x2, y) => sameAs(x1, x2)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-ifp");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-ifp").await;
 
     let data = json!({
         "@context": {
@@ -448,7 +583,7 @@ async fn owl2rl_inverse_functional_property() {
 async fn owl2rl_sub_property_of() {
     // Test: subPropertyOf(P1, P2) ∧ P1(x, y) => P2(x, y)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-spo1");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-spo1").await;
 
     let data = json!({
         "@context": {
@@ -487,7 +622,7 @@ async fn owl2rl_sub_property_of() {
 async fn owl2rl_property_chain_axiom() {
     // Test: propertyChainAxiom(P, [P1, P2]) ∧ P1(x, y) ∧ P2(y, z) => P(x, z)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-spo2");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-spo2").await;
 
     // Use explicit RDF list encoding since @list isn't properly supported
     let data = json!({
@@ -534,7 +669,7 @@ async fn owl2rl_property_chain_axiom() {
 async fn owl2rl_has_key() {
     // Test: hasKey(C, [P]) ∧ type(x, C) ∧ type(y, C) ∧ P(x, v) ∧ P(y, v) => sameAs(x, y)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-key");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-key").await;
 
     // Use explicit RDF list encoding since @list isn't properly supported
     let data = json!({
@@ -591,7 +726,7 @@ async fn owl2rl_has_key() {
 async fn owl2rl_subclass_of() {
     // Test: type(x, C1) ∧ subClassOf(C1, C2) => type(x, C2)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cax-sco");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cax-sco").await;
 
     let data = json!({
         "@context": {
@@ -634,7 +769,7 @@ async fn owl2rl_subclass_of() {
 async fn owl2rl_equivalent_class() {
     // Test: type(x, C1) ∧ equivalentClass(C1, C2) => type(x, C2)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cax-eqc");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cax-eqc").await;
 
     let data = json!({
         "@context": {
@@ -678,7 +813,7 @@ async fn owl2rl_has_value_forward() {
     // Test: type(x, C) where C equivalentClass restriction with hasValue => P(x, v)
     // Note: This tests the "backward" entailment: class membership => property value
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-hv-forward");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-hv-forward").await;
 
     // Insert restriction definition with explicit @id for the blank node
     let schema = json!({
@@ -728,7 +863,7 @@ async fn owl2rl_has_value_backward() {
     // Test: P(x, v) where restriction hasValue(P, v) => type(x, C)
     // This tests the "forward" entailment: property value => class membership
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-hv-backward");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-hv-backward").await;
 
     // Insert schema with explicit @id for restriction
     let schema = json!({
@@ -781,7 +916,7 @@ async fn owl2rl_has_value_backward() {
 async fn owl2rl_some_values_from() {
     // Test: someValuesFrom restriction classification
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-svf");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-svf").await;
 
     // Insert schema with explicit @id for restriction
     let schema = json!({
@@ -840,7 +975,7 @@ async fn owl2rl_some_values_from() {
 async fn owl2rl_all_values_from() {
     // Test: allValuesFrom restriction inference
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-avf");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-avf").await;
 
     // Insert schema with explicit @id for restriction
     let schema = json!({
@@ -891,7 +1026,7 @@ async fn owl2rl_all_values_from() {
 async fn owl2rl_max_cardinality() {
     // Test: maxCardinality=1 restriction produces sameAs
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-maxc");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-maxc").await;
 
     // Insert schema with explicit @id for restriction
     let schema = json!({
@@ -944,7 +1079,7 @@ async fn owl2rl_max_cardinality() {
 async fn owl2rl_intersection_of() {
     // Test: intersectionOf rule (cls-int1, cls-int2)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-int");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-int").await;
 
     // Insert schema with explicit @id for class definition
     // Use rdf:first/rdf:rest for RDF list encoding
@@ -1007,7 +1142,7 @@ async fn owl2rl_intersection_of() {
 async fn owl2rl_union_of() {
     // Test: unionOf rule (cls-uni)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-uni");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-uni").await;
 
     // Insert schema with explicit @id for class definition using RDF list
     let schema = json!({
@@ -1068,7 +1203,7 @@ async fn owl2rl_union_of() {
 async fn owl2rl_one_of() {
     // Test: oneOf rule (cls-oo)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-oo");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/cls-oo").await;
 
     // Insert schema with explicit @id for class definition using RDF list
     let schema = json!({
@@ -1117,7 +1252,7 @@ async fn owl2rl_one_of() {
 async fn owl2rl_disabled_shows_no_derived_facts() {
     // Test that without reasoning enabled, derived facts are not visible
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/disabled");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/disabled").await;
 
     let data = json!({
         "@context": {
@@ -1160,7 +1295,7 @@ async fn owl2rl_sparql_pragma_reasoning() {
     // "reasoning" field. Symmetry is owl2rl-only (not covered by auto-RDFS),
     // so the derived edge is only visible when the pragma takes effect.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "owl2rl/sparql-pragma");
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/sparql-pragma").await;
 
     let data = json!({
         "@context": {

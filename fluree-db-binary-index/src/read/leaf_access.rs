@@ -2,8 +2,9 @@
 //!
 //! Provides a [`LeafHandle`] trait that abstracts over two access strategies:
 //!
-//! - **[`FullBlobLeafHandle`]**: holds the entire leaf blob in memory. Used for
-//!   local filesystem access (OS page cache is optimal) and locally cached leaves.
+//! - **[`FullBlobLeafHandle`]**: holds the whole leaf blob — mapped, shared
+//!   from the store, or read. Used for every leaf the store has locally, and
+//!   for remote leaves promoted to a whole-blob fetch.
 //!
 //! - **[`RangeReadLeafHandle`]**: holds only the decoded header + directory.
 //!   Fetches individual column blocks on demand via byte-range reads. Used for
@@ -13,22 +14,21 @@
 //! Both handles produce identical [`ColumnBatch`] output — the choice of handle
 //! is invisible to the cursor and cache layers.
 
-#[cfg(target_arch = "wasm32")]
-use crate::wasm_compat::memmap2;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use fluree_db_core::ContentId;
+use fluree_db_core::{ContentBytes, ContentId};
 
 use crate::format::column_block::{ColumnBlockRef, ColumnId, COLUMN_BLOCK_REF_SIZE};
 use crate::format::history_sidecar::{decode_history_segment, HistEntryV2, HistorySegmentRef};
 use crate::format::leaf::{
-    decode_leaf_dir_v3_with_base, decode_leaf_header_v3, DecodedLeafDirV3, LeafletDirEntryV3,
-    LEAF_V3_HEADER_SIZE,
+    decode_leaf_dir_v3_with_base, decode_leaf_header_v3, leaf_header_size, leaflet_dir_fixed_size,
+    leaflet_dir_trailer_size, DecodedLeafDirV3, LeafletDirEntryV3,
 };
 use crate::format::run_record::RunSortOrder;
+use crate::format::run_record::{widen_list_index, LIST_INDEX_NONE};
 
 use super::column_loader::load_leaflet_columns;
 use super::column_types::{ColumnBatch, ColumnProjection};
@@ -75,31 +75,49 @@ pub trait LeafHandle: Send + Sync {
 // FullBlobLeafHandle
 // ============================================================================
 
-/// Leaf handle backed by the full leaf blob in memory.
+/// Leaf handle over the whole leaf blob.
 ///
-/// This is the fast path for local filesystem access and for leaves
-/// already cached locally. Column loading delegates to the existing
-/// `load_leaflet_columns()` function.
+/// The bytes are whatever the store handed out: a mapping of a local file
+/// (only the pages a scan touches fault in), bytes a store holds in memory
+/// (shared, not copied), or a buffer read or fetched for this leaf. Column
+/// loading delegates to `load_leaflet_columns()`.
 pub struct FullBlobLeafHandle {
-    bytes: Vec<u8>,
-    dir: DecodedLeafDirV3,
-    sidecar: Option<Vec<u8>>,
+    bytes: ContentBytes,
+    /// Shared from the [`LeafletCache`](super::leaflet_cache::LeafletCache)
+    /// when the opener has one, so a leaf's directory is decoded once per
+    /// leaf CID rather than per open.
+    dir: Arc<DecodedLeafDirV3>,
+    sidecar: Option<ContentBytes>,
     leaf_id: u128,
 }
 
 impl FullBlobLeafHandle {
-    /// Create from raw leaf bytes and optional sidecar bytes.
-    ///
-    /// Parses the header and directory from the leaf bytes.
-    pub fn new(bytes: Vec<u8>, sidecar: Option<Vec<u8>>, leaf_id: u128) -> io::Result<Self> {
+    /// Create from leaf bytes and optional sidecar bytes, decoding the
+    /// header and directory from the leaf bytes.
+    pub fn new(
+        bytes: impl Into<ContentBytes>,
+        sidecar: Option<ContentBytes>,
+        leaf_id: u128,
+    ) -> io::Result<Self> {
+        let bytes = bytes.into();
         let header = decode_leaf_header_v3(&bytes)?;
-        let dir = decode_leaf_dir_v3_with_base(&bytes, &header)?;
-        Ok(Self {
+        let dir = Arc::new(decode_leaf_dir_v3_with_base(&bytes, &header)?);
+        Ok(Self::with_dir(bytes, dir, sidecar, leaf_id))
+    }
+
+    /// Create with a directory already decoded.
+    pub fn with_dir(
+        bytes: ContentBytes,
+        dir: Arc<DecodedLeafDirV3>,
+        sidecar: Option<ContentBytes>,
+        leaf_id: u128,
+    ) -> Self {
+        Self {
             bytes,
             dir,
             sidecar,
             leaf_id,
-        })
+        }
     }
 }
 
@@ -116,192 +134,6 @@ impl LeafHandle for FullBlobLeafHandle {
     ) -> io::Result<ColumnBatch> {
         let entry = &self.dir.entries[leaflet_idx];
         load_leaflet_columns(&self.bytes, entry, self.dir.payload_base, projection, order)
-    }
-
-    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
-        let entry = &self.dir.entries[leaflet_idx];
-        if entry.history_len == 0 {
-            return Ok(Vec::new());
-        }
-        let sc_bytes = self.sidecar.as_deref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "sidecar bytes required for history replay but not available",
-            )
-        })?;
-        let seg = HistorySegmentRef {
-            offset: entry.history_offset,
-            len: entry.history_len,
-            min_t: entry.history_min_t,
-            max_t: entry.history_max_t,
-        };
-        decode_history_segment(sc_bytes, &seg)
-    }
-
-    fn sidecar_bytes(&self) -> Option<&[u8]> {
-        self.sidecar.as_deref()
-    }
-
-    fn leaf_id(&self) -> u128 {
-        self.leaf_id
-    }
-}
-
-// ============================================================================
-// SharedBlobLeafHandle (resident bytes)
-// ============================================================================
-
-/// Leaf handle over shared, already-resident bytes.
-///
-/// Whole leaf blobs the content store already holds in memory
-/// (`resolve_cached_bytes`) arrive as `Arc<[u8]>`: in-memory storage on
-/// native, the residency tier on wasm32. This handle is
-/// [`FullBlobLeafHandle`] with shared instead of owned backing, so opening a
-/// resident leaf clones two `Arc`s — no byte copy.
-pub struct SharedBlobLeafHandle {
-    bytes: Arc<[u8]>,
-    dir: Arc<DecodedLeafDirV3>,
-    sidecar: Option<Arc<[u8]>>,
-    leaf_id: u128,
-}
-
-impl SharedBlobLeafHandle {
-    /// Create from resident leaf bytes and optional resident sidecar bytes.
-    ///
-    /// Parses the header and directory from the leaf bytes.
-    pub fn new(bytes: Arc<[u8]>, sidecar: Option<Arc<[u8]>>, leaf_id: u128) -> io::Result<Self> {
-        let header = decode_leaf_header_v3(&bytes)?;
-        let dir = Arc::new(decode_leaf_dir_v3_with_base(&bytes, &header)?);
-        Ok(Self::with_dir(bytes, dir, sidecar, leaf_id))
-    }
-
-    /// Create with a directory already decoded, shared from the
-    /// [`LeafletCache`](super::leaflet_cache::LeafletCache).
-    pub fn with_dir(
-        bytes: Arc<[u8]>,
-        dir: Arc<DecodedLeafDirV3>,
-        sidecar: Option<Arc<[u8]>>,
-        leaf_id: u128,
-    ) -> Self {
-        Self {
-            bytes,
-            dir,
-            sidecar,
-            leaf_id,
-        }
-    }
-}
-
-impl LeafHandle for SharedBlobLeafHandle {
-    fn dir(&self) -> &DecodedLeafDirV3 {
-        &self.dir
-    }
-
-    fn load_columns(
-        &self,
-        leaflet_idx: usize,
-        projection: &ColumnProjection,
-        order: RunSortOrder,
-    ) -> io::Result<ColumnBatch> {
-        let entry = &self.dir.entries[leaflet_idx];
-        load_leaflet_columns(&self.bytes, entry, self.dir.payload_base, projection, order)
-    }
-
-    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
-        let entry = &self.dir.entries[leaflet_idx];
-        if entry.history_len == 0 {
-            return Ok(Vec::new());
-        }
-        let sc_bytes = self.sidecar.as_deref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "sidecar bytes required for history replay but not available",
-            )
-        })?;
-        let seg = HistorySegmentRef {
-            offset: entry.history_offset,
-            len: entry.history_len,
-            min_t: entry.history_min_t,
-            max_t: entry.history_max_t,
-        };
-        decode_history_segment(sc_bytes, &seg)
-    }
-
-    fn sidecar_bytes(&self) -> Option<&[u8]> {
-        self.sidecar.as_deref()
-    }
-
-    fn leaf_id(&self) -> u128 {
-        self.leaf_id
-    }
-}
-
-// ============================================================================
-// MmapLeafHandle
-// ============================================================================
-
-/// Leaf handle backed by an mmap of the local leaf file, with the decoded
-/// directory shared from the [`LeafletCache`](super::leaflet_cache::LeafletCache).
-///
-/// The local read fast path used to `std::fs::read` the entire leaf blob into a
-/// fresh heap buffer on every open and re-decode the directory each time. For a
-/// leaf that grows across incremental builds, that whole-blob copy + full
-/// directory decode is re-paid per point read. This handle instead:
-/// - maps the (immutable, content-addressed) leaf file, so the raw bytes stay in
-///   OS page cache and only the pages actually touched (header, directory, and
-///   the one scanned leaflet's columns) fault in — no whole-blob copy; and
-/// - takes the decoded directory as an `Arc` from the shared cache, so the
-///   directory is parsed once per leaf CID, not per open.
-///
-/// Column data itself is still materialized once, per leaflet, via the V3Batch
-/// cache — this handle only supplies the bytes for a cold decode. Raw leaf bytes
-/// are never copied into the cache budget.
-pub struct MmapLeafHandle {
-    /// Shared mapping: leaf files are immutable CAS artifacts, so one
-    /// mapping is created per leaf and shared across concurrent handles
-    /// (see `LeafletCache::try_get_or_load_leaf_mmap`). `Mmap` does not
-    /// keep the file descriptor alive — sharing costs address space only.
-    mmap: Arc<memmap2::Mmap>,
-    dir: Arc<DecodedLeafDirV3>,
-    sidecar: Option<Vec<u8>>,
-    leaf_id: u128,
-}
-
-impl MmapLeafHandle {
-    pub fn new(
-        mmap: Arc<memmap2::Mmap>,
-        dir: Arc<DecodedLeafDirV3>,
-        sidecar: Option<Vec<u8>>,
-        leaf_id: u128,
-    ) -> Self {
-        Self {
-            mmap,
-            dir,
-            sidecar,
-            leaf_id,
-        }
-    }
-}
-
-impl LeafHandle for MmapLeafHandle {
-    fn dir(&self) -> &DecodedLeafDirV3 {
-        &self.dir
-    }
-
-    fn load_columns(
-        &self,
-        leaflet_idx: usize,
-        projection: &ColumnProjection,
-        order: RunSortOrder,
-    ) -> io::Result<ColumnBatch> {
-        let entry = &self.dir.entries[leaflet_idx];
-        load_leaflet_columns(
-            &self.mmap[..],
-            entry,
-            self.dir.payload_base,
-            projection,
-            order,
-        )
     }
 
     fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
@@ -359,7 +191,7 @@ pub trait RangeReadFetcher: Send + Sync {
 /// would be wasteful when only 1-2 columns are needed.
 pub struct RangeReadLeafHandle {
     leaf_cid: ContentId,
-    dir: DecodedLeafDirV3,
+    dir: Arc<DecodedLeafDirV3>,
     /// Absolute byte offset of the payload section in the leaf blob.
     payload_base: u64,
     leaf_id: u128,
@@ -368,6 +200,11 @@ pub struct RangeReadLeafHandle {
     sidecar_cid: Option<ContentId>,
     /// Leaflet loads served by range reads so far.
     range_loads: AtomicUsize,
+    /// Whether a scan promotes to one whole-leaf read: worth it against a
+    /// remote store's per-request latency, not against a local source.
+    promote_scans: bool,
+    /// Requests closer than this are merged into one read.
+    coalesce_gap: u64,
     /// The whole leaf, once this handle has seen a scan.
     whole: OnceLock<Vec<u8>>,
 }
@@ -390,7 +227,7 @@ impl RangeReadLeafHandle {
     /// [`fetch_header_and_directory`] for this).
     pub fn new(
         leaf_cid: ContentId,
-        dir: DecodedLeafDirV3,
+        dir: impl Into<Arc<DecodedLeafDirV3>>,
         payload_base: u64,
         leaf_id: u128,
         fetcher: Arc<dyn RangeReadFetcher>,
@@ -398,13 +235,35 @@ impl RangeReadLeafHandle {
     ) -> Self {
         Self {
             leaf_cid,
-            dir,
+            dir: dir.into(),
             payload_base,
             leaf_id,
             fetcher,
             sidecar_cid,
             range_loads: AtomicUsize::new(0),
+            promote_scans: true,
+            coalesce_gap: COALESCE_GAP,
             whole: OnceLock::new(),
+        }
+    }
+
+    /// A handle over a local source whose reads cost in units of
+    /// `read_unit` bytes (decrypted segments). Scans never promote to a
+    /// whole-leaf read, so a leaf is never held whole, and requests within
+    /// one unit of each other merge: the unit is paid for either way.
+    pub fn over_local_source(
+        leaf_cid: ContentId,
+        dir: Arc<DecodedLeafDirV3>,
+        leaf_id: u128,
+        fetcher: Arc<dyn RangeReadFetcher>,
+        sidecar_cid: Option<ContentId>,
+        read_unit: u64,
+    ) -> Self {
+        let payload_base = dir.payload_base as u64;
+        Self {
+            promote_scans: false,
+            coalesce_gap: read_unit.max(COALESCE_GAP),
+            ..Self::new(leaf_cid, dir, payload_base, leaf_id, fetcher, sidecar_cid)
         }
     }
 
@@ -414,6 +273,9 @@ impl RangeReadLeafHandle {
     fn whole_for_scan(&self, leaflet_idx: usize) -> io::Result<Option<&[u8]>> {
         if let Some(bytes) = self.whole.get() {
             return Ok(Some(bytes));
+        }
+        if !self.promote_scans {
+            return Ok(None);
         }
         let loads = self.range_loads.fetch_add(1, Ordering::Relaxed) + 1;
         if loads <= SCAN_WHOLE_LEAF_AFTER || leaflet_idx + 1 >= self.dir.entries.len() {
@@ -466,7 +328,7 @@ impl RangeReadLeafHandle {
         for (col_id, block_ref, range) in blocks {
             let merged = if let Some(last) = result.last_mut() {
                 // Coalesce if the gap is within threshold.
-                if range.start <= last.fetch_range.end + COALESCE_GAP {
+                if range.start <= last.fetch_range.end + self.coalesce_gap {
                     last.fetch_range.end = last.fetch_range.end.max(range.end);
                     last.columns.push(CoalescedColumn {
                         col_id,
@@ -716,10 +578,22 @@ impl LeafHandle for RangeReadLeafHandle {
         };
 
         let o_i = if eff.contains(ColumnId::OI) {
-            if entry.flags & FLAG_HAS_O_I != 0 {
-                ColumnData::Block(Arc::from(find_and_decode_u32(ColumnId::OI)?))
+            let narrow = entry
+                .column_refs
+                .iter()
+                .any(|r| r.col_id == ColumnId::OI.to_u16() && r.elem_width == 4);
+            if entry.flags & FLAG_HAS_O_I == 0 {
+                ColumnData::Const(LIST_INDEX_NONE)
+            } else if narrow {
+                // A v4 leaflet's 32-bit positions, widened to list places.
+                ColumnData::Block(
+                    find_and_decode_u32(ColumnId::OI)?
+                        .into_iter()
+                        .map(widen_list_index)
+                        .collect(),
+                )
             } else {
-                ColumnData::Const(u32::MAX)
+                ColumnData::Block(Arc::from(find_and_decode_u64(ColumnId::OI)?))
             }
         } else {
             ColumnData::AbsentDefault
@@ -731,6 +605,26 @@ impl LeafHandle for RangeReadLeafHandle {
             ColumnData::AbsentDefault
         };
 
+        // Pooled-tree leaflets only; dedicated trees have no graph block. Its
+        // width is the leaflet's own (2 or 4 bytes).
+        let g_ref = entry
+            .column_refs
+            .iter()
+            .find(|r| r.col_id == ColumnId::GId.to_u16())
+            .filter(|_| eff.contains(ColumnId::GId));
+        let g_id = match g_ref {
+            Some(r) if r.elem_width == 4 => {
+                ColumnData::Block(Arc::from(find_and_decode_u32(ColumnId::GId)?))
+            }
+            Some(_) => ColumnData::Block(
+                find_and_decode_u16_col(ColumnId::GId)?
+                    .into_iter()
+                    .map(u32::from)
+                    .collect(),
+            ),
+            None => ColumnData::AbsentDefault,
+        };
+
         Ok(ColumnBatch {
             row_count,
             s_id,
@@ -739,12 +633,11 @@ impl LeafHandle for RangeReadLeafHandle {
             o_type,
             o_i,
             t,
+            g_id,
         })
     }
 
     fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
-        use crate::format::history_sidecar::HIST_ENTRY_V2_SIZE;
-
         let entry = &self.dir.entries[leaflet_idx];
         if entry.history_len == 0 {
             return Ok(Vec::new());
@@ -762,23 +655,7 @@ impl LeafHandle for RangeReadLeafHandle {
         let end = offset + entry.history_len as u64;
         let bytes = self.fetcher.fetch_range(sidecar_cid, offset..end)?;
 
-        // Segment format: 4-byte entry_count (u32 LE) followed by
-        // entry_count × 31-byte HistEntryV2 records, sorted by t descending.
-        if bytes.len() < 4 {
-            return Ok(Vec::new());
-        }
-        let entry_count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let mut entries = Vec::with_capacity(entry_count);
-        let mut pos = 4;
-        for _ in 0..entry_count {
-            if pos + HIST_ENTRY_V2_SIZE > bytes.len() {
-                break;
-            }
-            entries.push(HistEntryV2::read_le(&bytes[pos..])?);
-
-            pos += HIST_ENTRY_V2_SIZE;
-        }
-        Ok(entries)
+        crate::format::history_sidecar::decode_segment_bytes(&bytes)
     }
 
     fn sidecar_bytes(&self) -> Option<&[u8]> {
@@ -800,9 +677,13 @@ impl LeafHandle for RangeReadLeafHandle {
 /// over-reading a small leaf's payload costs nothing next to a second trip.
 pub(crate) const SPECULATIVE_HEADER_DIR_BYTES: u64 = 64 * 1024;
 
-/// Largest directory entry: 80 fixed + a ref per column + 20 history bytes.
-const MAX_DIR_ENTRY_BYTES: u64 =
-    80 + crate::format::column_block::ColumnId::COUNT as u64 * COLUMN_BLOCK_REF_SIZE as u64 + 20;
+/// Largest directory entry for `order`: its fixed fields, a ref per column,
+/// the history ref and the live groups.
+fn max_dir_entry_bytes(order: RunSortOrder) -> u64 {
+    (leaflet_dir_fixed_size(order)
+        + ColumnId::COUNT * COLUMN_BLOCK_REF_SIZE
+        + leaflet_dir_trailer_size(order)) as u64
+}
 
 /// Fetch enough of a V3 leaf blob to decode the header and full directory.
 ///
@@ -824,7 +705,8 @@ pub fn fetch_header_and_directory(
         let whole = ((buf.len() as u64) < SPECULATIVE_HEADER_DIR_BYTES).then_some(buf);
         return Ok((dir, payload_base, whole));
     }
-    let upper = LEAF_V3_HEADER_SIZE as u64 + header.leaflet_count as u64 * MAX_DIR_ENTRY_BYTES;
+    let upper = leaf_header_size(header.order) as u64
+        + header.leaflet_count as u64 * max_dir_entry_bytes(header.order);
     if upper > buf.len() as u64 {
         buf = fetcher.fetch_range(leaf_cid, 0..upper)?;
     }
@@ -850,7 +732,7 @@ mod tests {
             o_key,
             p_id,
             t,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type,
             g_id: 0,
         }
@@ -1028,18 +910,20 @@ mod tests {
                 p_id: 1,
                 o_type: OType::XSD_INTEGER.as_u16(),
                 o_key: 100,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 5,
-                op: 1, // assert
+                op: 1, // assert,
+                g_id: 0,
             },
             HistEntryV2 {
                 s_id: SubjectId(1),
                 p_id: 1,
                 o_type: OType::XSD_INTEGER.as_u16(),
                 o_key: 50,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 3,
-                op: 0, // retract
+                op: 0, // retract,
+                g_id: 0,
             },
         ];
         let mut builder = HistSidecarBuilder::new();
@@ -1114,9 +998,10 @@ mod tests {
             p_id: 3,
             o_type: OType::XSD_STRING.as_u16(),
             o_key: 200,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             t: 10,
-            op: 1, // assert
+            op: 1, // assert,
+            g_id: 0,
         }];
         let mut builder = HistSidecarBuilder::new();
         builder.start_leaflet();
@@ -1133,15 +1018,19 @@ mod tests {
         let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
 
         // FullBlobLeafHandle path.
-        let mut full_handle =
-            FullBlobLeafHandle::new(leaf_bytes.clone(), Some(sidecar_bytes.clone()), leaf_id)
-                .unwrap();
+        let mut full_handle = FullBlobLeafHandle::new(
+            leaf_bytes.clone(),
+            Some(sidecar_bytes.clone().into()),
+            leaf_id,
+        )
+        .unwrap();
         // Patch history fields.
         let seg = &seg_refs[0];
-        full_handle.dir.entries[0].history_offset = seg.offset;
-        full_handle.dir.entries[0].history_len = seg.len;
-        full_handle.dir.entries[0].history_min_t = seg.min_t;
-        full_handle.dir.entries[0].history_max_t = seg.max_t;
+        let dir = Arc::make_mut(&mut full_handle.dir);
+        dir.entries[0].history_offset = seg.offset;
+        dir.entries[0].history_len = seg.len;
+        dir.entries[0].history_min_t = seg.min_t;
+        dir.entries[0].history_max_t = seg.max_t;
         let full_entries = full_handle.load_sidecar_segment(0).unwrap();
 
         // RangeReadLeafHandle path.

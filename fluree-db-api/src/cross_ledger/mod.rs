@@ -20,7 +20,9 @@ mod types;
 
 pub use cache::GovernanceCache;
 pub use error::CrossLedgerError;
+pub(crate) use resolver::capture_model_head;
 pub use resolver::resolve_graph_ref;
+pub(crate) use types::ModelHeads;
 pub use types::{
     ArtifactKind, ConstraintsArtifactWire, GovernanceArtifact, ModelHead, ResolveCtx,
     ResolvedGraph, RulesArtifactWire, SchemaArtifactWire, ShapesArtifactWire, WireObject,
@@ -51,7 +53,7 @@ pub(crate) fn resolve_selector_g_id(
     t: i64,
 ) -> Result<Option<fluree_db_core::GraphId>, CrossLedgerError> {
     if graph_iri == fluree_vocab::config_iris::DEFAULT_GRAPH {
-        return Ok(Some(0u16));
+        return Ok(Some(0));
     }
     use fluree_db_core::graph_registry::{CONFIG_GRAPH_ID, TXN_META_GRAPH_ID};
     if graph_iri == fluree_vocab::config_iris::TXN_META_GRAPH {

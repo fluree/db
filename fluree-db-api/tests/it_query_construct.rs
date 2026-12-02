@@ -2,8 +2,7 @@
 //!
 
 use crate::support;
-use fluree_db_api::{FlureeBuilder, LedgerState, Novelty};
-use fluree_db_core::LedgerSnapshot;
+use fluree_db_api::{FlureeBuilder, LedgerState};
 use serde_json::{json, Map, Value as JsonValue};
 
 fn context_people() -> JsonValue {
@@ -38,8 +37,10 @@ async fn seed_people() -> (fluree_db_api::Fluree, LedgerState) {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/construct:people";
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let tx = json!({
         "@context": context_people(),
@@ -582,8 +583,10 @@ async fn sparql_construct_anon_and_labeled_blank_never_merge() {
 async fn sparql_construct_minted_blank_disjoint_from_data_blank() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/construct:datablanks";
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
     // `ex:alice ex:knows _:blank` where `_:blank` is a stored (fdb-) blank node.
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
@@ -748,8 +751,10 @@ async fn sparql_construct_aggregate_order_by_groups() {
 #[tokio::test]
 async fn sparql_construct_duplicate_rows_mint_distinct_blanks() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let db0 = LedgerSnapshot::genesis("it/construct:duprows");
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger("it/construct:duprows")
+        .await
+        .expect("create ledger");
     let tx = json!({
         "@context": {"ex": "http://example.org/"},
         "@graph": [
@@ -798,7 +803,7 @@ async fn seed_shared_object(
     same_value: bool,
 ) -> (fluree_db_api::Fluree, LedgerState) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let (v1, v2) = if same_value {
         ("same", "same")
     } else {
@@ -1484,7 +1489,7 @@ mod annotations_and_graphs {
     }
 
     /// `?r rdf:reifies <<( s p o )>>` in a template is the same attachment as
-    /// the `~ ?r` spelling.
+    /// the `~ ?r` spelling, without the triple the annotation tail asserts.
     #[tokio::test]
     async fn reifies_spelling_matches_annotation_tail() {
         let (fluree, ledger) = annotated().await;
@@ -1501,10 +1506,13 @@ mod annotations_and_graphs {
             &format!("CONSTRUCT {{ ?r rdf:reifies <<( ?s ex:worksFor ?o )>> }} {where_clause}"),
         )
         .await;
-        assert_eq!(
-            sorted_lines(&render(&tail, &ledger, FormatterConfig::ntriples())),
-            sorted_lines(&render(&reifies, &ledger, FormatterConfig::ntriples()))
-        );
+        let tail = render(&tail, &ledger, FormatterConfig::ntriples());
+        let reifies = render(&reifies, &ledger, FormatterConfig::ntriples());
+        let (links, triples): (Vec<&str>, Vec<&str>) = sorted_lines(&tail)
+            .into_iter()
+            .partition(|line| line.contains("22-rdf-syntax-ns#reifies>"));
+        assert!(!triples.is_empty(), "the tail asserts its triples");
+        assert_eq!(links, sorted_lines(&reifies));
     }
 
     /// SPARQL and JSON-LD share the template IR: an annotated edge in either
@@ -1637,7 +1645,7 @@ mod annotations_and_graphs {
               { GRAPH ?g { { ?gs ?gp ?go } UNION { ?gr rdf:reifies <<( ?gs ?gp ?go )>> } } }
             }";
         async fn upsert(fluree: &fluree_db_api::Fluree, id: &str, trig: &str) -> LedgerState {
-            let ledger = support::genesis_ledger_for_fluree(fluree, id);
+            let ledger = support::genesis_ledger_for_fluree(fluree, id).await;
             fluree
                 .stage_owned(ledger)
                 .upsert_turtle(trig)
@@ -1648,7 +1656,7 @@ mod annotations_and_graphs {
         }
 
         let fluree = fluree_db_api::FlureeBuilder::memory().build_memory();
-        let source = upsert(&fluree, "it/construct:trig-source", SEED).await;
+        let source = upsert(&fluree, "it/construct-trig-source:main", SEED).await;
         let result = sparql(&fluree, &source, COPY).await;
         let trig = render(&result, &source, FormatterConfig::trig());
         let nq = render(&result, &source, FormatterConfig::nquads());
@@ -1662,7 +1670,7 @@ mod annotations_and_graphs {
             assert!(nq.lines().any(|l| l == line), "missing {line}\n{nq}");
         }
 
-        let copy = upsert(&fluree, "it/construct:trig-copy", &trig).await;
+        let copy = upsert(&fluree, "it/construct-trig-copy:main", &trig).await;
         let copied = render(
             &sparql(&fluree, &copy, COPY).await,
             &copy,
@@ -2034,4 +2042,49 @@ async fn describe_refuses_grouping_for_every_target() {
             "{query}: {err}"
         );
     }
+}
+
+/// A template node without an `@id` is a fresh blank node per solution, as a
+/// SPARQL `[ … ]` template node is. Its variable used to be numbered from 0
+/// again, so it took the value of the WHERE node numbered alike (acme here)
+/// and wrote `ex:alice ex:knows ex:acme` and `ex:acme ex:name "Bob"`.
+#[tokio::test]
+async fn construct_template_node_without_id_is_a_fresh_blank_node() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/construct:template-blank";
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+    let ctx = json!({"ex": "http://example.org/"});
+    let tx = json!({
+        "@context": ctx,
+        "@graph": [
+            {"@id": "ex:alice", "ex:knows": {"@id": "ex:bob"}, "ex:worksFor": {"@id": "ex:acme"}},
+            {"@id": "ex:bob", "ex:name": "Bob"},
+            {"@id": "ex:acme", "ex:name": "Acme"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &tx).await.expect("insert").ledger;
+
+    let query = json!({
+        "@context": ctx,
+        "where": [
+            {"@id": "?p", "ex:worksFor": {"ex:name": "?co"}},
+            {"@id": "?p", "ex:knows": {"ex:name": "?friend"}}
+        ],
+        "construct": [{"@id": "?p", "ex:knows": {"ex:name": "?friend"}}]
+    });
+    let result = support::query_jsonld(&fluree, &ledger, &query)
+        .await
+        .expect("query");
+    let out = normalize_construct(result.to_construct(&ledger.snapshot).expect("to_construct"));
+    let graph = out["@graph"].as_array().expect("@graph");
+    let ids: Vec<&str> = graph.iter().filter_map(|n| n["@id"].as_str()).collect();
+    assert_eq!(ids.len(), 2, "alice and one blank node: {out:#}");
+    let friend = ids[0];
+    assert!(friend.starts_with("_:"), "a fresh blank node: {out:#}");
+    assert_eq!(graph[0]["ex:name"], json!(["Bob"]), "{out:#}");
+    assert_eq!(
+        graph[1],
+        json!({"@id": "ex:alice", "ex:knows": [{"@id": friend}]}),
+        "{out:#}"
+    );
 }

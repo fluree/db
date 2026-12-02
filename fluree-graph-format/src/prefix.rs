@@ -17,12 +17,14 @@ pub struct PrefixMap {
 }
 
 impl PrefixMap {
-    /// Build from a JSON-LD `@context`: its string-valued, non-`@` entries.
-    /// An array context contributes the entries of each object in it.
+    /// Use the prefix definitions in a JSON-LD context as output abbreviations,
+    /// leaving out entries the context cannot parse with. Without a usable
+    /// context, write full IRIs.
     pub fn from_context(ctx: &JsonValue) -> Self {
-        let mut map = BTreeMap::new();
-        collect_context(ctx, &mut map);
-        Self::from_map(map)
+        fluree_graph_json_ld::parse_context_skipping_invalid(ctx)
+            .0
+            .map(|ctx| Self::from_map(ctx.into_prefixes().collect()))
+            .unwrap_or_default()
     }
 
     /// Build from an explicit prefix → namespace map.
@@ -33,6 +35,23 @@ impl PrefixMap {
             .collect();
         entries.sort_by_key(|(_, ns)| std::cmp::Reverse(ns.len()));
         PrefixMap { entries }
+    }
+
+    /// The prefixes as a JSON-LD `@context`: `{"ex": "http://example.org/"}`.
+    pub fn to_context(&self) -> JsonValue {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort();
+        JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(prefix, ns)| {
+                    (
+                        prefix.clone(),
+                        fluree_graph_json_ld::context::prefix_definition(ns),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Split `iri` into `(prefix, local)` for the longest namespace it starts
@@ -116,20 +135,6 @@ impl PrefixMap {
     /// `(prefix, namespace)` pairs, longest namespace first.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries.iter().map(|(p, n)| (p.as_str(), n.as_str()))
-    }
-}
-
-fn collect_context(ctx: &JsonValue, map: &mut BTreeMap<String, String>) {
-    match ctx {
-        JsonValue::Object(obj) => {
-            for (key, val) in obj {
-                if let (false, Some(ns)) = (key.starts_with('@'), val.as_str()) {
-                    map.insert(key.clone(), ns.to_string());
-                }
-            }
-        }
-        JsonValue::Array(items) => items.iter().for_each(|item| collect_context(item, map)),
-        _ => {}
     }
 }
 

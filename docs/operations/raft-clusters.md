@@ -57,7 +57,9 @@ The client port is the public surface and behaves identically to a non-Raft `flu
 Everything above is reachable from a process that embeds the engine
 directly. `fluree_db_consensus::raft::integration::RaftIntegration::bootstrap`
 builds the consensus half; `FlureeBuilder::build_client_with_nameservice`
-builds the engine against the replicated nameservice;
+builds the engine against the replicated nameservice, with
+`with_storage_wal_owner(<node id>)` on file storage so the node journals the
+shared store under a log of its own and takes no lock on it;
 `fluree_db_consensus::raft::embedded::EmbeddedRaftNode::attach` wires the
 two and starts the per-node tasks. The routers carry no path prefix, so the
 host nests them wherever it likes — `/raft/nameservice` beside other groups
@@ -81,7 +83,27 @@ Writes follow a four-stage path inside the cluster. Only one of the four is tied
 3. **Stage and commit — on whichever node owns the branch.** Every node runs a worker supervisor. Each branch is assigned to one node by rendezvous hashing its key over the worker-eligible voters (`fluree_raft_core::ownership`), so a follower routinely owns branches. The owning node's worker polls that branch's queue, fetches the envelope from CAS, stages the work via its in-process `Fluree` API, writes the resulting commit blob — which can be large — **directly to the shared CAS**, stashes a typed `AppliedReceipt` in its `StagedReceiptMap`, and publishes the head advance. On the leader that is a local `Command::ApplyHead` proposal; on a follower it is ferried to the leader over `POST /raft/apply_staged_commit`, carrying only the CID.
 4. **Apply and resolve.** The state-machine adapter applies `ApplyHead` on every node (advancing the replicated head), and on the node that armed interest — the one the client's request landed on — signals the waiter with the stashed receipt. The transactor's `await` returns the typed receipt to the client.
 
+A transaction that changes nothing completes its entry without a commit. On a branch with a head the worker republishes that head. On a ledger created with no commit it proposes `Command::CompleteNoOp` (ferried over `POST /raft/apply_queue_no_op` from a follower), and the ledger keeps no commit. Either way the client gets the receipt it would outside a cluster: the ledger's `t`, no flakes.
+
+A transaction, revert or merge that finds novelty full (see `--reindex-max-bytes` in [Configuration](configuration.md)) waits at the front of its branch's queue until the indexer of the member that owns the branch drains novelty, then commits. The client's request stays parked meanwhile, for up to 10 minutes before it is answered `504` with its outcome unknown (the entry still commits once novelty drains), and new submissions are refused with `503` once the branch's queue is full. A transaction whose own novelty reaches the threshold cannot fit however far novelty drains, and is refused with `413` + `err:db/NoveltyDeltaTooLarge`, as outside a cluster.
+
+A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
+A transaction forwarded to a node that has just stopped leading, or whose wait is cut off when a new leader's snapshot replaces this node's state, is answered `503` + `err:db/LeaderChanged` with `Retry-After`. Retry it with the same `Idempotency-Key`: a write cut off by a snapshot may have committed. While the leader is unreachable, the owning worker stages its entry again on each retry, and keeps every commit file it wrote in case one of them committed. It removes them once one of its attempts commits.
+
 Two things are load-bearing here. **Only the leader can propose log entries**, but the heavy work of staging (parsing, policy evaluation, writing the blob) must happen *before* the head moves — so proposal and staging are decoupled, which keeps the openraft commit path free of blocking work, makes idempotent retries cheap (the second `EnqueueCommand` with the same idempotency key hits the cache and skips staging), and lets a leader change abandon in-flight stages without losing the queue. And **the blob never passes through consensus**: the log carries a CID, and the node that staged the commit is the one that wrote the bytes. Distributing staging across nodes is what lets that scale — were staging leader-only, the leader would be the write bottleneck for the whole cluster and the narrow log would buy nothing.
+
+### Indexing
+
+Each node indexes the branches it owns. Once a commit brings a branch's novelty to `--reindex-min-bytes`, the owning node's indexer builds the index into the shared CAS and publishes its head: on the leader as a local `Command::AdvanceIndexHead`, from a follower over `POST /raft/apply_index_head`. Builds spread across the cluster like staging, and the leader proposes only the head. The leader also sweeps for ledgers whose commits are ahead of their index, every `--indexer-catchup-interval-secs` and whenever it takes leadership, which catches a branch whose owner stopped before it built.
+
+Builds and collector passes on one ledger never overlap, whichever members run them. A collector pass releases index blobs that no retained index root references, and a build can produce one of those blobs again; if the release landed after the build uploaded it, the root the build publishes would name a blob that is gone. The leader arbitrates, through `POST /raft/index_fence` for a member that does not lead:
+
+- A build takes a ticket from the leader before it starts, and publishes with it.
+- A collector pass, a branch drop, a sweep or a reindex first opens a window on the ledger, which waits for ticketed builds to finish. No ticket is issued while a window is open.
+- The leader refuses the publish of a build that a window overtook. That build is discarded and built again.
+- A window is a 10-second lease that its holder renews; a holder that cannot renew stops releasing. A new leader issues no ticket for its first 10 seconds, by which time any window the previous leader granted has ended, so builds pause for that long after a leadership change.
+
+A reindex (`POST /v1/fluree/reindex`) is forwarded to the leader and runs there. A cluster member cannot run with `--indexing-enabled=false`: no process outside the cluster can publish its indexes, so the server refuses to start.
 
 ### Storage layering
 
@@ -89,7 +111,7 @@ Two things are load-bearing here. **Only the leader can propose log entries**, b
 | ------------------------------ | ---------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Raft log + vote + snapshots    | Per node         | Local disk at `--raft-storage-path`                                       | Entries append to segments under `log/` with one flush per batch; the committed watermark is rewritten in place with one flush; vote, purge marker and snapshots use atomic writes (write-to-temp → fsync → rename → fsync parent). Losing this directory on one node is recoverable as long as a quorum survives. |
 | Replicated state machine       | Per node, in-memory | `NameServiceState` (branch heads, ledger registry, idempotency cache, per-branch queues) | Persisted via openraft snapshots into `--raft-storage-path/snapshots/`. Restored on restart so log replay starts at `last_applied + 1`. |
-| Ledger CAS (commit blobs, envelopes, index artifacts) | Cluster-wide | Whatever `--connection-config` / `--storage-path` resolves to (S3, file, memory) | Must be reachable **read-write** from every node: whichever node owns a branch writes its commit blobs, the leader writes index artifacts, every node reads. File storage has FSYNC enabled by default. See [Storage durability](storage.md#durability). |
+| Ledger CAS (commit blobs, envelopes, index artifacts) | Cluster-wide | Whatever `--connection-config` / `--storage-path` resolves to (S3, file, memory) | Must be reachable **read-write** from every node: whichever node owns a branch writes its commit blobs and index artifacts, every node reads. File storage has FSYNC enabled by default. See [Storage durability](storage.md#durability). |
 
 `--raft-storage-path` and `--storage-path` must point at **disjoint** filesystem subtrees. Validation rejects overlapping paths at startup because the Raft log/snapshot tree and the ledger CAS each manage their own layout; overlapping them lets either side blow away the other's files on compaction and tends to surface only after a restart corrupts state.
 
@@ -100,7 +122,7 @@ Two things are load-bearing here. **Only the leader can propose log entries**, b
 Three publish operations cross the log:
 
 - `CommitPublisher::publish_commit` → `Command::ApplyHead { queue_id, head, ... }` — strict head advance, keyed by the queue position the worker is draining.
-- `IndexPublisher::publish_index` → `Command::AdvanceIndexHead` — strict monotonic index pointer advance.
+- `IndexPublisher::publish_index` → `Command::AdvanceIndexHead` — strict monotonic index pointer advance. A follower sends it to the leader over `POST /raft/apply_index_head`.
 - Admin rebinds (`bind-ref` / `set-head`) → `Command::RewriteIndexHead` / `Command::CompareAndSetRef` — allow equal-or-different, gated by an expected-prior CID for CAS semantics.
 
 ### Idempotency cache
@@ -250,9 +272,56 @@ The Raft log and snapshot encodings (postcard for `Command`, `Response`, and `Na
 3. Repeat for the remaining followers.
 4. Trigger a leadership transfer (stop and restart the current leader); upgrade and restart it.
 
-Skipping versions is not supported. The safe path is N → N+1; for larger jumps, do them sequentially.
+Skipping versions is not supported, except from v4.2.0, which must go directly to 5.0, or to v4.2.10 or a later v4.2 release (see below). Otherwise the safe path is N → N+1; for larger jumps, do them sequentially.
 
-The Raft log's on-disk layout changed in v4.3 from one file per entry to append-only segments. A node folds its existing entry files into a segment the first time the new binary opens `--raft-storage-path`; the fold keeps the contiguous run above the purge cutoff, exactly what the old layout reported, and needs no operator action. It is per node, so it rolls with the upgrade above. An older binary cannot read segments; downgrading a node means restoring its `--raft-storage-path` from before the upgrade, or letting it rejoin as a fresh node and take a snapshot from the leader.
+Permanent erasure is accepted once every member runs a release that supports it, and the first
+erasure request turns on garbage collection; after that, a member of an earlier release cannot
+rejoin. See
+[Garbage collection and permanent erasure](#garbage-collection-and-permanent-erasure).
+
+Release 5.0 binds every ledger to its name (see [Upgrading from 4.2 and earlier](upgrading-from-4.2.md)). A cluster moving from an earlier release does this once, on the first leader elected after the upgrade, through commands an older node cannot read — one more reason to finish the upgrade before a newly upgraded node leads. Until then an upgraded follower cannot resolve the ledgers the older release created: it answers `404` to queries for them, so send reads to the nodes not yet upgraded, and a write whose branch it owns waits at the front of the queue until the new leader binds the ledger, then commits. Two more cases also wait for the leader: a no-op on a ledger with no commit completes through a command and a leader endpoint of the same release, and a transaction refused as too large for novelty (`413`) is recorded with a reason an older leader cannot decode. An upgraded follower whose leader is not yet upgraded keeps such an entry at the front of its branch's queue, blocking that branch, until the leader is upgraded; the client, parked on the leader, gets `502` when the leader restarts and retries by key. If an upgraded node does lead early, the older followers reject its entries, and the cluster may commit nothing until a majority is upgraded, logging every rejected append until then, so finish the upgrade promptly.
+
+Before this release, the leader built every index, after every commit. Upgrade the leader last, as above:
+
+- While the leader runs an earlier release, it keeps building after every commit. An upgraded follower builds and collects nothing: the leader answers its `POST /raft/index_fence` with `404`, so it defers each build and writes no index files.
+- Once the leader is upgraded, it no longer builds after every commit, and a follower still on an earlier release builds nothing. A branch that follower owns is indexed only by the leader's catch-up sweep: in full when it takes leadership, and afterwards only once the branch's commits have stopped moving between two sweeps (`--indexer-catchup-interval-secs`). A branch that keeps taking writes is indexed once and then not again, until its novelty reaches `--reindex-max-bytes` and its writes are refused with `503` `err:db/NoveltyAtMax`, which clears once that follower is upgraded. Upgrading the leader last keeps this to the time the last node takes to upgrade.
+
+The Raft log's on-disk layout changed in v4.2.1 from one file per entry to append-only segments. A node folds its existing entry files into a segment the first time the new binary opens `--raft-storage-path`; the fold keeps the contiguous run of entries above the purge cutoff (from index 0 on a log never purged) and needs no operator action. From v4.2.10, a node whose fold would drop a committed entry refuses to start and leaves every entry file in place. The fold is per node, so it rolls with the upgrade above. An older binary cannot read segments; downgrading a node means restoring its `--raft-storage-path` from before the upgrade, or letting it rejoin as a fresh node and take a snapshot from the leader.
+
+**Upgrading from v4.2.0 is the one exception to N → N+1.** Releases 4.2.1 through 4.2.9, and 5.0.0-alpha.1 through alpha.4, started that run at index 1, so on a v4.2.0 node whose log was never purged they found no run, deleted every entry file, and failed to start. Such a node has no `last_purged` file in its `--raft-storage-path` and `.entry` files under `log/`. Copy each node's `--raft-storage-path` while it is stopped (see [Before you upgrade](upgrading-from-4.2.md#before-you-upgrade)), then upgrade every node still on v4.2.0 directly to 5.0, or to v4.2.10 or a later v4.2 release, one node at a time as above. If a node already failed to start after such an upgrade, its log is gone: a member whose peers still hold theirs recovers as in [Recovering a failed node](#recovering-a-failed-node), and a single node, or a cluster in which every member lost its log, gets those entries back only from a copy of `--raft-storage-path` taken before that upgrade.
+
+## Garbage collection and permanent erasure
+
+The leader collects the commit and transaction files nothing references: writes a request abandoned,
+request envelopes once released, what a rebase replaced, and the retention registration's superseded
+chunks. It condemns them through Raft and deletes them a settle period later. Every member checks its
+writes against what is condemned: a write that stores a condemned file again keeps it, and one that
+began before its member knew of the condemnation is refused and staged again. Deletes stay within the
+leader's lease, so a leader deposed mid-pass deletes nothing once another may be writing.
+
+The cluster accepts [permanent erasures](../transactions/permanent-erasure.md#on-a-cluster) only
+once every member, voter or learner, runs a release that checks its writes: a member of an earlier
+release cannot read the commands involved. The first erasure request it accepts turns collection on,
+for good. From then on, do not add or restart a member on an earlier release. A cluster that never
+erases never collects: each member deletes what it releases itself, as before, and ref-based pushes
+keep working.
+
+Install the prover on every member (`fluree prover install`). The leader takes erasure requests only
+with one, and hands each proof to another member: first one that neither leads nor stages the
+transactions of the erased ledger's branches. A proof can take most of a host's memory and every
+core (`--erasure-prover-threads` caps them), so a learner started with a prover makes a dedicated
+proving node.
+
+While the cluster collects, a write that names commits it did not store in the same request is
+refused, since nothing checked them: the nameservice ref endpoint's commit-head push
+(`POST /v1/fluree/nameservice/refs/:alias/commit`, used by ref-based sync), which answers `501`
+naming `POST /v1/fluree/push/{ledger}` to use instead, and transfers through the library API on a
+member. Writes through the cluster's transaction, push, merge, rebase and revert
+endpoints, archive restores and named-graph drops are checked and accepted.
+
+A member hands out a ledger's raw history (clones, pulls, commit pages, object requests,
+`fluree show`) only once it holds what the cluster committed and has installed the erasures among it;
+until then it answers `503`, and the client retries.
 
 ## Admin HTTP surface
 
@@ -433,7 +502,7 @@ If no leader is currently elected (mid-election), follower nodes return `503 Ser
 
 **When it happens:** Binary versions across the cluster differ enough that `Command` / `NameServiceState` encodings disagree.
 
-**Operator action:** Roll back the upgraded node; perform the upgrade one-node-at-a-time and only across adjacent versions. See [Rolling upgrades](#rolling-upgrades).
+**Operator action:** Roll back the upgraded node; perform the upgrade one-node-at-a-time and only across adjacent versions, except from v4.2.0. See [Rolling upgrades](#rolling-upgrades).
 
 ## Operational constraints and limits
 

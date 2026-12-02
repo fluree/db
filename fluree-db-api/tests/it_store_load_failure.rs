@@ -4,22 +4,21 @@
 //! request gets the load's own error, requests within
 //! `LedgerManagerConfig::store_load_retry` get it without loading again, and
 //! the first request after that loads again. A store fails to load here
-//! because its cache directory is a file.
+//! because a dictionary branch its root names is missing from storage.
 
 use crate::support;
 use fluree_db_api::{ApiError, FlureeBuilder, LedgerManagerConfig, TransactError};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const EX: &str = "http://example.org/";
 
-/// A file-backed instance over `db` whose stores cache under `cache`.
-fn build(db: &Path, cache: &Path, store_load_retry: Duration) -> fluree_db_api::Fluree {
+/// A file-backed instance over `db`.
+fn build(db: &Path, store_load_retry: Duration) -> fluree_db_api::Fluree {
     FlureeBuilder::file(db.to_string_lossy().to_string())
         .without_indexing()
         .with_ledger_cache_config(LedgerManagerConfig {
-            cache_dir: cache.to_path_buf(),
             store_load_retry,
             ..LedgerManagerConfig::default()
         })
@@ -27,22 +26,68 @@ fn build(db: &Path, cache: &Path, store_load_retry: Duration) -> fluree_db_api::
         .unwrap()
 }
 
-/// A cache directory a store cannot be loaded into: a file in its place.
-fn broken_cache(dir: &Path) -> std::path::PathBuf {
-    let path = dir.join("cache");
-    std::fs::write(&path, b"not a directory").unwrap();
-    path
+/// A store that cannot load: the branch of the subject reverse dictionary
+/// of `ledger_id`'s published root (or of the root [`Self::hide_root`]
+/// names), which a store load reads first, moved aside. [`Self::repair`]
+/// puts it back.
+struct BrokenStore {
+    file: PathBuf,
+    aside: PathBuf,
 }
 
-fn repair_cache(path: &Path) {
-    std::fs::remove_file(path).unwrap();
-    std::fs::create_dir(path).unwrap();
+impl BrokenStore {
+    async fn hide(fluree: &fluree_db_api::Fluree, db: &Path, ledger_id: &str) -> Self {
+        let record = fluree
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap();
+        Self::hide_root(fluree, db, ledger_id, &record.index_head_id.unwrap()).await
+    }
+
+    async fn hide_root(
+        fluree: &fluree_db_api::Fluree,
+        db: &Path,
+        ledger_id: &str,
+        root_id: &fluree_db_core::ContentId,
+    ) -> Self {
+        let store = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
+        let bytes = store.get(root_id).await.unwrap();
+        let root = fluree_db_binary_index::format::index_root::IndexRoot::decode(&bytes).unwrap();
+        let digest = root.dict_refs.subject_reverse.branch.address_digest();
+        let file = file_named(db, &digest).expect("the branch's file");
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        Self { file, aside }
+    }
+
+    fn repair(&self) {
+        std::fs::rename(&self.aside, &self.file).unwrap();
+    }
+}
+
+/// The file under `dir` whose name holds `part`.
+fn file_named(dir: &Path, part: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            if let Some(found) = file_named(&path, part) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(part))
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// `ledger_id` with an index (at t=1) and a commit in novelty (t=2).
 async fn seed(db: &Path, ledger_id: &str) {
-    let cache = tempfile::tempdir().unwrap();
-    let fluree = build(db, cache.path(), Duration::ZERO);
+    let fluree = build(db, Duration::ZERO);
     fluree.create_ledger(ledger_id).await.unwrap();
     let nodes: Vec<_> = (0..100)
         .map(|i| json!({"@id": format!("ex:s{i}"), "ex:name": format!("name {i}")}))
@@ -99,9 +144,8 @@ async fn a_store_that_fails_to_load_loads_again_on_the_next_request() {
     let db = tempfile::tempdir().unwrap();
     let id = "store-load/heal:main";
     seed(db.path(), id).await;
-    let scratch = tempfile::tempdir().unwrap();
-    let cache = broken_cache(scratch.path());
-    let fluree = build(db.path(), &cache, Duration::ZERO);
+    let fluree = build(db.path(), Duration::ZERO);
+    let broken = BrokenStore::hide(&fluree, db.path(), id).await;
 
     load_failure(fluree.ledger_cached(id).await, "load");
     load_failure(
@@ -114,7 +158,7 @@ async fn a_store_that_fails_to_load_loads_again_on_the_next_request() {
         "insert",
     );
 
-    repair_cache(&cache);
+    broken.repair();
     let handle = fluree.ledger_cached(id).await.expect("the store loads");
     assert!(handle.snapshot().await.binary_store.is_some());
     fluree
@@ -135,13 +179,12 @@ async fn a_lasting_store_load_failure_is_loaded_once_per_window() {
     let db = tempfile::tempdir().unwrap();
     let id = "store-load/window:main";
     seed(db.path(), id).await;
-    let scratch = tempfile::tempdir().unwrap();
-    let cache = broken_cache(scratch.path());
     let window = Duration::from_secs(1);
-    let fluree = build(db.path(), &cache, window);
+    let fluree = build(db.path(), window);
+    let broken = BrokenStore::hide(&fluree, db.path(), id).await;
 
     let first = load_failure(fluree.ledger_cached(id).await, "first load");
-    repair_cache(&cache);
+    broken.repair();
     // The store could load now, but the window has not passed: no load runs.
     let again = load_failure(fluree.ledger_cached(id).await, "within the window");
     assert_eq!(again.to_string(), first.to_string());
@@ -157,21 +200,32 @@ async fn a_lasting_store_load_failure_is_loaded_once_per_window() {
 }
 
 /// A reload that cannot load the store keeps the state and store the ledger
-/// has, rather than swapping in a state without a store.
+/// has, rather than swapping in a state without a store. The reload meets a
+/// newer root: one it shares every artifact with loads nothing.
 #[tokio::test]
 async fn a_reload_that_cannot_load_the_store_keeps_the_ledger_it_has() {
     let db = tempfile::tempdir().unwrap();
     let id = "store-load/reload:main";
     seed(db.path(), id).await;
-    let scratch = tempfile::tempdir().unwrap();
-    let cache = scratch.path().join("cache");
-    std::fs::create_dir(&cache).unwrap();
-    let fluree = build(db.path(), &cache, Duration::ZERO);
+    let fluree = build(db.path(), Duration::ZERO);
     let handle = fluree.ledger_cached(id).await.unwrap();
     assert!(handle.snapshot().await.binary_store.is_some());
 
-    std::fs::remove_dir_all(&cache).unwrap();
-    std::fs::write(&cache, b"not a directory").unwrap();
+    // The new root's store is broken before it is published: the publish
+    // has the cache's event listener install the root on its own, and a
+    // store it loaded first would be reused by the reload, which then reads
+    // nothing from storage.
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let built = fluree_db_indexer::rebuild_index_from_commits(
+        fluree.branched_content_store(id).await.unwrap(),
+        id,
+        &record,
+        fluree_db_indexer::IndexerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let broken = BrokenStore::hide_root(&fluree, db.path(), id, &built.root_id).await;
+    support::publish_built_index(&fluree, id, built.index_t, &built.root_id).await;
     let manager = fluree.ledger_manager().expect("caching enabled");
     load_failure(
         manager
@@ -182,7 +236,7 @@ async fn a_reload_that_cannot_load_the_store_keeps_the_ledger_it_has() {
     let handle = fluree.ledger_cached(id).await.expect("the ledger it had");
     assert!(handle.snapshot().await.binary_store.is_some());
 
-    repair_cache(&cache);
+    broken.repair();
     assert_eq!(count(&fluree, id).await, 101);
     fluree
         .graph(id)
@@ -201,9 +255,8 @@ async fn reads_of_a_ledger_whose_store_fails_to_load_get_the_load_error() {
     let db = tempfile::tempdir().unwrap();
     let id = "store-load/reads:main";
     seed(db.path(), id).await;
-    let scratch = tempfile::tempdir().unwrap();
-    let cache = broken_cache(scratch.path());
-    let fluree = build(db.path(), &cache, Duration::ZERO);
+    let fluree = build(db.path(), Duration::ZERO);
+    let _broken = BrokenStore::hide(&fluree, db.path(), id).await;
     let head = fluree
         .nameservice()
         .lookup(id)
@@ -259,8 +312,7 @@ async fn a_datatype_past_the_limit_is_refused_in_every_state() {
     };
     let db = tempfile::tempdir().unwrap();
     let id = "store-load/datatypes:main";
-    let good = tempfile::tempdir().unwrap();
-    let fluree = build(db.path(), good.path(), Duration::ZERO);
+    let fluree = build(db.path(), Duration::ZERO);
     fluree.create_ledger(id).await.unwrap();
     fluree
         .graph(id)
@@ -285,18 +337,21 @@ async fn a_datatype_past_the_limit_is_refused_in_every_state() {
         other => panic!("with the store: expected the datatype limit, got {other:?}"),
     }
 
-    let scratch = tempfile::tempdir().unwrap();
-    let broken = build(db.path(), &broken_cache(scratch.path()), Duration::ZERO);
+    fluree.disconnect_ledger(id).await;
+    let broken = BrokenStore::hide(&fluree, db.path(), id).await;
     load_failure(
-        broken.graph(id).transact().insert(&one_more).commit().await,
+        fluree.graph(id).transact().insert(&one_more).commit().await,
         "through the ledger manager, the store failing to load",
     );
+    broken.repair();
 
     let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
-    let without_store =
-        fluree_db_api::LedgerState::load_with_store(fluree.content_store(id), record)
-            .await
-            .unwrap();
+    let without_store = fluree_db_api::LedgerState::load_with_store(
+        fluree.content_store(&record.storage_namespace()),
+        record,
+    )
+    .await
+    .unwrap();
     match fluree.insert(without_store, &one_more).await.map(drop) {
         Err(e @ ApiError::Transact(TransactError::IndexNotLoaded(_))) => {
             assert_eq!(e.status_code(), 503);

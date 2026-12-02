@@ -289,6 +289,11 @@ fn cache_key(db: &GraphDb) -> Option<SchemaCacheKey> {
     if db.policy_enforcer().is_some_and(|p| !p.is_root()) {
         return None;
     }
+    // A class union the index keeps in its store and that could not be read
+    // derives a schema without types; it is not kept past the union's return.
+    if db.snapshot.needs_class_union() {
+        return None;
+    }
     Some(SchemaCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
         graph_id: db.graph_id,
@@ -349,17 +354,15 @@ fn schema_cache() -> &'static SchemaCache {
 /// `@vocab` that shorten IRIs to the names this ledger's users already write.
 fn namer_for(db: &GraphDb) -> Namer {
     let mut prefixes = Vec::new();
-    let mut vocab = None;
     if let Some(obj) = db.default_context.as_ref().and_then(JsonValue::as_object) {
         for (key, value) in obj {
             let Some(iri) = value.as_str() else { continue };
-            if key == "@vocab" {
-                vocab = Some(iri.to_string());
-            } else if !key.starts_with('@') {
+            if !key.starts_with('@') {
                 prefixes.push((key.clone(), iri.to_string()));
             }
         }
     }
+    let vocab = crate::query::helpers::default_context_vocab(db.default_context.as_ref());
     Namer::new(prefixes, vocab)
 }
 
@@ -814,7 +817,11 @@ async fn shacl_enforced(db: &GraphDb) -> bool {
     };
     resolved
         .as_ref()
-        .and_then(|resolved| crate::config_resolver::merge_shacl_opts(resolved, None, None))
+        .and_then(|resolved| {
+            crate::config_resolver::merge_shacl_opts(resolved, None, None)
+                .ok()
+                .flatten()
+        })
         .is_some_and(|shacl| shacl.enabled)
 }
 
@@ -874,6 +881,9 @@ type ShapeCache =
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShapeCacheKey {
     ledger_id: fluree_db_core::LedgerId,
+    /// A ledger dropped and created again under its name starts its `t` and
+    /// epochs over, so only the instance tells the two apart.
+    instance: u128,
     index_t: i64,
     shacl_epoch: u64,
     /// The compiled shapes bake in subclass expansion, so a hierarchy change
@@ -894,6 +904,7 @@ fn shape_cache_key(db: &GraphDb) -> Option<ShapeCacheKey> {
     let novelty = db.novelty_for_stats()?;
     Some(ShapeCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
+        instance: db.instance_bits,
         index_t: db.snapshot.t,
         shacl_epoch: novelty.shacl_epoch,
         schema_epoch: novelty.schema_epoch,

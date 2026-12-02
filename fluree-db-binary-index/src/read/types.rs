@@ -6,6 +6,7 @@
 
 use crate::format::run_record::RunSortOrder;
 use fluree_db_core::same_t::supersedes;
+use fluree_db_core::GraphId;
 use std::cmp::Ordering;
 
 // ============================================================================
@@ -22,7 +23,7 @@ pub struct FactKeyV3 {
     pub p_id: u32,
     pub o_type: u16,
     pub o_key: u64,
-    pub o_i: u32,
+    pub o_i: u64,
 }
 
 // ============================================================================
@@ -36,7 +37,7 @@ pub struct DecodedRowV3 {
     pub p_id: u32,
     pub o_type: u16,
     pub o_key: u64,
-    pub o_i: u32,
+    pub o_i: u64,
     pub t: i64,
 }
 
@@ -69,10 +70,13 @@ pub struct OverlayOp {
     pub p_id: u32,
     pub o_type: u16,
     pub o_key: u64,
-    pub o_i: u32,
+    pub o_i: u64,
     pub t: i64,
     /// true = assert, false = retract.
     pub op: bool,
+    /// Graph of the fact. Compared only by pooled orders; dedicated trees hold
+    /// one graph and leave it 0.
+    pub g_id: GraphId,
 }
 
 impl OverlayOp {
@@ -93,9 +97,22 @@ impl OverlayOp {
 // Sort / comparison helpers
 // ============================================================================
 
-/// Compare two overlay ops by the V3 sort order (no `t` in sort order).
-fn cmp_overlay_v3(a: &OverlayOp, b: &OverlayOp, order: RunSortOrder) -> Ordering {
-    match order {
+/// The sort-key fields of a row, overlay op or routing key.
+#[derive(Clone, Copy)]
+struct KeyFields {
+    s_id: u64,
+    p_id: u32,
+    o_type: u16,
+    o_key: u64,
+    o_i: u64,
+    g_id: GraphId,
+}
+
+/// Compare by `order`'s sort key. Pooled orders compare `g_id` last, except
+/// `Gspo`, which leads with it.
+#[inline]
+fn cmp_key_fields(a: KeyFields, b: KeyFields, order: RunSortOrder) -> Ordering {
+    let base = match order.base() {
         RunSortOrder::Spot => a
             .s_id
             .cmp(&b.s_id)
@@ -117,14 +134,38 @@ fn cmp_overlay_v3(a: &OverlayOp, b: &OverlayOp, order: RunSortOrder) -> Ordering
             .then(a.o_key.cmp(&b.o_key))
             .then(a.o_i.cmp(&b.o_i))
             .then(a.s_id.cmp(&b.s_id)),
-        RunSortOrder::Opst => a
+        _ => a
             .o_type
             .cmp(&b.o_type)
             .then(a.o_key.cmp(&b.o_key))
             .then(a.o_i.cmp(&b.o_i))
             .then(a.p_id.cmp(&b.p_id))
             .then(a.s_id.cmp(&b.s_id)),
+    };
+    match order {
+        RunSortOrder::Gspo => a.g_id.cmp(&b.g_id).then(base),
+        o if o.is_pooled() => base.then(a.g_id.cmp(&b.g_id)),
+        _ => base,
     }
+}
+
+impl OverlayOp {
+    #[inline]
+    fn key_fields(&self) -> KeyFields {
+        KeyFields {
+            s_id: self.s_id,
+            p_id: self.p_id,
+            o_type: self.o_type,
+            o_key: self.o_key,
+            o_i: self.o_i,
+            g_id: self.g_id,
+        }
+    }
+}
+
+/// Compare two overlay ops by the V3 sort order (no `t` in sort order).
+fn cmp_overlay_v3(a: &OverlayOp, b: &OverlayOp, order: RunSortOrder) -> Ordering {
+    cmp_key_fields(a.key_fields(), b.key_fields(), order)
 }
 
 /// Sort overlay ops by the given V3 sort order.
@@ -188,44 +229,91 @@ pub fn resolve_overlay_ops(ops: &mut Vec<OverlayOp>) {
     ops.truncate(write);
 }
 
+/// Each fact's state at `to_t` among `events`, which are sorted by `order`'s
+/// key (a fact's events adjacent, in any `t` order): its latest event at or
+/// before `to_t`, the assertion holding at one `t` (`fluree_db_core::same_t`).
+/// Unlike [`resolve_overlay_ops`], a fact's identity includes its graph, so
+/// the same triple in two pooled graphs stays two facts.
+pub fn resolve_events_at(events: &[OverlayOp], to_t: i64) -> Vec<OverlayOp> {
+    let mut out: Vec<OverlayOp> = Vec::new();
+    let mut i = 0;
+    while i < events.len() {
+        let key = (events[i].fact_key(), events[i].g_id);
+        let mut best: Option<OverlayOp> = None;
+        while i < events.len() && (events[i].fact_key(), events[i].g_id) == key {
+            let e = events[i];
+            i += 1;
+            if e.t > to_t {
+                continue;
+            }
+            if best.is_none_or(|b| supersedes((e.t, e.op), (b.t, b.op))) {
+                best = Some(e);
+            }
+        }
+        out.extend(best);
+    }
+    out
+}
+
+/// Merge two resolved op lists sorted by `order`'s key into one; where both
+/// hold a fact, `newer` wins.
+pub fn merge_resolved_ops(
+    older: &[OverlayOp],
+    newer: &[OverlayOp],
+    order: RunSortOrder,
+) -> Vec<OverlayOp> {
+    let mut out = Vec::with_capacity(older.len() + newer.len());
+    let (mut i, mut j) = (0, 0);
+    while i < older.len() && j < newer.len() {
+        match cmp_overlay_v3(&older[i], &newer[j], order) {
+            Ordering::Less => {
+                out.push(older[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                out.push(newer[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                if older[i].fact_key() == newer[j].fact_key() && older[i].g_id == newer[j].g_id {
+                    out.push(newer[j]);
+                    i += 1;
+                    j += 1;
+                } else {
+                    out.push(older[i]);
+                    i += 1;
+                }
+            }
+        }
+    }
+    out.extend_from_slice(&older[i..]);
+    out.extend_from_slice(&newer[j..]);
+    out
+}
+
 /// Compare a decoded row (from a `ColumnBatch`) against an overlay op
 /// using the V3 sort order. Used by the two-pointer merge in `BinaryCursor`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn cmp_row_vs_overlay(
     s_id: u64,
     p_id: u32,
     o_type: u16,
     o_key: u64,
-    o_i: u32,
+    o_i: u64,
+    g_id: GraphId,
     ov: &OverlayOp,
     order: RunSortOrder,
 ) -> Ordering {
-    match order {
-        RunSortOrder::Spot => s_id
-            .cmp(&ov.s_id)
-            .then(p_id.cmp(&ov.p_id))
-            .then(o_type.cmp(&ov.o_type))
-            .then(o_key.cmp(&ov.o_key))
-            .then(o_i.cmp(&ov.o_i)),
-        RunSortOrder::Psot => p_id
-            .cmp(&ov.p_id)
-            .then(s_id.cmp(&ov.s_id))
-            .then(o_type.cmp(&ov.o_type))
-            .then(o_key.cmp(&ov.o_key))
-            .then(o_i.cmp(&ov.o_i)),
-        RunSortOrder::Post => p_id
-            .cmp(&ov.p_id)
-            .then(o_type.cmp(&ov.o_type))
-            .then(o_key.cmp(&ov.o_key))
-            .then(o_i.cmp(&ov.o_i))
-            .then(s_id.cmp(&ov.s_id)),
-        RunSortOrder::Opst => o_type
-            .cmp(&ov.o_type)
-            .then(o_key.cmp(&ov.o_key))
-            .then(o_i.cmp(&ov.o_i))
-            .then(p_id.cmp(&ov.p_id))
-            .then(s_id.cmp(&ov.s_id)),
-    }
+    let row = KeyFields {
+        s_id,
+        p_id,
+        o_type,
+        o_key,
+        o_i,
+        g_id,
+    };
+    cmp_key_fields(row, ov.key_fields(), order)
 }
 
 /// Compare an overlay op against a `RunRecordV2` branch key.
@@ -238,36 +326,15 @@ pub fn cmp_overlay_vs_record(
     rec: &crate::format::run_record_v2::RunRecordV2,
     order: RunSortOrder,
 ) -> Ordering {
-    let ov_sid = fluree_db_core::subject_id::SubjectId(ov.s_id);
-    match order {
-        RunSortOrder::Spot => ov_sid
-            .cmp(&rec.s_id)
-            .then(ov.p_id.cmp(&rec.p_id))
-            .then(ov.o_type.cmp(&rec.o_type))
-            .then(ov.o_key.cmp(&rec.o_key))
-            .then(ov.o_i.cmp(&rec.o_i)),
-        RunSortOrder::Psot => ov
-            .p_id
-            .cmp(&rec.p_id)
-            .then(ov_sid.cmp(&rec.s_id))
-            .then(ov.o_type.cmp(&rec.o_type))
-            .then(ov.o_key.cmp(&rec.o_key))
-            .then(ov.o_i.cmp(&rec.o_i)),
-        RunSortOrder::Post => ov
-            .p_id
-            .cmp(&rec.p_id)
-            .then(ov.o_type.cmp(&rec.o_type))
-            .then(ov.o_key.cmp(&rec.o_key))
-            .then(ov.o_i.cmp(&rec.o_i))
-            .then(ov_sid.cmp(&rec.s_id)),
-        RunSortOrder::Opst => ov
-            .o_type
-            .cmp(&rec.o_type)
-            .then(ov.o_key.cmp(&rec.o_key))
-            .then(ov.o_i.cmp(&rec.o_i))
-            .then(ov.p_id.cmp(&rec.p_id))
-            .then(ov_sid.cmp(&rec.s_id)),
-    }
+    let rec = KeyFields {
+        s_id: rec.s_id.as_u64(),
+        p_id: rec.p_id,
+        o_type: rec.o_type,
+        o_key: rec.o_key,
+        o_i: rec.o_i,
+        g_id: rec.g_id,
+    };
+    cmp_key_fields(ov.key_fields(), rec, order)
 }
 
 /// Binary-search the window of `ops` (sorted by `order`) that intersects the
@@ -293,6 +360,7 @@ pub fn overlay_window_for_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::run_record::LIST_INDEX_NONE;
 
     #[test]
     fn fact_key_equality() {
@@ -301,7 +369,7 @@ mod tests {
             p_id: 2,
             o_type: 3,
             o_key: 4,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
         };
         let k2 = k1;
         assert_eq!(k1, k2);
@@ -315,18 +383,20 @@ mod tests {
                 p_id: 1,
                 o_type: 0,
                 o_key: 0,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 1,
                 op: true,
+                g_id: 0,
             },
             OverlayOp {
                 s_id: 1,
                 p_id: 1,
                 o_type: 0,
                 o_key: 0,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 1,
                 op: true,
+                g_id: 0,
             },
         ];
         sort_overlay_ops(&mut ops, RunSortOrder::Spot);
@@ -342,18 +412,20 @@ mod tests {
                 p_id: 2,
                 o_type: 0,
                 o_key: 10,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 1,
                 op: true,
+                g_id: 0,
             },
             OverlayOp {
                 s_id: 1,
                 p_id: 2,
                 o_type: 0,
                 o_key: 5,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: 1,
                 op: true,
+                g_id: 0,
             },
         ];
         sort_overlay_ops(&mut ops, RunSortOrder::Post);

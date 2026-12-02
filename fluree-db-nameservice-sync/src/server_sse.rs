@@ -32,6 +32,13 @@ pub fn parse_server_sse_event(
     match event_type {
         "ns-record" => parse_ns_record(&event.data),
         "ns-retracted" => parse_ns_retracted(&event.data),
+        "ns-refresh" => parse_ns_refresh(&event.data),
+        // The generation is optional: an older server sends none.
+        "snapshot-complete" => Ok(Some(RemoteEvent::SnapshotComplete {
+            erasures: serde_json::from_str::<ErasuresEnvelope>(&event.data)
+                .ok()
+                .and_then(|e| e.erasures),
+        })),
         _ => Ok(None),
     }
 }
@@ -50,6 +57,23 @@ struct NsRecordEnvelope {
 struct NsRetractedEnvelope {
     kind: String,
     resource_id: String,
+    /// Sent by servers that name the ledger a retracted branch belonged to.
+    #[serde(default)]
+    instance: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct NsRefreshEnvelope {
+    kind: String,
+    resource_id: String,
+    #[serde(default)]
+    erasures: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ErasuresEnvelope {
+    #[serde(default)]
+    erasures: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -62,11 +86,18 @@ struct LedgerSseRecord {
     #[serde(default)]
     index_head_id: Option<String>,
     index_t: i64,
+    /// `0` from a server that does not count index head changes.
+    #[serde(default)]
+    index_seq: u64,
     retracted: bool,
     #[serde(default)]
     source_branch: Option<String>,
     #[serde(default)]
     branches: u32,
+    #[serde(default)]
+    storage_root: Option<fluree_db_core::StorageRoot>,
+    #[serde(default)]
+    config_version: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -116,12 +147,32 @@ fn parse_ns_retracted(data: &str) -> Result<Option<RemoteEvent>, ServerSseParseE
     };
 
     match payload.kind.as_str() {
-        SSE_KIND_LEDGER => Ok(Some(RemoteEvent::LedgerRetracted { ledger_id: id })),
+        SSE_KIND_LEDGER => Ok(Some(RemoteEvent::LedgerRetracted {
+            ledger_id: id,
+            // One this peer cannot read is treated as absent, which only
+            // loses the check it enables.
+            instance: payload
+                .instance
+                .and_then(|i| fluree_db_core::InstanceId::parse(&i).ok()),
+        })),
         SSE_KIND_GRAPH_SOURCE => Ok(Some(RemoteEvent::GraphSourceRetracted {
             graph_source_id: id,
         })),
         _ => Ok(None),
     }
+}
+
+fn parse_ns_refresh(data: &str) -> Result<Option<RemoteEvent>, ServerSseParseError> {
+    let payload: NsRefreshEnvelope = serde_json::from_str(data)?;
+    if payload.kind != SSE_KIND_LEDGER {
+        return Ok(None);
+    }
+    Ok(
+        parse_event_id(&payload.resource_id).map(|ledger_id| RemoteEvent::LedgerRefresh {
+            ledger_id,
+            erasures: payload.erasures,
+        }),
+    )
 }
 
 /// An id this peer cannot represent is one resource it cannot mirror, not a
@@ -149,10 +200,16 @@ fn ledger_sse_to_ns_record(ledger_id: LedgerId, record: LedgerSseRecord) -> NsRe
             .index_head_id
             .and_then(|s| s.parse::<ContentId>().ok()),
         index_t: record.index_t,
+        index_seq: record.index_seq,
         default_context: None,
         retracted: record.retracted,
         source_branch: record.source_branch,
         branches: record.branches,
+        storage_root: record.storage_root,
+        fence: None,
+        frozen: false,
+        erasure_generation: 0,
+        config_version: record.config_version,
     }
 }
 
@@ -179,6 +236,19 @@ fn gs_sse_to_graph_source_record(
 mod tests {
     use super::*;
     use fluree_sse::SseEvent;
+
+    #[test]
+    fn a_record_carries_a_config_revision_or_an_explicit_unknown() {
+        for revision in [None, Some(0), Some(9)] {
+            let mut value = serde_json::json!({"ledger_id":"test:main", "commit_t":1, "index_t":0, "retracted":false});
+            if let Some(v) = revision {
+                value["config_version"] = v.into();
+            }
+            let parsed: LedgerSseRecord = serde_json::from_value(value).unwrap();
+            let record = ledger_sse_to_ns_record(LedgerId::parse("test:main").unwrap(), parsed);
+            assert_eq!(record.config_version, revision);
+        }
+    }
 
     #[test]
     fn test_parse_ledger_ns_record_event() {
@@ -342,9 +412,39 @@ mod tests {
         };
 
         match parse_server_sse_event(&event).unwrap() {
-            Some(RemoteEvent::LedgerRetracted { ledger_id }) => assert_eq!(ledger_id, "mydb:main"),
+            Some(RemoteEvent::LedgerRetracted {
+                ledger_id,
+                instance,
+            }) => {
+                assert_eq!(ledger_id, "mydb:main");
+                assert_eq!(instance, None, "a server that sends none");
+            }
             other => panic!("expected LedgerRetracted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_retraction_names_the_ledger_it_belonged_to() {
+        let retraction = |instance: &str| SseEvent {
+            event_type: Some("ns-retracted".to_string()),
+            data: format!(
+                r#"{{"action": "ns-retracted", "kind": "ledger", "resource_id": "mydb:main",
+                    "instance": "{instance}", "emitted_at": "2025-01-01T00:00:00Z"}}"#
+            ),
+            id: None,
+        };
+        let instance = fluree_db_core::InstanceId::parse("01JB8ZK4X5Y6Z7A8B9C0D1E2F3").unwrap();
+        match parse_server_sse_event(&retraction(instance.as_str())).unwrap() {
+            Some(RemoteEvent::LedgerRetracted { instance: got, .. }) => {
+                assert_eq!(got, Some(instance));
+            }
+            other => panic!("expected LedgerRetracted, got {other:?}"),
+        }
+        // An instance this peer cannot read still retracts, unchecked.
+        assert!(matches!(
+            parse_server_sse_event(&retraction("not-an-instance")).unwrap(),
+            Some(RemoteEvent::LedgerRetracted { instance: None, .. })
+        ));
     }
 
     #[test]
@@ -403,5 +503,46 @@ mod tests {
         };
 
         assert!(parse_server_sse_event(&event).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_snapshot_complete() {
+        let event = fluree_sse::SseEvent {
+            event_type: Some("snapshot-complete".to_string()),
+            data: r#"{"action": "snapshot-complete", "records": 3}"#.to_string(),
+            id: None,
+        };
+        assert!(matches!(
+            parse_server_sse_event(&event).unwrap(),
+            Some(RemoteEvent::SnapshotComplete { erasures: None })
+        ));
+        let event = fluree_sse::SseEvent {
+            data: r#"{"action": "snapshot-complete", "records": 3, "erasures": "g1"}"#.to_string(),
+            ..event
+        };
+        assert!(matches!(
+            parse_server_sse_event(&event).unwrap(),
+            Some(RemoteEvent::SnapshotComplete { erasures: Some(g) }) if g == "g1"
+        ));
+    }
+
+    #[test]
+    fn parse_ns_refresh() {
+        let event = fluree_sse::SseEvent {
+            event_type: Some("ns-refresh".to_string()),
+            data: r#"{"action": "ns-refresh", "kind": "ledger", "resource_id": "books:main", "erasures": "g2"}"#
+                .to_string(),
+            id: None,
+        };
+        match parse_server_sse_event(&event).unwrap() {
+            Some(RemoteEvent::LedgerRefresh {
+                ledger_id,
+                erasures,
+            }) => {
+                assert_eq!(ledger_id.as_str(), "books:main");
+                assert_eq!(erasures.as_deref(), Some("g2"));
+            }
+            other => panic!("expected a refresh: {other:?}"),
+        }
     }
 }

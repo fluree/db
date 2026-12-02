@@ -25,12 +25,25 @@ mod it_ill_typed_json_reads;
 mod it_ill_typed_literals;
 #[path = "it_jsonld_empty_list.rs"]
 mod it_jsonld_empty_list;
+#[path = "it_jsonld_number_by_value.rs"]
+mod it_jsonld_number_by_value;
+#[path = "it_jsonld_scoped_term_vocab.rs"]
+mod it_jsonld_scoped_term_vocab;
 #[path = "it_jsonld_value_object_coercion.rs"]
 mod it_jsonld_value_object_coercion;
+#[path = "it_jsonld_vocab_as_written.rs"]
+mod it_jsonld_vocab_as_written;
 #[path = "it_list_identity.rs"]
 mod it_list_identity;
+#[path = "it_list_storage.rs"]
+mod it_list_storage;
+mod it_nested_lists;
+#[path = "it_numeric_storage_canonical.rs"]
+mod it_numeric_storage_canonical;
 #[path = "it_overflow_iri_delete_index.rs"]
 mod it_overflow_iri_delete_index;
+#[path = "it_projection_lists.rs"]
+mod it_projection_lists;
 #[path = "it_raw_txn_parallel_upload.rs"]
 mod it_raw_txn_parallel_upload;
 #[path = "it_rdf_text_parity.rs"]

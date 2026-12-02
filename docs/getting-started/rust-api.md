@@ -97,18 +97,25 @@ cheap to clone, and clones share its caches, its per-ledger write locks and its 
 instances on one directory, in one process or two, are not coordinated: each serves its own
 cached state, and both index and sweep the same files.
 
-`with_storage_lock()` makes that a startup error. The instance locks the directory, and building
-another one on it, in any process, fails with `ApiError::StorageInUse`. The lock lasts as long as
-the instance: it is released once the instance and every clone of it are dropped, or when the
-process exits, however it exits. A filesystem that cannot lock fails the build; see
+So an instance locks its directory, and building another one on it, in any process, fails with
+`ApiError::StorageInUse`. The lock lasts as long as the instance: it is released once the instance
+and every clone of it are dropped, or when the process exits, however it exits. A restart within
+one process must let the old instance go first, background tasks included, which stop holding it
+at their next poll. A filesystem that cannot lock fails the build; see
 [One process per directory](../operations/storage.md#one-process-per-directory).
 
+A program that only reads a directory another process owns, such as a query peer on a shared
+directory, opts out:
+
 ```rust
-let fluree = FlureeBuilder::file("./data").with_storage_lock().build_async().await?;
+let peer = FlureeBuilder::file("./data").without_storage_lock().build_async().await?;
 ```
 
+A directory journaled under per-process WALs (`with_storage_wal_owner`, as Raft nodes do) or opened
+through a read-only nameservice takes no lock either.
+
 Where code that opens storage cannot easily pass an instance around, `SharedFluree::open` returns
-the one instance this process keeps for a directory, opening it, with the lock, on first use.
+the one instance this process keeps for a directory, opening it on first use.
 Handles dereference to `Fluree`. They own its lifecycle: the instance shuts down once the last
 handle is closed or dropped, `disconnect()` on it does nothing, and a `Fluree` cloned from a handle
 keeps the directory locked until that clone is dropped too:
@@ -919,6 +926,49 @@ All formats stream directly from the binary SPOT index. Memory usage is O(leafle
 
 See also: [CLI export](../cli/export.md) for command-line usage.
 
+### Parse and Serialize RDF
+
+`fluree_db_api::rdf` reads and writes RDF documents with no ledger involved: a document becomes a `Dataset` (a default graph and named graphs) and a `Dataset` becomes a document. [RDF documents](../reference/rdf-documents.md) shows how each syntax writes RDF 1.2 and lists the JSON-LD limits.
+
+```rust
+use fluree_db_api::rdf::{self, Dataset, PrefixMap, RdfFormat, Term};
+use std::collections::BTreeMap;
+
+fn main() -> Result<(), rdf::RdfError> {
+    let doc = r#"
+        PREFIX ex: <http://example.org/>
+        ex:alice ex:knows ex:bob {| ex:since 2020 |} .
+        ex:g { ex:carol ex:age 30 }
+    "#;
+    let dataset = rdf::parse(doc, RdfFormat::TriG, None)?;
+    assert_eq!(dataset.named.len(), 1);
+
+    // Build a dataset from quads; `r rdf:reifies <<( s p o )>>` is a reification.
+    let mut more = Dataset::new();
+    more.add_quad(
+        Term::iri("http://example.org/dave"),
+        Term::iri("http://example.org/likes"),
+        Term::string("tea"),
+        Some(&Term::iri("http://example.org/g")),
+    );
+
+    let prefixes = PrefixMap::from_map(BTreeMap::from([(
+        "ex".to_string(),
+        "http://example.org/".to_string(),
+    )]));
+    let trig = rdf::serialize(&dataset, RdfFormat::TriG, &prefixes)?;
+    let nquads = rdf::serialize(&more, RdfFormat::NQuads, &prefixes)?;
+    Ok(())
+}
+```
+
+- **Formats:** `RdfFormat` is Turtle, TriG, N-Triples, N-Quads or JSON-LD. It parses from a name (`"trig"`, `"n-quads"`, `"json-ld"`, …) and `RdfFormat::from_extension` maps `.ttl`, `.trig`, `.nt`, `.nq`, `.jsonld` and `.json`.
+- **JSON-LD:** a named graph is a `{"@id": g, "@graph": [...]}` node, an annotation is `@annotation` on a value, a reified triple is a node's `@reifies`, and a triple term is `{"@id": {"@id": s, p: o}}`. `serialize` writes the prefixes as the `@context` and compacts IRIs with them. An IRI that stays relative after expansion (a property with no context entry, say) is refused.
+- **Reading:** Turtle and TriG follow the W3C grammars, resolving relative IRIs against the `base` argument. N-Triples and N-Quads are read strictly: absolute IRIs, and one statement per line. Literals keep their lexical form.
+- **RDF 1.2:** a triple term is a `Term::TripleTerm`. An annotation or reified triple is a reification of its graph (`Graph::reifications`), and an annotation also asserts its triple. Writers write a reification of an asserted triple as an annotation where the format has one.
+- **Blank nodes:** blank nodes keep the document's labels. An anonymous one (`[]`, a collection, an annotation) is labeled `bN` apart from them, so a parsed dataset can be written in any format.
+- **Errors:** a malformed document is `RdfError::Syntax` with its line and column. A dataset with named graphs cannot be written as Turtle or N-Triples (`RdfError::Unwritable`).
+
 ### Materialize for Reuse
 
 When you need to run multiple queries against the same snapshot, materialize a `GraphSnapshot` once:
@@ -1058,35 +1108,31 @@ async fn main() -> Result<()> {
 
 #### Dropping Ledgers
 
-`drop_ledger` operates on the **whole ledger** — every branch under a ledger
-name, including retracted-but-not-purged branches and the cross-branch
-`@shared/dicts/` namespace. Use `drop_branch` to remove a single branch.
+`drop_ledger` operates on the **whole ledger**, every branch under a ledger
+name. Use `drop_branch` to remove a single branch. Either mode frees the name
+at once: a new ledger can be created under it.
 
 ```rust
-use fluree_db_api::{FlureeBuilder, DropMode, DropStatus, Result};
+use fluree_db_api::{DropMode, DroppedData, FlureeBuilder, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let fluree = FlureeBuilder::file("./data").build_async().await?;
 
-    // Soft drop: retract every branch in the nameservice, preserve artifacts
+    // Soft drop: the ledger keeps its data in the dropped-ledger registry
     let report = fluree.drop_ledger("mydb", DropMode::Soft).await?;
-    match report.status {
-        DropStatus::Dropped => println!("Ledger dropped"),
-        DropStatus::AlreadyRetracted => println!("Already dropped"),
-        DropStatus::NotFound => println!("Ledger not found"),
-    }
+    assert_eq!(report.data, Some(DroppedData::Retained));
+    let instance = report.instance.expect("dropped ledger's instance");
 
-    // Hard drop: delete artifacts for every branch + @shared/dicts (IRREVERSIBLE)
-    let report = fluree.drop_ledger("mydb", DropMode::Hard).await?;
-    println!(
-        "Dropped {} branches; deleted {} storage artifacts",
-        report.branch_reports.len(),
-        report.artifacts_deleted
-    );
-    for br in &report.branch_reports {
-        println!("  - {} ({:?})", br.ledger_id, br.status);
+    // List, restore, or purge dropped ledgers by instance
+    for dropped in fluree.list_dropped().await? {
+        println!("{} dropped at {} ({})", dropped.name, dropped.dropped_at, dropped.instance);
     }
+    fluree.restore_dropped(instance.as_str()).await?;
+
+    // Hard drop: delete the ledger's data (IRREVERSIBLE)
+    let report = fluree.drop_ledger("mydb", DropMode::Hard).await?;
+    println!("deleted {} storage artifacts", report.artifacts_deleted);
 
     Ok(())
 }
@@ -1103,18 +1149,30 @@ async fn main() -> Result<()> {
 
 | Mode | Behavior | Reversible |
 |------|----------|------------|
-| `DropMode::Soft` (default) | Marks every branch retracted in the nameservice; artifacts remain | Partially; requires administrative recovery |
-| `DropMode::Hard` | Deletes managed storage artifacts for every branch, wipes `@shared/dicts/`, and purges nameservice records so the name can be reused | **No** for deleted artifacts |
+| `DropMode::Soft` (default) | Frees the name; the ledger waits in the dropped-ledger registry with its data | Yes, with `restore_dropped` until it is purged |
+| `DropMode::Hard` | Frees the name and deletes the ledger's data | **No** |
+
+`restore_dropped` fails with `ApiError::LedgerExists` when another ledger now
+holds the name. A `LedgerState` loaded before a drop cannot commit afterwards,
+to the dropped ledger, to one that reuses its name, or to it once restored:
+the commit fails with a `409` fence refusal, and the caller reloads. `purge_dropped` deletes a dropped ledger's data; it also
+finishes a hard drop whose deletion was interrupted (reported as
+`DroppedData::Deleting`).
+
+A ledger created by an earlier version keeps the older behaviour until it is
+migrated: a soft drop marks its branches retracted and keeps the name
+reserved. The report's `name_released` and `instance` tell the two apart.
 
 **Drop Sequence:**
 
 1. Parses input (rejects non-default branch suffixes).
-2. Snapshots every NsRecord under the ledger name via `all_records` (so retracted branches are included). Enumeration failures propagate as `Err`.
-3. Sorts branches leaf-first via `source_branch` parent pointers — partial failures leave orphan parents, never dangling children.
-4. Cancels and waits for pending background indexing on each branch.
-5. For each branch: deletes per-branch artifacts (commit/txn/index/config) in hard mode; retracts (soft) or drops the NS record (hard) using the parent-aware path so surviving parents have accurate child counts.
-6. Hard mode: wipes `{ledger_name}/@shared/dicts/` after every branch is gone.
-7. Disconnects each branch from the ledger cache.
+2. Cancels and waits for pending background indexing on each branch.
+3. Marks the ledger as dropping: it reads as absent, and creating the name is refused until the drop finishes.
+4. Freezes every branch, records the ledger in the dropped-ledger registry, removes its branch records, and frees the name.
+5. Hard mode: deletes the ledger's storage, then its registry entry.
+6. Disconnects each branch from the ledger cache.
+
+A drop interrupted at any step resumes when the ledger is dropped again.
 
 **Report shape:**
 

@@ -46,7 +46,7 @@ fn person_shape_jsonld() -> serde_json::Value {
 #[tokio::test]
 async fn inline_shape_rejects_violating_tx() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "test/inline-shapes/reject:main");
+    let ledger = genesis_ledger(&fluree, "test/inline-shapes/reject:main").await;
 
     let opts = TxnOpts {
         shapes: Some(person_shape_jsonld()),
@@ -81,7 +81,7 @@ async fn inline_shape_rejects_violating_tx() {
 #[tokio::test]
 async fn inline_shape_accepts_valid_tx() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "test/inline-shapes/accept:main");
+    let ledger = genesis_ledger(&fluree, "test/inline-shapes/accept:main").await;
 
     let opts = TxnOpts {
         shapes: Some(person_shape_jsonld()),
@@ -111,7 +111,7 @@ async fn inline_shapes_do_not_persist_after_tx() {
     // remain enforced on a subsequent tx without `opts.shapes`.
     // (They were never staged into the ledger.)
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "test/inline-shapes/transient:main");
+    let ledger = genesis_ledger(&fluree, "test/inline-shapes/transient:main").await;
 
     // First tx: pass inline shape + a valid Person.
     let opts = TxnOpts {
@@ -157,7 +157,7 @@ async fn inline_shape_layered_on_cross_ledger_shape_enforces_both() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let model_id = "test/inline-shapes/layered-model:main";
-    let model = genesis_ledger(&fluree, model_id);
+    let model = genesis_ledger(&fluree, model_id).await;
 
     let shapes_graph_iri = "http://example.org/governance/shapes";
     let m_trig = format!(
@@ -187,7 +187,7 @@ async fn inline_shape_layered_on_cross_ledger_shape_enforces_both() {
         .expect("seed M name-shape");
 
     let data_id = "test/inline-shapes/layered-data:main";
-    let data = genesis_ledger(&fluree, data_id);
+    let data = genesis_ledger(&fluree, data_id).await;
 
     let config_iri = format!("urn:fluree:{data_id}#config");
     let r1 = fluree
@@ -286,7 +286,7 @@ async fn ledger_with_config(
          GRAPH <urn:fluree:{ledger_id}#config> {{ {config} }}"
     );
     fluree
-        .stage_owned(genesis_ledger(fluree, ledger_id))
+        .stage_owned(genesis_ledger(fluree, ledger_id).await)
         .upsert_turtle(&trig)
         .execute()
         .await
@@ -493,7 +493,7 @@ async fn inline_shapes_are_refused_when_any_written_graph_refuses() {
 #[tokio::test]
 async fn inline_shapes_honor_a_requested_warn_mode() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "test/inline-shapes/warn:main");
+    let ledger = genesis_ledger(&fluree, "test/inline-shapes/warn:main").await;
     let err = insert_inline(
         &fluree,
         ledger.clone(),
@@ -619,7 +619,7 @@ async fn inline_shapes_are_refused_in_a_policy_scoped_request() {
     let ledger_id = "test/inline-shapes/policy-request:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &person("ex:seed", Some("Seed")),
         )
         .await
@@ -745,7 +745,7 @@ async fn inline_shapes_in_the_body_are_honored() {
     let ledger_id = "test/inline-shapes/body:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &person("ex:seed", Some("Seed")),
         )
         .await
@@ -809,7 +809,7 @@ async fn unique_properties_in_the_body_are_honored() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, "test/inline-unique/body:main"),
+            genesis_ledger(&fluree, "test/inline-unique/body:main").await,
             &json!({"@context": {"ex": "http://example.org/ns/"}, "@id": "ex:u1", "ex:email": "a@x"}),
         )
         .await

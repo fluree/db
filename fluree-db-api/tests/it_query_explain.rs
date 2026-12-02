@@ -48,14 +48,13 @@ impl Drop for HashJoinEnv {
 }
 
 #[tokio::test]
-async fn explain_no_stats_reports_none_and_reason() {
+async fn explain_unindexed_plans_from_novelty_stats() {
     let _env = HashJoinEnv::acquire();
-    // Scenario: explain-no-stats-test
+    // Never indexed: execution plans from the statistics of the unindexed
+    // writes, and so does EXPLAIN.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "no-stats:main");
+    let ledger0 = genesis_ledger(&fluree, "no-stats:main").await;
 
-    // Ensure the `ex` namespace is allocated (so query parsing can encode IRIs),
-    // but do NOT run indexing so stats remain unavailable.
     let ledger = fluree
         .insert(
             ledger0,
@@ -77,17 +76,16 @@ async fn explain_no_stats_reports_none_and_reason() {
 
     let db = graphdb_from_ledger(&ledger);
     let resp = fluree.explain(&db, &q).await.expect("explain");
-    assert_eq!(resp["plan"]["optimization"], "none");
-    assert_eq!(resp["plan"]["reason"], "No statistics available");
+    assert_eq!(resp["plan"]["statistics-available"], true);
+    assert_eq!(resp["plan"]["optimization"], "unchanged");
     assert!(resp.get("query").is_some());
-    assert!(resp["plan"].get("where-clause").is_some());
 }
 
 #[tokio::test]
-async fn explain_sparql_no_stats_reports_none_and_reason() {
+async fn explain_sparql_unindexed_plans_from_novelty_stats() {
     let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "no-stats-sparql:main");
+    let ledger0 = genesis_ledger(&fluree, "no-stats-sparql:main").await;
 
     let ledger = fluree
         .insert(
@@ -109,8 +107,8 @@ async fn explain_sparql_no_stats_reports_none_and_reason() {
         .explain_sparql(&db, sparql)
         .await
         .expect("explain_sparql");
-    assert_eq!(resp["plan"]["optimization"], "none");
-    assert_eq!(resp["plan"]["reason"], "No statistics available");
+    assert_eq!(resp["plan"]["statistics-available"], true);
+    assert_eq!(resp["plan"]["optimization"], "unchanged");
     assert!(resp.get("query").is_some());
     // SPARQL explain does not include where-clause (that's a JSON-LD concept)
     assert!(resp["plan"].get("where-clause").is_none());
@@ -123,7 +121,7 @@ async fn explain_physical_plan_present_and_concretely_named() {
     // Validate it is present and operators resolve to concrete names (the
     // default op_name() must see through dyn dispatch, not report "dyn Operator").
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "physical-names:main");
+    let ledger0 = genesis_ledger(&fluree, "physical-names:main").await;
 
     let ledger = fluree
         .insert(
@@ -193,7 +191,7 @@ async fn explain_physical_object_subject_join_shows_hash_join_decision() {
     // the rejected hash-join reason. FLUREE_HASH_JOIN=1: the hash join is chosen.
     let env = HashJoinEnv::acquire(); // AUTO mode; restored (and serialized) via guard
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "physical-join:main");
+    let ledger0 = genesis_ledger(&fluree, "physical-join:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -254,18 +252,21 @@ async fn explain_logical_estimates_are_bound_var_aware() {
     let _env = HashJoinEnv::acquire();
     // `?s ex:p ?o . ?o ex:q ?x`: the second triple's subject ?o is bound by the
     // first, so its logical estimate must be the (selective) bound-subject estimate,
-    // not a full predicate scan as if no earlier variable were bound. Even without
-    // stats the defaults differ (bound-subject vs property-scan), so this catches a
-    // node rendered with an empty bound set.
+    // not a full predicate scan as if no earlier variable were bound: three `ex:p`
+    // facts scanned first, then two `ex:q` facts per bound subject against six in
+    // all, so this catches a node rendered with an empty bound set.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "logical-bound:main");
+    let ledger0 = genesis_ledger(&fluree, "logical-bound:main").await;
     let ledger = fluree
         .insert(
             ledger0,
             &json!({
                 "@context": {"ex":"http://example.org/"},
-                "@id":"ex:a",
-                "ex:p": {"@id":"ex:b", "ex:q": {"@id":"ex:c"}}
+                "@graph": [
+                    {"@id":"ex:a", "ex:p": {"@id":"ex:b", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}},
+                    {"@id":"ex:d", "ex:p": {"@id":"ex:e", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}},
+                    {"@id":"ex:f", "ex:p": {"@id":"ex:g", "ex:q": [{"@id":"ex:c"}, {"@id":"ex:c2"}]}}
+                ]
             }),
         )
         .await
@@ -297,7 +298,7 @@ async fn explain_physical_plan_surfaces_fast_path() {
     // planner selects it at build time, so plan.physical names the fast-path
     // operator (label-tagged) — the signal the pattern-level views cannot give.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "physical-fastpath:main");
+    let ledger0 = genesis_ledger(&fluree, "physical-fastpath:main").await;
 
     let ledger = fluree
         .insert(
@@ -340,7 +341,7 @@ async fn explain_physical_expands_subquery_inner_plan() {
     // The SubqueryOperator builds its subplan lazily, so explain rebuilds it
     // (build-only) and exposes it under a `SubqueryBody` node.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "physical-subquery:main");
+    let ledger0 = genesis_ledger(&fluree, "physical-subquery:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -395,7 +396,7 @@ async fn explain_logical_plan_preserves_compound_structure() {
     // available even without stats. Verify a triple + OPTIONAL render as a
     // `triple` node and an `optional` node containing its inner triple.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "logical-compound:main");
+    let ledger0 = genesis_ledger(&fluree, "logical-compound:main").await;
 
     let ledger = fluree
         .insert(
@@ -465,7 +466,7 @@ fn count_distinct_nodes(node: &serde_json::Value) -> usize {
 /// physical plan for `sparql`.
 async fn chain_physical_plan(sparql: &str) -> serde_json::Value {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "dedup-plan:main");
+    let ledger0 = genesis_ledger(&fluree, "dedup-plan:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -633,7 +634,7 @@ async fn explain_select_distinct_plain_count_only_outer_distinct() {
 /// Physical plan of `sparql` over e1–e3 Net, e4–e5 Local, e6 Remote.
 async fn areas_physical_plan(sparql: &str) -> serde_json::Value {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "grouped-projection-plan:main");
+    let ledger0 = genesis_ledger(&fluree, "grouped-projection-plan:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -710,7 +711,7 @@ async fn explain_dedup_only_grouped_select_expression() {
 }
 
 async fn about_lang_ledger(fluree: &support::MemoryFluree, id: &str) -> support::MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, id);
+    let ledger0 = genesis_ledger(fluree, id).await;
     fluree
         .insert(
             ledger0,
@@ -857,7 +858,7 @@ async fn jsonld_constant_iri_bind_seeds_the_triples_that_read_it() {
 async fn literal_bind_ahead_of_a_constant_iri_bind_still_compares_terms() {
     let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "bind-seed-literal-first:main");
+    let ledger0 = genesis_ledger(&fluree, "bind-seed-literal-first:main").await;
     let ledger = fluree
         .insert(
             ledger0,
@@ -967,7 +968,7 @@ async fn constant_iri_bind_seed_keeps_bind_results() {
 async fn constant_iri_bind_leaves_a_star_its_property_join() {
     let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "bind-seed-star:main");
+    let ledger0 = genesis_ledger(&fluree, "bind-seed-star:main").await;
     let ledger = fluree
         .insert(
             ledger0,

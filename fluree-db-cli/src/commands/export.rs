@@ -60,7 +60,6 @@ pub async fn run(
     at: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    direct: bool,
 ) -> CliResult<()> {
     let alias = context::resolve_ledger(explicit_ledger, dirs)?;
 
@@ -115,25 +114,23 @@ pub async fn run(
         return result;
     }
 
-    if !direct {
-        if let Some(client) = context::try_server_route_client(dirs) {
-            let result = run_remote_rdf(
-                &alias,
-                format_str,
-                output,
-                all_graphs,
-                system_graphs,
-                graph,
-                raw_reifies,
-                context_expr,
-                context_file,
-                at,
-                &client,
-            )
-            .await;
-            context::persist_refreshed_tokens(&client, context::LOCAL_SERVER_REMOTE, dirs).await;
-            return result;
-        }
+    if let Some(client) = context::local_server_client(dirs) {
+        let result = run_remote_rdf(
+            &alias,
+            format_str,
+            output,
+            all_graphs,
+            system_graphs,
+            graph,
+            raw_reifies,
+            context_expr,
+            context_file,
+            at,
+            &client,
+        )
+        .await;
+        context::persist_refreshed_tokens(&client, context::LOCAL_SERVER_REMOTE, dirs).await;
+        return result;
     }
 
     run_local_rdf(
@@ -236,13 +233,14 @@ async fn run_ledger_archive(
                 .archive_ledger_to_path(&ledger_id, !no_indexes, path)
                 .await?;
             eprintln!(
-                "{} Archived '{}' → {} ({} commits, {} txn blobs, {} index artifacts)",
+                "{} Archived '{}' → {} ({} commits, {} txn blobs, {} index artifacts{})",
                 "✓".green(),
                 alias,
                 path.display(),
                 stats.commits_sent,
                 stats.txn_blobs_sent,
                 stats.index_artifacts_sent,
+                erased_note(&stats),
             );
         }
         None => {
@@ -259,16 +257,25 @@ async fn run_ledger_archive(
                 .await?;
             // stdout already owns its bytes; nothing to clean up on failure.
             eprintln!(
-                "{} Archived '{}' to stdout ({} commits, {} txn blobs, {} index artifacts)",
+                "{} Archived '{}' to stdout ({} commits, {} txn blobs, {} index artifacts{})",
                 "✓".green(),
                 alias,
                 stats.commits_sent,
                 stats.txn_blobs_sent,
                 stats.index_artifacts_sent,
+                erased_note(&stats),
             );
         }
     }
     Ok(())
+}
+
+/// Permanently erased commits travel as their erasures, and without an index.
+fn erased_note(stats: &fluree_db_api::pack::PackStreamResult) -> String {
+    match stats.erased_commits_sent {
+        0 => String::new(),
+        n => format!(", {n} erased commits; no index travels with erased history"),
+    }
 }
 
 /// Remote variant of `run_ledger_archive`.
@@ -317,12 +324,14 @@ async fn run_ledger_archive_remote(
     // archive degrades to commits-only and the manifest will omit
     // `index_head_id` accordingly.
     let include_indexes = !no_indexes;
+    // Erased history travels as its erasures; a restore checks them.
     let request = match (include_indexes, record.index_head_id.clone()) {
         (true, Some(index_root)) => {
             PackRequest::with_indexes(vec![head_commit_id], vec![], index_root, None)
         }
         _ => PackRequest::commits(vec![head_commit_id], vec![]),
-    };
+    }
+    .with_erasures(Vec::new());
 
     match output {
         Some(path) => {
@@ -530,7 +539,7 @@ fn report_rdf_stats(alias: &str, format: ExportFormat, stats: &ExportStats, grap
     if stats.annotations_unresolved > 0 {
         eprintln!(
             "  {} {} edge annotations could not be resolved and are NOT in the output; \
-             re-run with --raw-reifies to emit them as f:reifies* triples",
+             re-run with --raw-reifies to emit them as rdf:reifies triples",
             "warning:".yellow(),
             stats.annotations_unresolved,
         );

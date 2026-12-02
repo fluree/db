@@ -372,6 +372,8 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
 ) -> FastPathOperator {
     let schema: Arc<[VarId]> = Arc::from(plan.schema.clone().into_boxed_slice());
     let closure_schema = schema.clone();
+    // Only a class anchor reads the class table, and only on the clean lane.
+    let class_anchor = matches!(plan.anchor, Anchor::Class(_));
     FastPathOperator::with_schema(
         schema,
         move |ctx| {
@@ -393,6 +395,7 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
         fallback,
         "whole-graph scalar aggregates",
     )
+    .reading_class_table_when(move |ctx| class_anchor && fast_path_store(ctx).is_some())
 }
 
 /// Clean-HEAD fold: subject universe and every aggregate answered from index
@@ -409,9 +412,17 @@ fn compute_clean(
             if graph_has_scan_hidden_predicates(ctx, store)? {
                 return Ok(None);
             }
-            // Distinct subjects from SPOT leaflet lead groups
-            // (SPOT key layout: s_id(8) + …).
-            count_distinct_lead_groups(store, ctx.binary_g_id, RunSortOrder::Spot, 8)?
+            // Distinct subjects from SPOT leaflet groups.
+            let Some(subjects) = count_distinct_lead_groups(
+                store,
+                ctx.binary_g_id,
+                RunSortOrder::Spot,
+                &ctx.tracker,
+            )?
+            else {
+                return Ok(None);
+            };
+            subjects
         }
         Anchor::Class(class_sid) => {
             let Some(class) = class_stats(ctx, class_sid) else {
@@ -455,7 +466,7 @@ fn compute_clean(
                 }
             }
             let Some(with_prop) =
-                count_distinct_subjects_for_predicate(store, ctx.binary_g_id, p_id)?
+                count_distinct_subjects_for_predicate(store, ctx.binary_g_id, p_id, &ctx.tracker)?
             else {
                 return Ok(None);
             };
@@ -480,6 +491,7 @@ fn compute_clean(
                     subjects,
                     accessor.as_ref(),
                     &ctx.tracker,
+                    &ctx.cancellation,
                 )?
                 else {
                     return Ok(None);
@@ -615,7 +627,10 @@ fn overlay_all_subjects_count(
         return Ok(None);
     }
     let g_id = ctx.binary_g_id;
-    let base = count_distinct_lead_groups(store, g_id, RunSortOrder::Spot, 8)?;
+    let Some(base) = count_distinct_lead_groups(store, g_id, RunSortOrder::Spot, &ctx.tracker)?
+    else {
+        return Ok(None);
+    };
 
     // Translate every novelty flake (all predicates) to V3 id space.
     let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
@@ -636,10 +651,10 @@ fn overlay_all_subjects_count(
             if declined {
                 return;
             }
-            // Mirror the pipeline's `?n ?p ?o` visibility: `f:reifies*` is
-            // invisible to the scan but present in SPOT — its subjects must
-            // not be counted.
-            if fluree_db_core::is_reserved_reifies_predicate(&flake.p) {
+            // Mirror the pipeline's `?n ?p ?o` visibility: legacy
+            // `f:reifies*` is invisible to the scan but present in SPOT — its
+            // subjects must not be counted.
+            if fluree_db_core::is_scan_hidden_predicate(&flake.p) {
                 declined = true;
                 return;
             }
@@ -893,21 +908,14 @@ fn overlay_minmax_numeric(
 }
 
 /// The per-graph class stats entry for `class_sid`, if present.
-fn class_stats<'a>(
-    ctx: &'a crate::context::ExecutionContext<'_>,
+fn class_stats(
+    ctx: &crate::context::ExecutionContext<'_>,
     class_sid: &Sid,
-) -> Option<&'a fluree_db_core::index_stats::ClassStatEntry> {
-    ctx.active_snapshot
-        .stats
-        .as_ref()?
-        .graphs
-        .as_ref()?
-        .iter()
-        .find(|g| g.g_id == ctx.binary_g_id)?
-        .classes
-        .as_ref()?
+) -> Option<fluree_db_core::index_stats::ClassStatEntry> {
+    crate::fast_path_common::graph_class_table(ctx, ctx.binary_g_id)?
         .iter()
         .find(|c| &c.class_sid == class_sid)
+        .cloned()
 }
 
 /// `GROUP BY ?prop COUNT(*)`: per-value counts from a POST run-length pass
@@ -927,18 +935,27 @@ fn compute_histogram(
 ) -> Result<Option<Batch>> {
     // Bound the output (one batch) and guarantee the top-K walk keeps every
     // group: the directory-level distinct-object count must fit the cap.
-    match count_distinct_objects_for_predicate(store, ctx.binary_g_id, accessor.p_id)? {
+    match count_distinct_objects_for_predicate(
+        store,
+        ctx.binary_g_id,
+        accessor.p_id,
+        &ctx.tracker,
+        &ctx.cancellation,
+    )? {
         Some(distinct) if (distinct as usize) <= HISTOGRAM_MAX_GROUPS => {}
         _ => return Ok(None),
     }
-    let Ok(groups) = crate::fast_group_count_firsts::group_count_v6(
-        store,
-        ctx.binary_g_id,
-        &accessor.pred,
-        HISTOGRAM_MAX_GROUPS,
-        &ctx.cancellation,
-        &ctx.tracker,
-    ) else {
+    let Some(groups) = crate::fast_path_common::answer_or_decline(
+        crate::fast_group_count_firsts::group_count_v6(
+            store,
+            ctx.binary_g_id,
+            &accessor.pred,
+            HISTOGRAM_MAX_GROUPS,
+            &ctx.cancellation,
+            &ctx.tracker,
+        ),
+    )?
+    else {
         return Ok(None);
     };
 
@@ -1018,6 +1035,7 @@ fn compute_task(
     subjects: u64,
     accessor: Option<&AccessorCounts>,
     tracker: &fluree_db_core::Tracker,
+    cancellation: &fluree_db_core::QueryCancellation,
 ) -> Result<Option<Binding>> {
     if task.needs_accessor() && accessor.is_none() {
         return Ok(None);
@@ -1040,7 +1058,13 @@ fn compute_task(
         AggTask::CountSubjects => int(subjects),
         AggTask::CountProp => int(accessor.unwrap().rows),
         AggTask::CountDistinctProp => {
-            match count_distinct_objects_for_predicate(store, g_id, accessor.unwrap().p_id)? {
+            match count_distinct_objects_for_predicate(
+                store,
+                g_id,
+                accessor.unwrap().p_id,
+                tracker,
+                cancellation,
+            )? {
                 Some(distinct) => int(distinct),
                 None => Ok(None),
             }
@@ -1052,7 +1076,7 @@ fn compute_task(
                 MinMaxMode::Max
             };
             let p_id = accessor.unwrap().p_id;
-            if let Some(b) = minmax_numeric_post(store, g_id, p_id, mode)? {
+            if let Some(b) = minmax_numeric_post(store, g_id, p_id, mode, tracker)? {
                 return Ok(Some(b));
             }
             minmax_string_dict_post(store, g_id, p_id, mode, tracker)
@@ -1063,7 +1087,14 @@ fn compute_task(
             } else {
                 ScalarAggKind::Sum(SumExprI64::Identity)
             };
-            match scan_predicate_scalar_agg(store, g_id, &accessor.unwrap().pred, kind, tracker)? {
+            match scan_predicate_scalar_agg(
+                store,
+                g_id,
+                &accessor.unwrap().pred,
+                kind,
+                tracker,
+                cancellation,
+            )? {
                 Some(output) => Ok(Some(output.into_binding())),
                 None => Ok(None),
             }
@@ -1078,27 +1109,22 @@ fn compute_task(
 /// reads, so their presence makes the fold inexact.
 ///
 /// Two deliberate choices:
-/// - Candidates come from the store's predicate **dictionary**, not the
-///   per-graph stats: the incremental index build can persist delta-only
-///   per-graph property stats (base entries lost), so a stats-driven check
-///   can silently pass on a graph that does carry hidden facts.
+/// - Candidates come from the store's predicate **dictionary**
+///   (`scan_hidden_p_ids`), not the per-graph stats: the incremental index
+///   build can persist delta-only per-graph property stats (base entries
+///   lost), so a stats-driven check can silently pass on a graph that does
+///   carry hidden facts.
 /// - Each hidden candidate is confirmed by its **row count in the queried
 ///   graph** (`count_rows_for_predicate_psot`, directory-only): the
 ///   dictionary is global across graphs, so a `f:reifies*` predicate minted
 ///   by annotations in another graph is always present in it — bare
-///   membership would permanently decline every annotated ledger.
+///   membership would decline every graph of the ledger.
 pub(crate) fn graph_has_scan_hidden_predicates(
     ctx: &crate::context::ExecutionContext<'_>,
     store: &BinaryIndexStore,
 ) -> Result<bool> {
-    for p_id in 0..store.predicate_count() {
-        let Some(sid) = store.predicate_sid(p_id) else {
-            // Unresolvable dictionary entry — err toward declining.
-            return Ok(true);
-        };
-        if fluree_db_core::is_reserved_reifies_predicate(&sid)
-            && count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)? > 0
-        {
+    for &p_id in store.scan_hidden_p_ids() {
+        if count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)? > 0 {
             return Ok(true);
         }
     }

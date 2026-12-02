@@ -160,22 +160,37 @@ fn block_cache_max_bytes() -> usize {
         .unwrap_or(BLOCK_CACHE_MAX_BYTES)
 }
 
+/// The heap a binding's string owns. Encoded and numeric bindings own
+/// nothing.
+fn heap_bytes(b: &Binding) -> usize {
+    match b {
+        Binding::Iri(s) | Binding::IriMatch { iri: s, .. } => s.len(),
+        Binding::Lit {
+            val: fluree_db_core::FlakeValue::String(s),
+            ..
+        } => s.len(),
+        _ => 0,
+    }
+}
+
 /// A row's footprint in the block cache: the bindings plus the heap their
-/// strings own. Encoded and numeric bindings own nothing.
+/// strings own.
 fn row_bytes(row: &[(VarId, Binding)]) -> usize {
     row.iter()
-        .map(|(_, b)| {
-            let heap = match b {
-                Binding::Iri(s) | Binding::IriMatch { iri: s, .. } => s.len(),
-                Binding::Lit {
-                    val: fluree_db_core::FlakeValue::String(s),
-                    ..
-                } => s.len(),
-                _ => 0,
-            };
-            std::mem::size_of::<(VarId, Binding)>() + heap
-        })
+        .map(|(_, b)| std::mem::size_of::<(VarId, Binding)>() + heap_bytes(b))
         .sum()
+}
+
+/// A cached row's footprint in the join index, as an entry of its own: its
+/// key, a copy of its join values, and its row number. An estimate: rows
+/// that share a key share the entry, and the table's spare room is left out.
+fn index_entry_bytes(row: &[(VarId, Binding)], join_vars: &[VarId]) -> usize {
+    let key: usize = row
+        .iter()
+        .filter(|(v, _)| join_vars.contains(v))
+        .map(|(_, b)| std::mem::size_of::<GroupKeyOwned>() + heap_bytes(b))
+        .sum();
+    std::mem::size_of::<(Vec<GroupKeyOwned>, Vec<usize>)>() + key + std::mem::size_of::<usize>()
 }
 
 /// Whether the planner should route this GRAPH block through the lane.
@@ -463,6 +478,13 @@ impl Operator for SqlBlockOperator {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match (&mut self.chain, &mut self.child) {
+            (Some(c), _) | (None, Some(c)) => vec![c],
+            _ => Vec::new(),
+        }
+    }
+
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("graph".into(), self.graph_iri.to_string().into());
@@ -545,9 +567,31 @@ enum JoinPlan {
     Cross,
     Hash {
         join_vars: Vec<VarId>,
-        full_index: HashMap<Vec<GroupKeyOwned>, Vec<usize>>,
+        /// Whether the block may leave each join variable unbound (an
+        /// `OPTIONAL` one): a row that does meets any outer value there.
+        optional: Vec<bool>,
+        full_index: JoinIndex,
+        /// `full_index` on fewer join variables, by their positions: what a
+        /// row that leaves the others unbound looks its matches up in.
+        /// Built when a row first needs one.
+        by_bound: HashMap<Vec<usize>, JoinIndex>,
         partial_rows: Vec<(usize, Vec<Option<GroupKeyOwned>>)>,
     },
+}
+
+/// Row numbers by join key.
+type JoinIndex = HashMap<Vec<GroupKeyOwned>, Vec<usize>>;
+
+/// A joined row waiting to be batched.
+struct PendingRow {
+    /// The branch that produced it, so the branch's `BIND`s and residual
+    /// filters run over a homogeneous batch.
+    branch: usize,
+    values: Vec<Binding>,
+    /// The outer values, by column, of the variables the block left unbound.
+    /// The block's `BIND`s and residual filters see those variables unbound,
+    /// as its statement does, so the values go in after them.
+    outer: Vec<(usize, Binding)>,
 }
 
 /// A branch's rows, fetched once and joined to every outer batch in memory.
@@ -560,6 +604,9 @@ struct CachedBlock {
     /// `(row, key)` of rows with an unbound join variable, which agree with
     /// any outer value there.
     partial: Vec<(usize, Vec<Option<GroupKeyOwned>>)>,
+    /// The rows' and their index's charge on the query's memory budget,
+    /// returned when the cache drops.
+    _charge: fluree_db_core::MemoryCharge,
 }
 
 /// Whether a branch answers outer batches from a cache or from seeded
@@ -580,10 +627,56 @@ struct InFlight {
     /// One join plan per branch (a branch binds its own subset of the
     /// shared variables).
     joins: Vec<JoinPlan>,
+    /// Branches answered from their cached rows, still to join.
+    cached: VecDeque<usize>,
     /// `(branches, key-set chunk)` statements still to run: one branch,
     /// or the grouped branches of a `UNION` sharing one statement.
     chunks: VecDeque<(Vec<usize>, Option<KeySet>)>,
     stream: Option<(Vec<usize>, ColumnBatchStream)>,
+    /// The join being emitted.
+    emitting: Option<Emitting>,
+}
+
+/// A join emitted into `pending` one output batch at a time: a statement
+/// page's rows joined to the child batch, or the child batch joined to a
+/// cached branch. Either can join to far more rows than it holds (each row
+/// meets every row of the other side that shares its key), so emitting it
+/// whole staged them all before the next checkpoint. It stops once
+/// `pending` holds an output batch and resumes on the next pull.
+enum Emitting {
+    /// A page's rows, each with the branch that produced it.
+    Page {
+        rows: Vec<(usize, Vec<(VarId, Binding)>)>,
+        cursor: EmitCursor,
+    },
+    /// The child batch's rows against `branch`'s cached rows.
+    Cached { branch: usize, cursor: EmitCursor },
+}
+
+/// Where an emission stopped.
+#[derive(Default)]
+struct EmitCursor {
+    /// The next row not yet started.
+    next: usize,
+    /// The row the output batch filled in the middle of: its index, the
+    /// rows of the other side it meets, and how many of those are emitted.
+    current: Option<(usize, Meets, usize)>,
+}
+
+/// The rows of the other side of a join one row meets.
+enum Meets {
+    /// The first `n`: every row, for a cross product.
+    Every(usize),
+    Rows(Vec<usize>),
+}
+
+impl Meets {
+    fn get(&self, i: usize) -> Option<usize> {
+        match self {
+            Meets::Every(n) => (i < *n).then_some(i),
+            Meets::Rows(rows) => rows.get(i).copied(),
+        }
+    }
 }
 
 /// The source proper: executes each branch's plan per child batch and
@@ -596,9 +689,7 @@ struct SqlBlockSource {
     row_budget: Option<usize>,
     topk: Option<(Vec<SortSpec>, usize)>,
     state: OperatorState,
-    /// Rows waiting to be batched, tagged with the branch that produced
-    /// them so the branch's residual filters run over a homogeneous batch.
-    pending: VecDeque<(usize, Vec<Binding>)>,
+    pending: VecDeque<PendingRow>,
     inflight: Option<InFlight>,
     child_done: bool,
     out_pos: HashMap<VarId, usize>,
@@ -945,8 +1036,15 @@ impl SqlBlockSource {
         };
         ctx.tracker.record_statement(&self.graph_iri, &sql);
         let b = &self.resolved.branches[branch];
+        let join_vars: Vec<VarId> = child_batch
+            .schema()
+            .iter()
+            .copied()
+            .filter(|v| lowered.block_vars.contains(v))
+            .collect();
         let mut rows: Vec<Vec<(VarId, Binding)>> = Vec::with_capacity(count);
         let mut bytes = 0usize;
+        let mut charge = ctx.memory_charge();
         while let Some(page) = stream.next().await {
             ctx.checkpoint()?;
             let page = match page {
@@ -958,9 +1056,12 @@ impl SqlBlockSource {
             };
             let batches = b.materializer.split_page(page, &b.lowered.outputs)?;
             let num_rows = batches.values().next().map(|b| b.num_rows).unwrap_or(0);
+            let mut page_bytes = 0usize;
             for i in 0..num_rows {
                 let row = b.materializer.row(&batches, i)?;
-                bytes += row_bytes(&row);
+                let row_size = row_bytes(&row);
+                bytes += row_size;
+                page_bytes += row_size + index_entry_bytes(&row, &join_vars);
                 rows.push(row);
             }
             if rows.len() > max_rows {
@@ -976,13 +1077,10 @@ impl SqlBlockSource {
                 );
                 return Ok(BlockCache::Seeded);
             }
+            // A page past either cap leaves the block seeded, and its rows
+            // go: only rows the cache keeps count against the query.
+            ctx.charge(&mut charge, page_bytes)?;
         }
-        let join_vars: Vec<VarId> = child_batch
-            .schema()
-            .iter()
-            .copied()
-            .filter(|v| lowered.block_vars.contains(v))
-            .collect();
         let mut index: HashMap<Vec<GroupKeyOwned>, Vec<usize>> = HashMap::new();
         let mut partial = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
@@ -1010,76 +1108,108 @@ impl SqlBlockSource {
             join_vars,
             index,
             partial,
+            _charge: charge,
         }))
     }
 
-    /// Join an outer batch to a cached branch: the same meeting rule as
-    /// [`Self::join_and_emit`], with the cache as the indexed side.
-    fn emit_cached(
+    /// Emit `inflight`'s join into `pending` until `pending` holds an output
+    /// batch or the join is through, then let it go once it is.
+    fn emit_some(&mut self, inflight: &mut InFlight, ctx: &ExecutionContext<'_>) -> Result<()> {
+        let InFlight {
+            child_batch,
+            joins,
+            emitting,
+            ..
+        } = inflight;
+        let through = match emitting {
+            None => true,
+            Some(Emitting::Page { rows, cursor }) => loop {
+                let (item, matches, mut done) = match cursor.current.take() {
+                    Some(current) => current,
+                    None => {
+                        let Some((branch, prod)) = rows.get(cursor.next) else {
+                            break true;
+                        };
+                        let item = cursor.next;
+                        cursor.next += 1;
+                        match page_matches(&mut joins[*branch], child_batch.len(), prod, ctx)? {
+                            Some(matches) => (item, matches, 0),
+                            None => continue,
+                        }
+                    }
+                };
+                let (branch, prod) = &rows[item];
+                while let Some(child_row_idx) = matches.get(done) {
+                    if self.pending.len() >= ctx.batch_size {
+                        cursor.current = Some((item, matches, done));
+                        return Ok(());
+                    }
+                    self.emit_row(*branch, child_batch, child_row_idx, prod, ctx)?;
+                    done += 1;
+                }
+            },
+            Some(Emitting::Cached { branch, cursor }) => {
+                let branch = *branch;
+                // The cache is read while rows are pushed to `pending`.
+                let cache = std::mem::replace(&mut self.caches[branch], BlockCache::Untried);
+                let emitted = match &cache {
+                    BlockCache::Rows(cached) => {
+                        self.emit_cached_some(branch, child_batch, cached, cursor, ctx)
+                    }
+                    _ => Err(QueryError::Internal(
+                        "sql pushdown: a cached branch lost its rows".to_string(),
+                    )),
+                };
+                self.caches[branch] = cache;
+                emitted?
+            }
+        };
+        if through {
+            *emitting = None;
+        }
+        Ok(())
+    }
+
+    /// [`Self::emit_some`] for the child batch against a cached branch:
+    /// `true` once every child row's matches are emitted.
+    fn emit_cached_some(
         &mut self,
         branch: usize,
         child_batch: &Batch,
         cache: &CachedBlock,
+        cursor: &mut EmitCursor,
         ctx: &ExecutionContext<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let child_schema = child_batch.schema();
         let positions: Vec<usize> = cache
             .join_vars
             .iter()
             .map(|jv| child_schema.iter().position(|v| v == jv).unwrap())
             .collect();
-        for child_row_idx in 0..child_batch.len() {
-            let mut key: Vec<Option<GroupKeyOwned>> = Vec::with_capacity(positions.len());
-            let mut poisoned = false;
-            for &pos in &positions {
-                let b = &child_batch.column_by_idx(pos).unwrap()[child_row_idx];
-                if b.is_poisoned() {
-                    poisoned = true;
-                    break;
-                }
-                key.push(b.is_bound().then(|| join_key(b, ctx)).transpose()?);
-            }
-            if poisoned {
-                continue;
-            }
-            let agrees = |cached: &[Option<GroupKeyOwned>]| {
-                cached.iter().zip(key.iter()).all(|(c, k)| match (c, k) {
-                    (Some(c), Some(k)) => c == k,
-                    _ => true,
-                })
-            };
-            let mut matches: Vec<usize> = Vec::new();
-            if key.iter().all(Option::is_some) {
-                let full: Vec<GroupKeyOwned> = key.iter().cloned().map(Option::unwrap).collect();
-                matches.extend(cache.index.get(&full).into_iter().flatten().copied());
-                matches.extend(
-                    cache
-                        .partial
-                        .iter()
-                        .filter(|(_, c)| agrees(c))
-                        .map(|(i, _)| *i),
-                );
-            } else {
-                // An unbound outer value meets every cached value: walk them.
-                for (full, rows) in &cache.index {
-                    let full: Vec<Option<GroupKeyOwned>> = full.iter().cloned().map(Some).collect();
-                    if agrees(&full) {
-                        matches.extend(rows.iter().copied());
+        loop {
+            let (child_row_idx, matches, mut done) = match cursor.current.take() {
+                Some(current) => current,
+                None => {
+                    if cursor.next >= child_batch.len() {
+                        return Ok(true);
+                    }
+                    let child_row_idx = cursor.next;
+                    cursor.next += 1;
+                    match cached_matches(cache, &positions, child_batch, child_row_idx, ctx)? {
+                        Some(matches) => (child_row_idx, Meets::Rows(matches), 0),
+                        None => continue,
                     }
                 }
-                matches.extend(
-                    cache
-                        .partial
-                        .iter()
-                        .filter(|(_, c)| agrees(c))
-                        .map(|(i, _)| *i),
-                );
-            }
-            for i in matches {
+            };
+            while let Some(i) = matches.get(done) {
+                if self.pending.len() >= ctx.batch_size {
+                    cursor.current = Some((child_row_idx, matches, done));
+                    return Ok(false);
+                }
                 self.emit_row(branch, child_batch, child_row_idx, &cache.rows[i], ctx)?;
+                done += 1;
             }
         }
-        Ok(())
     }
 
     /// Key-set chunks for a child batch on one branch: `[None]` when nothing
@@ -1238,7 +1368,12 @@ impl SqlBlockSource {
             return Ok(JoinPlan::Cross);
         }
         let join_vars: Vec<VarId> = positioned.iter().map(|(v, _)| *v).collect();
-        let mut full_index: HashMap<Vec<GroupKeyOwned>, Vec<usize>> = HashMap::new();
+        let vars = &self.lowered(branch).vars;
+        let optional = join_vars
+            .iter()
+            .map(|v| vars.get(v).is_some_and(|src| src.nullable))
+            .collect();
+        let mut full_index = JoinIndex::new();
         let mut partial_rows: Vec<(usize, Vec<Option<GroupKeyOwned>>)> = Vec::new();
         for row_idx in 0..child_batch.len() {
             let mut key: Vec<Option<GroupKeyOwned>> = Vec::with_capacity(join_vars.len());
@@ -1271,7 +1406,9 @@ impl SqlBlockSource {
         }
         Ok(JoinPlan::Hash {
             join_vars,
+            optional,
             full_index,
+            by_bound: HashMap::new(),
             partial_rows,
         })
     }
@@ -1291,60 +1428,20 @@ impl SqlBlockSource {
                 row[pos] = child_batch.column_by_idx(col_idx).unwrap()[child_row_idx].clone();
             }
         }
+        let mut outer = Vec::new();
         for (var, b) in prod {
             if let Some(&pos) = self.out_pos.get(var) {
-                row[pos] = b.clone();
-            }
-        }
-        self.pending.push_back((branch, row));
-        Ok(())
-    }
-
-    fn join_and_emit(
-        &mut self,
-        branch: usize,
-        child_batch: &Batch,
-        join: &JoinPlan,
-        prod: &[(VarId, Binding)],
-        ctx: &ExecutionContext<'_>,
-    ) -> Result<()> {
-        match join {
-            JoinPlan::Cross => {
-                for child_row_idx in 0..child_batch.len() {
-                    self.emit_row(branch, child_batch, child_row_idx, prod, ctx)?;
-                }
-            }
-            JoinPlan::Hash {
-                join_vars,
-                full_index,
-                partial_rows,
-            } => {
-                let pkey: Vec<GroupKeyOwned> = join_vars
-                    .iter()
-                    .filter_map(|jv| {
-                        prod.iter()
-                            .find(|(v, _)| v == jv)
-                            .map(|(_, b)| join_key(b, ctx))
-                    })
-                    .try_collect_vec()?;
-                if pkey.len() != join_vars.len() {
-                    return Ok(());
-                }
-                let mut matches: Vec<usize> = full_index.get(&pkey).cloned().unwrap_or_default();
-                for (child_row_idx, partial) in partial_rows {
-                    let agrees = partial
-                        .iter()
-                        .zip(pkey.iter())
-                        .all(|(c, p)| c.as_ref().is_none_or(|c| c == p));
-                    if agrees {
-                        matches.push(*child_row_idx);
-                    }
-                }
-                for child_row_idx in matches {
-                    self.emit_row(branch, child_batch, child_row_idx, prod, ctx)?;
+                let outer_value = std::mem::replace(&mut row[pos], b.clone());
+                if !b.is_bound() && outer_value.is_bound() {
+                    outer.push((pos, outer_value));
                 }
             }
         }
+        self.pending.push_back(PendingRow {
+            branch,
+            values: row,
+            outer,
+        });
         Ok(())
     }
 
@@ -1352,7 +1449,7 @@ impl SqlBlockSource {
     /// residual filters applied. `all` flushes short runs.
     fn take_batch(&mut self, ctx: &ExecutionContext<'_>, all: bool) -> Result<Option<Batch>> {
         loop {
-            let Some(&(branch, _)) = self.pending.front() else {
+            let Some(&PendingRow { branch, .. }) = self.pending.front() else {
                 return Ok(None);
             };
             if !all && self.pending.len() < ctx.batch_size {
@@ -1362,16 +1459,18 @@ impl SqlBlockSource {
                 .pending
                 .iter()
                 .take(ctx.batch_size)
-                .take_while(|(b, _)| *b == branch)
+                .take_while(|r| r.branch == branch)
                 .count();
             let mut columns: Vec<Vec<Binding>> = (0..self.schema.len())
                 .map(|_| Vec::with_capacity(n))
                 .collect();
-            for _ in 0..n {
-                let (_, row) = self.pending.pop_front().unwrap();
-                for (i, b) in row.into_iter().enumerate() {
+            let mut outer: Vec<(usize, usize, Binding)> = Vec::new();
+            for row_idx in 0..n {
+                let row = self.pending.pop_front().unwrap();
+                for (i, b) in row.values.into_iter().enumerate() {
                     columns[i].push(b);
                 }
+                outer.extend(row.outer.into_iter().map(|(pos, b)| (row_idx, pos, b)));
             }
             let mut batch = Batch::new(Arc::clone(&self.schema), columns)
                 .map_err(|e| QueryError::Internal(e.to_string()))?;
@@ -1389,11 +1488,17 @@ impl SqlBlockSource {
                 batch = Batch::from_parts(schema, columns, len)
                     .map_err(|e| QueryError::Internal(e.to_string()))?;
             }
-            let mut kept = Some(batch);
-            for f in &self.resolved.branches[branch].residuals {
-                let Some(b) = kept.take() else { break };
-                kept = crate::filter::filter_batch(b, f, ctx)?;
-            }
+            let residuals = &self.resolved.branches[branch].residuals;
+            let kept = if outer.is_empty() {
+                let mut kept = Some(batch);
+                for f in residuals {
+                    let Some(b) = kept.take() else { break };
+                    kept = crate::filter::filter_batch(b, f, ctx)?;
+                }
+                kept
+            } else {
+                filter_then_fill(batch, residuals, outer, ctx)?
+            };
             let Some(batch) = kept else { continue };
             let stamp_ledger_id = match ctx.dataset {
                 Some(ds) if ds.spans_multiple_ledgers() => ds
@@ -1429,6 +1534,154 @@ fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
     }
 }
 
+/// The rows of `batch` the block's residual filters keep, with each `outer`
+/// value (its row, column and value) filled in once they have run.
+fn filter_then_fill(
+    batch: Batch,
+    residuals: &[PreparedBoolExpression],
+    outer: Vec<(usize, usize, Binding)>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<Batch>> {
+    let mut keep = vec![true; batch.len()];
+    for f in residuals {
+        for (row, keep) in batch.rows().zip(&mut keep) {
+            if *keep {
+                *keep = f.eval_to_bool_non_strict(&row, Some(ctx))?;
+            }
+        }
+    }
+    let (schema, mut columns, len) = batch.into_parts();
+    for (row_idx, pos, value) in outer {
+        columns[pos][row_idx] = value;
+    }
+    let batch =
+        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))?;
+    Ok(batch.filter_rows(&keep))
+}
+
+/// `full` on the join variables at `positions` only.
+fn index_on(full: &JoinIndex, positions: &[usize]) -> JoinIndex {
+    let mut index = JoinIndex::new();
+    for (key, rows) in full {
+        let key = positions.iter().map(|&i| key[i].clone()).collect();
+        index.entry(key).or_default().extend(rows);
+    }
+    // `full` is walked in no particular order.
+    for rows in index.values_mut() {
+        rows.sort_unstable();
+    }
+    index
+}
+
+/// The child rows a page's row meets under `join`: every row for a cross
+/// product, else the rows its key indexes and the rows with an unbound join
+/// variable that agree with it. An `OPTIONAL` join variable the page's row
+/// leaves unbound agrees with any value. `None` for a row that lacks a join
+/// variable altogether, which meets none.
+fn page_matches(
+    join: &mut JoinPlan,
+    child_rows: usize,
+    prod: &[(VarId, Binding)],
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<Meets>> {
+    match join {
+        JoinPlan::Cross => Ok(Some(Meets::Every(child_rows))),
+        JoinPlan::Hash {
+            join_vars,
+            optional,
+            full_index,
+            by_bound,
+            partial_rows,
+        } => {
+            let pkey: Vec<GroupKeyOwned> = join_vars
+                .iter()
+                .filter_map(|jv| {
+                    prod.iter()
+                        .find(|(v, _)| v == jv)
+                        .map(|(_, b)| join_key(b, ctx))
+                })
+                .try_collect_vec()?;
+            if pkey.len() != join_vars.len() {
+                return Ok(None);
+            }
+            // Only an `OPTIONAL` variable is a wildcard: a required one comes
+            // back unbound when its value makes no term, which joins no
+            // outer value.
+            let any_value = |i: usize| optional[i] && matches!(pkey[i], GroupKeyOwned::Absent);
+            let mut matches: Vec<usize> = if (0..pkey.len()).any(any_value) {
+                let bound: Vec<usize> = (0..pkey.len()).filter(|&i| !any_value(i)).collect();
+                let key: Vec<GroupKeyOwned> = bound.iter().map(|&i| pkey[i].clone()).collect();
+                by_bound
+                    .entry(bound)
+                    .or_insert_with_key(|bound| index_on(full_index, bound))
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                full_index.get(&pkey).cloned().unwrap_or_default()
+            };
+            for (child_row_idx, partial) in partial_rows {
+                let agrees = partial
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| c.as_ref().is_none_or(|c| *c == pkey[i] || any_value(i)));
+                if agrees {
+                    matches.push(*child_row_idx);
+                }
+            }
+            Ok(Some(Meets::Rows(matches)))
+        }
+    }
+}
+
+/// The cached rows child row `child_row_idx` meets, by the rule of
+/// [`page_matches`] with the cache as the indexed side: its join values at
+/// `positions` key the cache, and an unbound one meets every cached value.
+/// `None` for a row with a poisoned join value, which meets none.
+fn cached_matches(
+    cache: &CachedBlock,
+    positions: &[usize],
+    child_batch: &Batch,
+    child_row_idx: usize,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<Vec<usize>>> {
+    let mut key: Vec<Option<GroupKeyOwned>> = Vec::with_capacity(positions.len());
+    for &pos in positions {
+        let b = &child_batch.column_by_idx(pos).unwrap()[child_row_idx];
+        if b.is_poisoned() {
+            return Ok(None);
+        }
+        key.push(b.is_bound().then(|| join_key(b, ctx)).transpose()?);
+    }
+    let agrees = |cached: &[Option<GroupKeyOwned>]| {
+        cached.iter().zip(key.iter()).all(|(c, k)| match (c, k) {
+            (Some(c), Some(k)) => c == k,
+            _ => true,
+        })
+    };
+    let mut matches: Vec<usize> = Vec::new();
+    if key.iter().all(Option::is_some) {
+        let full: Vec<GroupKeyOwned> = key.iter().cloned().map(Option::unwrap).collect();
+        matches.extend(cache.index.get(&full).into_iter().flatten().copied());
+    } else {
+        // An unbound outer value meets every cached value: walk them.
+        for (full, rows) in &cache.index {
+            let full: Vec<Option<GroupKeyOwned>> = full.iter().cloned().map(Some).collect();
+            if agrees(&full) {
+                matches.extend(rows.iter().copied());
+            }
+        }
+    }
+    matches.extend(
+        cache
+            .partial
+            .iter()
+            .filter(|(_, c)| agrees(c))
+            .map(|(i, _)| *i),
+    );
+    Ok(Some(matches))
+}
+
 #[async_trait::async_trait]
 impl Operator for SqlBlockSource {
     fn schema(&self) -> &[VarId] {
@@ -1437,6 +1690,10 @@ impl Operator for SqlBlockSource {
 
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -1468,13 +1725,29 @@ impl Operator for SqlBlockSource {
                 return Ok(Some(batch));
             }
             if let Some(mut inflight) = self.inflight.take() {
+                // A join part emitted goes on before anything else is read,
+                // and stops at each output batch, which this loop hands on
+                // after its checkpoint.
+                if inflight.emitting.is_some() {
+                    self.emit_some(&mut inflight, &graph_ctx)?;
+                    self.inflight = Some(inflight);
+                    continue;
+                }
+                if let Some(branch) = inflight.cached.pop_front() {
+                    inflight.emitting = Some(Emitting::Cached {
+                        branch,
+                        cursor: EmitCursor::default(),
+                    });
+                    self.inflight = Some(inflight);
+                    continue;
+                }
                 if let Some((group, stream)) = inflight.stream.as_mut() {
                     use futures::StreamExt;
                     match stream.next().await {
                         Some(page) => {
                             let page = page?;
                             let group = group.clone();
-                            let mut rows: Vec<(usize, Vec<Vec<(VarId, Binding)>>)> = Vec::new();
+                            let mut rows: Vec<(usize, Vec<(VarId, Binding)>)> = Vec::new();
                             for (branch, page) in self.group_pages(&group, page)? {
                                 let b = &self.resolved.branches[branch];
                                 let outputs = match &self.resolved.union {
@@ -1484,23 +1757,15 @@ impl Operator for SqlBlockSource {
                                 let batches = b.materializer.split_page(page, outputs)?;
                                 let num_rows =
                                     batches.values().next().map(|b| b.num_rows).unwrap_or(0);
-                                let mut prods = Vec::with_capacity(num_rows);
+                                rows.reserve(num_rows);
                                 for i in 0..num_rows {
-                                    prods.push(b.materializer.row(&batches, i)?);
-                                }
-                                rows.push((branch, prods));
-                            }
-                            for (branch, prods) in &rows {
-                                for prod in prods {
-                                    self.join_and_emit(
-                                        *branch,
-                                        &inflight.child_batch,
-                                        &inflight.joins[*branch],
-                                        prod,
-                                        &graph_ctx,
-                                    )?;
+                                    rows.push((branch, b.materializer.row(&batches, i)?));
                                 }
                             }
+                            inflight.emitting = Some(Emitting::Page {
+                                rows,
+                                cursor: EmitCursor::default(),
+                            });
                             self.inflight = Some(inflight);
                             continue;
                         }
@@ -1535,6 +1800,7 @@ impl Operator for SqlBlockSource {
                     let mut chunks: VecDeque<(Vec<usize>, Option<KeySet>)> = VecDeque::new();
                     let mut joins = Vec::with_capacity(self.resolved.branches.len());
                     let mut seeded: Vec<usize> = Vec::new();
+                    let mut cached: VecDeque<usize> = VecDeque::new();
                     for branch in 0..self.resolved.branches.len() {
                         if outgrown && matches!(self.caches[branch], BlockCache::Untried) {
                             self.caches[branch] = self.count_block(branch, &graph_ctx).await?;
@@ -1547,15 +1813,7 @@ impl Operator for SqlBlockSource {
                             }
                         }
                         if let BlockCache::Rows(_) = self.caches[branch] {
-                            let cache =
-                                std::mem::replace(&mut self.caches[branch], BlockCache::Untried);
-                            let BlockCache::Rows(cached) = &cache else {
-                                unreachable!()
-                            };
-                            let emitted =
-                                self.emit_cached(branch, &child_batch, cached, &graph_ctx);
-                            self.caches[branch] = cache;
-                            emitted?;
+                            cached.push_back(branch);
                             joins.push(JoinPlan::Cross);
                             continue;
                         }
@@ -1576,14 +1834,16 @@ impl Operator for SqlBlockSource {
                             }
                         }
                     }
-                    if chunks.is_empty() {
+                    if chunks.is_empty() && cached.is_empty() {
                         continue;
                     }
                     self.inflight = Some(InFlight {
                         child_batch,
                         joins,
+                        cached,
                         chunks,
                         stream: None,
+                        emitting: None,
                     });
                 }
                 None => self.child_done = true,

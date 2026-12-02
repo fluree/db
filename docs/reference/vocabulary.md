@@ -75,7 +75,7 @@ Commit subjects use the scheme `fluree:commit:<content-id>` (e.g. `fluree:commit
 
 ## Edge-annotation predicates (reserved)
 
-These seven predicates encode the edge that an [edge annotation](../concepts/edge-annotations.md) reifies. They are the durable, system-controlled representation behind the `@annotation` / `@reifies` (JSON-LD) and `{| ... |}` / `~` / `rdf:reifies` (SPARQL 1.2) surfaces. Together they form a *reifies bundle* on the annotation subject.
+Earlier releases stored the edge an [edge annotation](../concepts/edge-annotations.md) reifies as these seven predicates, a *reifies bundle* on the annotation subject. An annotation is now stored as its `rdf:reifies` link, `r rdf:reifies <<( s p o )>>`; ledgers written before that still hold bundles, which are read as their links.
 
 | Predicate | Full IRI | Datatype | Description |
 |-----------|----------|----------|-------------|
@@ -87,7 +87,7 @@ These seven predicates encode the edge that an [edge annotation](../concepts/edg
 | `f:reifiesLang` | `https://ns.flur.ee/db#reifiesLang` | `xsd:string` | BCP-47 language tag, present only when the object is a language-tagged string. **Optional.** |
 | `f:reifiesListIndex` | `https://ns.flur.ee/db#reifiesListIndex` | `xsd:int` | List-occurrence index. **Reserved/deferred** — always omitted in this release. |
 
-**These predicates are reserved.** User-authored mention of any `f:reifies*` IRI (compact or full form) is rejected on every transaction write surface (JSON-LD insert/upsert/update, SPARQL UPDATE, Turtle insert/upsert), and they are filtered out of variable-predicate (`?p`) scans and wildcard (`select: "*"`) hydration so they never surface as ordinary RDF. Mint and manage annotations only through `@annotation` / `@edge` (JSON-LD) or the annotation tail (`{| ... |}` / `~` / `rdf:reifies`) in SPARQL 1.2 and Turtle. Bulk `import` is the one administrative exception: it ingests already-lowered bundles without this firewall. See [Edge annotations](../concepts/edge-annotations.md) for the full surface and the [storage-internals design doc](../design/edge-annotations.md) for the bundle encoding and invariants.
+**These predicates are reserved.** User-authored mention of any `f:reifies*` IRI (compact or full form) is rejected on every transaction write surface (JSON-LD insert/upsert/update, SPARQL UPDATE, Turtle insert/upsert), and they are filtered out of variable-predicate (`?p`) scans and wildcard (`select: "*"`) hydration so they never surface as ordinary RDF. Mint and manage annotations only through `@annotation` / `@edge` (JSON-LD) or the annotation tail (`{| ... |}` / `~` / `rdf:reifies`) in SPARQL 1.2 and Turtle. Bulk `import` is the one exception: it reads bundles from an export written before links and stores each annotation's link instead. See [Edge annotations](../concepts/edge-annotations.md) for the full surface and the [storage-internals design doc](../design/edge-annotations.md) for the storage.
 
 ---
 
@@ -193,6 +193,31 @@ These predicates live in the ledger's `#config` named graph and declare which pr
 | `f:property` | `https://ns.flur.ee/db#property` | One entry per full-text-indexed property (cardinality 0..n) |
 | `f:FullTextProperty` | `https://ns.flur.ee/db#FullTextProperty` | Class of each `f:property` entry |
 | `f:target` | `https://ns.flur.ee/db#target` | IRI of the property being indexed (on `f:FullTextProperty`) |
+
+### Retention (TTL) predicates
+
+`f:ttl` and `f:expiresAt` are TTL instructions on a value's annotation or a transaction's txn-meta; `f:retentionDefaults` and its entries live in the `#config` graph. See [Time to live (TTL)](../transactions/ttl.md).
+
+| Term | IRI | Description |
+|------|-----|-------------|
+| `f:ttl` | `https://ns.flur.ee/db#ttl` | Lifetime, in whole seconds or as a day/time duration: on an annotation, in txn-meta, or on an `f:RetentionProperty` entry |
+| `f:expiresAt` | `https://ns.flur.ee/db#expiresAt` | Absolute deadline (`xsd:dateTime` with an offset): on an annotation or in txn-meta |
+| `f:retentionDefaults` | `https://ns.flur.ee/db#retentionDefaults` | Setting group on `f:LedgerConfig` / `f:GraphConfig` |
+| `f:RetentionDefaults` | `https://ns.flur.ee/db#RetentionDefaults` | Class of the setting-group node |
+| `f:RetentionProperty` | `https://ns.flur.ee/db#RetentionProperty` | Class of each `f:property` entry |
+| `f:noHistory` | `https://ns.flur.ee/db#noHistory` | On an entry: keep the predicate's superseded values out of the index ([History retention](../transactions/history-retention.md)) |
+| `f:retentionControl` | `https://ns.flur.ee/db#retentionControl` | System txn-meta marker on a commit that carries retention input |
+
+### Erasure predicates
+
+A [permanent erasure](../transactions/permanent-erasure.md) request is authorized by a control commit, which carries these in its txn-meta. The system writes them; a transaction cannot set them. None records an erased value.
+
+| Term | IRI | Description |
+|------|-----|-------------|
+| `f:erasureRequest` | `https://ns.flur.ee/db#erasureRequest` | The request's id |
+| `f:erasureRequester` | `https://ns.flur.ee/db#erasureRequester` | The identity that requested the erasure |
+| `f:erasureManifest` | `https://ns.flur.ee/db#erasureManifest` | SHA-256 (hex) of the request's manifest: the occurrences it removes, by commit and slot |
+| `f:erasureSignatures` | `https://ns.flur.ee/db#erasureSignatures` | How the proofs treat the original commits' signatures: `verify` or `expose` ([Signatures](../transactions/permanent-erasure.md#signatures)). Absent means `verify` |
 
 ---
 
@@ -353,6 +378,7 @@ These predicates define ledger-level configuration stored in the config graph. S
 | `f:reasoningDefaults` | `https://ns.flur.ee/db#reasoningDefaults` | OWL/RDFS reasoning defaults |
 | `f:datalogDefaults` | `https://ns.flur.ee/db#datalogDefaults` | Datalog rule defaults |
 | `f:transactDefaults` | `https://ns.flur.ee/db#transactDefaults` | Transaction constraint defaults |
+| `f:retentionDefaults` | `https://ns.flur.ee/db#retentionDefaults` | Value lifetime (TTL) defaults |
 | `f:queryDefaults` | `https://ns.flur.ee/db#queryDefaults` | Query defaults (ledger-scoped: `f:LedgerConfig` only) |
 
 ### Policy fields

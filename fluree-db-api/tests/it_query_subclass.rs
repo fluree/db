@@ -11,7 +11,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 async fn seed_schema_creative_work(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
 
     // Seed a Movie + Book instance, plus schema class hierarchy:
     // Book subClassOf CreativeWork
@@ -198,7 +198,7 @@ async fn subclass_expansion_requires_explicit_reasoning() {
 }
 
 async fn seed_humanoid(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, ledger_id);
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
     let ctx = json!({
         "id":"@id",
         "type":"@type",
@@ -309,6 +309,7 @@ async fn subclass_inferencing_after_load_issue_core_48() {
     let _ledger2 = fluree.update(ledger1, &insert_schema).await.unwrap().ledger;
 
     let fluree2 = FlureeBuilder::file(storage_path)
+        .without_storage_lock()
         .build()
         .expect("build file fluree2");
     let loaded = fluree2.ledger(ledger_id).await.unwrap();
@@ -340,7 +341,7 @@ async fn subclass_inferencing_after_load_issue_core_48() {
 async fn subclass_nested_stages() {
     // Scenario: subclass-nested-stages
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "query/subclass:nested-stages");
+    let ledger0 = genesis_ledger(&fluree, "query/subclass:nested-stages").await;
 
     let db1 = fluree
         .insert(

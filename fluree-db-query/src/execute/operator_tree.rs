@@ -436,9 +436,15 @@ fn extract_simple_numeric_compare_threshold(
     if args.len() != 2 {
         return None;
     }
+    // Long/Double, plus exact integer (BigInt) and decimal constants — the
+    // numeric-compare fast paths now encode all of these into the matching
+    // order-preserving key space, so `FILTER(?v > 0.1)` and `FILTER(?n > big)`
+    // can take the pushdown rather than always deferring to the general scan.
     let const_to_flake = |c: &FlakeValue| match c {
         FlakeValue::Long(n) => Some(fluree_db_core::FlakeValue::Long(*n)),
         FlakeValue::Double(d) => Some(fluree_db_core::FlakeValue::Double(*d)),
+        FlakeValue::Decimal(d) => Some(fluree_db_core::FlakeValue::Decimal(d.clone())),
+        FlakeValue::BigInt(b) => Some(fluree_db_core::FlakeValue::BigInt(b.clone())),
         _ => None,
     };
     let direct_op = match *func {
@@ -2224,7 +2230,9 @@ fn detect_union_star_count_all(
 /// query with fast paths on and off and asserts identical results, and as
 /// an operational escape hatch when triaging a suspected fast-path bug.
 /// It is NOT a tuning knob: runtime operator-internal optimizations
-/// (cursor selection, batched joins) are unaffected.
+/// (cursor selection, fixed-predicate batched joins) are unaffected. The
+/// wildcard-predicate join, independent-scan replay and independent-join count
+/// lanes also honor this switch for differential tests.
 static FAST_PATHS_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2249,15 +2257,10 @@ pub fn fast_paths_disabled() -> bool {
         || *ENV.get_or_init(|| std::env::var_os("FLUREE_DISABLE_QUERY_FAST_PATHS").is_some())
 }
 
-/// Build the complete operator tree for a query
-///
-/// Constructs operators in the order:
-/// WHERE patterns → GROUP BY → Aggregates → HAVING → ORDER BY → PROJECT → DISTINCT → OFFSET → LIMIT
-pub fn build_operator_tree(
-    query: &Query,
-    stats: Option<Arc<StatsView>>,
-    planning: &PlanningContext,
-) -> Result<BoxedOperator> {
+/// The row goal planning takes at a query root: the rows a small, unordered
+/// prefix needs ([`PlanningContext::row_goal`]). Explain computes it the same
+/// way, so the order it reports is the one execution plans.
+pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> {
     // A small, unordered prefix benefits from streaming joins even when
     // DISTINCT or FILTER prevents forwarding a source row budget. Restrict
     // this startup hint to a simple join block; aggregates, sorting and
@@ -2286,16 +2289,28 @@ pub fn build_operator_tree(
     // When every projected variable has a known domain and its estimated product
     // is smaller than the goal, retain throughput planning. Sketch estimates only
     // change the plan: they never bound how many rows execution may produce.
-    let row_goal = row_goal.filter(|&goal| {
+    row_goal.filter(|&goal| {
         if !query.output.is_distinct() {
             return true;
         }
-        let (Some(stats), Some(vars)) = (stats.as_deref(), query.output.projected_vars()) else {
+        let (Some(stats), Some(vars)) = (stats, query.output.projected_vars()) else {
             return true;
         };
         crate::planner::estimate_projected_distinct_rows(&query.patterns, &vars, stats)
             .is_none_or(|rows| rows >= goal as f64)
-    });
+    })
+}
+
+/// Build the complete operator tree for a query
+///
+/// Constructs operators in the order:
+/// WHERE patterns → GROUP BY → Aggregates → HAVING → ORDER BY → PROJECT → DISTINCT → OFFSET → LIMIT
+pub fn build_operator_tree(
+    query: &Query,
+    stats: Option<Arc<StatsView>>,
+    planning: &PlanningContext,
+) -> Result<BoxedOperator> {
+    let row_goal = root_row_goal(query, stats.as_deref());
     // A graph-source scan may emit rows in any order (as its file reads finish)
     // only when nothing in the query takes a prefix of an answer: a page cut
     // from an unordered answer must hold the same rows on every execution.
@@ -2382,10 +2397,9 @@ fn patterns_have_slice(patterns: &[Pattern]) -> bool {
             patterns_have_slice(patterns)
         }
         Pattern::Service(sp) => patterns_have_slice(&sp.patterns),
-        Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
-            patterns_have_slice(body)
-        }
+        Pattern::EdgeAnnotation { body, .. } => patterns_have_slice(body),
         Pattern::Triple(_)
+        | Pattern::TermComponents(_)
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
         | Pattern::ShortestPath(_)
@@ -2478,6 +2492,32 @@ fn result_is_multiplicity_blind(query: &Query) -> bool {
     }
 }
 
+/// The query with the reified-edge components nothing reads removed (see
+/// `elide_unread_term_binds`), or `None` when it has none to drop.
+fn elide_unread_term_binds_in_query(query: &Query) -> Option<Query> {
+    let deps = compute_variable_deps(query);
+    let required = deps.as_ref().map(|d| d.required_where_vars.as_slice());
+    let needed: HashSet<VarId> = match required {
+        Some(req) => req.iter().copied().collect(),
+        None => {
+            let mut counts: HashMap<VarId, usize> = HashMap::new();
+            let mut vars: HashSet<VarId> = HashSet::new();
+            collect_var_stats(&query.patterns, &mut counts, &mut vars);
+            vars.extend(counts.keys().copied());
+            vars
+        }
+    };
+    let patterns = crate::execute::where_plan::elide_unread_term_binds(
+        &query.patterns,
+        &needed,
+        required,
+        &HashSet::new(),
+    )?;
+    let mut query = query.clone();
+    query.patterns = patterns;
+    Some(query)
+}
+
 fn build_operator_tree_inner(
     query: &Query,
     stats: Option<Arc<StatsView>>,
@@ -2536,6 +2576,18 @@ fn build_operator_tree_inner(
     // NAMED` alone) has no index to read either.
     let enable_fused_fast_paths =
         enable_fused_fast_paths && planning.index_scope_kind == ScopeKind::One;
+
+    // Drop the reified-edge positions nothing reads before any fast path
+    // looks at the pattern list, so a `COUNT(*)` over `<< ?s ?p ?o >>` is the
+    // plain two-triple join the count planner handles.
+    let elided_query;
+    let query = match elide_unread_term_binds_in_query(query) {
+        Some(q) => {
+            elided_query = q;
+            &elided_query
+        }
+        None => query,
+    };
 
     // Expression-based ORDER BY (`query.order_binds`) is materialized only by the
     // generic pipeline's dedicated post-grouping bind stage. No fast path runs

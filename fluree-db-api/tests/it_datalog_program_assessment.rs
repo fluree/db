@@ -222,7 +222,7 @@ pub(crate) async fn load(
     storage: Storage,
 ) -> (MemoryFluree, MemoryLedger) {
     let (writer, reader) = instances_sharing_storage();
-    let ledger = genesis_ledger(&writer, ledger_id);
+    let ledger = genesis_ledger(&writer, ledger_id).await;
     let mut graph = data();
     graph.extend(stored_rules(surface));
     writer

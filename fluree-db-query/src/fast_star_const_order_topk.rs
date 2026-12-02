@@ -21,6 +21,7 @@ use crate::operator::BoxedOperator;
 use crate::var_registry::VarId;
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::read::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
 use fluree_db_binary_index::{BinaryIndexStore, ColumnBatch};
@@ -53,13 +54,19 @@ pub fn star_const_ordered_limit_operator(
             let g_id: GraphId = ctx.binary_g_id;
 
             // Resolve predicate IDs and object subject IDs via ctx.decode_sid() (stable across dict rebuilds).
-            let label_p_id = ref_to_p_id(ctx, store.as_ref(), &label_pred)?;
-            let numeric_p_id = ref_to_p_id(ctx, store.as_ref(), &numeric_pred)?;
+            let (Some(label_p_id), Some(numeric_p_id)) = (
+                ref_to_p_id(ctx, store.as_ref(), &label_pred)?,
+                ref_to_p_id(ctx, store.as_ref(), &numeric_pred)?,
+            ) else {
+                return Ok(Some(empty_batch(schema.clone())?));
+            };
 
             let mut constraint_subject_lists: Vec<Vec<u64>> =
                 Vec::with_capacity(const_ref_constraints.len());
             for (pred, obj) in &const_ref_constraints {
-                let p_id = ref_to_p_id(ctx, store.as_ref(), pred)?;
+                let Some(p_id) = ref_to_p_id(ctx, store.as_ref(), pred)? else {
+                    return Ok(Some(empty_batch(schema.clone())?));
+                };
                 let Some(o_s_id) = term_to_ref_s_id(ctx, store.as_ref(), obj)? else {
                     // Object IRI not in dict → empty result set.
                     return Ok(Some(empty_batch(schema.clone())?));
@@ -80,7 +87,10 @@ pub fn star_const_ordered_limit_operator(
             }
 
             // Apply numeric existence filter: keep subjects with any numeric value satisfying the threshold.
-            let filtered_subjects = filter_subjects_by_numeric_gt(
+            // `None` ⇒ a row carried a numeric o_type we can't compare by o_key
+            // (inline decimal / arena big numeric); decline so the fallback path
+            // evaluates the filter correctly.
+            let Some(filtered_subjects) = filter_subjects_by_numeric_gt(
                 store,
                 g_id,
                 numeric_p_id,
@@ -88,7 +98,10 @@ pub fn star_const_ordered_limit_operator(
                 ctx.to_t,
                 &ctx.tracker,
                 &numeric_threshold,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             if filtered_subjects.is_empty() {
                 return Ok(Some(empty_batch(schema.clone())?));
             }
@@ -177,7 +190,7 @@ fn collect_subjects_for_predicate_object_ref_opst(
         o_key: o_s_id,
         p_id,
         t: u32::MAX,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: OType::IRI_REF.as_u16(),
         g_id,
     };
@@ -302,7 +315,7 @@ where
             o_key: u64::MAX,
             p_id,
             t: 0,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type: u16::MAX,
             g_id,
         };
@@ -340,6 +353,14 @@ where
     Ok(())
 }
 
+/// Returns `Some(subjects)` whose value satisfies `> threshold`, or `None` to
+/// decline the fast path (the caller falls back) when a row carries a numeric
+/// o_type this lane can't compare by `o_key` against this threshold —
+/// `XSD_INTEGER`, `XSD_DOUBLE`, and order-preserving inline decimals
+/// (`XSD_DECIMAL_INLINE`, when the threshold encodes to a decimal key) are
+/// comparable. Arena NumBig o_types (and decimals under a double threshold)
+/// would be silently dropped by a naive `_ => false`, undercounting the filter;
+/// declining keeps the result correct via the general path.
 fn filter_subjects_by_numeric_gt(
     store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
     g_id: GraphId,
@@ -348,14 +369,17 @@ fn filter_subjects_by_numeric_gt(
     to_t: i64,
     tracker: &fluree_db_core::Tracker,
     threshold: &FlakeValue,
-) -> Result<Vec<u64>> {
-    // Only support numeric thresholds used in benchmark filters.
+) -> Result<Option<Vec<u64>>> {
+    // This lane derives its row-comparison keys from a Long/Double threshold.
+    // Any other threshold type (e.g. an xsd:decimal constant, now that the
+    // detector can extract them) must DECLINE to the fallback — returning an
+    // empty set would silently undercount instead of evaluating the filter.
     let (thr_i, thr_d) = match threshold {
         FlakeValue::Long(n) => (*n, *n as f64),
         // Nothing is greater than NaN (XPath F&O 3.1 §4.3.2).
-        FlakeValue::Double(d) if d.is_nan() => return Ok(Vec::new()),
+        FlakeValue::Double(d) if d.is_nan() => return Ok(Some(Vec::new())),
         FlakeValue::Double(d) => (*d as i64, *d),
-        _ => return Ok(Vec::new()),
+        _ => return Ok(None),
     };
     // A threshold below every i64 (e.g. -INF) keeps every integer; the
     // saturating cast above would otherwise drop i64::MIN.
@@ -369,8 +393,16 @@ fn filter_subjects_by_numeric_gt(
         threshold,
     )
     .flatten();
+    // Inline decimal rows compare in their own key order; a threshold with no
+    // decimal key (a double) declines them.
+    let decimal_keys = crate::fast_count::threshold_key_interval(
+        OType::XSD_DECIMAL_INLINE,
+        crate::fast_count::NumericCompareOp::Gt,
+        threshold,
+    );
 
     let mut keep: FxHashSet<u64> = FxHashSet::default();
+    let mut saw_uncomparable_numeric = false;
     for_each_subject_row_psot(
         store,
         g_id,
@@ -386,6 +418,24 @@ fn filter_subjects_by_numeric_gt(
                     let k = batch.o_key.get(i);
                     double_keys.is_some_and(|(lo, hi)| lo <= k && k <= hi)
                 }
+                OType::XSD_DECIMAL_INLINE => match decimal_keys {
+                    Some(interval) => {
+                        let k = batch.o_key.get(i);
+                        interval.is_some_and(|(lo, hi)| lo <= k && k <= hi)
+                    }
+                    None => {
+                        saw_uncomparable_numeric = true;
+                        false
+                    }
+                },
+                // Numeric but not o_key-comparable (arena big numerics, other
+                // integer widths/floats): can't decide here.
+                _ if ot.is_numeric() || ot.is_num_big() => {
+                    saw_uncomparable_numeric = true;
+                    false
+                }
+                // Genuinely non-numeric object: `?o > number` is a type
+                // mismatch, so it is correctly a non-match.
                 _ => false,
             };
             if over_threshold {
@@ -395,9 +445,13 @@ fn filter_subjects_by_numeric_gt(
         },
     )?;
 
+    if saw_uncomparable_numeric {
+        return Ok(None);
+    }
+
     let mut out: Vec<u64> = keep.into_iter().collect();
     out.sort_unstable();
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn collect_label_pairs(

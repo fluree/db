@@ -1155,7 +1155,7 @@ async fn unseen_datatype_literal_from_an_expression_is_a_term() {
 
 /// Every flake in `id`'s commits, head first.
 async fn committed_flakes(fluree: &fluree_db_api::Fluree, id: &str) -> Vec<fluree_db_core::Flake> {
-    let store = fluree.content_store(id);
+    let store = fluree.branched_content_store(id).await.unwrap();
     let mut next = fluree.ledger(id).await.unwrap().head_commit_id;
     let mut flakes = Vec::new();
     while let Some(cid) = next {

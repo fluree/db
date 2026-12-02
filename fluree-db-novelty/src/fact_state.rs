@@ -73,13 +73,13 @@ fn key_of(f: &Flake) -> FactKey {
 /// removed a bounded number at a time by [`Self::sweep`].
 #[derive(Clone, Default)]
 pub(crate) struct NoveltyFactState {
-    /// Indexed by `g_id`; `None` for graphs with no novelty yet.
-    pub(crate) graphs: Vec<Option<OrdMap<FactKey, (i64, bool)>>>,
+    /// By graph; absent for graphs with no novelty yet.
+    pub(crate) graphs: OrdMap<GraphId, OrdMap<FactKey, (i64, bool)>>,
     /// Entries at or below this `t` are stale.
     cutoff: i64,
-    /// Per graph, where the sweep of stale entries resumes: `None` when
-    /// there is nothing left to sweep, `Some(None)` from the first key.
-    sweep: Vec<Option<Option<FactKey>>>,
+    /// By graph, where the sweep of stale entries resumes: absent when there
+    /// is nothing left to sweep, `None` from the first key.
+    sweep: OrdMap<GraphId, Option<FactKey>>,
 }
 
 impl NoveltyFactState {
@@ -91,20 +91,15 @@ impl NoveltyFactState {
     /// Absent identity → `false`.
     pub(crate) fn is_asserted(&self, g: GraphId, flake: &Flake) -> bool {
         self.graphs
-            .get(g as usize)
-            .and_then(Option::as_ref)
+            .get(&g)
             .and_then(|m| m.get(&key_of(flake)))
             .is_some_and(|&(t, op)| op && t > self.cutoff)
     }
 
     /// Forget graph `g`'s window entirely, as dropping the graph does.
     pub(crate) fn forget_graph(&mut self, g: GraphId) {
-        if let Some(map) = self.graphs.get_mut(g as usize) {
-            *map = None;
-        }
-        if let Some(from) = self.sweep.get_mut(g as usize) {
-            *from = None;
-        }
+        self.graphs.remove(&g);
+        self.sweep.remove(&g);
     }
 
     /// Drop the ops at or below `cutoff_t` from the window, as trimming
@@ -121,26 +116,19 @@ impl NoveltyFactState {
         I: Iterator<Item = &'a Flake>,
     {
         self.cutoff = self.cutoff.max(cutoff_t);
-        let mut rebuilt = vec![false; self.graphs.len()];
-        for (g, rebuilt) in rebuilt.iter_mut().enumerate() {
-            if self.graphs[g].is_none() {
-                continue;
-            }
-            let Some(flakes) = survivors(g as GraphId) else {
+        let mut sweep = OrdMap::new();
+        let graphs: Vec<GraphId> = self.graphs.keys().copied().collect();
+        for g in graphs {
+            let Some(flakes) = survivors(g) else {
+                sweep.insert(g, None);
                 continue;
             };
-            self.graphs[g] = None;
+            self.graphs.remove(&g);
             for flake in flakes {
-                self.record(g as GraphId, flake);
+                self.record(g, flake);
             }
-            *rebuilt = true;
         }
-        self.sweep = self
-            .graphs
-            .iter()
-            .zip(&rebuilt)
-            .map(|(m, &rebuilt)| (m.is_some() && !rebuilt).then_some(None))
-            .collect();
+        self.sweep = sweep;
     }
 
     /// Remove up to `budget` stale entries' worth of the maps, examining at
@@ -148,19 +136,16 @@ impl NoveltyFactState {
     /// commits that follow it.
     pub(crate) fn sweep(&mut self, budget: usize) {
         let mut left = budget;
-        for (g, from) in self.sweep.iter_mut().enumerate() {
-            if left == 0 {
+        while left > 0 {
+            let Some((g, start)) = self.sweep.iter().next().map(|(g, k)| (*g, k.clone())) else {
                 return;
-            }
-            let Some(start) = from.as_ref() else {
-                continue;
             };
-            let Some(Some(m)) = self.graphs.get_mut(g) else {
-                *from = None;
+            let Some(m) = self.graphs.get_mut(&g) else {
+                self.sweep.remove(&g);
                 continue;
             };
             let lower = match start {
-                Some(key) => std::ops::Bound::Excluded(key.clone()),
+                Some(key) => std::ops::Bound::Excluded(key),
                 None => std::ops::Bound::Unbounded,
             };
             let mut stale: Vec<FactKey> = Vec::new();
@@ -180,13 +165,16 @@ impl NoveltyFactState {
             for key in &stale {
                 m.remove(key);
             }
+            if m.is_empty() {
+                self.graphs.remove(&g);
+            }
             left -= examined;
-            *from = if examined == 0 || left > 0 {
+            if examined == 0 || left > 0 {
                 // Reached the end of this graph's map.
-                None
+                self.sweep.remove(&g);
             } else {
-                Some(last)
-            };
+                self.sweep.insert(g, last);
+            }
         }
     }
 
@@ -198,11 +186,7 @@ impl NoveltyFactState {
     /// what order records arrive in (commit/batch order, the sorted bulk walk,
     /// or the `clear_up_to` rebuild).
     pub(crate) fn record(&mut self, g: GraphId, flake: &Flake) {
-        let idx = g as usize;
-        if idx >= self.graphs.len() {
-            self.graphs.resize_with(idx + 1, || None);
-        }
-        let m = self.graphs[idx].get_or_insert_with(OrdMap::new);
+        let m = self.graphs.entry(g).or_default();
         let key = key_of(flake);
         let wins = match m.get(&key) {
             Some(&cur) => supersedes((flake.t, flake.op), cur),
@@ -246,14 +230,14 @@ mod tests {
         };
         assert_eq!(live(&fs), 50);
         let mut steps = 0;
-        while fs.sweep.iter().any(Option::is_some) {
+        while !fs.sweep.is_empty() {
             fs.sweep(7);
             assert_eq!(live(&fs), 50);
             steps += 1;
         }
         assert!(steps > 10, "the sweep took bounded steps ({steps})");
         assert_eq!(
-            fs.graphs[0].as_ref().unwrap().len(),
+            fs.graphs.get(&0).unwrap().len(),
             50,
             "only stale entries removed"
         );
@@ -354,6 +338,7 @@ mod tests {
                 Some(FlakeMeta {
                     lang: Some(lang.to_string()),
                     i: Some(i),
+                    list: 0,
                 }),
             )
         }

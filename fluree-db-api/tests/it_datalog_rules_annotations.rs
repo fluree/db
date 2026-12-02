@@ -16,7 +16,7 @@ use serde_json::json;
 /// Four claims over three edges: alice→bob (0.8 from A, 0.9 from B),
 /// bob→carol (0.5 from A), carol→dave (0.95 from B).
 async fn claims_ledger(fluree: &MemoryFluree, name: &str) -> MemoryLedger {
-    let ledger0 = genesis_ledger(fluree, name);
+    let ledger0 = genesis_ledger(fluree, name).await;
     let data = json!({
         "@context": {"ex": "http://example.org/"},
         "@graph": [
@@ -245,7 +245,7 @@ async fn jsonld_rule_expands_bare_context_mapped_keys_and_types() {
     // their prefixed spellings. The old rule parser encoded them literally and
     // silently matched nothing.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "rules/annotations/bare-terms");
+    let ledger0 = genesis_ledger(&fluree, "rules/annotations/bare-terms").await;
     let data = json!({
         "@context": {"ex": "http://example.org/"},
         "@graph": [
@@ -406,6 +406,63 @@ async fn typed_literals_in_a_rule_head_are_coerced_to_their_datatype() {
         Some(2024),
         "YEAR() must bind on the derived date, which it only does for a real \
          xsd:date rather than a string wearing its label: {rows}"
+    );
+}
+
+#[tokio::test]
+async fn a_rule_head_keeps_a_base_direction() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = claims_ledger(&fluree, "rules/head-direction").await;
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?t"],
+        "where": {"@id": "ex:alice", "ex:title": "?t"},
+        "reasoning": "datalog",
+        "rules": [{
+            "@context": {"ex": "http://example.org/"},
+            "where": {"@id": "?a", "ex:knows": {"@id": "?b"}},
+            "insert": {"@id": "?a", "ex:title": {"@value": "x", "@language": "ar", "@direction": "rtl"}}
+        }]
+    });
+    let rows = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("query over the derived title")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    let cell = rows[0].as_array().map_or(&rows[0], |r| &r[0]);
+    assert_eq!(
+        cell,
+        &json!({"@value": "x", "@language": "ar", "@direction": "rtl"}),
+        "{rows}"
+    );
+}
+
+#[tokio::test]
+async fn a_rule_head_reads_literal_aliases() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = claims_ledger(&fluree, "rules/head-literal-aliases").await;
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?t"],
+        "where": {"@id": "ex:alice", "ex:title": "?t"},
+        "reasoning": "datalog",
+        "rules": [{
+            "@context": {"ex": "http://example.org/", "v": "@value", "l": "@language",
+                         "dir": "@direction"},
+            "where": {"@id": "?a", "ex:knows": {"@id": "?b"}},
+            "insert": {"@id": "?a", "ex:title": {"v": "x", "l": "ar", "dir": "rtl"}}
+        }]
+    });
+    let rows = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("query over the derived title")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    let cell = rows[0].as_array().map_or(&rows[0], |r| &r[0]);
+    assert_eq!(
+        cell,
+        &json!({"@value": "x", "@language": "ar", "@direction": "rtl"}),
+        "{rows}"
     );
 }
 
@@ -782,7 +839,7 @@ async fn fact_budget_bounds_a_single_round() {
     // closure is 780 facts. A cap of 50 must stop INSIDE the round that
     // crosses it, not after the round has derived everything.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "rules/budget");
+    let ledger0 = genesis_ledger(&fluree, "rules/budget").await;
     let nodes: Vec<serde_json::Value> = (0..40)
         .map(|i| json!({"@id": format!("ex:n{i}"), "ex:knows": {"@id": format!("ex:n{}", i + 1)}}))
         .collect();
@@ -927,7 +984,7 @@ async fn unquoted_atoms_are_iris_only_where_terms_are_compared() {
     // bound by `bind` is a literal, as it was before 4.2, not a ref.
     let written = fluree
         .insert(
-            genesis_ledger(&fluree, "rules/atom-positions-bind"),
+            genesis_ledger(&fluree, "rules/atom-positions-bind").await,
             &json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:seed": 1}),
         )
         .await
@@ -1584,17 +1641,14 @@ async fn a_json_rule_survives_a_delete_that_also_retracts_a_real_annotation() {
 }
 
 #[tokio::test]
-async fn a_deferred_keyword_beside_a_json_literal_is_still_refused() {
-    // Only the payload is opaque. A sibling of `@value` is ordinary JSON-LD
-    // the parser owns, so a deferred keyword nested in one is still the
-    // deferred shape. This is what pins the decision to put the skip inside
-    // the scanner and delete the `@json` branch at the call site: a call-site
-    // branch that scans siblings one way and the payload another has to
-    // re-state this rule at every site that grows one.
+async fn nothing_beside_a_json_literals_payload_is_written() {
+    // A value object holds its value, datatype, language and annotation; the
+    // expander keeps nothing else of it, so a keyword in another entry is
+    // neither lowered nor written: the node holds the JSON literal alone.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = claims_ledger(&fluree, "rules/json-sibling-refused").await;
+    let ledger = claims_ledger(&fluree, "rules/json-sibling-dropped").await;
 
-    let err = fluree
+    let ledger = fluree
         .insert(
             ledger,
             &json!({
@@ -1608,12 +1662,31 @@ async fn a_deferred_keyword_beside_a_json_literal_is_still_refused() {
             }),
         )
         .await
-        .expect_err("a nested @reifies in a non-@value sibling must stay refused");
-    let message = err.to_string();
-    assert!(
-        message.contains("@reifies"),
-        "the refusal must name the deferred keyword it found: {message}"
-    );
+        .expect("the sibling is not read")
+        .ledger;
+
+    let q = json!({
+        "@context": ex_f_context(),
+        "select": ["?p"],
+        "where": {"@id": "ex:doc", "?p": "?o"}
+    });
+    let rows = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("query")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    assert_eq!(rows, json!([["f:rule"]]), "ex:doc holds the literal alone");
+    let q = json!({
+        "@context": ex_f_context(),
+        "select": ["?s"],
+        "where": {"@id": "?s", "ex:inner": "?o"}
+    });
+    let rows = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("query")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    assert_eq!(rows, json!([]), "nothing of the sibling is written");
 }
 
 #[tokio::test]

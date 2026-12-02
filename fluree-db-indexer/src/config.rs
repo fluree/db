@@ -5,102 +5,48 @@ use crate::gc::{
 };
 use async_trait::async_trait;
 use fluree_db_binary_index::LeafletCache;
+use fluree_db_core::ledger_config::GraphPlacementIntent;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Resolves the ledger's effective configured full-text property list at
-/// index-build time.
+/// What an index build reads from the ledger's config graph.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerIndexingConfig {
+    /// See [`IndexerConfig::fulltext_configured_properties`].
+    pub fulltext_properties: Vec<ConfiguredFulltextProperty>,
+    /// See [`IndexerConfig::graph_placement`].
+    pub graph_placement: GraphPlacementIntent,
+}
+
+/// Resolves the ledger's indexing config at index-build time.
 ///
 /// Background / incremental indexing runs can't see the live `LedgerConfig`
 /// through static `IndexerConfig` alone — a caller (typically the api layer)
 /// plugs in a concrete resolver via
-/// [`IndexerConfig::with_fulltext_config_provider`] so each build refreshes
-/// the set from the current ledger state.
+/// [`IndexerConfig::with_ledger_config_provider`] so each build refreshes it
+/// from the current ledger state.
 ///
 /// Implementations should be cheap on the happy path (one privileged read of
-/// the config graph) and return an empty list when the ledger has no
-/// `f:fullTextDefaults`. Failures should log + return empty rather than
-/// propagate — a bad config read shouldn't block the whole indexing run.
+/// the config graph) and return the default when the ledger has no config.
+/// Failures should log + return the default rather than propagate — a bad
+/// config read shouldn't block the whole indexing run.
 #[async_trait]
-pub trait FulltextConfigProvider: std::fmt::Debug + Send + Sync {
-    async fn fulltext_configured_properties(
-        &self,
-        ledger_id: &str,
-    ) -> Vec<ConfiguredFulltextProperty>;
+pub trait LedgerConfigProvider: std::fmt::Debug + Send + Sync {
+    async fn indexing_config(&self, ledger_id: &str) -> LedgerIndexingConfig;
 }
 
-/// Coverage envelope for caller-supplied attachment events.
-///
-/// Tells the indexer how to combine the supplied events with the base
-/// root's existing arena (when present). The wrong coverage label
-/// will either drop history (if `Authoritative` is asserted on a
-/// post-reload tail) or double-count rows (if `Augment` is supplied
-/// with already-indexed events that don't deduplicate cleanly), so
-/// providers must be precise.
-#[derive(Debug, Clone)]
-pub enum AttachmentEventCoverage {
-    /// Caller asserts `events` is the **complete** history of every
-    /// `f:reifies*` event the snapshot has ever observed. The indexer
-    /// rebuilds the arena from scratch from this set; the previous
-    /// arena is enumerated only for GC reachability.
-    ///
-    /// Safe only when the caller has seen every commit since
-    /// genesis (or at least since the predicate dictionary first
-    /// observed an `f:reifies*` SID). A long-running ledger with a
-    /// continuously populated `AttachmentNovelty` qualifies; an
-    /// `AttachmentNovelty` reconstructed by `LedgerState::load` from
-    /// post-index commits **does not** — `load_novelty` only walks
-    /// commits with `t > snapshot.t`.
-    Authoritative(Vec<(fluree_db_core::EdgeKey, fluree_db_core::Sid, i64, bool)>),
-
-    /// Caller has events but can't guarantee full-history coverage.
-    /// The indexer concatenates `events` with the previous arena's
-    /// events, deduplicates by `(edge, ann, t, op)` tuple, and
-    /// rebuilds. The dedup step makes this correct regardless of
-    /// whether the caller's events overlap the previous arena.
-    ///
-    /// Safe default for orchestrator-driven providers that read the
-    /// running `AttachmentNovelty.iter_event_pairs()` — that
-    /// overlay's coverage shifts between "full history" (for a
-    /// continuously running ledger) and "post-index tail" (after a
-    /// reload or eviction), and the merge-and-dedupe path stays
-    /// correct in both shapes.
-    Augment(Vec<(fluree_db_core::EdgeKey, fluree_db_core::Sid, i64, bool)>),
-
-    /// Caller couldn't produce events this pass. Indexer treats as
-    /// delta-unknown — when the base root carries an arena, the new
-    /// root drops it (recording old leaves as replaced for GC) and
-    /// hydration falls back to scan until the next pass.
-    Unknown,
-}
-
-/// Per-ledger attachment-events resolver for arena sealing on the
-/// background-indexer path.
-///
-/// Implementations (typically in the api layer) resolve a ledger ID
-/// to a coverage envelope at job-dispatch time. The indexer takes
-/// the resulting [`AttachmentEventCoverage`] and stamps it into a
-/// per-job `IndexerConfig.attachment_events`.
-///
-/// **Return semantics:**
-/// - `Some(Authoritative(events))`: full history; indexer rebuilds
-///   from scratch.
-/// - `Some(Augment(events))`: partial coverage; indexer merges with
-///   previous arena's events and dedupes.
-/// - `Some(Unknown)` or `None`: defensive drop (treated identically).
-///
-/// Implementations should be cheap on the happy path (one privileged
-/// read of the running ledger state) and return
-/// `Some(Unknown)` / `None` rather than panic when the ledger isn't
-/// loaded — a missing ledger shouldn't block the indexing run; the
-/// defensive drop covers correctness.
-#[async_trait]
-pub trait AttachmentEventsProvider: std::fmt::Debug + Send + Sync {
-    async fn attachment_events(
-        &self,
-        ledger_id: &fluree_db_core::LedgerId,
-    ) -> Option<AttachmentEventCoverage>;
+/// A predicate whose history an index build leaves out, over
+/// `[from_t, until_t)` (`f:noHistory`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuppressedHistory {
+    pub predicate_iri: String,
+    /// The graph the rule is limited to; `None` for every data graph.
+    pub graph_iri: Option<String>,
+    /// Graphs a ledger-wide rule leaves alone.
+    pub except_graph_iris: Vec<String>,
+    pub from_t: i64,
+    pub until_t: Option<i64>,
 }
 
 /// Scope of a configured full-text property entry.
@@ -144,6 +90,27 @@ pub struct ConfiguredFulltextProperty {
 pub trait WarmCacheSource: std::fmt::Debug + Send + Sync {
     /// The shared read cache to seed on write, or `None` if unavailable.
     fn warm_cache(&self) -> Option<Arc<LeafletCache>>;
+
+    /// Offer the query server the root a build is about to publish as
+    /// `root_id`, so its install reads none of it back. The default
+    /// declines.
+    fn offer_index(
+        &self,
+        _ledger_id: &fluree_db_core::LedgerId,
+        _root_id: &fluree_db_core::ContentId,
+        _handoff: Arc<crate::IndexHandoff>,
+    ) {
+    }
+
+    /// Withdraw the offer of `root_id`, whose publish failed, so the query
+    /// server does not hold it until the next build. The default does
+    /// nothing, as the default offer holds nothing.
+    fn withdraw_index(
+        &self,
+        _ledger_id: &fluree_db_core::LedgerId,
+        _root_id: &fluree_db_core::ContentId,
+    ) {
+    }
 }
 
 /// Configuration for index building
@@ -275,16 +242,18 @@ pub struct IndexerConfig {
     /// Default: 256 MB.
     pub run_budget_bytes: usize,
 
-    /// Base directory for binary index artifacts.
+    /// Scratch directory a full rebuild stages in.
     ///
-    /// Ephemeral build artifacts (run files, dicts) are stored under:
-    /// `{data_dir}/{alias_path}/tmp_import/{session_id}/`
+    /// A rebuild writes sorted commit runs under
+    /// `{data_dir}/{name}/{branch}/tmp_import/{session}/`, and the dictionaries
+    /// and leaves it builds under `{data_dir}/{name}/{branch}/index/{session}/`.
+    /// It uploads them to the content store, which holds the index, and
+    /// removes both session directories when it ends. A process killed
+    /// mid-build leaves its sessions behind; the ledger's next rebuild clears
+    /// them, so the directory need not be persistent and does not fill up.
+    /// Over encrypted storage the staged files are plaintext.
     ///
-    /// Durable index files are stored under:
-    /// `{data_dir}/{alias_path}/index/`
-    ///
-    /// If `None`, defaults to `{system_temp_dir}/fluree-index`. For production
-    /// deployments, this should always be set to a persistent directory.
+    /// If `None`, defaults to `{system_temp_dir}/fluree-index`.
     pub data_dir: Option<PathBuf>,
 
     /// Whether incremental indexing is enabled.
@@ -329,19 +298,20 @@ pub struct IndexerConfig {
     /// Default: 16.
     pub incremental_leaf_upload_concurrency: usize,
 
-    /// Target rows per leaflet (FLI3).
-    ///
-    /// This is primarily a build-format tuning knob. Smaller values produce
-    /// more leaflets (and therefore more leaves) for the same dataset, which
-    /// can be useful for tests that need multi-leaf coverage with small data.
-    ///
-    /// Default: 25,000.
+    /// Target rows per leaflet (FLI3). Tests shrink it, with
+    /// [`Self::leaf_rows`], to cross leaflet and leaf boundaries with little
+    /// data. Default: [`DEFAULT_LEAFLET_ROWS`].
     pub leaflet_rows: usize,
 
-    /// Leaflets per leaf file (FLI3).
-    ///
-    /// Default: 10.
-    pub leaflets_per_leaf: usize,
+    /// The size a NumBig arena chunk grows to before the next value starts a
+    /// new one. Tests shrink it to split an arena with little data. Default:
+    /// [`NUMBIG_CHUNK_TARGET_BYTES`](fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES).
+    pub numbig_chunk_bytes: usize,
+
+    /// Target rows per leaf blob, whatever the leaflet size. Default:
+    /// [`DEFAULT_LEAF_ROWS`], the size bulk import uses, so rebuilds and
+    /// incremental merges keep the leaf size an import produced.
+    pub leaf_rows: usize,
 
     /// Maximum cumulative commit bytes to load during an incremental
     /// commit-chain walk. If the walk exceeds this budget, incremental
@@ -352,43 +322,6 @@ pub struct IndexerConfig {
     ///
     /// `None` means no limit (backwards-compatible default).
     pub incremental_max_commit_bytes: Option<usize>,
-
-    /// Edge-annotation attachment events to seal into the new arena.
-    ///
-    /// `Some(coverage)` carries an [`AttachmentEventCoverage`]
-    /// envelope that tells the indexer how to combine the events
-    /// with the base root's existing arena:
-    ///
-    /// - `Authoritative(events)`: caller has the complete history;
-    ///   the indexer rebuilds the arena from scratch from this set.
-    /// - `Augment(events)`: caller has partial events; the indexer
-    ///   merges with the previous arena's events, dedupes by
-    ///   `(edge, ann, t, op)`, and rebuilds.
-    /// - `Unknown`: caller couldn't produce events; defensive drop.
-    ///
-    /// `None` is treated identically to `Some(Unknown)`.
-    ///
-    /// Direct callers (CLI tools, tests, custom orchestrators with a
-    /// snapshot in hand) populate this field directly. The
-    /// `BackgroundIndexerWorker` path uses
-    /// [`Self::attachment_events_provider`] to resolve coverage
-    /// per-ledger at job-dispatch time.
-    pub attachment_events: Option<AttachmentEventCoverage>,
-
-    /// Per-ledger attachment-events resolver for orchestrator paths.
-    ///
-    /// `BackgroundIndexerWorker` holds a single `IndexerConfig` for
-    /// its lifetime, so `attachment_events` (a per-job value) can't
-    /// be set on the static config. The worker calls this provider
-    /// at job dispatch time to fetch the running ledger's
-    /// `AttachmentNovelty.iter_event_pairs()` and stamps the result
-    /// into a per-job clone of the config before invoking the
-    /// indexer. `None` (the default) yields the M2a behavior:
-    /// arenas are not sealed via the background path.
-    ///
-    /// See `attachment_events` for the delta-unknown semantics that
-    /// apply when this provider returns `None` for a given ledger.
-    pub attachment_events_provider: Option<Arc<dyn AttachmentEventsProvider>>,
 
     /// Maximum number of *existing* subjects whose `rdf:type` set may change in
     /// a single incremental batch before incremental indexing aborts and defers
@@ -402,6 +335,10 @@ pub struct IndexerConfig {
     /// [`DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS`].
     pub incremental_retype_max_subjects: usize,
 
+    /// When the statistics store's hot object is compacted into its base
+    /// segments, and how large those segments grow.
+    pub stats_compaction: StatsCompactionPolicy,
+
     /// Configured full-text properties for this indexing run.
     ///
     /// Caller-computed (typically by `fluree-db-api` resolving the ledger's
@@ -411,20 +348,31 @@ pub struct IndexerConfig {
     /// entries, preserving the pre-config behavior.
     ///
     /// For steady-state (background / CLI incremental) indexing, prefer
-    /// [`fulltext_config_provider`](Self::fulltext_config_provider) so each
+    /// [`ledger_config_provider`](Self::ledger_config_provider) so each
     /// run refreshes this list from the live ledger config.
     pub fulltext_configured_properties: Vec<ConfiguredFulltextProperty>,
 
-    /// Optional callback that re-resolves full-text configured properties
-    /// at the start of each index build. When present,
+    /// Placement intent for user named graphs (`f:graphPlacement`) for this
+    /// indexing run. Like `fulltext_configured_properties`, refreshed from
+    /// [`ledger_config_provider`](Self::ledger_config_provider) when one is
+    /// attached. The default places every graph automatically.
+    pub graph_placement: GraphPlacementIntent,
+
+    /// Optional callback that re-resolves the ledger's indexing config at
+    /// the start of each index build. When present,
     /// [`build_index_for_record`](crate::build_index_for_record) calls this
-    /// first and overwrites `fulltext_configured_properties` with the
-    /// result, so background/incremental runs pick up config changes that
-    /// happened after the process started.
+    /// first and overwrites `fulltext_configured_properties` and
+    /// `graph_placement` with the result, so background/incremental runs
+    /// pick up config changes that happened after the process started.
     ///
     /// `None` by default. The api layer wires its own resolver via
-    /// [`IndexerConfig::with_fulltext_config_provider`].
-    pub fulltext_config_provider: Option<Arc<dyn FulltextConfigProvider>>,
+    /// [`IndexerConfig::with_ledger_config_provider`].
+    pub ledger_config_provider: Option<Arc<dyn LedgerConfigProvider>>,
+
+    /// Predicates whose history retention leaves out of the index
+    /// (`f:noHistory`), refreshed per build from the ledger's removal
+    /// journal by the background worker's build observer. Empty by default.
+    pub history_suppression: Vec<SuppressedHistory>,
 
     /// Pre-discovered commit CIDs (`t`, cid) with `t > index_t`, sorted
     /// ascending by `t`, supplied by the nameservice's commit-CID index.
@@ -452,6 +400,19 @@ pub struct IndexerConfig {
     /// disk. `None` (default) = off. Not build output, so excluded from config
     /// identity.
     pub warm_cache_source: Option<Arc<dyn WarmCacheSource>>,
+
+    /// A reasoning index's derived facts, as a commit-codec blob whose `t` is
+    /// the window's last commit. A build resolves them after the window's
+    /// commits, as facts rather than a commit (no txn-meta), so the root it
+    /// writes holds the asserted state at that `t` merged with them. Only the
+    /// reasoning-index worker sets it.
+    pub derived_facts: Option<Arc<Vec<u8>>>,
+    /// Exclusion between this worker's builds and releases and those of other
+    /// workers sharing its storage — see [`crate::fence`]. Required wherever
+    /// more than one worker writes one storage, as in a Raft cluster. `None`
+    /// (default): this worker's own locks are the only exclusion. Not build
+    /// output, so excluded from config identity.
+    pub fence: Option<Arc<dyn crate::fence::IndexFence>>,
 }
 
 /// Default run-sort budget: 256 MB.
@@ -480,6 +441,51 @@ pub const DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS: usize = 100_000;
 /// retrying.
 pub const DEFAULT_CATCHUP_INTERVAL_SECS: u64 = 300;
 
+/// Rows per leaflet, the unit of decode and caching. Shared by bulk import,
+/// rebuild, and incremental builds.
+pub const DEFAULT_LEAFLET_ROWS: usize = 25_000;
+
+/// Rows per leaf, the unit of storage and remote fetch. Shared by bulk
+/// import, rebuild, and incremental builds.
+pub const DEFAULT_LEAF_ROWS: usize = 250_000;
+
+/// When the statistics store's hot object is compacted into base segments.
+///
+/// Provisional values, sized on docgraphs at ~10 bytes an entry: a 5,000-entry
+/// hot object is ~50 KB, a 50,000-entry segment ~500 KB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsCompactionPolicy {
+    /// Above this many hot entries, a publish takes compaction steps.
+    pub hot_threshold_entries: usize,
+    /// Above this many, a publish keeps taking steps until it is under it:
+    /// a longer publish rather than an unbounded hot object.
+    pub hot_ceiling_entries: usize,
+    /// Steps a publish takes between the threshold and the ceiling.
+    pub normal_steps: usize,
+    /// Entries a base segment holds before it splits.
+    pub segment_target_entries: usize,
+    /// The most bytes the per-graph class tables may take in the index
+    /// root's stats section; past it they move to the statistics store's
+    /// class family, until a full rebuild decides again.
+    pub class_detail_inline_bytes: usize,
+    /// The same for the ledger-wide class union, once the per-graph tables
+    /// are in the store.
+    pub class_union_inline_bytes: usize,
+}
+
+impl Default for StatsCompactionPolicy {
+    fn default() -> Self {
+        Self {
+            hot_threshold_entries: 5_000,
+            hot_ceiling_entries: 15_000,
+            normal_steps: 1,
+            segment_target_entries: 50_000,
+            class_detail_inline_bytes: 1 << 20,
+            class_union_inline_bytes: 1 << 20,
+        }
+    }
+}
+
 impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
@@ -498,35 +504,26 @@ impl Default for IndexerConfig {
             incremental_max_commits: DEFAULT_INCREMENTAL_MAX_COMMITS,
             incremental_max_concurrency: DEFAULT_INCREMENTAL_MAX_CONCURRENCY,
             incremental_leaf_upload_concurrency: DEFAULT_INCREMENTAL_LEAF_UPLOAD_CONCURRENCY,
-            leaflet_rows: 25_000,
-            leaflets_per_leaf: 10,
+            leaflet_rows: DEFAULT_LEAFLET_ROWS,
+            numbig_chunk_bytes: fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES,
+            leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
-            fulltext_config_provider: None,
-            attachment_events: None,
-            attachment_events_provider: None,
+            history_suppression: Vec::new(),
+            graph_placement: GraphPlacementIntent::default(),
+            ledger_config_provider: None,
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            derived_facts: None,
+            fence: None,
         }
     }
 }
 
 impl IndexerConfig {
-    /// Where binary index artifacts are cached on local disk.
-    ///
-    /// Sited under [`data_dir`](Self::data_dir) so the cache survives restarts
-    /// and is shared by every reader on this instance. With no `data_dir` it
-    /// falls back to the system temp directory, which a short-lived process
-    /// still benefits from within its own run.
-    pub fn artifact_cache_dir(&self) -> PathBuf {
-        self.data_dir
-            .as_ref()
-            .map(|dir| dir.join("binary_artifact_cache"))
-            .unwrap_or_else(|| std::env::temp_dir().join("fluree_binary_cache"))
-    }
-
     /// Create a new configuration with custom values
     pub fn new(
         leaf_target_bytes: u64,
@@ -550,17 +547,21 @@ impl IndexerConfig {
             incremental_max_commits: DEFAULT_INCREMENTAL_MAX_COMMITS,
             incremental_max_concurrency: DEFAULT_INCREMENTAL_MAX_CONCURRENCY,
             incremental_leaf_upload_concurrency: DEFAULT_INCREMENTAL_LEAF_UPLOAD_CONCURRENCY,
-            leaflet_rows: 25_000,
-            leaflets_per_leaf: 10,
+            leaflet_rows: DEFAULT_LEAFLET_ROWS,
+            numbig_chunk_bytes: fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES,
+            leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
-            fulltext_config_provider: None,
-            attachment_events: None,
-            attachment_events_provider: None,
+            history_suppression: Vec::new(),
+            graph_placement: GraphPlacementIntent::default(),
+            ledger_config_provider: None,
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            derived_facts: None,
+            fence: None,
         }
     }
 
@@ -582,17 +583,21 @@ impl IndexerConfig {
             incremental_max_commits: DEFAULT_INCREMENTAL_MAX_COMMITS,
             incremental_max_concurrency: DEFAULT_INCREMENTAL_MAX_CONCURRENCY,
             incremental_leaf_upload_concurrency: DEFAULT_INCREMENTAL_LEAF_UPLOAD_CONCURRENCY,
-            leaflet_rows: 25_000,
-            leaflets_per_leaf: 10,
+            leaflet_rows: DEFAULT_LEAFLET_ROWS,
+            numbig_chunk_bytes: fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES,
+            leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
-            fulltext_config_provider: None,
-            attachment_events: None,
-            attachment_events_provider: None,
+            history_suppression: Vec::new(),
+            graph_placement: GraphPlacementIntent::default(),
+            ledger_config_provider: None,
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            derived_facts: None,
+            fence: None,
         }
     }
 
@@ -614,44 +619,33 @@ impl IndexerConfig {
             incremental_max_commits: DEFAULT_INCREMENTAL_MAX_COMMITS,
             incremental_max_concurrency: DEFAULT_INCREMENTAL_MAX_CONCURRENCY,
             incremental_leaf_upload_concurrency: DEFAULT_INCREMENTAL_LEAF_UPLOAD_CONCURRENCY,
-            leaflet_rows: 25_000,
-            leaflets_per_leaf: 10,
+            leaflet_rows: DEFAULT_LEAFLET_ROWS,
+            numbig_chunk_bytes: fluree_db_binary_index::arena::numbig::NUMBIG_CHUNK_TARGET_BYTES,
+            leaf_rows: DEFAULT_LEAF_ROWS,
             incremental_max_commit_bytes: None,
             incremental_retype_max_subjects: DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS,
+            stats_compaction: StatsCompactionPolicy::default(),
             fulltext_configured_properties: Vec::new(),
-            fulltext_config_provider: None,
-            attachment_events: None,
-            attachment_events_provider: None,
+            history_suppression: Vec::new(),
+            graph_placement: GraphPlacementIntent::default(),
+            ledger_config_provider: None,
             pending_commit_cids: None,
             force_serial_commit_walk: false,
             warm_cache_source: None,
+            derived_facts: None,
+            fence: None,
         }
     }
 
-    /// Attach a full-text config provider so each index build re-resolves
-    /// `fulltext_configured_properties` from the live ledger state.
+    /// Attach a ledger config provider so each index build re-resolves
+    /// `fulltext_configured_properties` and `graph_placement` from the live
+    /// ledger state.
     ///
-    /// Prefer this over [`fulltext_configured_properties`](Self::fulltext_configured_properties)
-    /// for long-lived indexer handles (background worker / CLI), which
-    /// otherwise carry a stale snapshot of the config across the whole
-    /// process lifetime.
-    pub fn with_fulltext_config_provider(
-        mut self,
-        provider: Arc<dyn FulltextConfigProvider>,
-    ) -> Self {
-        self.fulltext_config_provider = Some(provider);
-        self
-    }
-
-    /// Attach a per-ledger attachment-events resolver. The
-    /// `BackgroundIndexerWorker` calls the provider at job dispatch
-    /// time; direct callers (CLI, tests) typically populate
-    /// `attachment_events` instead.
-    pub fn with_attachment_events_provider(
-        mut self,
-        provider: Arc<dyn AttachmentEventsProvider>,
-    ) -> Self {
-        self.attachment_events_provider = Some(provider);
+    /// Prefer this over setting those fields for long-lived indexer handles
+    /// (background worker / CLI), which otherwise carry a stale snapshot of
+    /// the config across the whole process lifetime.
+    pub fn with_ledger_config_provider(mut self, provider: Arc<dyn LedgerConfigProvider>) -> Self {
+        self.ledger_config_provider = Some(provider);
         self
     }
 
@@ -663,13 +657,25 @@ impl IndexerConfig {
         self
     }
 
+    /// Exclude this worker's builds and releases against other workers on
+    /// the same storage through `fence`.
+    pub fn with_fence(mut self, fence: Arc<dyn crate::fence::IndexFence>) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
     pub fn with_leaflet_rows(mut self, rows: usize) -> Self {
         self.leaflet_rows = rows.max(1);
         self
     }
 
-    pub fn with_leaflets_per_leaf(mut self, n: usize) -> Self {
-        self.leaflets_per_leaf = n.max(1);
+    pub fn with_numbig_chunk_bytes(mut self, bytes: usize) -> Self {
+        self.numbig_chunk_bytes = bytes.max(1);
+        self
+    }
+
+    pub fn with_leaf_rows(mut self, rows: usize) -> Self {
+        self.leaf_rows = rows.max(1);
         self
     }
 
@@ -754,6 +760,12 @@ impl IndexerConfig {
         self.incremental_retype_max_subjects = max_subjects;
         self
     }
+
+    /// Builder method to set the statistics store's compaction policy.
+    pub fn with_stats_compaction(mut self, policy: StatsCompactionPolicy) -> Self {
+        self.stats_compaction = policy;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -830,5 +842,13 @@ mod tests {
         // Concurrency is clamped to at least 1.
         let config2 = IndexerConfig::default().with_incremental_max_concurrency(0);
         assert_eq!(config2.incremental_max_concurrency, 1);
+    }
+
+    #[test]
+    fn leaf_rows_is_independent_of_leaflet_rows() {
+        let config = IndexerConfig::default().with_leaflet_rows(4_096);
+        assert_eq!(config.leaf_rows, DEFAULT_LEAF_ROWS);
+        assert_eq!(IndexerConfig::small().leaf_rows, DEFAULT_LEAF_ROWS);
+        assert_eq!(config.with_leaf_rows(0).leaf_rows, 1);
     }
 }

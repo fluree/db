@@ -6,7 +6,8 @@
 //!
 //! ```json
 //! {
-//!   "ledger": { "alias", "t", "commit-t", "index-t", "flakes", "size", "named-graphs" },
+//!   "ledger": { "alias", "t", "commit-t", "index-t", "flakes", "size", "named-graphs",
+//!               "needs-link-reindex" (only when true) },
 //!   "graph": "urn:default",
 //!   "stats": { "flakes", "size", "properties": { ... }, "classes": { ... } },
 //!   "commit": { ... },
@@ -21,7 +22,6 @@
 use crate::format::iri::IriCompactor;
 use async_trait::async_trait;
 use fluree_db_binary_index::BinaryIndexStore;
-use fluree_db_core::address_path::ledger_id_to_path_prefix;
 use fluree_db_core::ids::GraphId;
 use fluree_db_core::ledger_id::{format_ledger_id, split_ledger_id};
 use fluree_db_core::load_commit_by_id;
@@ -125,6 +125,19 @@ pub struct LedgerInfo {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub config_diagnostics: Vec<crate::config_resolver::ConfigDiagnostic>,
+
+    /// Native-only: the ledger's data model (`f:dataModel`).
+    #[serde(rename = "dataModel", default, skip_serializing_if = "Option::is_none")]
+    pub data_model: Option<DataModelInfo>,
+}
+
+/// A ledger's data model, as ledger info reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataModelInfo {
+    /// How the ledger stores lists, `compact` or `rdf` (`f:listStorage`), or
+    /// `unknown` for a data model this release does not know.
+    #[serde(rename = "listStorage")]
+    pub list_storage: String,
 }
 
 impl LedgerInfo {
@@ -160,6 +173,14 @@ pub struct Ledger {
     /// Registered named graphs (always includes `urn:default`).
     #[serde(rename = "named-graphs")]
     pub named_graphs: Vec<NamedGraph>,
+    /// The index predates RDF 1.2 triple-term links: the ledger's
+    /// annotations read only after a full reindex. Omitted when false.
+    #[serde(
+        rename = "needs-link-reindex",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub needs_link_reindex: bool,
 }
 
 /// One entry in `ledger.named-graphs`.
@@ -175,6 +196,37 @@ pub struct NamedGraph {
     pub flakes: Option<i64>,
     /// Byte size (native) / `0` (virtual).
     pub size: u64,
+    /// Where the current index holds the graph's rows. Omitted while the
+    /// index holds none of them yet, and for virtual datasets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<IndexedPlacement>,
+}
+
+/// Where an index holds a named graph's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndexedPlacement {
+    /// In the pooled tree, with other small named graphs.
+    Pooled,
+    /// In trees of its own.
+    Dedicated,
+}
+
+fn indexed_placement(store: Option<&BinaryIndexStore>, g_id: GraphId) -> Option<IndexedPlacement> {
+    use fluree_db_binary_index::RunSortOrder;
+    let store = store?;
+    if store.is_pooled(g_id) {
+        return Some(IndexedPlacement::Pooled);
+    }
+    [
+        RunSortOrder::Spot,
+        RunSortOrder::Psot,
+        RunSortOrder::Post,
+        RunSortOrder::Opst,
+    ]
+    .into_iter()
+    .any(|order| store.dedicated_branch(g_id, order).is_some())
+    .then_some(IndexedPlacement::Dedicated)
 }
 
 /// Graph-scoped statistics block (`stats`).
@@ -592,7 +644,27 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     // Determine graph display name
     let graph_name = graph_display_name(g_id, binary_store.as_deref());
 
-    let indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    let mut indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    // A graph's class table the index keeps in its statistics store: read
+    // it, so the merge below has the base to file novelty onto.
+    if let Some(store) = binary_store
+        .as_deref()
+        .filter(|_| indexed.class_placement.detail_in_store())
+    {
+        match store
+            .load_class_tables(&[g_id], ledger.snapshot.stats_predicate_keys(), None)
+            .await
+        {
+            Ok(()) => {
+                if let Some(classes) =
+                    store.class_table(g_id, ledger.snapshot.stats_predicate_keys())
+                {
+                    Arc::make_mut(&mut indexed).put_graph_classes(g_id, classes);
+                }
+            }
+            Err(e) => tracing::warn!(g_id, error = %e, "class table unreadable; left unknown"),
+        }
+    }
     let stats_lookup = LedgerInfoStatsLookup {
         store: binary_store.as_deref(),
         runtime_small_dicts: Some(&ledger.runtime_small_dicts),
@@ -633,11 +705,12 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         };
 
     // Pre-index fallback: if no graph stats from index, try loading the pre-index manifest
-    if stats.graphs.is_none() {
-        let alias_prefix = ledger_id_to_path_prefix(&ledger.snapshot.ledger_id)
-            .unwrap_or_else(|_| ledger.snapshot.ledger_id.replace(':', "/"));
-        let manifest_addr_primary =
-            format!("fluree:file://{alias_prefix}/stats/pre-index-stats.json");
+    if stats.graphs.is_none() && !stats.graphs_unfilled() {
+        let namespace = ledger.storage_namespace();
+        let manifest_addr_primary = format!(
+            "fluree:file://{}/stats/pre-index-stats.json",
+            namespace.branch_prefix()
+        );
         if let Ok(bytes) = storage.read_bytes(&manifest_addr_primary).await {
             match parse_pre_index_manifest(&bytes) {
                 Ok(graphs) => {
@@ -658,7 +731,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     // server route stamps `ledger_id`/`t` on as trailing keys.
 
     // 1. Ledger block (ledger-wide metadata).
-    let ledger_block = build_ledger_block(ledger, &stats);
+    let ledger_block = build_ledger_block(ledger, &stats, binary_store.as_deref());
 
     // 2 + 3. Graph name + graph-scoped stats section.
     let stats_block = build_graph_scoped_stats(
@@ -675,7 +748,14 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     // 4. Commit section (ALWAYS include, even if None). Dynamic JSON-LD document
     // (or `{"error":…}` on load failure), so kept as `JsonValue`.
     let commit = if let Some(head_cid) = &ledger.head_commit_id {
-        match build_commit_jsonld(storage, head_cid, &ledger.snapshot.ledger_id).await {
+        match build_commit_jsonld(
+            storage,
+            head_cid,
+            &ledger.snapshot.ledger_id,
+            &ledger.storage_namespace(),
+        )
+        .await
+        {
             Ok(commit_json) => commit_json,
             Err(e) => json!({ "error": format!("{}", e) }),
         }
@@ -724,6 +804,30 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         }
     };
 
+    // 8. List storage, fixed when the ledger was created.
+    let list_storage = match crate::config_resolver::resolve_data_model(
+        &ledger.snapshot,
+        ledger.novelty.as_ref(),
+        ledger.t(),
+    )
+    .await
+    {
+        Ok(model) => Some(
+            match model.map_or(Ok(crate::ListStorage::Compact), |m| {
+                m.list_storage().map_err(|_| ())
+            }) {
+                Ok(crate::ListStorage::Compact) => "compact",
+                Ok(crate::ListStorage::Rdf) => "rdf",
+                Err(()) => "unknown",
+            }
+            .to_string(),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "ledger list storage unavailable");
+            None
+        }
+    };
+
     Ok(LedgerInfo {
         ledger_id: None,
         t: None,
@@ -737,6 +841,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         index,
         source: None,
         config_diagnostics,
+        data_model: list_storage.map(|list_storage| DataModelInfo { list_storage }),
     }
     .into_json())
 }
@@ -828,7 +933,11 @@ fn graph_display_name(g_id: GraphId, store: Option<&BinaryIndexStore>) -> String
 // ============================================================================
 
 /// Build the `ledger` block with ledger-wide metadata.
-fn build_ledger_block(ledger: &LedgerState, stats: &IndexStats) -> Ledger {
+fn build_ledger_block(
+    ledger: &LedgerState,
+    stats: &IndexStats,
+    store: Option<&BinaryIndexStore>,
+) -> Ledger {
     let graph_sizes = stats.graphs.as_deref().unwrap_or_default();
     let graph_totals = |g_id: GraphId| -> (u64, u64) {
         graph_sizes
@@ -856,6 +965,7 @@ fn build_ledger_block(ledger: &LedgerState, stats: &IndexStats) -> Ledger {
         g_id: 0,
         flakes: Some(default_flakes as i64),
         size: default_size,
+        placement: indexed_placement(store, 0),
     });
     // Then every registered graph (txn-meta at g_id=1, config at g_id=2,
     // user-defined at g_id>=3) but a dropped one, which does not exist until
@@ -871,6 +981,7 @@ fn build_ledger_block(ledger: &LedgerState, stats: &IndexStats) -> Ledger {
             g_id,
             flakes: Some(flakes as i64),
             size,
+            placement: indexed_placement(store, g_id),
         });
     }
 
@@ -884,6 +995,7 @@ fn build_ledger_block(ledger: &LedgerState, stats: &IndexStats) -> Ledger {
         flakes: Some(stats.flakes as i64),
         size: stats.size,
         named_graphs,
+        needs_link_reindex: ledger.snapshot.needs_link_reindex,
     }
 }
 
@@ -930,7 +1042,11 @@ fn build_graph_scoped_stats(
 
     // Classes: always from graph-scoped GraphStatsEntry.
     let classes = if let Some(entry) = graph_entry {
-        decode_class_stats(&entry.classes, compactor, schema_index)?
+        decode_class_stats(
+            entry.classes.as_deref().map(Vec::as_slice),
+            compactor,
+            schema_index,
+        )?
     } else {
         BTreeMap::new()
     };
@@ -952,8 +1068,9 @@ async fn build_commit_jsonld<S: Storage + Clone>(
     storage: &S,
     head_id: &fluree_db_core::ContentId,
     alias: &str,
+    namespace: &fluree_db_core::StorageNamespace,
 ) -> Result<JsonValue> {
-    let store = fluree_db_core::content_store_for(storage.clone(), alias);
+    let store = fluree_db_core::content_store_for(storage.clone(), namespace);
     let commit = load_commit_by_id(&store, head_id)
         .await
         .map_err(|e| LedgerInfoError::CommitLoad(e.to_string()))?;
@@ -2007,7 +2124,9 @@ pub fn build_virtual_ledger_info(
                 g_id: 0,
                 flakes: total_rows,
                 size: 0,
+                placement: None,
             }],
+            needs_link_reindex: false,
         },
         graph: DEFAULT_GRAPH_IRI.to_string(),
         stats: Stats {
@@ -2026,6 +2145,7 @@ pub fn build_virtual_ledger_info(
         source: Some(source),
         // A graph source has no config graph.
         config_diagnostics: Vec::new(),
+        data_model: None,
     }
 }
 
@@ -2751,7 +2871,7 @@ fn decode_graph_property_stats(
 
 /// Decode class statistics with IRI compaction, including types/langs/ref-classes.
 fn decode_class_stats(
-    classes: &Option<Vec<ClassStatEntry>>,
+    classes: Option<&[ClassStatEntry]>,
     compactor: &IriCompactor,
     schema_index: &SchemaIndex,
 ) -> Result<BTreeMap<String, ClassInfo>> {
@@ -2967,6 +3087,8 @@ pub fn parse_pre_index_manifest(bytes: &[u8]) -> std::result::Result<Vec<GraphSt
                 last_modified_t,
                 observed_datatypes: fluree_db_core::PropertyStatEntry::tags_of(&datatypes),
                 historical_datatypes: Vec::new(),
+                integers: None,
+                values: None,
                 datatypes,
             });
         }
@@ -2975,7 +3097,7 @@ pub fn parse_pre_index_manifest(bytes: &[u8]) -> std::result::Result<Vec<GraphSt
             g_id,
             flakes,
             size,
-            properties,
+            properties: properties.into(),
             classes: None,
         });
     }
@@ -4009,7 +4131,7 @@ mod tests {
         let mut ledger = LedgerState::new(snapshot, novelty);
         ledger.ns_record = Some(NsRecord::new("info-watermarks:main"));
 
-        let block = build_ledger_block(&ledger, &IndexStats::default());
+        let block = build_ledger_block(&ledger, &IndexStats::default(), None);
         assert_eq!(block.t, Some(2));
         assert_eq!(block.commit_t, Some(2));
         assert_eq!(block.index_t, Some(1));
@@ -4029,10 +4151,16 @@ mod tests {
             commit_t: 42,
             index_head_id: Some(index_cid),
             index_t: 40,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             source_branch: None,
             branches: 0,
+            storage_root: None,
+            fence: None,
+            frozen: false,
+            erasure_generation: 0,
+            config_version: None,
         };
 
         let json = ns_record_to_jsonld(&record);
@@ -4060,10 +4188,16 @@ mod tests {
             commit_t: 10,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: true,
             source_branch: None,
             branches: 0,
+            storage_root: None,
+            fence: None,
+            frozen: false,
+            erasure_generation: 0,
+            config_version: None,
         };
 
         let json = ns_record_to_jsonld(&record);
@@ -5242,6 +5376,7 @@ mod tests {
             delete: None,
             order_by: None,
             model: None,
+            model_instance: None,
             default_allow: None,
         };
 
@@ -5406,6 +5541,7 @@ mod tests {
                 delete: None,
                 order_by: None,
                 model: None,
+                model_instance: None,
                 default_allow: None,
             };
             let stored = cfg.to_json().unwrap();

@@ -123,7 +123,7 @@ Optional:
 
 - `POST {api_base_url}/push/*ledger`
 - `POST {api_base_url}/push-merges/*ledger` (a push whose history contains a merge)
-- `GET /.well-known/fluree.json` with `"push": {"merged_commits": true}`, if you implement `push-merges`
+- `GET /.well-known/fluree.json` with `"push": {"merged_commits": true}`, if you implement `push-merges`, and `"erasures": true` if a push may carry permanently erased commits
 
 This is not storage-proxy replication; it is a transaction operation and should be authorized like normal transactions.
 
@@ -133,7 +133,9 @@ Merged commits are stored as history and never replayed, so policy and SHACL nev
 
 `push-merges` is a separate endpoint so that a server without it fails with `404`. The same body on `push` would be accepted by such a server with the merged commits dropped. For that reason `push` must refuse a body carrying `merged_commits`.
 
-The CLI sends an `Idempotency-Key` header derived from the pushed commit bytes so servers can safely replay a successful push result if the client retries after a timeout.
+A push also carries the ledger's retention section (`retention`), and, when its history holds permanently erased commits, their erasures (`erasure_frames`) and the erasures of the history the server already has (`base_erasures`). The CLI sends erased history only to a server whose discovery advertises `push.erasures`, and answers a `409` asking for erasures by pushing once more with them. See [`POST /push/*ledger`](../api/endpoints.md#post-pushledger).
+
+The CLI sends an `Idempotency-Key` header derived from the pushed commit bytes (and, when present, the erasures and retention section) so servers can safely replay a successful push result if the client retries after a timeout.
 
 ### `fluree show --remote`
 
@@ -217,17 +219,25 @@ The `--remote-name` flag allows publishing under a different name on the remote 
 
 ### `fluree drop <name> --remote <name>` (admin-protected)
 
-- `POST {api_base_url}/drop` with `{"ledger": "<name>", "hard": true}`
+- `POST {api_base_url}/drop` with `{"ledger": "<name>", "hard": false}` (`true` with `--hard`)
 
-Drops a ledger or graph source on the remote server. The CLI sends `hard: true` (no soft-drop surface today). The server resolves `name` as a ledger first, then as a graph source — see the [`fluree drop` graph source fallback](#fluree-drop-name-graph-source-fallback) section below for the resolution order and response shape.
+Drops a ledger or graph source on the remote server. The server resolves `name` as a ledger first, then as a graph source — see the [`fluree drop` graph source fallback](#fluree-drop-name-graph-source-fallback) section below for the resolution order and response shape. For a soft-dropped ledger the CLI prints the response's `instance`, by which `fluree dropped restore` and `fluree dropped purge` name it.
 
-When `--remote` is omitted, the CLI auto-routes through a locally running `fluree server start` if `server.meta.json` is present and the PID is alive, falling back to direct local execution otherwise. Pass `--direct` to skip auto-routing. The `--force` flag is required in all modes to confirm deletion.
+When `--remote` is omitted, the CLI auto-routes through a locally running `fluree server start` if `server.meta.json` is present and the PID is alive, falling back to direct local execution otherwise. Pass `--direct` to skip auto-routing. `--hard` requires `--force` in all modes to confirm deletion.
 
 Active-ledger handling:
 
 - **`--remote <name>`** (explicit): never touches local state. Remote storage is separate; the local active-ledger pointer and local storage are unaffected.
 - **Auto-route** (no `--remote`, server running): same on-disk storage as `--direct`, so a successful drop also clears the local active-ledger pointer if it matched the dropped name.
 - **`--direct`** (no `--remote`, no server): clears the active-ledger pointer if it matched.
+
+### `fluree dropped list|restore|purge --remote <name>` (admin-protected)
+
+- `list`: `GET {api_base_url}/dropped`
+- `restore <instance>`: `POST {api_base_url}/dropped/restore` with `{"instance": "<id>"}`
+- `purge <instance>`: `POST {api_base_url}/dropped/purge` with `{"instance": "<id>"}`
+
+Response shapes are in the [API reference](../api/endpoints.md). Auto-routing and `--direct` work as for `fluree drop`.
 
 ### `fluree create <name> --from <file>.flpack` (native ledger import)
 
@@ -1111,7 +1121,7 @@ non-zero, so a clean export carries none of them.
 | Header | Meaning |
 |--------|---------|
 | `x-fluree-export-named-graphs-omitted` | User-visible named graphs the ledger holds that this export did not cover — set when a dataset format ran without `all_graphs`. |
-| `x-fluree-export-annotations-unresolved` | Edge annotations that could not be represented and are **not** in the body. Re-request with `raw_reifies` to get them as `f:reifies*` triples. |
+| `x-fluree-export-annotations-unresolved` | Edge annotations that could not be represented and are **not** in the body. Re-request with `raw_reifies` to get them as `rdf:reifies` triples. |
 | `x-fluree-export-annotations-out-of-scope` | Reifiers the body names with a `~ <r>` marker whose own properties this export does not contain. The annotation is usable only against a wider export. |
 | `x-fluree-export-rows-skipped` | Rows the writer could not represent (unresolvable predicate id, or a value that decoded to null). |
 
@@ -2129,14 +2139,14 @@ Content-Type: application/json
 | `format` | string | No | `"turtle"` | One of: `turtle`/`ttl`, `ntriples`/`nt`, `nquads`/`n-quads`, `trig`, `jsonld`/`json-ld`/`json`. Case-insensitive. |
 | `all_graphs` | bool | No | `false` | Export every user-visible named graph as a dataset. Requires `format` ∈ `trig` / `nquads`. Mutually exclusive with `graph`. The ledger's system graphs (`#txn-meta`, `#config`) are excluded. |
 | `system_graphs` | bool | No | `false` | Also emit the system graphs under `all_graphs`. Diagnostic only — the result is named for the source ledger and does not re-import cleanly. |
-| `raw_reifies` | bool | No | `false` | Emit edge annotations as raw `f:reifies*` triples instead of RDF 1.2 annotation syntax. The escape hatch the `x-fluree-export-annotations-unresolved` header points at, and the way to keep pre-4.2 bytes. |
+| `raw_reifies` | bool | No | `false` | Write each edge annotation as its stored link, `r rdf:reifies <<( s p o )>>`, instead of annotation syntax on the base edge; JSON-LD keeps `@annotation`. The escape hatch the `x-fluree-export-annotations-unresolved` header points at. |
 | `graph` | string | No | — | IRI of a single named graph to export. Mutually exclusive with `all_graphs`. |
 | `context` | object | No | ledger default | Prefix map for Turtle/TriG/JSON-LD output. Either a bare object (`{ "ex": "..." }`) or `{ "@context": {...} }`. Falls back to the ledger's stored default context when absent. |
 | `at` | string | No | latest | Time spec — `t:<N>` (transaction number), `t:latest` or `latest`, `time:<ISO-8601>` (commit event time; `iso:<ISO-8601>` is an alias, and the spelling the CLI sends), `recorded:<ISO-8601>` (the wall-clock time the commit was recorded), or `commit:<hex-prefix>`. A bare transaction number, ISO-8601 timestamp or commit prefix also works; a commit prefix must be at least 6 characters in either spelling; a bare integer is read as a transaction number, so use `commit:<prefix>` to force an all-digit prefix. Identical to the local `--at` flag. |
 
 An empty body is accepted and treated as all-default (Turtle export at HEAD).
 
-**Breaking change in 4.2.** Response bodies now carry RDF 1.2 annotation syntax for edge annotations — `s p o ~ <r>` in Turtle and TriG, a triple term under `rdf:reifies` in N-Triples and N-Quads, `@annotation` in JSON-LD — where previous versions emitted the underlying `f:reifies*` triples. A consumer that parsed those triples directly will not find them. Set `raw_reifies` to keep the old bytes.
+**Breaking change in 4.2.** Response bodies now carry RDF 1.2 annotation syntax for edge annotations — `s p o ~ <r>` in Turtle and TriG, a triple term under `rdf:reifies` in N-Triples and N-Quads, `@annotation` in JSON-LD — where previous versions emitted the underlying `f:reifies*` triples. A consumer that parsed those triples directly will not find them; `raw_reifies` writes the `rdf:reifies` links as triples instead.
 
 ### Auth
 
@@ -2371,7 +2381,7 @@ Existing endpoint, extended with graph source fallback. Resolution order:
 
 - `POST {api_base_url}/drop`
 
-Existing endpoint, extended with graph source fallback. Request body is unchanged: `{ "ledger": "<name>", "hard": true }`.
+Existing endpoint, extended with graph source fallback. Request body is unchanged: `{ "ledger": "<name>", "hard": true|false }`.
 
 **Resolution order:**
 
@@ -2699,6 +2709,7 @@ fluree query mydb 'SELECT * WHERE { ?s ?p ?o }' --remote origin --at 1  # time-t
 fluree query mydb 'SELECT * WHERE { ?s ?p ?o }' --remote origin --at 1 --explain --format json  # time-travel explain via /explain/{ledger}
 fluree create empty-db --remote origin  # should create an empty ledger on the remote
 fluree export mydb --remote origin --format ledger -o mydb-remote.flpack  # archive remote ledger
-fluree drop my-gs --force      # should drop the graph source locally
-fluree drop local-db --remote origin --force  # should drop the published ledger on the remote
+fluree drop my-gs              # should drop the graph source locally
+fluree drop local-db --remote origin  # should drop the published ledger on the remote, keeping its data
+fluree dropped list --remote origin   # should list it with its instance id
 ```

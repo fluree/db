@@ -448,7 +448,7 @@ pub async fn build_default_fluree(
     if config.is_proxy_storage_mode() {
         build_proxy_fluree(config)
     } else {
-        build_direct_fluree(config, None, event_bus, CatchupSweeps::Owned, None).await
+        build_direct_fluree(config, None, event_bus, CatchupSweeps::Owned, None, None).await
     }
 }
 
@@ -470,6 +470,7 @@ pub async fn build_fluree_with_nameservice(
     nameservice: fluree_db_api::NameServiceMode,
     event_bus: Option<Arc<fluree_db_nameservice::LedgerEventBus>>,
     node_id: u64,
+    index_fence: Arc<dyn fluree_db_api::IndexFence>,
 ) -> Result<(Arc<Fluree>, tokio::task::JoinHandle<()>), fluree_db_api::ApiError> {
     if config.is_proxy_storage_mode() {
         return Err(fluree_db_api::ApiError::config(
@@ -477,18 +478,21 @@ pub async fn build_fluree_with_nameservice(
              use direct storage (file or S3) instead",
         ));
     }
-    // Raft delegates catch-up to the leader-scope worker that
-    // `Server::run` spawns inside `leader_tasks` — the one wired to the
-    // consensus event bus, started and stopped with leadership. Indexing under
-    // raft is leader-only because publishing an index result proposes to the
-    // state machine, so a follower must not initiate builds, and the leader
-    // must not sweep from two workers at once.
+    // Each member's own worker builds the branches it owns, when their
+    // commit worker finds novelty at `--reindex-min-bytes`, and publishes
+    // through the replicated nameservice, which a member that does not lead
+    // sends to the leader. Catch-up sweeps are delegated to the leader-scope
+    // worker `Server::run` spawns inside `leader_tasks`, started and stopped
+    // with leadership, so no two workers sweep at once. Every worker builds
+    // and releases through the cluster's index fence, so no two workers'
+    // builds and releases on one ledger overlap.
     build_direct_fluree(
         config,
         Some(nameservice),
         event_bus,
         CatchupSweeps::Delegated,
         Some(format!("node-{node_id}")),
+        Some(index_fence),
     )
     .await
 }
@@ -505,6 +509,7 @@ async fn build_direct_fluree(
     event_bus: Option<Arc<fluree_db_nameservice::LedgerEventBus>>,
     catchup_sweeps: CatchupSweeps,
     wal_owner: Option<String>,
+    index_fence: Option<Arc<dyn fluree_db_api::IndexFence>>,
 ) -> Result<(Arc<Fluree>, tokio::task::JoinHandle<()>), fluree_db_api::ApiError> {
     let mut builder = if config.memory {
         FlureeBuilder::memory()
@@ -533,11 +538,15 @@ async fn build_direct_fluree(
             .clone()
             .unwrap_or_else(|| PathBuf::from(".fluree/storage"));
         let path_str = path.to_string_lossy().to_string();
-        FlureeBuilder::file(&path_str)
+        let builder = FlureeBuilder::file(&path_str);
+        match config.erasure_config() {
+            Some(erasure) => builder.with_erasure(erasure),
+            None => builder,
+        }
     };
 
-    if config.storage_lock && config.owns_storage_root() && wal_owner.is_none() {
-        builder = builder.with_storage_lock();
+    if !config.owns_storage_root() {
+        builder = builder.without_storage_lock();
     }
     // A shared-storage peer reads its transaction server's root: the
     // nameservice, WAL, staging files and indexes are the writer's.
@@ -558,8 +567,14 @@ async fn build_direct_fluree(
         // reference can be proposed.
         builder = builder.with_storage_wal_owner(owner);
     }
+    if let Some(dir) = &config.index_staging_dir {
+        builder = builder.with_index_staging_dir(dir.clone());
+    }
     if let Some(max_mb) = config.cache_max_mb {
         builder = builder.cache_max_mb(max_mb);
+    }
+    if let Some(max_mb) = config.cache_dictionary_max_mb {
+        builder = builder.cache_dictionary_max_mb(max_mb);
     }
     if let Some(max_mb) = config.disk_cache_max_mb {
         builder = builder.disk_cache_max_mb(max_mb);
@@ -600,10 +615,27 @@ async fn build_direct_fluree(
             .with_novelty_thresholds(config.reindex_min_bytes, max_bytes);
     }
 
+    if let Some(fence) = index_fence {
+        builder = builder.with_index_fence(fence);
+    }
     let fluree = match nameservice {
         Some(ns) => Arc::new(builder.build_client_with_nameservice(ns).await?),
         None => Arc::new(builder.build_client().await?),
     };
+    // Only the worker that owns catch-up runs its ticks. Under Raft that is
+    // the leader-scope worker, which `Server::run` gives its own.
+    if config.indexing_enabled && catchup_sweeps == CatchupSweeps::Owned {
+        fluree.start_maintenance(
+            config.housekeeping_options(),
+            Some(config.retention_options()),
+        );
+    } else if config.indexing_enabled {
+        // A Raft member's worker builds the branches it owns, so its builds
+        // apply what retention removed and register a branch before an index
+        // covers its first retention input, as the leader's do. Expiration
+        // itself runs on the leader.
+        fluree.install_retention_build_hook();
+    }
 
     tracing::info!(
         storage_type = config.storage_type_str(),

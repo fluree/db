@@ -1309,6 +1309,7 @@ async fn ledger_routes_wait_for_the_path_ledgers_min_t_before_resolving_the_data
     let (tmp, state) = test_state().await;
     let app = build_router(state);
     let writer = fluree_db_api::FlureeBuilder::file(tmp.path().to_string_lossy().to_string())
+        .without_storage_lock()
         .build()
         .expect("a second instance on the route's storage");
     let select = |dataset: (&str, JsonValue), graph: bool| {

@@ -8,7 +8,7 @@
 //!    via repeated two-way `merge_batch_into_index` calls. Replaced with
 //!    `Novelty::bulk_apply_commits` (`O(N log N)`).
 //!
-//! 2. `ApiFulltextConfigProvider::resolve` always called
+//! 2. `ApiLedgerConfigProvider::resolve` always called
 //!    `LedgerState::load`, so even when the config graph had never been
 //!    written the resolver paid for a full chain walk plus full novelty
 //!    build just to discover it was empty. Replaced with an
@@ -32,11 +32,11 @@
 #![cfg(feature = "native")]
 
 use async_trait::async_trait;
-use fluree_db_api::{FlureeBuilder, IndexConfig, LedgerState, Novelty};
+use fluree_db_api::{FlureeBuilder, IndexConfig, LedgerState};
 use fluree_db_core::error::Result as StorageResult;
 use fluree_db_core::{
     config_graph_iri, first_t_where_graph_registered, ContentId, ContentKind, ContentStore,
-    GraphRegistrationProbe, LedgerSnapshot,
+    GraphRegistrationProbe,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,19 +87,11 @@ impl<C: ContentStore> CountingContentStore<C> {
 
 #[async_trait]
 impl<C: ContentStore + Send + Sync> ContentStore for CountingContentStore<C> {
-    fn permits_plaintext_cache(&self) -> bool {
-        self.inner.permits_plaintext_cache()
-    }
-
-    fn is_remote(&self) -> bool {
-        self.inner.is_remote()
-    }
-
     async fn has(&self, id: &ContentId) -> StorageResult<bool> {
         self.inner.has(id).await
     }
 
-    async fn get(&self, id: &ContentId) -> StorageResult<Vec<u8>> {
+    async fn get(&self, id: &ContentId) -> StorageResult<fluree_db_core::ContentBytes> {
         self.counters.get_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.get(id).await
     }
@@ -136,8 +128,10 @@ async fn seed_no_config_commits(
     ledger_id: &str,
     n: usize,
 ) -> LedgerState {
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let mut ledger = LedgerState::new(db0, Novelty::new(0));
+    let mut ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
     let no_auto = IndexConfig {
         reindex_min_bytes: 1_000_000_000,
         reindex_max_bytes: 1_000_000_000,
@@ -181,7 +175,9 @@ async fn first_t_where_graph_registered_no_full_reads_when_iri_absent() {
         .expect("ns record");
     assert_eq!(record.commit_t, N as i64);
 
-    let counted = CountingContentStore::new(fluree.content_store(ledger_id));
+    let counted = CountingContentStore::new(
+        fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap()),
+    );
     let counters = counted.counters();
     let head = record.commit_head_id.expect("head");
 
@@ -237,8 +233,10 @@ async fn first_t_where_graph_registered_returns_lowest_t_when_iri_present() {
          }}\n"
     );
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let mut ledger = LedgerState::new(db0, Novelty::new(0));
+    let mut ledger = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
     ledger = fluree
         .stage_owned(ledger)
         .upsert_turtle(&trig)
@@ -276,9 +274,11 @@ async fn first_t_where_graph_registered_returns_lowest_t_when_iri_present() {
         .expect("ns record");
     let head = record.commit_head_id.expect("head");
 
-    let probe = first_t_where_graph_registered(&fluree.content_store(ledger_id), &head, |iri| {
-        iri == cfg_iri
-    })
+    let probe = first_t_where_graph_registered(
+        &fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap()),
+        &head,
+        |iri| iri == cfg_iri,
+    )
     .await
     .expect("envelope walk");
 
@@ -291,7 +291,7 @@ async fn first_t_where_graph_registered_returns_lowest_t_when_iri_present() {
 
 /// End-to-end orchestrator-path reindex on a no-config ledger. Mirrors the
 /// AWS Lambda configuration: `BackgroundIndexerWorker` with the API's
-/// `ApiFulltextConfigProvider` attached, `IndexerHandle::trigger`,
+/// `ApiLedgerConfigProvider` attached, `IndexerHandle::trigger`,
 /// `wait().await`. Asserts wall-clock stays well under the pre-fix
 /// regression scale (production reindexes sat past the 13-min waiter
 /// timeout repeatedly before the fix).
@@ -324,7 +324,7 @@ async fn orchestrator_first_reindex_no_config_completes_quickly() {
     // does for AWS: provider attached so `build_index_for_record` invokes
     // it before dispatching.
     let cfg = fluree_db_indexer::IndexerConfig::small()
-        .with_fulltext_config_provider(fluree.fulltext_config_provider());
+        .with_ledger_config_provider(fluree.ledger_config_provider());
     let (local, handle) = support::start_background_indexer_local(
         fluree.backend().clone(),
         fluree
