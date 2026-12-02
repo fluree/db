@@ -1767,6 +1767,8 @@ impl Fluree {
         // a wrapper carries (the embedding application's) are not taken for
         // the caller's.
         let caller_rules = CallerRules::of(&executable.reasoning.modes);
+        // Likewise the evaluation time the query itself sets.
+        let caller_time = executable.reasoning.modes.evaluation_time.is_some();
         let mut config_forced = false;
 
         // Apply wrapper reasoning if applicable
@@ -1924,9 +1926,21 @@ impl Fluree {
         // A `rulesFrom` is the same grant: the caller picks the rules, here
         // by naming where they are stored. Rules a reasoning wrapper carries
         // are the embedding application's, not the caller's.
+        //
+        // So is an evaluation time: the administrator's rules decide what is
+        // derived, and with it what a class or `f:query` policy grants, from
+        // `NOW()`. A caller who picks the time picks what they derive, and
+        // could read as of a time a grant had not yet expired.
         if under_view_policy {
             if let Some(rules) = caller_rules {
                 return Err(query_time_rules_under_policy(rules));
+            }
+            if caller_time {
+                return Err(reasoning_input_under_policy(
+                    "reasoningTime",
+                    "it sets what NOW() and TODAY() return in the ledger's rules, and so \
+                     what they derive and what a policy reading derived facts allows",
+                ));
             }
         }
 
@@ -2503,6 +2517,16 @@ pub(crate) fn query_time_rules_under_policy(rules: CallerRules) -> ApiError {
          derive a visible fact from data the policy hides. Store the rules in the ledger as \
          f:rule values, which run under policy, or query without a policy",
         rules.named()
+    ))
+}
+
+/// The refusal for a reasoning input (`setting`, the query key) a query
+/// brings under a view policy, saying `why` it decides what a restricted
+/// caller sees: the same refusal family as query-time rules under policy.
+pub(crate) fn reasoning_input_under_policy(setting: &str, why: &str) -> ApiError {
+    ApiError::invalid_query(format!(
+        "a query's {setting} needs an unrestricted view: under a view policy, {why}. Leave \
+         it out of the query, or query without a policy"
     ))
 }
 

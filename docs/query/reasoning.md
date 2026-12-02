@@ -566,6 +566,8 @@ Reasoning composes with view policy, but mind the contract when both are on:
 
 **Query-time rules are admin-only.** Under a non-root view policy, a query that supplies `rules` is refused with a 400 — a restricted caller cannot inject inference rules (a rule with a viewable head could launder hidden data) — and so is one whose ledger config denies query-time rules for the request (`f:allowQueryTimeRules false`). A query that names its stored rules with `rulesFrom` chooses the rules too, and is refused in the same places. Database-stored `f:rule` definitions and OWL/RDFS reasoning are administrator-controlled and still apply. See [Policy in queries → Reasoning](../security/policy-in-queries.md#reasoning-rdfs--owl--datalog).
 
+**So is the time the rules read.** Under a non-root view policy, a query's `reasoningTime` (`# PRAGMA reasoning-time:`) is refused with a 400 too: the ledger's rules read `NOW()` and `TODAY()`, and a policy reading derived facts reads what they derive, so a caller choosing the time would choose what it may see.
+
 ## Related pages
 
 | Topic | Page |
