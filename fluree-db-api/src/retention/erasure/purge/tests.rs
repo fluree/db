@@ -770,6 +770,293 @@ async fn erasing_leaf_by_leaf_reads_as_a_rebuild() {
     assert_eq!(leafwise, rebuilt);
 }
 
+/// What the statistics store of `id`'s index says about `ex:age`'s value
+/// 977: whether a table holds it, and whether an integer sum includes it
+/// over `live_sum`, the sum without it.
+async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (bool, bool) {
+    use fluree_db_binary_index::format::stats_store::StoreObject;
+    use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
+    use fluree_db_core::value_counts::ValueState;
+    use fluree_db_core::ContentStore as _;
+
+    let state = fluree.ledger(id).await.unwrap();
+    let index = state
+        .binary_store
+        .as_ref()
+        .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>())
+        .expect("a binary index");
+    let age = state.snapshot.encode_iri("http://example.org/age").unwrap();
+    let p_id = index.sid_to_p_id(&age).expect("ex:age indexed");
+    let integer = fluree_db_core::Sid::new(
+        fluree_vocab::namespaces::XSD,
+        fluree_vocab::xsd_names::INTEGER,
+    );
+    let (o_type, o_key) = fluree_db_query::binary_scan::encode_stored_object(
+        &FlakeValue::Long(977),
+        &integer,
+        None,
+        index,
+        Some((0, p_id)),
+    )
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let Some(refs) = root.stats_store else {
+        return (false, false);
+    };
+    let (mut tabled, mut summed) = (false, false);
+    for cid in refs.hot.iter().chain(refs.segments.iter().map(|s| &s.cid)) {
+        let object = StoreObject::decode(&content.get(cid).await.unwrap()).unwrap();
+        for entry in object.entries.iter().filter(|e| e.summary.key.p_id == p_id) {
+            if let ValueState::Exact(table) = &entry.summary.values {
+                tabled |= table.count_of(o_type.as_u16(), o_key) > 0;
+            }
+            summed |= entry
+                .summary
+                .integers
+                .as_ref()
+                .is_some_and(|i| i.sum == live_sum + 977);
+        }
+    }
+    (tabled, summed)
+}
+
+/// A base segment of the statistics store keeps an entry's earlier copy,
+/// shadowed by the hot object, with the erased value in its table and its
+/// integer sum, after an incremental build has counted the value out of the
+/// hot copy. The purge leaves no store object counting the value.
+#[tokio::test]
+async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-segment").await.unwrap();
+    let id = "t/stats-segment:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages (enough rows for an exact table and summary), 61 distinct,
+    // 977 alice's alone.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60, ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977}));
+    // More entries than the hot threshold below, so a full build writes
+    // segments, while an incremental build touches fewer and compacts none.
+    let mut filler = serde_json::Map::new();
+    filler.insert("@id".into(), json!(ex("filler")));
+    for k in 0..30 {
+        filler.insert(ex(&format!("f{k}")), json!(k));
+    }
+    people.push(JsonValue::Object(filler));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    let live_sum: i128 = (0..1200).map(|i| 20 + i128::from(i % 60)).sum();
+    let config = fluree_db_indexer::IndexerConfig::default().with_stats_compaction(
+        fluree_db_indexer::StatsCompactionPolicy {
+            hot_threshold_entries: 20,
+            hot_ceiling_entries: 40,
+            normal_steps: 1,
+            segment_target_entries: 4,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
+        },
+    );
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(config.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (true, true),
+        "the indexed store counts 977"
+    );
+
+    // Erased, then an incremental build counts it out of the hot copy.
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: ex("age"),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let built = fluree_db_indexer::build_index_for_ledger(
+        fluree.branched_content_store(id).await.unwrap(),
+        fluree.nameservice(),
+        id,
+        config,
+    )
+    .await
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    fluree
+        .publisher()
+        .unwrap()
+        .publish_index_allow_equal_fenced(id, record.write_basis(), built.index_t, &built.root_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (true, true),
+        "a base segment's shadowed copy still counts 977"
+    );
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    purge(&fluree, id).await;
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (false, false),
+        "no store object counts the erased value"
+    );
+}
+
+/// Whether any class statistics reachable from `id`'s published root name
+/// `ex:Secret`: the root's own tables, or any class object it references.
+async fn class_stats_name_secret(fluree: &Fluree, id: &str) -> bool {
+    use fluree_db_binary_index::format::class_store::ClassObject;
+    use fluree_db_binary_index::IndexRoot;
+    use fluree_db_core::index_stats::ClassStatEntry;
+    use fluree_db_core::ContentStore as _;
+
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let names = |e: &ClassStatEntry| {
+        e.class_sid.name.as_ref() == "Secret"
+            || e.properties
+                .iter()
+                .flat_map(|p| &p.ref_classes)
+                .any(|r| r.class_sid.name.as_ref() == "Secret")
+    };
+    let stats = root.stats.as_ref().unwrap();
+    if stats
+        .classes
+        .iter()
+        .flatten()
+        .chain(stats.per_graph_classes().flat_map(|(_, c)| c))
+        .any(names)
+    {
+        return true;
+    }
+    for cid in root
+        .class_store
+        .iter()
+        .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
+    {
+        let object = ClassObject::decode(&content.get(cid).await.unwrap()).unwrap();
+        if object.records.iter().any(|r| names(&r.entry)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// With the class tables in the statistics store, erasing the one type
+/// naming a class leaves the class named by what an incremental build
+/// writes (a tombstone in the hot object) and by what it leaves (a base
+/// segment's copy, the union's included). The purge leaves nothing
+/// reachable from the published root naming it.
+#[tokio::test]
+async fn a_purge_leaves_no_class_object_naming_an_erased_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/class-store").await.unwrap();
+    let id = "t/class-store:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    let mut people: Vec<JsonValue> = (0..40)
+        .map(|i| json!({"@id": ex(&format!("d{i}")), "@type": ex("Doc"), ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), "@type": ex("Secret"), ex("n"): 99}));
+    // Described in its own right, the class's IRI outlives the type, so
+    // erasing the type rewrites no dictionary and could go leaf by leaf.
+    people.push(json!({"@id": ex("Secret"), ex("label"): "a class"}));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    let config = fluree_db_indexer::IndexerConfig::default().with_stats_compaction(
+        fluree_db_indexer::StatsCompactionPolicy {
+            class_detail_inline_bytes: 1,
+            class_union_inline_bytes: 1,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
+        },
+    );
+    fluree
+        .reindex(
+            id,
+            ReindexOptions::default().with_indexer_config(config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(class_stats_name_secret(&fluree, id).await, "indexed");
+
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let built = fluree_db_indexer::build_index_for_ledger(
+        fluree.branched_content_store(id).await.unwrap(),
+        fluree.nameservice(),
+        id,
+        config,
+    )
+    .await
+    .unwrap();
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    fluree
+        .publisher()
+        .unwrap()
+        .publish_index_allow_equal_fenced(id, record.write_basis(), built.index_t, &built.root_id)
+        .await
+        .unwrap();
+    assert!(
+        class_stats_name_secret(&fluree, id).await,
+        "an incremental build leaves the class named"
+    );
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    purge(&fluree, id).await;
+    assert!(
+        !class_stats_name_secret(&fluree, id).await,
+        "nothing reachable from the root names the erased class"
+    );
+}
+
 /// Erasing leaf by leaf holds the branch against indexing, as a reindex
 /// does, so no build begun from the root being erased publishes over it:
 /// with the branch held by another maintenance operation, it refuses.

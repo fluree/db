@@ -1177,6 +1177,7 @@ name = "fluree-db-binary-index"
 version = "5.0.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
  "bigdecimal 0.4.10",
  "chrono",
  "ciborium",
@@ -1628,6 +1629,7 @@ name = "fluree-graph-format"
 version = "5.0.0"
 dependencies = [
  "fluree-graph-ir",
+ "fluree-graph-json-ld",
  "fluree-vocab",
  "hashbrown 0.16.1",
  "serde",
@@ -1652,6 +1654,9 @@ version = "5.0.0"
 dependencies = [
  "fluree-graph-ir",
  "fluree-vocab",
+ "iri-string",
+ "oxilangtag",
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2176,6 +2181,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "iri-string"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c91338f0783edbd6195decb37bae672fd3b165faffb89bf7b9e6942f8b1a731a"
+
+[[package]]
 name = "itertools"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2518,6 +2529,12 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "oxilangtag"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3b4eb570abd4a1dcb062c31fd37b832264d9dc7292c3e69acfe926c87b063f"
 
 [[package]]
 name = "parking_lot"

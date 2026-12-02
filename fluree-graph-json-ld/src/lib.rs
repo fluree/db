@@ -49,7 +49,7 @@ pub mod splitter;
 // Newline-delimited JSON-LD (ndjson / jsonl) splitter for bulk import
 pub mod ndjson_splitter;
 
-pub use compact::ContextCompactor;
+pub use compact::{CompactIri, ContextCompactor};
 pub use context::{Container, ContextEntry, ParsedContext, TypeValue};
 pub use error::{JsonLdError, Result};
 pub use graph_shape::{
@@ -88,6 +88,53 @@ pub fn is_keyword_form(key: &str) -> bool {
 /// ```
 pub fn parse_context(context: &JsonValue) -> Result<ParsedContext> {
     ParsedContext::parse(None, context)
+}
+
+/// Parse a context object, leaving out the entries it cannot parse with,
+/// for a reader of a saved context that should not lose every entry to one
+/// bad one. Parses the whole first; only when that fails does it add the
+/// entries one at a time, keeping each that parses with those kept before
+/// it. Returns the context, or `None` if `context` is not an object, and
+/// the keys left out.
+pub fn parse_context_skipping_invalid(context: &JsonValue) -> (Option<ParsedContext>, Vec<String>) {
+    if let Ok(parsed) = parse_context(context) {
+        return (Some(parsed), Vec::new());
+    }
+    let Some(entries) = context.as_object() else {
+        return (None, Vec::new());
+    };
+    let mut kept = serde_json::Map::new();
+    let mut skipped = Vec::new();
+    for (key, value) in entries {
+        kept.insert(key.clone(), value.clone());
+        if parse_context(&JsonValue::Object(kept.clone())).is_err() {
+            kept.remove(key);
+            skipped.push(key.clone());
+        }
+    }
+    (parse_context(&JsonValue::Object(kept)).ok(), skipped)
+}
+
+/// Parse the document's root context and register its namespaces with an RDF
+/// sink. Sorting makes namespace allocation independent of hash-map iteration.
+pub fn root_context_for_sink(
+    doc: &JsonValue,
+    sink: &mut impl fluree_graph_ir::GraphSink,
+) -> Result<ParsedContext> {
+    let Some(raw) = doc.get("@context") else {
+        return Ok(ParsedContext::new());
+    };
+    let ctx = parse_context(raw)?;
+    let mut prefixes: Vec<_> = ctx
+        .terms
+        .iter()
+        .filter_map(|(name, entry)| Some((name, entry.prefix_iri()?)))
+        .collect();
+    prefixes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (name, iri) in prefixes {
+        sink.on_prefix(name, iri);
+    }
+    Ok(ctx)
 }
 
 /// Log, once per process, that a context object sets `@base` and no
@@ -262,11 +309,21 @@ pub fn details_with_policy(
     context: &ParsedContext,
     strict: bool,
 ) -> Result<(String, Option<ContextEntry>)> {
-    if strict {
-        expand::details_checked(compact_iri, context, true)
-    } else {
-        Ok(expand::details(compact_iri, context, true))
+    details_with_vocab_policy(compact_iri, context, true, strict)
+}
+
+/// Resolve a predicate, applying the caller's unmapped-term policy as well
+/// as its compact-IRI policy.
+pub fn property_with_policy(
+    compact_iri: &str,
+    context: &ParsedContext,
+    strict: bool,
+) -> Result<(String, Option<ContextEntry>)> {
+    let result = details_with_policy(compact_iri, context, strict)?;
+    if context.reject_unmapped_terms && !result.1.as_ref().is_some_and(|term| term.null_mapping) {
+        expand::check_mapped_term(compact_iri, &result.0)?;
     }
+    Ok(result)
 }
 
 /// Expand IRI details with explicit vocab/base control, strict or permissive.
@@ -421,6 +478,42 @@ pub fn is_json_ld(value: &JsonValue) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_context_skipping_invalid_entries_keeps_the_rest() {
+        for (bad, keys) in [
+            (json!({"n": 5}), vec!["n"]),
+            (
+                json!({"@import": "http://example.org/ctx"}),
+                vec!["@import"],
+            ),
+            (
+                json!({"ids": {"@id": "http://example.org/ids", "@container": "@id"}}),
+                vec!["ids"],
+            ),
+            (json!({"a": "b:x", "b": "a:y"}), vec!["b"]),
+            (
+                json!({"ex:k": {"@id": "http://example.org/k/", "@prefix": true}}),
+                vec!["ex:k"],
+            ),
+        ] {
+            let mut ctx = json!({"ex": "http://example.org/", "ex2": "http://example.org/two/"});
+            ctx.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(parse_context(&ctx).is_err(), "{bad} parses whole");
+            let (parsed, skipped) = parse_context_skipping_invalid(&ctx);
+            let mut prefixes: Vec<_> = parsed
+                .expect("the rest parses")
+                .into_prefixes()
+                .map(|(p, _)| p)
+                .filter(|p| p.starts_with("ex"))
+                .collect();
+            prefixes.sort();
+            assert_eq!(prefixes, ["ex", "ex2"], "with {bad}");
+            assert_eq!(skipped, keys, "with {bad}");
+        }
+    }
 
     #[test]
     fn test_parse_and_expand() {

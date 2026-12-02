@@ -140,12 +140,14 @@ async def parse(
     base: str | None = None,
     literals: Literal["value", "lexical"] = "value",
     blank_prefix: str | None = None,
+    reject_unmapped_terms: bool = False,
 ) -> list[Quad]:
     """The quads of an RDF document; see :func:`fluree.parse`. The file is
     read and the document parsed on a worker thread, which releases the GIL
     while it parses but holds it while it builds the quads, so a large
     document still slows the event loop."""
-    return await _call(fluree.parse, data, format, base=base, literals=literals, blank_prefix=blank_prefix)
+    return await _call(fluree.parse, data, format, base=base, literals=literals,
+                       blank_prefix=blank_prefix, reject_unmapped_terms=reject_unmapped_terms)
 
 
 async def serialize(
@@ -181,10 +183,16 @@ class Connection:
         """Whether ``ledger`` exists (``ledger in conn`` for the sync API)."""
         return await _call(self._sync.__contains__, ledger)
 
-    async def create(self, ledger: str, *, source: str | os.PathLike[str] | None = None) -> Ledger:
+    async def create(
+        self,
+        ledger: str,
+        *,
+        source: str | os.PathLike[str] | None = None,
+        lists: Literal["compact", "rdf"] = "compact",
+    ) -> Ledger:
         """Create a ledger, optionally bulk-loading RDF files into it; see
         :meth:`fluree.Connection.create`."""
-        return Ledger(self, await _call(self._sync.create, ledger, source=source))
+        return Ledger(self, await _call(self._sync.create, ledger, source=source, lists=lists))
 
     async def ledger(self, ledger: str) -> Ledger:
         """An existing ledger; see :meth:`fluree.Connection.ledger`."""

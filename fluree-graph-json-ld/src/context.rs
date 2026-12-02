@@ -2,7 +2,26 @@ use crate::error::{JsonLdError, Result};
 use crate::iri;
 use fluree_vocab::iri::resolve_iri;
 use serde_json::{Map, Value as JsonValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Validate a JSON-LD language before a separate base direction is appended.
+pub(crate) fn check_language(language: &str) -> Result<()> {
+    oxilangtag::LanguageTag::parse(language)
+        .map(|_| ())
+        .map_err(|_| JsonLdError::InvalidLanguageTag {
+            tag: language.into(),
+        })
+}
+
+fn language_mapping(value: &JsonValue, strict_terms: bool) -> Result<Option<String>> {
+    if strict_terms && !value.is_null() {
+        check_language(value.as_str().ok_or(JsonLdError::InvalidKeywordValue {
+            keyword: "@language",
+            reason: "a language mapping must be a string or null",
+        })?)?;
+    }
+    Ok(value.as_str().map(str::to_owned))
+}
 
 /// Container types for JSON-LD @container values
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +37,70 @@ pub enum Container {
 pub enum TypeValue {
     Id,          // @id - value is an IRI reference
     Vocab,       // @vocab
+    Uncoerced,   // @none - retain native values and normal language defaults
     Json,        // @json - JSON literal
     Iri(String), // Specific datatype IRI
+}
+
+/// A direction mapping. An explicit null clears an inherited mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Clear,
+    Ltr,
+    Rtl,
+}
+
+impl Direction {
+    pub fn parse(value: &JsonValue) -> Result<Self> {
+        match value {
+            JsonValue::Null => Ok(Self::Clear),
+            JsonValue::String(s) if s == "ltr" => Ok(Self::Ltr),
+            JsonValue::String(s) if s == "rtl" => Ok(Self::Rtl),
+            _ => Err(JsonLdError::InvalidKeywordValue {
+                keyword: "@direction",
+                reason: "a base direction is ltr, rtl or null",
+            }),
+        }
+    }
+
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Clear => None,
+            Self::Ltr => Some("ltr"),
+            Self::Rtl => Some("rtl"),
+        }
+    }
+
+    pub fn language_tag(language: &str, direction: Option<Self>) -> std::borrow::Cow<'_, str> {
+        match direction.and_then(Self::as_str) {
+            Some(d) => format!("{language}--{d}").into(),
+            None => language.into(),
+        }
+    }
+}
+
+/// A relative definition may acquire a vocabulary when its property-scoped
+/// context is applied. Until then its IRI cannot introduce a namespace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Prefix {
+    #[default]
+    Disabled,
+    Enabled,
+    Relative,
+}
+
+impl Prefix {
+    fn inferred(iri: &str) -> Self {
+        if iri.starts_with("_:") {
+            Self::Enabled
+        } else if !iri.ends_with([':', '/', '?', '#', '[', ']', '@']) || iri.starts_with('@') {
+            Self::Disabled
+        } else if iri::is_absolute(iri) {
+            Self::Enabled
+        } else {
+            Self::Relative
+        }
+    }
 }
 
 /// A single context entry (term definition)
@@ -27,8 +108,13 @@ pub enum TypeValue {
 pub struct ContextEntry {
     /// The expanded IRI (@id)
     pub id: Option<String>,
+    /// Whether this term may expand or compact the prefix of a compact IRI.
+    pub prefix: Prefix,
     /// The datatype (@type)
     pub type_: Option<TypeValue>,
+    /// The context resolved the coercion to an absolute IRI. Applying the
+    /// compact-prefix heuristic to it again can misread an opaque IRI.
+    pub datatype_resolved: bool,
     /// Reverse property (@reverse)
     pub reverse: Option<String>,
     /// Container type (@container)
@@ -37,6 +123,8 @@ pub struct ContextEntry {
     pub context: Option<Box<ParsedContext>>,
     /// Language tag (@language)
     pub language: Option<Option<String>>, // Some(None) means explicitly cleared
+    /// Direction for strings under this term.
+    pub direction: Option<Direction>,
     /// Whether this entry defines @type (maps to @type keyword)
     pub is_type_definition: bool,
     /// Whether this entry was derived (copied from compact IRI to full IRI)
@@ -49,23 +137,47 @@ pub struct ContextEntry {
     pub index: Option<String>,
 }
 
+/// Render a declared namespace (e.g. a SPARQL or Turtle PREFIX) as a
+/// JSON-LD term definition, preserving prefixes even without a delimiter.
+pub fn prefix_definition(namespace: &str) -> JsonValue {
+    if Prefix::inferred(namespace) == Prefix::Enabled {
+        JsonValue::String(namespace.into())
+    } else {
+        serde_json::json!({"@id": namespace, "@prefix": true})
+    }
+}
+
 impl ContextEntry {
+    /// The namespace this term can introduce in a compact IRI.
+    pub fn prefix_iri(&self) -> Option<&str> {
+        self.id
+            .as_deref()
+            .filter(|_| self.prefix == Prefix::Enabled)
+    }
+
     /// Serialize this entry to a JSON-LD value.
     ///
-    /// Returns a simple string if only `@id` is set, otherwise an object
+    /// Returns a string when it preserves the term’s prefix eligibility, otherwise an object
     /// with `@id`, `@type`, `@reverse`, `@container`, `@language`, and/or `@context`.
     pub fn to_json(&self) -> JsonValue {
         let has_extras = self.type_.is_some()
             || self.reverse.is_some()
             || self.container.is_some()
+            || self.index.is_some()
             || self.context.is_some()
-            || self.language.is_some();
+            || self.language.is_some()
+            || self.direction.is_some();
 
         if !has_extras {
             if let Some(ref id) = self.id {
-                return JsonValue::String(id.clone());
+                // A string definition infers prefix eligibility from its IRI.
+                // Keep the object form whenever a string would change that.
+                if self.prefix == Prefix::inferred(id) {
+                    return JsonValue::String(id.clone());
+                }
+            } else {
+                return JsonValue::Null;
             }
-            return JsonValue::Null;
         }
 
         let mut obj = Map::new();
@@ -75,6 +187,9 @@ impl ContextEntry {
         } else if self.null_mapping {
             obj.insert("@id".to_string(), JsonValue::Null);
         }
+        if self.prefix == Prefix::Enabled {
+            obj.insert("@prefix".into(), JsonValue::Bool(true));
+        }
         if let Some(ref rev) = self.reverse {
             obj.insert("@reverse".to_string(), JsonValue::String(rev.clone()));
         }
@@ -82,6 +197,7 @@ impl ContextEntry {
             let type_str = match t {
                 TypeValue::Id => "@id".to_string(),
                 TypeValue::Vocab => "@vocab".to_string(),
+                TypeValue::Uncoerced => "@none".to_string(),
                 TypeValue::Json => "@json".to_string(),
                 TypeValue::Iri(iri) => iri.clone(),
             };
@@ -126,6 +242,9 @@ impl ContextEntry {
                 }
             }
         }
+        if let Some(d) = self.direction {
+            obj.insert("@direction".into(), serde_json::json!(d.as_str()));
+        }
         if let Some(ref nested) = self.context {
             obj.insert("@context".to_string(), nested.to_json());
         }
@@ -151,6 +270,10 @@ pub struct ParsedContext {
     pub base: Option<String>,
     /// Default language (@language)
     pub language: Option<String>,
+    /// Explicit null clears the language in a scoped context.
+    pub language_null: bool,
+    /// Default base direction.
+    pub direction: Option<Direction>,
     /// JSON-LD version (@version)
     pub version: Option<f64>,
     /// Whether context is protected (@protected)
@@ -159,6 +282,15 @@ pub struct ParsedContext {
     /// context, it also applies to the node objects nested in the typed
     /// node. Not inherited by contexts parsed on top of it.
     pub propagate: Option<bool>,
+    /// Ingest option, inherited across context resets and never serialized into a context.
+    pub reject_unmapped_terms: bool,
+    /// The strict RDF document reader checks datatype prefixes while allowing
+    /// opaque schemes in node IRIs. Transactions pass their compact-IRI
+    /// policy to the expander directly.
+    pub check_datatype_prefixes: bool,
+    /// True if this context or a parent declared a value, language or
+    /// direction alias.
+    pub has_literal_aliases: bool,
     /// Term definitions (string keys map to entries)
     pub terms: HashMap<String, ContextEntry>,
 }
@@ -172,9 +304,65 @@ impl ParsedContext {
         }
     }
 
+    /// Language of a bare string after applying term overrides and context defaults.
+    pub fn string_language<'a>(
+        &'a self,
+        term: Option<&'a ContextEntry>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let language = match term.and_then(|t| t.language.as_ref()) {
+            Some(language) => language.as_deref(),
+            None => self.language.as_deref(),
+        }?;
+        Some(Direction::language_tag(
+            language,
+            term.and_then(|t| t.direction).or(self.direction),
+        ))
+    }
+
+    /// Canonicalize the immediate members of a literal object when it uses a keyword
+    /// alias. Leave nested payloads (especially RDF JSON) untouched.
+    pub fn canonical_literal_aliases(
+        &self,
+        map: &Map<String, JsonValue>,
+    ) -> Result<Option<Map<String, JsonValue>>> {
+        if !self.has_literal_aliases {
+            return Ok(None);
+        }
+        let mut canonical = None;
+        for key in map.keys().filter(|key| !key.starts_with('@')) {
+            let keyword = match self.get(key).and_then(|term| term.id.as_deref()) {
+                Some("@value") => "@value",
+                Some("@language") => "@language",
+                Some("@direction") => "@direction",
+                _ => continue,
+            };
+            let result = canonical.get_or_insert_with(|| map.clone());
+            if result.contains_key(keyword) {
+                return Err(JsonLdError::InvalidKeywordValue {
+                    keyword,
+                    reason: "multiple keys expand to the same keyword",
+                });
+            }
+            let value = result.remove(key).expect("original alias key");
+            result.insert(keyword.to_owned(), value);
+        }
+        Ok(canonical)
+    }
+
     /// Get a term entry by key
     pub fn get(&self, key: &str) -> Option<&ContextEntry> {
         self.terms.get(key)
+    }
+
+    /// Consume the context, yielding its declared prefix names and resolved namespaces.
+    pub fn into_prefixes(self) -> impl Iterator<Item = (String, String)> {
+        self.terms.into_iter().filter_map(|(term, entry)| {
+            if entry.prefix == Prefix::Enabled {
+                entry.id.map(|iri| (term, iri))
+            } else {
+                None
+            }
+        })
     }
 
     /// Check if context contains a term
@@ -195,6 +383,8 @@ impl ParsedContext {
             && !self.vocab_null
             && self.base.is_none()
             && self.language.is_none()
+            && !self.language_null
+            && self.direction.is_none()
         {
             return JsonValue::Null;
         }
@@ -211,6 +401,12 @@ impl ParsedContext {
         }
         if let Some(ref lang) = self.language {
             ctx.insert("@language".to_string(), JsonValue::String(lang.clone()));
+        }
+        if self.language_null {
+            ctx.insert("@language".into(), JsonValue::Null);
+        }
+        if let Some(d) = self.direction {
+            ctx.insert("@direction".into(), serde_json::json!(d.as_str()));
         }
         if let Some(version) = self.version {
             ctx.insert("@version".to_string(), serde_json::json!(version));
@@ -237,7 +433,22 @@ impl ParsedContext {
         base_context: Option<&ParsedContext>,
         context: &JsonValue,
     ) -> Result<ParsedContext> {
-        Self::parse_guarded(base_context, context, 0)
+        Self::parse_guarded(base_context.cloned().unwrap_or_else(Self::new), context, 0)
+    }
+
+    /// Parse a fresh context with the ingest policy already active on its first entry.
+    pub fn parse_with_term_policy(
+        context: &JsonValue,
+        reject_unmapped_terms: bool,
+    ) -> Result<Self> {
+        Self::parse_guarded(
+            Self {
+                reject_unmapped_terms,
+                ..Self::new()
+            },
+            context,
+            0,
+        )
     }
 
     /// Depth-guarded core of [`Self::parse`]. Wrapped `@context`, sequential
@@ -247,19 +458,13 @@ impl ParsedContext {
     /// node expansion uses, since a programmatically built context bypasses
     /// serde_json's deserialization recursion limit too.
     fn parse_guarded(
-        base_context: Option<&ParsedContext>,
+        mut active: ParsedContext,
         context: &JsonValue,
         depth: usize,
     ) -> Result<ParsedContext> {
         if depth > crate::expand::MAX_EXPAND_DEPTH {
             return Err(JsonLdError::NestingTooDeep);
         }
-        let mut active = base_context.cloned().unwrap_or_else(|| ParsedContext {
-            id_key: "@id".to_string(),
-            type_key: "@type".to_string(),
-            ..Default::default()
-        });
-
         // Ensure id_key is set
         if active.id_key.is_empty() {
             active.id_key = "@id".to_string();
@@ -271,26 +476,38 @@ impl ParsedContext {
         }
 
         match context {
-            JsonValue::Null => Ok(ParsedContext::default()), // null resets context
+            JsonValue::Null => Ok(ParsedContext {
+                reject_unmapped_terms: active.reject_unmapped_terms,
+                check_datatype_prefixes: active.check_datatype_prefixes,
+                ..ParsedContext::new()
+            }),
 
             JsonValue::String(s) => {
-                // String context: default vocab
+                if active.reject_unmapped_terms {
+                    return Err(JsonLdError::InvalidContext {
+                        message: "string @context is unsupported in strict mode. Use an inline context or an explicit @vocab".into(),
+                    });
+                }
+                // Fluree shorthand for a default vocabulary.
                 active.vocab = Some(iri::add_trailing_slash(s));
                 Ok(active)
             }
 
             JsonValue::Object(map) => {
+                if map.contains_key("@import") {
+                    return Err(unsupported_import());
+                }
                 // Check for wrapped @context
                 if let Some(inner) = map.get("@context") {
-                    return Self::parse_guarded(Some(&active), inner, depth + 1);
+                    return Self::parse_guarded(active, inner, depth + 1);
                 }
-                parse_context_map(&active, map, depth)
+                parse_context_map(active, map, depth)
             }
 
             JsonValue::Array(arr) => {
                 // Sequential contexts: process in order
                 for ctx in arr {
-                    active = Self::parse_guarded(Some(&active), ctx, depth + 1)?;
+                    active = Self::parse_guarded(active, ctx, depth + 1)?;
                 }
                 Ok(active)
             }
@@ -322,7 +539,11 @@ pub(crate) fn resolve_vocab(active: &ParsedContext, s: &str) -> Option<String> {
     let expanded = crate::expand::iri(s, active, true);
     let relative = !iri::is_absolute(&expanded) && !expanded.starts_with("_:");
     let vocab = match active.base.as_deref() {
-        Some(base) if relative => Some(resolve_iri(base, &expanded)),
+        Some(base)
+            if relative && (!active.reject_unmapped_terms || iri::valid_reference(&expanded)) =>
+        {
+            Some(resolve_iri(base, &expanded))
+        }
         _ if expanded.is_empty() => None,
         _ => Some(expanded),
     };
@@ -353,20 +574,29 @@ fn note_pathless_vocab() {
     });
 }
 
+fn unsupported_import() -> JsonLdError {
+    JsonLdError::InvalidKeywordValue {
+        keyword: "@import",
+        reason: "imported contexts are unsupported. Supply their term definitions inline",
+    }
+}
+
 /// Parse a context object (map)
 fn parse_context_map(
-    base: &ParsedContext,
+    mut result: ParsedContext,
     map: &Map<String, JsonValue>,
     depth: usize,
 ) -> Result<ParsedContext> {
-    let mut result = base.clone();
     result.propagate = None;
 
     // `@base` first, so a relative `@vocab` beside it resolves against it. A
     // relative `@base` resolves against the base already in effect.
     match map.get("@base") {
         Some(JsonValue::String(s)) => {
-            result.base = Some(match base.base.as_deref() {
+            if result.reject_unmapped_terms && !iri::valid_reference(s) {
+                return Err(JsonLdError::InvalidIri { iri: s.clone() });
+            }
+            result.base = Some(match result.base.as_deref() {
                 Some(current) => resolve_iri(current, s),
                 None if fluree_vocab::iri::is_absolute_iri(s) => s.clone(),
                 None => {
@@ -390,8 +620,10 @@ fn parse_context_map(
                     result.vocab = compute_vocab(&result, value)?;
                     result.vocab_null = value.is_null();
                 }
+                "direction" => result.direction = Some(Direction::parse(value)?),
                 "language" => {
-                    result.language = value.as_str().map(std::string::ToString::to_string);
+                    result.language_null = value.is_null();
+                    result.language = language_mapping(value, result.reject_unmapped_terms)?;
                 }
                 "version" => {
                     result.version = value.as_f64();
@@ -407,14 +639,25 @@ fn parse_context_map(
         }
     }
 
-    // Compute default vocab for resolving compact IRIs
-    let default_vocab = result.vocab.clone();
-
-    // Second pass: parse term definitions
+    // Resolve local dependencies before their users, regardless of member order.
+    let mut definitions = TermDefinitions {
+        local: map,
+        context: &mut result,
+        defined: HashSet::new(),
+        resolving: Vec::new(),
+        depth,
+    };
     for (key, value) in map {
         if !key.starts_with('@') {
-            let entry =
-                parse_context_entry(key, value, map, base, default_vocab.as_deref(), depth)?;
+            definitions.define(key, value)?;
+        }
+    }
+    for key in map.keys().filter(|key| !key.starts_with('@')) {
+        if let Some(entry) = result.terms.get(key) {
+            result.has_literal_aliases |= matches!(
+                entry.id.as_deref(),
+                Some("@value" | "@language" | "@direction")
+            );
 
             // Track if this entry defines @id
             if entry.id.as_deref() == Some("@id") {
@@ -428,123 +671,222 @@ fn parse_context_map(
 
             // Copy entry to full IRI key if it defines a datatype
             if let Some(ref id) = entry.id {
-                if entry.type_.is_some() && id != key && !entry.derived {
+                if entry.type_.is_some() && !map.contains_key(id) {
                     let mut derived_entry = entry.clone();
                     derived_entry.derived = true;
+                    derived_entry.prefix = Prefix::Disabled;
                     result.terms.insert(id.clone(), derived_entry);
                 }
             }
-
-            result.terms.insert(key.clone(), entry);
         }
     }
-
     Ok(result)
 }
 
-/// Recursively resolve term references within the same context
-fn recursively_get_id(
-    term: &str,
-    context: &Map<String, JsonValue>,
-    visited: &mut Vec<String>,
-) -> Result<String> {
-    // Check for cycles
-    if visited.contains(&term.to_string()) {
-        return Err(JsonLdError::InvalidIriMapping {
-            term: term.to_string(),
-            context: JsonValue::Object(context.clone()),
-        });
+struct TermDefinitions<'a, 'base> {
+    local: &'a Map<String, JsonValue>,
+    context: &'base mut ParsedContext,
+    defined: HashSet<&'a str>,
+    resolving: Vec<&'a str>,
+    depth: usize,
+}
+
+impl<'a> TermDefinitions<'a, '_> {
+    fn define(&mut self, key: &'a str, value: &'a JsonValue) -> Result<()> {
+        if self.defined.contains(key) {
+            return Ok(());
+        }
+        if self.resolving.contains(&key) {
+            return Err(JsonLdError::InvalidIriMapping {
+                term: key.into(),
+                context: JsonValue::Object(self.local.clone()),
+            });
+        }
+        if self.depth + self.resolving.len() > crate::expand::MAX_EXPAND_DEPTH {
+            return Err(JsonLdError::NestingTooDeep);
+        }
+        self.resolving.push(key);
+        let entry = self.parse_entry(key, value)?;
+        self.resolving.pop();
+        self.context.terms.insert(key.to_owned(), entry);
+        self.defined.insert(key);
+        Ok(())
     }
 
-    if let Some(value) = context.get(term) {
+    fn lookup(&mut self, term: &'a str) -> Result<Option<&ContextEntry>> {
+        if let Some(definition) = self.local.get(term) {
+            self.define(term, definition)?;
+        }
+        Ok(self.context.get(term))
+    }
+
+    fn expand_mapping(&mut self, value: &'a str, resolve_term: bool) -> Result<String> {
+        if value.starts_with('@') || value.starts_with("_:") {
+            return Ok(value.into());
+        }
+        if let Some((prefix, suffix)) = iri::split_prefix(value) {
+            // Create Term Definition (step 15) gives an explicitly declared
+            // compact term its own mapping even when the leading term is not
+            // a general-purpose prefix. It grants no other suffix that mapping.
+            let entry = self.lookup(prefix)?;
+            let namespace = if resolve_term {
+                entry.and_then(ContextEntry::prefix_iri)
+            } else {
+                entry
+                    .and_then(|e| e.id.as_deref())
+                    .filter(|id| !id.starts_with('@'))
+            };
+            if let Some(ns) = namespace {
+                return Ok(format!("{ns}{suffix}"));
+            }
+        } else if !iri::any_iri(value) {
+            if resolve_term {
+                if let Some(id) = self.lookup(value)?.and_then(|entry| entry.id.as_ref()) {
+                    return Ok(id.clone());
+                }
+            }
+            if let Some(vocab) = &self.context.vocab {
+                return Ok(format!("{vocab}{value}"));
+            }
+        }
+        Ok(value.into())
+    }
+
+    fn parse_entry(&mut self, key: &'a str, value: &'a JsonValue) -> Result<ContextEntry> {
         match value {
+            JsonValue::Null => Ok(ContextEntry {
+                null_mapping: true,
+                ..Default::default()
+            }),
             JsonValue::String(s) => {
-                if s == term {
-                    // Self-reference is a cycle
-                    return Err(JsonLdError::InvalidIriMapping {
-                        term: term.to_string(),
-                        context: JsonValue::Object(context.clone()),
-                    });
-                }
-                // Check if this references another term
-                if !s.contains(':') && !s.starts_with('@') {
-                    visited.push(term.to_string());
-                    return recursively_get_id(s, context, visited);
-                }
-                Ok(s.clone())
+                let iri = self.expand_mapping(s, true)?;
+                Ok(ContextEntry {
+                    // "_:" introduces a blank node. ":" is Fluree's empty prefix.
+                    prefix: if key != "_" && (key == ":" || !key.contains([':', '/'])) {
+                        Prefix::inferred(&iri)
+                    } else {
+                        Prefix::Disabled
+                    },
+                    is_type_definition: iri == "@type",
+                    id: Some(iri),
+                    ..Default::default()
+                })
             }
             JsonValue::Object(map) => {
-                if let Some(JsonValue::String(id)) = map.get("@id") {
-                    Ok(id.clone())
-                } else {
-                    Ok(term.to_string())
+                let mut entry = ContextEntry::default();
+
+                for (k, v) in map {
+                    match k.as_str() {
+                        "@id" => match v {
+                            JsonValue::String(s) => {
+                                entry.id = Some(self.expand_mapping(s, s != key)?);
+                            }
+                            JsonValue::Null => entry.null_mapping = true,
+                            _ => {}
+                        },
+                        "@import" => return Err(unsupported_import()),
+                        "@prefix" => {
+                            if key.contains([':', '/']) {
+                                return Err(JsonLdError::InvalidContext {
+                                    message: format!(
+                                        "@prefix requires a term without ':' or '/', got {key:?}"
+                                    ),
+                                });
+                            }
+                            entry.prefix = match v.as_bool() {
+                                Some(true) => Prefix::Enabled,
+                                Some(false) => Prefix::Disabled,
+                                None => {
+                                    return Err(JsonLdError::InvalidKeywordValue {
+                                        keyword: "@prefix",
+                                        reason: "expected a boolean",
+                                    })
+                                }
+                            };
+                        }
+                        "@type" => {
+                            entry.type_ = match v {
+                                JsonValue::String(s) => {
+                                    let mapped = self.expand_mapping(s, true)?;
+                                    entry.datatype_resolved =
+                                        s != &mapped && iri::is_absolute(&mapped);
+                                    Some(match mapped.as_str() {
+                                        "@id" => TypeValue::Id,
+                                        "@vocab" => TypeValue::Vocab,
+                                        "@json" => TypeValue::Json,
+                                        "@none" => TypeValue::Uncoerced,
+                                        iri => TypeValue::Iri(iri.into()),
+                                    })
+                                }
+                                JsonValue::Null => None,
+                                _ => {
+                                    return Err(JsonLdError::InvalidContext {
+                                        message: format!("@type must be a string, got: {v:?}"),
+                                    })
+                                }
+                            };
+                        }
+                        "@reverse" => {
+                            if let JsonValue::String(s) = v {
+                                entry.reverse = Some(self.expand_mapping(s, true)?);
+                            }
+                        }
+                        "@container" => {
+                            entry.container = Some(parse_container(v)?);
+                        }
+                        "@index" => {
+                            entry.index = v.as_str().map(str::to_string);
+                        }
+                        "@context" => {
+                            let nested = ParsedContext::parse_guarded(
+                                ParsedContext {
+                                    reject_unmapped_terms: self.context.reject_unmapped_terms,
+                                    check_datatype_prefixes: self.context.check_datatype_prefixes,
+                                    ..ParsedContext::new()
+                                },
+                                v,
+                                self.depth + self.resolving.len(),
+                            )?;
+                            entry.context = Some(Box::new(nested));
+                        }
+                        "@direction" => entry.direction = Some(Direction::parse(v)?),
+                        "@language" => {
+                            entry.language =
+                                Some(language_mapping(v, self.context.reject_unmapped_terms)?);
+                        }
+                        _ => {} // Ignore unknown keys
+                    }
                 }
-            }
-            _ => Ok(term.to_string()),
-        }
-    } else {
-        Ok(term.to_string())
-    }
-}
 
-/// Resolve a potentially compact IRI using the context
-fn resolve_compact_iri(
-    value: &str,
-    context: &Map<String, JsonValue>,
-    base_context: &ParsedContext,
-    default_vocab: Option<&str>,
-) -> String {
-    // Check if it's a compact IRI (has colon but not a full IRI)
-    if let Some((prefix, suffix)) = iri::parse_prefix(value) {
-        // Try to resolve the prefix from the context
-        if let Some(prefix_val) = context.get(&prefix) {
-            if let Some(prefix_iri) = prefix_val.as_str() {
-                return format!("{prefix_iri}{suffix}");
-            } else if let Some(map) = prefix_val.as_object() {
-                if let Some(JsonValue::String(prefix_iri)) = map.get("@id") {
-                    return format!("{prefix_iri}{suffix}");
+                // If no @id but @type exists, infer @id from key
+                if entry.id.is_none() && entry.reverse.is_none() && !entry.null_mapping {
+                    entry.id = Some(self.expand_mapping(key, false)?);
                 }
-            }
-        }
-        // Try base context
-        if let Some(entry) = base_context.terms.get(&prefix) {
-            if let Some(ref prefix_iri) = entry.id {
-                return format!("{prefix_iri}{suffix}");
-            }
-        }
-    }
 
-    // Not a compact IRI, check if we should prepend vocab
-    if !value.starts_with('@') && !iri::any_iri(value) {
-        if let Some(vocab) = default_vocab {
-            return format!("{vocab}{value}");
-        }
-    }
+                if entry.prefix == Prefix::Enabled
+                    && entry.id.as_deref().is_none_or(|id| id.starts_with('@'))
+                {
+                    return Err(JsonLdError::InvalidContext {
+                        message: format!("@prefix on {key:?} requires an IRI mapping"),
+                    });
+                }
 
-    value.to_string()
-}
+                if key == "_" {
+                    entry.prefix = Prefix::Disabled;
+                }
 
-/// Parse @type value into TypeValue
-fn parse_type_value(
-    value: &JsonValue,
-    context: &Map<String, JsonValue>,
-    base_context: &ParsedContext,
-    default_vocab: Option<&str>,
-) -> Result<Option<TypeValue>> {
-    match value {
-        JsonValue::String(s) => {
-            let resolved = resolve_compact_iri(s, context, base_context, default_vocab);
-            match resolved.as_str() {
-                "@id" => Ok(Some(TypeValue::Id)),
-                "@vocab" => Ok(Some(TypeValue::Vocab)),
-                "@json" => Ok(Some(TypeValue::Json)),
-                _ => Ok(Some(TypeValue::Iri(resolved))),
+                // Check if this defines @type
+                if entry.id.as_deref() == Some("@type") {
+                    entry.is_type_definition = true;
+                }
+
+                Ok(entry)
             }
+
+            _ => Err(JsonLdError::InvalidContext {
+                message: format!("Invalid context entry for key '{key}': {value:?}"),
+            }),
         }
-        JsonValue::Null => Ok(None),
-        _ => Err(JsonLdError::InvalidContext {
-            message: format!("@type must be a string, got: {value:?}"),
-        }),
     }
 }
 
@@ -579,114 +921,6 @@ fn parse_container_string(s: &str) -> Result<Container> {
         "@index" => Ok(Container::Index),
         _ => Err(JsonLdError::InvalidContext {
             message: format!("Unknown @container value: {s}"),
-        }),
-    }
-}
-
-/// Parse a single context entry value
-fn parse_context_entry(
-    key: &str,
-    value: &JsonValue,
-    original_context: &Map<String, JsonValue>,
-    base_context: &ParsedContext,
-    default_vocab: Option<&str>,
-    depth: usize,
-) -> Result<ContextEntry> {
-    match value {
-        JsonValue::Null => Ok(ContextEntry {
-            null_mapping: true,
-            ..Default::default()
-        }),
-
-        JsonValue::String(s) => {
-            // Resolve potentially nested references
-            let mut visited = Vec::new();
-            let resolved = recursively_get_id(s, original_context, &mut visited)?;
-            let iri = resolve_compact_iri(&resolved, original_context, base_context, default_vocab);
-
-            Ok(ContextEntry {
-                id: Some(iri.clone()),
-                is_type_definition: iri == "@type",
-                ..Default::default()
-            })
-        }
-
-        JsonValue::Object(map) => {
-            let mut entry = ContextEntry::default();
-
-            for (k, v) in map {
-                match k.as_str() {
-                    "@id" => match v {
-                        JsonValue::String(s) => {
-                            entry.id = Some(resolve_compact_iri(
-                                s,
-                                original_context,
-                                base_context,
-                                default_vocab,
-                            ));
-                        }
-                        JsonValue::Null => entry.null_mapping = true,
-                        _ => {}
-                    },
-                    "@type" => {
-                        entry.type_ =
-                            parse_type_value(v, original_context, base_context, default_vocab)?;
-                    }
-                    "@reverse" => {
-                        if let JsonValue::String(s) = v {
-                            entry.reverse = Some(resolve_compact_iri(
-                                s,
-                                original_context,
-                                base_context,
-                                default_vocab,
-                            ));
-                        }
-                    }
-                    "@container" => {
-                        entry.container = Some(parse_container(v)?);
-                    }
-                    "@index" => {
-                        entry.index = v.as_str().map(str::to_string);
-                    }
-                    "@context" => {
-                        let nested = ParsedContext::parse_guarded(
-                            Some(&ParsedContext::new()),
-                            v,
-                            depth + 1,
-                        )?;
-                        entry.context = Some(Box::new(nested));
-                    }
-                    "@language" => {
-                        if v.is_null() {
-                            entry.language = Some(None); // Explicitly cleared
-                        } else {
-                            entry.language = Some(v.as_str().map(std::string::ToString::to_string));
-                        }
-                    }
-                    _ => {} // Ignore unknown keys
-                }
-            }
-
-            // If no @id but @type exists, infer @id from key
-            if entry.id.is_none() && entry.reverse.is_none() && !entry.null_mapping {
-                entry.id = Some(resolve_compact_iri(
-                    key,
-                    original_context,
-                    base_context,
-                    default_vocab,
-                ));
-            }
-
-            // Check if this defines @type
-            if entry.id.as_deref() == Some("@type") {
-                entry.is_type_definition = true;
-            }
-
-            Ok(entry)
-        }
-
-        _ => Err(JsonLdError::InvalidContext {
-            message: format!("Invalid context entry for key '{key}': {value:?}"),
         }),
     }
 }

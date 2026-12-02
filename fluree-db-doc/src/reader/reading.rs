@@ -148,7 +148,7 @@ pub fn read_answer(body: &str, frame: &Frame<'_>) -> Result<Reading> {
         facts: 0,
         new_entities: BTreeSet::new(),
         linked: BTreeSet::new(),
-        prefixes: prefixes_of(&raw_context),
+        prefixes: prefixes_of(ctx),
     };
     reading.index();
     Ok(reading)
@@ -436,29 +436,8 @@ fn split_node(
 
 /// The answer's prefixes: its context's namespaces, and `fluree:` for the
 /// commit metadata.
-fn prefixes_of(raw_context: &Value) -> BTreeMap<String, String> {
-    let absolute =
-        |s: &str| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("urn:");
-    let mut out = BTreeMap::new();
-    if let Some(ctx) = raw_context.as_object() {
-        for (k, v) in ctx {
-            if k.starts_with('@') {
-                continue;
-            }
-            let ns = match v {
-                Value::String(s) if absolute(s) => Some(s.clone()),
-                Value::Object(o) if o.get("@prefix") == Some(&Value::Bool(true)) => o
-                    .get("@id")
-                    .and_then(Value::as_str)
-                    .filter(|s| absolute(s))
-                    .map(str::to_string),
-                _ => None,
-            };
-            if let Some(ns) = ns {
-                out.insert(k.clone(), ns);
-            }
-        }
-    }
+fn prefixes_of(ctx: ParsedContext) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<_, _> = ctx.into_prefixes().collect();
     out.entry("fluree".into())
         .or_insert_with(|| FLUREE_NS.to_string());
     out

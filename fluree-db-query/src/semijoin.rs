@@ -240,6 +240,8 @@ impl SemijoinOperator {
                 any_solution(
                     Box::new(seed),
                     &self.inner_patterns,
+                    // Apart from the key-set build's slot 0.
+                    1,
                     self.stats.clone(),
                     &self.planning,
                     ctx,
@@ -381,13 +383,16 @@ impl SemijoinOperator {
             Some(batch) => Box::new(BatchSeedOperator::from_batch(batch)),
             None => Box::new(EmptyOperator::new()),
         };
-        let mut inner_op = build_where_operators_seeded(
-            Some(seed),
-            &self.inner_patterns,
-            self.stats.clone(),
-            Some(&self.key_vars),
-            &self.planning,
-        )?;
+        let mut inner_op = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(seed),
+                &self.inner_patterns,
+                self.stats.clone(),
+                Some(&self.key_vars),
+                &self.planning,
+            )?,
+            0,
+        );
 
         // Compute column indices for key vars within the inner operator's schema.
         let inner_schema = inner_op.schema().to_vec();
@@ -448,6 +453,9 @@ fn row_key(
 impl Operator for SemijoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

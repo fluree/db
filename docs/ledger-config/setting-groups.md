@@ -18,7 +18,7 @@ When no config graph is present (or a setting group is absent), the system defau
 | Retention | No property lifetimes — values expire only by their own or their transaction's TTL |
 | Query defaults | The default graph holds only its own triples (no union default graph) |
 | Indexing defaults | Named graphs placed automatically |
-| Override control | `f:OverrideAll` — any request can override any setting |
+| Override control | None named: requests may override reasoning and datalog settings; configured policy holds and SHACL `reject` cannot be softened ([details](override-control.md#when-a-group-names-no-override-control)) |
 
 An unconfigured ledger applies no validation and no reasoning. Policy is the one group where "unconfigured" is not the same as "open", because policy enforcement is switched on by the ledger's configuration *or* by the request:
 
@@ -42,7 +42,7 @@ Controls default policy enforcement behavior.
 | `f:defaultAllow` | boolean | `false` when unset | Allow (`true`) or deny (`false`) when no policy rule matches. Applies to requests with and without policy inputs |
 | `f:policySource` | `f:GraphRef` | (none) | Graph containing policy rules (`f:Allow`, `f:Modify`, etc.) |
 | `f:policyClass` | IRI or list | (none) | Default policy classes to apply |
-| `f:overrideControl` | IRI or object | `f:OverrideAll` | Override gating (see [Override control](override-control.md)) |
+| `f:overrideControl` | IRI or object | (none) | Override gating. With none named, the configured policy holds and a request option that would change it is refused (see [Override control](override-control.md#policy-fpolicydefaults)) |
 
 `f:policySource` is non-overridable — it can only be changed by writing to the config graph, not at query time. `f:defaultAllow` and `f:policyClass` are overridable (subject to override control).
 
@@ -105,7 +105,7 @@ Controls SHACL shape validation at transaction time.
 | `f:shapesSource` | `f:GraphRef` | (none) | Graph containing SHACL shapes |
 | `f:additionalDataSource` | `f:GraphRef` (repeatable) | (none) | Graph read with the graph being validated, as one graph, when its nodes are checked; see [Validating against other graphs](../guides/cookbook-shacl.md#validating-against-other-graphs) |
 | `f:validationMode` | IRI | `f:ValidationReject` | `f:ValidationReject` (reject invalid data) or `f:ValidationWarn` (log warning, allow) |
-| `f:overrideControl` | IRI or object | `f:OverrideAll` | Override gating |
+| `f:overrideControl` | IRI or object | (none) | Override gating. With none named, no request may soften `reject` |
 
 `f:shapesSource` and `f:additionalDataSource` are non-overridable: no request can change them. `f:shaclEnabled` and `f:validationMode` are overridable per graph. A per-graph `f:additionalDataSource` list replaces the ledger-wide list for that graph.
 
@@ -121,11 +121,12 @@ A ledger that holds shapes with no graph enabling them reports `shapes present; 
 
 `f:validationMode` can additionally be overridden per **transaction** via
 `opts.validationMode` (`"warn"` / `"reject"`): strengthening is always
-honored, softening only when `f:overrideControl` permits it for the
-request's verified identity. See
+honored, softening only when the group names an `f:overrideControl` that
+permits it for the request's verified identity; otherwise the transaction is
+refused with a 400. See
 [Override control](override-control.md#shacl-fshacldefaults).
 
-Inline shapes sent with a transaction (`opts.shapes`) are a request setting governed by `f:overrideControl`, not by `f:shaclEnabled`; see [Inline shapes](../guides/cookbook-shacl.md#inline-shapes-per-transaction).
+Inline shapes sent with a transaction (`opts.shapes`) are a request setting governed by `f:overrideControl`, not by `f:shaclEnabled`; a group that names none admits them, since they only add constraints. See [Inline shapes](../guides/cookbook-shacl.md#inline-shapes-per-transaction).
 
 ### Example
 
@@ -519,7 +520,7 @@ graph mostly queried on its own, keeps its own trees.
 
 Some settings are structurally tied to the ledger as a whole and are **not meaningful per-graph**. They live exclusively on `f:LedgerConfig` and are ignored if present on `f:GraphConfig`.
 
-Override control does not apply to ledger-scoped settings. `f:servingDefaults` changes only by writing to the config graph; `f:queryDefaults` sets what a query reads when the query does not say, and any request may say.
+Override control does not apply to ledger-scoped settings. `f:servingDefaults` changes only by writing to the config graph; `f:queryDefaults` sets what a query reads when the query does not say, and any request may say; `f:dataModel` is set when the ledger is created and never changes.
 
 ### `f:queryDefaults` — query defaults
 
@@ -565,6 +566,30 @@ GRAPH <urn:fluree:mydb:main#config> {
 The example above is the "bring your own compute" posture: consumers fetch index blocks and execute queries client-side (peer mode); the origin refuses to spend query compute.
 
 Serving gates bind **only the origin's serving surface** (transaction-role servers). A read-only peer or a consumer that mounts the ledger's blocks always queries its own copy freely — the posture travels with the config graph but is deliberately not enforced on replicas, since restricting what a holder of the full blocks does locally is not enforceable anyway. Peers negotiate the mode via the `serving` field on nameservice record responses (see [Query peers](../operations/query-peers.md)).
+
+### `f:dataModel` — data model
+
+How the ledger stores its data. Set by the ledger's first transaction and fixed for the life of the ledger and its branches.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `f:listStorage` | `f:CompactLists` (default), `f:RdfLists` | How lists are stored: compactly, as values of the property holding them ([How a list is stored](../concepts/lists.md#how-a-list-is-stored)), or as the `rdf:first` / `rdf:rest` triples RDF defines ([Ledgers of RDF lists](../concepts/lists.md#ledgers-of-rdf-lists)) |
+
+It is usually set when the ledger is created, with `fluree create mydb --lists rdf` or `{"lists": "rdf"}` on `POST /create`, which commit:
+
+```trig
+GRAPH <urn:fluree:mydb:main#config> {
+    <urn:fluree:mydb:main:config:ledger>    a f:LedgerConfig ;
+                                            f:dataModel <urn:fluree:mydb:main:config:dataModel> .
+    <urn:fluree:mydb:main:config:dataModel> f:listStorage f:RdfLists .
+}
+```
+
+- Only the ledger's first transaction sets it, and only when that transaction writes nothing but config. After that, a write that would change it is refused: setting it, retracting it, retracting the `f:LedgerConfig` that holds it, or a merge, rebase, revert, push, targeted removal or erasure that would do any of these. Restating it is accepted.
+- It belongs on the `f:LedgerConfig`, and takes no `f:overrideControl`. On an `f:GraphConfig` it is refused.
+- A field or value this release does not know, a second `f:listStorage` value, or an `f:dataModel` that is not a node is refused when written. A ledger that already holds one (a later release wrote it) can be read but not written: transactions, merges, rebases, reverts, pushes, imports and erasures are refused.
+
+Ledger info reports it as `dataModel.listStorage`: `compact`, `rdf`, or `unknown`. `fluree info` prints it as `Lists:`.
 
 > **Note:** `f:authzSource` (an identity/relationship graph used by policy evaluation) is planned as a ledger-scoped setting but is not yet implemented. When available, it will let the config graph specify which graph contains identity data (e.g., DID→role mappings) for policy resolution.
 

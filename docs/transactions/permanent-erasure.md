@@ -51,7 +51,9 @@ the four in more depth.
   remove them (see [Limits](#limits)).
 - **Some derived traces stay.** Transaction hashes, the body hashes a request that exposes signatures
   records, and the index's distinct-value statistics (HLL sketches) can still reflect the erased value.
-  None of them holds the value itself.
+  None of them holds the value itself. The index's exact statistics do hold values (a table of each
+  number's, date's or boolean's row count, and integer sums), and the purge leaves none that counts
+  an erased one.
 - **File storage only.** A single node, or a cluster whose members share file storage. Memory and S3
   storage cannot hold an erasure (see [Scope](#scope)).
 - **Only this node's storage is purged.** Backups, other clones, exports already made, and the memory
@@ -197,7 +199,13 @@ publishing an erasure wait for it, so the ledgers a pass purges stay those it fo
    events. Usually only the leaves that hold them are rewritten. The branch is rebuilt from the
    replacements instead when an erased value lives outside the leaves (a big number, vector, geometry,
    full-text value or triple term), or is a string, JSON value or duration in a ledger with triple
-   terms, which may spell it too. Full-text (BM25) and vector indexes over a holding branch that read
+   terms, which may spell it too. It is rebuilt too when an erased number, date, time or boolean
+   belongs to a property whose statistics a base segment of the index's statistics store keeps: a
+   segment keeps an entry's earlier copy, with its value counts and integer sum, until a compaction
+   rewrites it. On a ledger whose index keeps its class tables in the statistics store (past their
+   size budget), every erased type assertion (`rdf:type`) rebuilds the branch, even when the class
+   keeps other instances: those objects name the class, and a segment keeps an earlier copy of its
+   record. Full-text (BM25) and vector indexes over a holding branch that read
    an erased property (each request records the properties it erases when it is accepted) are rebuilt
    from scratch; one that reads none of them never held the value and keeps its index. A
    [reasoning index](../query/materialized-reasoning.md#erasure-and-removal) of a holding branch
@@ -208,8 +216,8 @@ publishing an erasure wait for it, so the ledgers a pass purges stay those it fo
    While one is being restored, the purge waits for the restore to finish or leave it dropped.
 2. **Grace.** The older indexes stay for 15 minutes (the index collector's minimum age), so queries
    reading them can finish. They are then released.
-3. **Scan.** Every holding branch's history, index, dictionaries and TTL schedules are checked for the
-   erased values. A value that a surviving occurrence still uses stays.
+3. **Scan.** Every holding branch's history, index, dictionaries, statistics store and TTL schedules
+   are checked for the erased values. A value that a surviving occurrence still uses stays.
 4. **Deletion.** TTL schedules holding an erased fact are rewritten. Next, the affected commits'
    transaction documents and superseded replacements are deleted whole. The scan then runs again, and
    last, the original commit files are deleted wherever they are stored. Each deletion is checked.
@@ -318,7 +326,8 @@ branch read as the erasure does:
 - they leave its index without a rebuild: leaf by leaf when they are only history there, and a value
   still current there as a retraction would remove it, its row and the index's statistics included,
   with no history left of it. A value outside the leaves (a big number, vector, geometry, full-text
-  value or triple term) is rebuilt from the replacements instead;
+  value or triple term) is rebuilt from the replacements instead, and so is any erased type assertion
+  in an index that keeps its class tables in the statistics store;
 - its full-text and vector indexes that read an erased property are rebuilt;
 - nothing is committed to it: a retraction would hold the value, and only a prover could erase it.
 

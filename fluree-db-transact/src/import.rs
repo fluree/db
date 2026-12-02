@@ -1207,7 +1207,7 @@ mod inner {
                 None,
             )),
             RawObject::Double(n) => Ok((
-                FlakeValue::Double(*n),
+                FlakeValue::double(*n),
                 infer_datatype(&FlakeValue::Double(*n)),
                 None,
             )),
@@ -1444,57 +1444,6 @@ mod inner {
         })
     }
 
-    /// Extract prefix→IRI mappings from a JSON-LD `@context` and register them
-    /// in the sink's namespace allocator via `on_prefix()`.
-    ///
-    /// JSON-LD `expand()` resolves `@context` prefixes internally, producing
-    /// fully-expanded IRIs that bypass the namespace trie. Pre-registering the
-    /// declared prefixes ensures:
-    /// - The trie has entries for the declared namespaces (optimal code allocation)
-    /// - `sid_for_iri()` hits the trie instead of the split heuristic
-    /// - Namespace codes match the intended prefix boundaries
-    ///
-    /// Handles both inline `@context` objects and arrays of contexts.
-    fn register_jsonld_prefixes(
-        doc: &serde_json::Value,
-        sink: &mut crate::import_sink::ImportSink,
-    ) {
-        use fluree_graph_ir::GraphSink;
-
-        fn visit_context(ctx: &serde_json::Value, sink: &mut crate::import_sink::ImportSink) {
-            match ctx {
-                serde_json::Value::Object(obj) => {
-                    for (key, val) in obj {
-                        // Skip JSON-LD keywords (@base, @language, @vocab, etc.)
-                        if key.starts_with('@') {
-                            continue;
-                        }
-                        // Simple string values are prefix → IRI mappings
-                        if let Some(iri) = val.as_str() {
-                            sink.on_prefix(key, iri);
-                        }
-                        // Object values with @id are also prefix → IRI mappings
-                        else if let Some(obj_val) = val.as_object() {
-                            if let Some(id) = obj_val.get("@id").and_then(|v| v.as_str()) {
-                                sink.on_prefix(key, id);
-                            }
-                        }
-                    }
-                }
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        visit_context(item, sink);
-                    }
-                }
-                _ => {} // String contexts (remote URLs) — can't extract prefixes
-            }
-        }
-
-        if let Some(ctx) = doc.get("@context") {
-            visit_context(ctx, sink);
-        }
-    }
-
     /// Parse a JSON-LD document into a `ParsedChunk` using a shared allocator.
     ///
     /// Analogous to [`parse_chunk`] (Turtle) but for JSON-LD input. Uses
@@ -1554,19 +1503,17 @@ mod inner {
             .map_err(|e| TransactError::Parse(format!("JSON parse error: {e}")))?;
         // A newline-delimited chunk's lines are read under the wrapper's
         // shared context, each as a document of its own.
-        let shared = match shape {
-            JsonLdChunk::Document => {
-                strip_top_level_graph_key(&mut doc, None)?;
-                None
-            }
+        let expand_error = |e| TransactError::Parse(format!("JSON-LD expand error: {e}"));
+        let root =
+            fluree_graph_json_ld::root_context_for_sink(&doc, &mut sink).map_err(expand_error)?;
+        match shape {
+            JsonLdChunk::Document => strip_top_level_graph_key(&mut doc, None)?,
             JsonLdChunk::Lines => {
-                let shared = crate::parse::edge_annotations::top_level_context(&doc)?;
                 for line in ndjson_lines_mut(&mut doc)? {
-                    strip_top_level_graph_key(line, Some(&shared))?;
+                    strip_top_level_graph_key(line, Some(&root))?;
                 }
-                Some(shared)
             }
-        };
+        }
 
         // Every expansion below is the file as written: reserved predicates
         // are refused in it, by the IRIs the expander resolves, and then its
@@ -1607,31 +1554,21 @@ mod inner {
                 None => Ok(()),
             }
         };
-        let expand_error = |e| TransactError::Parse(format!("JSON-LD expand error: {e}"));
-
-        // Register @context prefix→IRI mappings in the namespace trie BEFORE
-        // expansion. JSON-LD expand() resolves prefixes internally, but the
-        // resulting fully-expanded IRIs bypass the trie. Without pre-registration,
-        // every IRI falls through to the split heuristic, potentially allocating
-        // more namespace codes than necessary and losing alignment with the
-        // declared prefixes.
-        register_jsonld_prefixes(&doc, &mut sink);
-
-        match &shared {
-            None => {
-                let mut expanded = fluree_graph_json_ld::expand(&doc).map_err(expand_error)?;
+        match shape {
+            JsonLdChunk::Document => {
+                let mut expanded =
+                    fluree_graph_json_ld::expand_with_root_context(&doc, &root, false)
+                        .map_err(expand_error)?;
                 after_expansion(&mut expanded)?;
                 write_jsonld_document(
                     &expanded,
                     &mut sink,
-                    || {
-                        crate::parse::edge_annotations::top_level_context(&doc)
-                            .map(std::borrow::Cow::Owned)
-                    },
+                    || Ok(std::borrow::Cow::Borrowed(&root)),
                     ledger_id,
                 )?;
             }
-            Some(shared) => {
+            JsonLdChunk::Lines => {
+                let shared = &root;
                 // Most lines read the same whether the chunk expands as one
                 // envelope or line by line: those with no `@context` of their
                 // own that are not envelopes. They expand together and are
@@ -1639,7 +1576,9 @@ mod inner {
                 // chunk. Any other line expands, and resolves its graph
                 // names, as the document it is.
                 let lines = ndjson_lines(&doc)?;
-                let mut expanded = fluree_graph_json_ld::expand(&doc).map_err(expand_error)?;
+                let mut expanded =
+                    fluree_graph_json_ld::expand_with_root_context(&doc, shared, false)
+                        .map_err(expand_error)?;
                 after_expansion(&mut expanded)?;
                 let serde_json::Value::Array(expanded) = expanded else {
                     return Err(not_an_ndjson_chunk());

@@ -266,6 +266,8 @@ async fn json_typed_term_values_round_trip_through_where() {
         "doc": {"@id": "ex:doc", "@type": "@json"}
     });
     let values = [
+        json!(null),
+        json!("null"),
         json!("hello"),
         json!("5"),
         json!("{\"a\":1}"),
@@ -277,11 +279,12 @@ async fn json_typed_term_values_round_trip_through_where() {
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree.create_ledger("mydb").await.unwrap();
-    let graph: Vec<_> = values
+    let mut graph: Vec<_> = values
         .iter()
         .enumerate()
         .map(|(i, v)| json!({"@id": format!("ex:s{i}"), "doc": v}))
         .collect();
+    graph.push(json!({"@id": "ex:missing", "ex:marker": true}));
     let ledger = fluree
         .insert(ledger, &json!({"@context": coerced, "@graph": graph}))
         .await
@@ -297,6 +300,23 @@ async fn json_typed_term_values_round_trip_through_where() {
         let result = support::query_jsonld(&fluree, &ledger, &q).await.unwrap();
         let rows = result.to_jsonld(&ledger.snapshot).unwrap();
         assert_eq!(rows, json!([[format!("ex:s{i}"), value]]), "{value}");
+    }
+
+    for datatype in ["@json", fluree_vocab::rdf::JSON] {
+        let literal = json!({"@value": null, "@type": datatype});
+        let pattern = json!({"@id": "?s", "ex:doc": literal});
+        assert_eq!(
+            jsonld_subjects(&fluree, &ledger, &pattern).await,
+            json!(["ex:s0"])
+        );
+        let q = json!({"@context": coerced, "select": "?s",
+            "values": ["?v", [literal]], "where": {"@id": "?s", "doc": "?v"}});
+        assert_eq!(
+            support::query_jsonld_formatted(&fluree, &ledger, &q)
+                .await
+                .unwrap(),
+            json!(["ex:s0"])
+        );
     }
 }
 

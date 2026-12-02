@@ -417,6 +417,7 @@ mod tests {
             prev_index: None,
             garbage: None,
             sketch_ref: None,
+            stats_store: None,
             has_annotations: false,
             legacy_annotation_arena: None,
             term_dict: None,
@@ -427,6 +428,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 

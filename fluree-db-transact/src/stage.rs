@@ -22,7 +22,9 @@ use crate::ir::{
 use crate::namespace::NamespaceRegistry;
 use fluree_db_binary_index::{BinaryIndexStore, HeadGraphNames};
 use fluree_db_core::graph_registry::{DEFAULT_GRAPH_ID, FIRST_USER_GRAPH_ID, TXN_META_GRAPH_ID};
+use fluree_db_core::ledger_config::ListStorage;
 use fluree_db_core::tracking::schedule::TXN_BASELINE_MICRO_FUEL;
+use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::OverlayProvider;
 use fluree_db_core::Tracker;
 use fluree_db_core::{
@@ -287,6 +289,12 @@ pub struct StageOptions<'a> {
     ///
     /// The normal `stage()` path builds this internally from `txn.write_graphs`.
     pub graph_ids: Option<&'a HashMap<Sid, GraphId>>,
+
+    /// How the ledger stores lists, read from its config before the
+    /// transaction. Under [`ListStorage::Rdf`] a list is written as the
+    /// `rdf:first`/`rdf:rest` cells it denotes, a chain written out is stored
+    /// as written, and a `DELETE WHERE` collection matches stored cells.
+    pub list_storage: ListStorage,
 }
 
 impl<'a> StageOptions<'a> {
@@ -316,6 +324,12 @@ impl<'a> StageOptions<'a> {
     /// Set the graph routing map for named-graph flakes
     pub fn with_graph_ids(mut self, graph_ids: &'a HashMap<Sid, GraphId>) -> Self {
         self.graph_ids = Some(graph_ids);
+        self
+    }
+
+    /// Set how the ledger stores lists
+    pub fn with_list_storage(mut self, list_storage: ListStorage) -> Self {
+        self.list_storage = list_storage;
         self
     }
 }
@@ -413,16 +427,6 @@ pub async fn stage_with_graph_delta(
     async move {
         tracing::info!("starting transaction staging");
 
-        // An upsert replaces a property's values, which read as RDF include
-        // its lists' owner edges: a change to the lists' structure.
-        if txn.opts.rdf_lists == Some(true) && txn.txn_type == TxnType::Upsert {
-            return Err(TransactError::UnsupportedFeature(
-                "rdf-lists does not apply to an upsert, which replaces the values of a \
-                 property and so the lists it holds; edit a list through its cells in an update"
-                    .to_string(),
-            ));
-        }
-
         // 1. Check backpressure - reject early if novelty is at max
         if let Some(config) = options.index_config {
             if ledger.at_max_novelty(config) {
@@ -468,9 +472,22 @@ pub async fn stage_with_graph_delta(
             .unwrap_or_else(generate_txn_id);
 
         // A write can state a list as a chain of the blank nodes it mints,
-        // which is stored as the list it spells (`crate::list_edits`).
-        let mut list_edits = crate::list_edits::ListEdits::writes_chain(&txn.insert_templates)
-            .then(|| crate::list_edits::ListEdits::new(&txn_id));
+        // which a ledger of compact lists stores as the list it spells
+        // (`crate::list_edits`); one of RDF lists stores it as written.
+        let compact_lists = options.list_storage == ListStorage::Compact;
+        // A `@list` in a delete names a compact list by its members; RDF
+        // lists are deleted by their cells, which it does not name.
+        if !compact_lists && txn.delete_templates.iter().any(|t| t.list_index.is_some()) {
+            return Err(TransactError::Parse(
+                "a @list in a delete names a list as a ledger of compact lists stores it; this \
+                 ledger stores RDF lists, so delete a list's cells: match them in a where, or \
+                 use a SPARQL DELETE WHERE collection"
+                    .to_string(),
+            ));
+        }
+        let mut list_edits = (compact_lists
+            && crate::list_edits::ListEdits::writes_chain(&txn.insert_templates))
+        .then(|| crate::list_edits::ListEdits::new(&txn_id));
         let pure_retract = pure_delete && list_edits.is_none();
 
         // Every graph the update writes, fixed or bound per solution, resolves
@@ -592,6 +609,7 @@ pub async fn stage_with_graph_delta(
                 &mut acc,
                 options.policy_ctx,
                 list_edits.as_mut(),
+                compact_lists,
             )
             .await?;
             let span = tracing::Span::current();
@@ -643,31 +661,27 @@ pub async fn stage_with_graph_delta(
         // release the table's borrow of the ledger.
         let mut lists = generator.take_lists();
         drop(generator);
+        // A ledger of RDF lists stores each list as the cells it denotes.
+        if !compact_lists {
+            acc.push_assertions(
+                std::mem::take(&mut lists)
+                    .into_iter()
+                    .flat_map(crate::lists::PendingList::into_chain),
+            );
+        }
 
         if let Some(edits) = list_edits.take() {
             let routing = &reverse_graph;
-            let stored = edits.store(&ledger, |f| resolve_flake_graph_id(f, routing), new_t)?;
+            let stored = edits.store(
+                &ledger,
+                |f| resolve_flake_graph_id(f, routing),
+                new_t,
+                lists,
+            )?;
             acc.push_assertions(stored.assertions);
-            lists.extend(stored.lists);
+            lists = stored.lists;
         }
 
-        // The cells the templates edit, against the lists the WHERE read
-        // (`crate::cell_edits`).
-        let mut cell_members = Vec::new();
-        if let Some(cells) = stream_stats.cells.take() {
-            cells.check_lists(&lists)?;
-            let writes = cells.resolve(new_t)?;
-            if !writes.retractions.is_empty() {
-                acc.push_retractions(writes.retractions);
-            }
-            if !writes.assertions.is_empty() {
-                cell_members.clone_from(&writes.assertions);
-                acc.push_assertions(writes.assertions);
-            }
-            if options.policy_ctx.is_some_and(|p| !p.wrapper().is_root()) {
-                stream_stats.unmatched_intents.extend(writes.unmatched);
-            }
-        }
         if let Some(lists) = stream_stats.matched_lists.take() {
             acc.push_retractions(lists.resolve(new_t));
         }
@@ -711,17 +725,11 @@ pub async fn stage_with_graph_delta(
         // The asserted lists, each compact or a chain (see `crate::lists`).
         // Decided once every retraction is in and before any cancels: list
         // members an upsert or sync restates are retracted here, so the list
-        // stays compact and cancels to nothing. A cell's new member is in its
-        // list, so a new list takes an id past it.
+        // stays compact and cancels to nothing.
         if !lists.is_empty() {
-            let stored = crate::lists::store_lists(
-                &ledger,
-                lists,
-                &list_txn_id,
-                |fact| acc.retracts(fact),
-                &cell_members,
-            )
-            .await?;
+            let stored =
+                crate::lists::store_lists(&ledger, lists, &list_txn_id, |fact| acc.retracts(fact))
+                    .await?;
             acc.push_assertions(stored);
         }
 
@@ -864,12 +872,19 @@ pub async fn stage_with_graph_delta(
             flakes.extend(extras);
         }
 
+        // A nested list a delete takes values from keeps its other lists: the
+        // leaf after each run of deleted leaves is restated in its new shape.
+        // The repair changes no value, only the shape of a leaf the delete
+        // moved, so modify policy does not judge it: whether a permitted
+        // delete commits must not depend on a value the identity can't see.
+        let repairs = crate::lists::repair_trees(&ledger, &flakes, new_t).await?;
+
         // Charge 1 micro-fuel per staged flake. Matches query-side scan fuel,
         // which also charges per flake without filtering schema flakes.
         // Fuel exhaustion returns an error so transactions exceeding fuel
         // limits fail before policy enforcement runs.
         if let Some(tracker) = options.tracker {
-            tracker.consume_fuel(flakes.len() as u64)?;
+            tracker.consume_fuel((flakes.len() + repairs.len()) as u64)?;
         }
 
         // Enforce modify policies (if policy context provided and not root).
@@ -904,6 +919,7 @@ pub async fn stage_with_graph_delta(
                 .await?;
             }
         }
+        flakes.extend(repairs);
 
         let total_flakes = flakes.len();
         let assertions = flakes.iter().filter(|f| f.op).count();
@@ -1279,6 +1295,53 @@ fn resolve_named_graph(
         .assigned_graph_id(iri)
         .filter(|g_id| !registry.is_dropped(*g_id))
         .map(|g_id| (g_id, ns_registry.sid_for_iri(iri)))
+}
+
+/// The graphs `op` drops on `ledger` (DROP's targets, MOVE's source),
+/// resolved as staging resolves them, for a caller that reads their class
+/// tables before taking the write lock
+/// ([`fluree_db_core::LedgerSnapshot::read_class_tables`]). Staging resolves
+/// them again and decides; a graph it refuses to drop is only read early.
+pub fn graphs_dropped_by(ledger: &LedgerState, op: &GraphMgmtOp) -> Vec<GraphId> {
+    let binary_store = ledger_binary_store(ledger);
+    let graph_names = HeadGraphNames::new(&ledger.snapshot.graph_registry, binary_store.as_deref());
+    let this_ledger = TargetLedger::new(&ledger.snapshot.ledger_id, &graph_names);
+    let registry = &ledger.snapshot.graph_registry;
+    let named = |iri: &str| {
+        let iri = this_ledger
+            .graph_management_iri(iri)
+            .unwrap_or_else(|| iri.to_string());
+        registry
+            .assigned_graph_id(&iri)
+            .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id))
+    };
+    match op {
+        GraphMgmtOp::Drop { target, .. } => match target {
+            GraphTarget::Default => vec![0],
+            GraphTarget::Graph(iri) => named(iri).into_iter().collect(),
+            GraphTarget::Named | GraphTarget::All => {
+                let user = registry
+                    .iter_entries()
+                    .map(|(g_id, _)| g_id)
+                    .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id));
+                matches!(target, GraphTarget::All)
+                    .then_some(0)
+                    .into_iter()
+                    .chain(user)
+                    .collect()
+            }
+        },
+        GraphMgmtOp::Transfer {
+            from,
+            to,
+            drop_src: true,
+            ..
+        } if from != to => match from {
+            GraphSel::Default => vec![0],
+            GraphSel::Graph(iri) => named(iri).into_iter().collect(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The refusal a policed (non-root) identity gets for an operation that
@@ -1709,8 +1772,7 @@ async fn stage_graph_mgmt(
                             })
                             .collect();
                         kept.extend(
-                            crate::lists::store_lists(&ledger, lists, &txn_id, |_| false, &[])
-                                .await?,
+                            crate::lists::store_lists(&ledger, lists, &txn_id, |_| false).await?,
                         );
                         rehomed = kept;
                     }
@@ -1811,7 +1873,7 @@ async fn stage_graph_mgmt(
         // graphs held.
         let mut ledger = ledger;
         if !drops.is_empty() {
-            ledger.apply_graph_drops(&drops, new_t);
+            ledger.apply_graph_drops(&drops, new_t).await;
             crate::staged_dicts::hide_dropped_graphs(&mut ledger);
         }
         Ok((
@@ -2444,10 +2506,8 @@ struct WhereStreamStats {
     /// DELETE intents that named no stored fact, as instantiated. Collected
     /// only under a non-root policy, for the modify-policy check.
     unmatched_intents: Vec<Flake>,
-    /// The list cells the templates edit, when the WHERE reads lists as RDF.
-    cells: Option<crate::cell_edits::CellEdits>,
     /// The lists a DELETE WHERE's collections matched.
-    matched_lists: Option<crate::cell_edits::MatchedLists>,
+    matched_lists: Option<crate::matched_lists::MatchedLists>,
     /// The edges only a Cypher relationship's DELETE retracts, by edge, with
     /// the relationship variables that named it (see
     /// [`RelationshipEdges`]). Empty unless the transaction carries
@@ -2559,6 +2619,7 @@ async fn stream_where_into_accumulator(
     acc: &mut FlakeAccumulator<'_>,
     view_policy: Option<&PolicyContext>,
     mut list_edits: Option<&mut crate::list_edits::ListEdits>,
+    compact_lists: bool,
 ) -> Result<WhereStreamStats> {
     // Lower transaction WHERE clause to query patterns.
     //
@@ -2901,26 +2962,11 @@ async fn stream_where_into_accumulator(
             }
         });
     }
-    // Under `rdf-lists` the WHERE reads every list as RDF, an owner edge to
-    // a chain of cells, and the templates' edits to those cells are held
-    // (`crate::cell_edits`).
-    let mut cells = None;
-    if txn.opts.rdf_lists == Some(true) {
-        crate::cell_edits::refuse_deleted_lists(&txn.delete_templates)?;
-        if let Some(view) =
-            fluree_db_query::list_view::view_for(base_db.snapshot, base_db.overlay, None)?
-        {
-            query_patterns =
-                fluree_db_query::list_view::rewrite_patterns(query_patterns, &view, &|iri| {
-                    ledger.snapshot.encode_iri(iri)
-                });
-            cells = Some(crate::cell_edits::CellEdits::new(view));
-        }
-    }
-    // A DELETE WHERE's collections alone read lists as RDF, and the lists
-    // they match are deleted whole (`crate::cell_edits::MatchedLists`).
+    // A DELETE WHERE's collections alone read compact lists as RDF, and the
+    // lists they match are deleted whole (`crate::matched_lists::MatchedLists`).
+    // A ledger of RDF lists stores the cells they match.
     let mut matched_lists = None;
-    if !txn.collection_cells.is_empty() {
+    if compact_lists && !txn.collection_cells.is_empty() {
         if let Some(view) =
             fluree_db_query::list_view::view_for(base_db.snapshot, base_db.overlay, None)?
         {
@@ -2930,7 +2976,7 @@ async fn stream_where_into_accumulator(
                 &view,
                 &|iri| ledger.snapshot.encode_iri(iri),
             );
-            matched_lists = Some(crate::cell_edits::MatchedLists::new(view));
+            matched_lists = Some(crate::matched_lists::MatchedLists::new(view));
         }
     }
 
@@ -2978,9 +3024,6 @@ async fn stream_where_into_accumulator(
         );
     }
     let mut resolver = DeleteResolver::new(ledger, list_free);
-    if txn.opts.rdf_lists == Some(true) {
-        resolver = resolver.reading_lists_as_rdf();
-    }
     let mut resolve_stats = ResolveStats::default();
     // Under a non-root policy, intents that name no stored fact still go to
     // the modify-policy check (see `stage_with_graph_delta`).
@@ -3045,13 +3088,6 @@ async fn stream_where_into_accumulator(
                 fixed_graph_iris,
                 reverse_graph,
             )?;
-            let intents = match cells.as_mut() {
-                Some(cells) => {
-                    let routing: &HashMap<Sid, GraphId> = reverse_graph;
-                    cells.take_deletes(intents, |f| resolve_flake_graph_id(f, routing))?
-                }
-                None => intents,
-            };
             match matched_lists.as_mut() {
                 Some(lists) => lists.take_deletes(intents),
                 None => intents,
@@ -3088,10 +3124,6 @@ async fn stream_where_into_accumulator(
                     fixed_graph_iris,
                     reverse_graph,
                 )?;
-                if let Some(cells) = cells.as_mut() {
-                    let routing: &HashMap<Sid, GraphId> = reverse_graph;
-                    a = cells.take_inserts(a, |f| resolve_flake_graph_id(f, routing))?;
-                }
                 if let Some(edits) = list_edits.as_deref_mut() {
                     a = edits.divert_assertions(a);
                 }
@@ -3121,7 +3153,6 @@ async fn stream_where_into_accumulator(
         retraction_count,
         assertion_count,
         unmatched_intents,
-        cells,
         matched_lists,
         relationship_edges: relationship_edges
             .map(RelationshipEdges::finish)
@@ -3373,9 +3404,17 @@ fn inline_values_to_pattern(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|term| match term {
-                    TemplateTerm::Sid(sid) => Ok(Binding::sid(in_ledger_encoding(sid))),
-                    other => template_term_to_binding(other),
+                .map(|cell| match (&cell.term, &cell.dtc) {
+                    (TemplateTerm::Sid(sid), _) => Ok(Binding::sid(in_ledger_encoding(sid))),
+                    // The language or datatype the value object named, which
+                    // the value alone does not carry.
+                    (TemplateTerm::Value(val), Some(DatatypeConstraint::LangTag(tag))) => {
+                        Ok(Binding::lit_lang(val.clone(), tag.clone()))
+                    }
+                    (TemplateTerm::Value(val), Some(DatatypeConstraint::Explicit(dt))) => {
+                        Ok(Binding::lit(val.clone(), in_ledger_encoding(dt)))
+                    }
+                    (other, _) => template_term_to_binding(other),
                 })
                 .collect()
         })
@@ -4475,12 +4514,12 @@ mod tests {
             vec![s_var, name_var],
             vec![
                 vec![
-                    TemplateTerm::Sid(Sid::new(1, "ex:alice")),
-                    TemplateTerm::Value(FlakeValue::String("Alice".to_string())),
+                    TemplateTerm::Sid(Sid::new(1, "ex:alice")).into(),
+                    TemplateTerm::Value(FlakeValue::String("Alice".to_string())).into(),
                 ],
                 vec![
-                    TemplateTerm::Sid(Sid::new(1, "ex:bob")),
-                    TemplateTerm::Value(FlakeValue::String("Bob".to_string())),
+                    TemplateTerm::Sid(Sid::new(1, "ex:bob")).into(),
+                    TemplateTerm::Value(FlakeValue::String("Bob".to_string())).into(),
                 ],
             ],
         );
@@ -4599,7 +4638,7 @@ mod tests {
 
         let values = InlineValues::new(
             vec![s_var],
-            vec![vec![TemplateTerm::Sid(schema_alice.clone())]],
+            vec![vec![TemplateTerm::Sid(schema_alice.clone()).into()]],
         );
 
         // WHERE pattern uses UnresolvedPattern with string variable names

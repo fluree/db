@@ -101,6 +101,13 @@ Watermarks are **strict monotonic** per concern. This ensures:
 - **Update rule**: Strict monotonic (`new_t > current_t`).
 - **Admin reindex**: allow idempotent overwrite at the same `t` (`new_t >= current_t`) when rebuilding an index to the same watermark with a new address.
 
+### index_seq (Index head revision)
+
+- **Value**: The revision of the branch's index head. It rises with every change of the head: a publish, a replacement at the same `t`, a compare-and-set, a reset, a cleared head. It may also rise on a write that leaves the head as it was.
+- **Rationale**: `index_t` cannot order a branch's index heads. A replacement repeats it, and a reset lowers it. A reader orders two heads by revision when both carry one and the revisions differ, and by `index_t` otherwise.
+- **Storage**: DynamoDB keeps it as `index_seq` on the index item, added to atomically. The file layout counts in the index file's `f:indexSeq`, and once that file has counted a change, it holds the record's index head. The Raft nameservice uses the log index of the command that last changed the head.
+- **Absent**: `0`, for a head no writer counted (a v4 record, or a server that does not send it). Such a head is ordered by `index_t`.
+
 ### status_v (Status Watermark)
 
 - **Value**: Atomic incrementing integer
@@ -616,6 +623,7 @@ Ledger records are represented as multiple items under the same `pk`:
   "sk": "index",
   "schema": 2,
   "index_t": 42,
+  "index_seq": 7,
   "index": {
     "default": { "id": "bafybeig...indexDefaultT42", "t": 42, "rev": 0 }
   }
@@ -865,6 +873,7 @@ Field names differ from the DynamoDB layout, but the **semantics match**:
 - logical `commit.id` is stored as `f:ledgerCommit.@id` (a CID string)
 - logical `index_t` is stored as `f:ledgerIndex.f:t` (or `f:indexT` for graph source index files)
 - logical `index.id` is stored as `f:ledgerIndex.@id` (a CID string, or `f:indexId` for graph source index files)
+- logical `index_seq` is stored as `f:indexSeq` on the index file; once it is non-zero, the index file holds the record's index head whatever the head file's `f:ledgerIndex`
 
 ### Layout Options
 
@@ -946,7 +955,8 @@ Each file contains JSON matching the concern's payload plus metadata:
 ```json
 {
   "@context": { "f": "https://ns.flur.ee/db#" },
-  "f:ledgerIndex": { "@id": "bafybeig...indexRootT42", "f:t": 42 }
+  "f:ledgerIndex": { "@id": "bafybeig...indexRootT42", "f:t": 42 },
+  "f:indexSeq": 7
 }
 ```
 

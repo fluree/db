@@ -373,7 +373,6 @@ fn parse_query_body(
         // just `includeSystemFacts`; extend here as more land.
         query.options.include_system_facts = options::parse_include_system_facts(obj);
         query.options.union_default_graph = options::parse_union_default_graph(obj)?;
-        query.options.rdf_lists = options::parse_rdf_lists(obj)?;
         return Ok((query, SelectMode::Ask));
     }
 
@@ -679,6 +678,7 @@ fn parse_construct_query(
     )?;
 
     // Parse template into patterns
+    let mut blank_nodes = Vec::new();
     let template_patterns = match construct_val {
         JsonValue::Bool(true) => {
             // Shorthand: use the WHERE clause's triples (and their edge
@@ -696,8 +696,17 @@ fn parse_construct_query(
             ));
         }
         JsonValue::Object(_) | JsonValue::Array(_) => {
-            // Explicit template: parse separately
-            parse_construct_template(construct_val, ctx)?
+            // Explicit template: parse separately, continuing the WHERE's
+            // counters so a template node without an `@id` gets a variable
+            // of its own rather than the name of a WHERE node.
+            let (subjects, nested) = (*subject_counter, *nested_counter);
+            let patterns =
+                parse_construct_template(construct_val, ctx, subject_counter, nested_counter)?;
+            blank_nodes = (subjects..*subject_counter)
+                .map(|k| Arc::from(format!("?__s{k}")))
+                .chain((nested..*nested_counter).map(|k| Arc::from(format!("?__n{k}"))))
+                .collect();
+            patterns
         }
         _ => {
             return Err(ParseError::InvalidConstruct(
@@ -706,7 +715,9 @@ fn parse_construct_query(
         }
     };
 
-    query.construct_template = Some(ast::UnresolvedConstructTemplate::new(template_patterns));
+    let mut template = ast::UnresolvedConstructTemplate::new(template_patterns);
+    template.blank_nodes = blank_nodes;
+    query.construct_template = Some(template);
 
     parse_top_level_values(obj, ctx, &mut query)?;
 
@@ -775,18 +786,18 @@ fn body_dataset_names(obj: &serde_json::Map<String, JsonValue>) -> HashSet<Strin
 fn parse_construct_template(
     template: &JsonValue,
     ctx: &JsonLdParseCtx,
+    subject_counter: &mut u32,
+    nested_counter: &mut u32,
 ) -> Result<Vec<UnresolvedPattern>> {
-    let mut subject_counter = 0u32;
-    let mut nested_counter = 0u32;
     match template {
         JsonValue::Object(_) => parse_construct_items(
             std::slice::from_ref(template),
             ctx,
-            &mut subject_counter,
-            &mut nested_counter,
+            subject_counter,
+            nested_counter,
         ),
         JsonValue::Array(items) => {
-            parse_construct_items(items, ctx, &mut subject_counter, &mut nested_counter)
+            parse_construct_items(items, ctx, subject_counter, nested_counter)
         }
         _ => Err(ParseError::InvalidConstruct(
             "construct template must be an object or array".to_string(),
@@ -2168,6 +2179,30 @@ mod tests {
             "{:?}",
             pattern.dtc
         );
+    }
+
+    #[test]
+    fn context_direction_in_where_constrains_only_literal_strings() {
+        let context = json!({"@vocab":"http://ex/","@language":"ar","@direction":"rtl",
+            "clear":{"@id":"http://ex/clear","@direction":null},
+            "other":{"@id":"http://ex/other","@direction":"ltr"}});
+        for (key, value, expected) in [
+            ("p", json!("x"), Some("ar--rtl")),
+            ("other", json!("x"), Some("ar--ltr")),
+            ("clear", json!("x"), Some("ar")),
+            ("p", json!("?v"), None),
+            ("p", json!(1), None),
+            ("p", json!({"@value":"x","@language":"de"}), Some("de")),
+        ] {
+            let query =
+                json!({"@context":context,"select":["?s"],"where":{"@id":"?s",(key):value}});
+            let (ast, _) = parse_query_ast(&query, None).unwrap();
+            let actual = triple(&ast.patterns[0]).dtc.as_ref().map(|dtc| match dtc {
+                fluree_vocab::UnresolvedDatatypeConstraint::LangTag(tag) => tag.as_ref(),
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(actual, expected, "{query}");
+        }
     }
 
     #[test]

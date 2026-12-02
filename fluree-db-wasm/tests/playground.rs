@@ -61,7 +61,7 @@ const PEOPLE: &str = r#"{
 async fn create_insert_sparql_select_roundtrip() {
     let pg = Playground::new(None);
 
-    let info = parse_str(pg.create_ledger("smoke".into()).await.unwrap());
+    let info = parse_str(pg.create_ledger("smoke".into(), None).await.unwrap());
     assert_eq!(info["id"], "smoke:main", "ledger id is branch-normalized");
     assert_eq!(info["t"], 0, "fresh ledger starts at t=0");
 
@@ -113,7 +113,7 @@ async fn create_insert_sparql_select_roundtrip() {
 #[wasm_bindgen_test]
 async fn jsonld_query_update_and_snapshot_isolation() {
     let pg = Playground::new(None);
-    pg.create_ledger("jl".into()).await.unwrap();
+    pg.create_ledger("jl".into(), None).await.unwrap();
     pg.insert("jl".into(), PEOPLE.into()).await.unwrap();
 
     let q = r#"{
@@ -157,11 +157,27 @@ async fn jsonld_query_update_and_snapshot_isolation() {
 }
 
 #[wasm_bindgen_test]
+async fn a_ledger_of_rdf_lists_records_its_list_storage() {
+    let pg = Playground::new(None);
+    let info = parse_str(
+        pg.create_ledger("rdf-lists".into(), Some("rdf".into()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(info["t"], 1, "the list storage is its first transaction");
+    let refused = pg
+        .create_ledger("shared-lists".into(), Some("shared".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err_status(&refused), 400.0);
+}
+
+#[wasm_bindgen_test]
 async fn errors_carry_codes() {
     let pg = Playground::new(None);
-    pg.create_ledger("errs".into()).await.unwrap();
+    pg.create_ledger("errs".into(), None).await.unwrap();
 
-    let dup = pg.create_ledger("errs".into()).await.unwrap_err();
+    let dup = pg.create_ledger("errs".into(), None).await.unwrap_err();
     assert_eq!(err_status(&dup), 409.0, "conflict carries its HTTP status");
     assert_eq!(err_code(dup), "conflict");
 
@@ -210,7 +226,7 @@ async fn memory_budget_rejects_oversized_query_typed() {
     // without tripping — so this pins the typed-rejection contract, not any
     // particular operator's accounting completeness.
     let pg = Playground::new(Some(65536.0));
-    pg.create_ledger("mem".into()).await.unwrap();
+    pg.create_ledger("mem".into(), None).await.unwrap();
 
     let mut graph = Vec::new();
     for i in 0..64 {
@@ -257,7 +273,7 @@ async fn memory_budget_rejects_oversized_query_typed() {
 #[wasm_bindgen_test]
 async fn transact_pregate_rejects_oversized_body() {
     let pg = Playground::new(Some(65536.0));
-    pg.create_ledger("gate".into()).await.unwrap();
+    pg.create_ledger("gate".into(), None).await.unwrap();
 
     let big = format!(
         r#"{{"@context": {{"ex": "http://example.org/ns/"}}, "@id": "ex:big", "ex:blob": "{}"}}"#,
@@ -282,7 +298,7 @@ async fn transact_pregate_rejects_oversized_body() {
 #[wasm_bindgen_test]
 async fn upsert_and_sparql_update() {
     let pg = Playground::new(None);
-    pg.create_ledger("mut".into()).await.unwrap();
+    pg.create_ledger("mut".into(), None).await.unwrap();
     pg.insert("mut".into(), PEOPLE.into()).await.unwrap();
 
     let up = r#"{
@@ -382,7 +398,7 @@ async fn live_subscription_primes_and_tracks_commits() {
     }
 
     let pg = Playground::new(None);
-    pg.create_ledger("live".into()).await.unwrap();
+    pg.create_ledger("live".into(), None).await.unwrap();
 
     let outcomes: Outcomes = Rc::new(RefCell::new(Vec::new()));
     {
@@ -451,7 +467,7 @@ async fn live_subscription_primes_and_tracks_commits() {
     }
 
     // An unrelated ledger's commit never cycles this ledger.
-    pg.create_ledger("other".into()).await.unwrap();
+    pg.create_ledger("other".into(), None).await.unwrap();
     pg.insert("other".into(), PEOPLE.into()).await.unwrap();
     wait_for(&outcomes, "other:main", 1).await;
     assert_eq!(

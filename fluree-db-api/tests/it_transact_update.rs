@@ -74,6 +74,113 @@ async fn query_names(fluree: &fluree_db_api::Fluree, ledger: &LedgerState) -> Ve
 }
 
 #[tokio::test]
+async fn update_rejects_top_level_limit_before_deleting_any_matches() {
+    let ledger_id = "it/update-limit:main";
+    let (fluree, db) = seed_users(ledger_id).await;
+    let pattern = json!({"@id": "?s", "schema:name": "?name"});
+    let mut update = json!({
+        "ledger": ledger_id,
+        "@context": ctx_ex_schema(),
+        "where": pattern,
+        "delete": pattern,
+        "limit": 1
+    });
+    let err = fluree.update_with_ledger(&update).await.unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    assert!(err.to_string().contains("\"limit\""), "{err}");
+
+    let current = fluree.ledger(ledger_id).await.unwrap();
+    assert_eq!(current.t(), db.t());
+    assert_eq!(
+        query_names(&fluree, &current).await,
+        ["Alice", "Bob", "Jane"]
+    );
+
+    update.as_object_mut().unwrap().remove("limit");
+    update["where"] = json!([["query", {
+        "@context": ctx_ex_schema(),
+        "select": ["?s", "?name"], "where": pattern, "orderBy": "?name", "limit": 1
+    }]]);
+    let result = fluree.update_with_ledger(&update).await.unwrap();
+    assert_eq!(query_names(&fluree, &result.ledger).await, ["Bob", "Jane"]);
+}
+
+/// A VALUES cell written as a value object binds the term it names: its
+/// language tag (with a direction), or its datatype, aliased or not.
+#[tokio::test]
+async fn update_values_cells_bind_their_language_and_datatype() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = fluree
+        .create_ledger("it/update-values-terms:main")
+        .await
+        .unwrap();
+    let ctx = json!({"ex": "http://example.org/ns/"});
+    let mut ledger = fluree
+        .update(
+            ledger0,
+            &json!({"@context": ctx, "insert": {"@graph": [
+                {"@id": "ex:plain", "ex:p": "x"},
+                {"@id": "ex:ar", "ex:p": {"@value": "x", "@language": "ar"}},
+                {"@id": "ex:rtl", "ex:p": {"@value": "x", "@language": "ar", "@direction": "rtl"}},
+                {"@id": "ex:typed", "ex:p": {"@value": "abc", "@type": "ex:dt"}},
+                {"@id": "ex:untyped", "ex:p": "abc"}
+            ]}}),
+        )
+        .await
+        .unwrap()
+        .ledger;
+    let aliased = json!({"ex": "http://example.org/ns/", "kind": "@type"});
+    for (label, context, cell, expected) in [
+        (
+            "lang",
+            &ctx,
+            json!({"@value": "x", "@language": "ar"}),
+            "ar",
+        ),
+        (
+            "dir",
+            &ctx,
+            json!({"@value": "x", "@language": "ar", "@direction": "rtl"}),
+            "rtl",
+        ),
+        (
+            "dt",
+            &ctx,
+            json!({"@value": "abc", "@type": "ex:dt"}),
+            "typed",
+        ),
+        (
+            "alias",
+            &aliased,
+            json!({"@value": "abc", "kind": "ex:dt"}),
+            "typed",
+        ),
+        ("bare", &ctx, json!("x"), "plain"),
+    ] {
+        ledger = fluree
+            .update(
+                ledger,
+                &json!({
+                    "@context": context,
+                    "values": ["?v", [cell]],
+                    "where": {"@id": "?s", "ex:p": "?v"},
+                    "insert": {"@id": "?s", "ex:hit": label}
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"))
+            .ledger;
+        let q = json!({"@context": ctx, "select": "?s", "where": {"@id": "?s", "ex:hit": label}});
+        let hits = support::query_jsonld(&fluree, &ledger, &q)
+            .await
+            .unwrap()
+            .to_jsonld(&ledger.snapshot)
+            .unwrap();
+        assert_eq!(hits, json!([format!("ex:{expected}")]), "{label}");
+    }
+}
+
+#[tokio::test]
 async fn update_delete_subject_ex_alice_removes_only_alice() {
     let (fluree, db) = seed_users("it/transact-update-delete-subject:main").await;
 

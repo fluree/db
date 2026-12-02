@@ -140,8 +140,38 @@ impl Fluree {
         ledger_id: &str,
         target_t: i64,
     ) -> Result<HistoricalLedgerView> {
-        self.ledger_view_at_from_head(ledger_id, target_t, None)
-            .await
+        let mut view = self
+            .ledger_view_at_from_head(ledger_id, target_t, None)
+            .await?;
+        self.attach_root_class_stats(ledger_id, &mut view.snapshot)
+            .await?;
+        Ok(view)
+    }
+
+    /// The class stats `snapshot`'s index root keeps in its statistics
+    /// store, attached as a head load attaches them, for a view that loads
+    /// no store of its own. (A view that does attaches them through it.)
+    async fn attach_root_class_stats(
+        &self,
+        ledger_id: &str,
+        snapshot: &mut fluree_db_core::LedgerSnapshot,
+    ) -> Result<()> {
+        let in_store = snapshot
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.class_placement.detail_in_store());
+        let Some(index_cid) = snapshot.index_root_id().cloned().filter(|_| in_store) else {
+            return Ok(());
+        };
+        let cs = self.branched_content_store(ledger_id).await?;
+        let bytes = cs.get(&index_cid).await.map_err(|e| {
+            ApiError::internal(format!("failed to read index root {index_cid}: {e}"))
+        })?;
+        let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
+            .map_err(|e| ApiError::internal(format!("failed to decode index root: {e}")))?;
+        let tables = fluree_db_binary_index::read::class_tables::ClassTables::new(root.class_store);
+        crate::ledger_manager::attach_class_stats(snapshot, &tables, &cs, root.index_t).await;
+        Ok(())
     }
 
     /// [`Self::ledger_view_at`], taking the drops after the index from
@@ -169,7 +199,39 @@ impl Fluree {
 // Ledger Creation
 // =============================================================================
 
+/// Options for [`Fluree::create_ledger_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateLedgerOptions {
+    /// How the ledger stores lists, fixed for its life (`f:listStorage`).
+    pub list_storage: fluree_db_core::ledger_config::ListStorage,
+}
+
 impl Fluree {
+    /// Create a new empty ledger, as [`Self::create_ledger`] does, with the
+    /// given options. A ledger storing RDF lists records that in its config
+    /// by its first transaction ([`crate::list_storage_txn`]), so it starts
+    /// at `t` 1; with the default options it is at `t` 0. When that
+    /// transaction fails, the ledger is left at `t` 0 storing compact lists,
+    /// and the error says how to complete it.
+    pub async fn create_ledger_with(
+        &self,
+        ledger_id: &str,
+        options: CreateLedgerOptions,
+    ) -> Result<LedgerState> {
+        let ledger = self.create_ledger(ledger_id).await?;
+        let id = ledger.ledger_id().to_string();
+        match crate::list_storage_txn(&id, options.list_storage) {
+            None => Ok(ledger),
+            Some(txn) => self
+                .insert(ledger, &txn)
+                .await
+                .map(|result| result.ledger)
+                .map_err(|e| {
+                    ApiError::http(e.status_code(), crate::list_storage_unrecorded(&id, &e))
+                }),
+        }
+    }
+
     /// Create a new empty ledger with genesis state
     ///
     /// This operation:

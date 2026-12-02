@@ -721,16 +721,22 @@ impl GraphRegistry {
     pub fn merge_graph_drops_by_iri(&mut self, other: &GraphRegistry) {
         let drops: Vec<(GraphId, GraphDrop)> = other
             .graph_drops()
-            .filter_map(|(g_id, drop)| {
-                let ours = if g_id == DEFAULT_GRAPH_ID {
-                    DEFAULT_GRAPH_ID
-                } else {
-                    self.assigned_graph_id(other.iri_for_graph_id(g_id)?)?
-                };
-                drop_may_take(ours).then_some((ours, drop))
-            })
+            .filter_map(|(g_id, drop)| Some((self.droppable_graph_of(other, g_id)?, drop)))
             .collect();
         self.merge_graph_drops(drops);
+    }
+
+    /// `other`'s graph `g_id` as this registry numbers it, for a drop record:
+    /// matched by IRI, the default graph (which has none) as itself. `None`
+    /// when this registry does not register it, or registers it as a system
+    /// graph.
+    pub fn droppable_graph_of(&self, other: &GraphRegistry, g_id: GraphId) -> Option<GraphId> {
+        let ours = if g_id == DEFAULT_GRAPH_ID {
+            DEFAULT_GRAPH_ID
+        } else {
+            self.assigned_graph_id(other.iri_for_graph_id(g_id)?)?
+        };
+        drop_may_take(ours).then_some(ours)
     }
 
     /// Replace the drop records, as an index root or another registry for the

@@ -143,6 +143,55 @@ pub(crate) fn parse_and_lower_sparql_update(
         .map_err(|e| ApiError::http(400, format!("SPARQL UPDATE lowering error: {e}")))
 }
 
+/// Read the class tables of the graphs `core` drops before the write lock
+/// is taken, for the routes that stage under it: applying the drop under the
+/// lock then finds them read. Only on a ledger whose index keeps them in its
+/// statistics store, and only for a pre-built graph operation or a SPARQL
+/// UPDATE that names DROP or MOVE, which is lowered once more here.
+async fn read_dropped_class_tables_before_lock(ledger: &LedgerHandle, core: &TransactCore<'_>) {
+    let view = ledger.snapshot().await;
+    let in_store = view
+        .snapshot
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store());
+    if !in_store {
+        return;
+    }
+    let names_a_drop = |sparql: &str| {
+        let sparql = sparql.to_ascii_lowercase();
+        sparql.contains("drop") || sparql.contains("move")
+    };
+    let lowered;
+    let txns: &[Txn] = if let Some(txn) = core.pre_built_txn.as_ref() {
+        std::slice::from_ref(txn)
+    } else if let Some(sparql) = core.pending_sparql.filter(|s| names_a_drop(s)) {
+        let Ok(txns) = parse_and_lower_sparql_update(
+            sparql,
+            core.sparql_params,
+            &view.snapshot,
+            core.txn_opts.clone(),
+        ) else {
+            return;
+        };
+        lowered = txns;
+        &lowered
+    } else {
+        return;
+    };
+    if txns.iter().all(|txn| txn.graph_mgmt.is_none()) {
+        return;
+    }
+    let snapshot = Arc::clone(&view.snapshot);
+    let state = view.to_ledger_state();
+    let dropped: Vec<fluree_db_core::GraphId> = txns
+        .iter()
+        .filter_map(|txn| txn.graph_mgmt.as_ref())
+        .flat_map(|op| fluree_db_transact::graphs_dropped_by(&state, op))
+        .collect();
+    snapshot.read_class_tables(&dropped).await;
+}
+
 /// Conflicts that heal by reconciling the cached writer state to the durable
 /// nameservice head and re-staging.
 ///
@@ -485,10 +534,12 @@ impl<'a> TransactCore<'a> {
     pub(crate) fn tracker(&self) -> Tracker {
         match (&self.tracking, self.pending_sparql) {
             (Some(opts), _) => Tracker::new(opts.clone()),
-            (None, Some(sparql)) => crate::query::helpers::tracker_for_input_limits(
-                &crate::view::QueryInput::Sparql(sparql),
-                None,
-            ),
+            (None, Some(sparql)) => {
+                crate::query::helpers::limits_tracker(crate::query::helpers::input_fuel_limit(
+                    &crate::view::QueryInput::Sparql(sparql),
+                    None,
+                ))
+            }
             (None, None) => Tracker::disabled(),
         }
     }
@@ -2222,6 +2273,7 @@ impl Fluree {
         let store_raw_txn = core.txn_opts.store_raw_txn.unwrap_or(false);
         let tracker = core.tracker();
 
+        read_dropped_class_tables_before_lock(ledger, &core).await;
         let mut write_guard = ledger.lock_for_write().await;
         // The dry-run/consensus path has no response channel for a trailing
         // Cypher RETURN — callers reject RETURN-carrying sequential
@@ -2363,6 +2415,7 @@ impl Fluree {
             || core.pre_built_cypher_seq.is_some()
             || core.policy.is_some()
         {
+            read_dropped_class_tables_before_lock(ledger, &core).await;
             let mut write_guard = ledger.lock_for_write().await;
             let (stage_result, txn_type, commit_opts, cypher_return) = self
                 .stage_core(

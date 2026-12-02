@@ -120,7 +120,7 @@ const HASH_JOIN_MEDIUM_BUILD_MAX: f64 = 250_000.0;
 const HASH_JOIN_AUTO_NARROW_BUILD_SCHEMA: usize = 2;
 /// Largest requested prefix for preferring startup latency over a hash build.
 /// Matches the minimum batched probe window.
-const ROW_GOAL_MAX: usize = crate::operator::flush::MIN_FLUSH;
+pub(crate) const ROW_GOAL_MAX: usize = crate::operator::flush::MIN_FLUSH;
 /// Small builds still use the throughput cost model. Keep this tied to the
 /// first expansion of the probe window rather than a separate tuning value.
 const ROW_GOAL_MIN_BUILD: usize = ROW_GOAL_MAX * crate::operator::flush::FLUSH_GROWTH;
@@ -317,6 +317,8 @@ pub(crate) struct HashJoinPlanner<'a> {
     /// `before_step` runs with stats present, so single-pattern / stats-less callers
     /// never auto-fire (force-`On` still does).
     step_est: Option<f64>,
+    /// The latest [`before_step`](Self::before_step) pattern's own estimate.
+    pattern_est: Option<f64>,
     row_goal: Option<usize>,
 }
 
@@ -343,6 +345,7 @@ impl<'a> HashJoinPlanner<'a> {
             force: hash_join_force(),
             driving_est: 1.0,
             step_est: None,
+            pattern_est: None,
             row_goal: None,
         }
     }
@@ -375,9 +378,21 @@ impl<'a> HashJoinPlanner<'a> {
     pub(crate) fn before_step(&mut self, tp: &TriplePattern, bound: &HashSet<VarId>) {
         self.step_est = self.stats.map(|stats| {
             let snapshot = self.driving_est;
-            self.driving_est *= crate::planner::estimate_triple_row_count(tp, bound, Some(stats));
+            let pattern = crate::planner::estimate_triple_row_count(tp, bound, Some(stats));
+            self.pattern_est = Some(pattern);
+            self.driving_est *= pattern;
             snapshot
         });
+    }
+
+    /// The latest [`before_step`](Self::before_step)'s estimate, for
+    /// `EXPLAIN`. `None` without stats.
+    pub(crate) fn step_estimate(&self) -> Option<crate::plan_node::StepEstimate> {
+        Some(crate::plan_node::StepEstimate {
+            input_rows: self.step_est?,
+            pattern_rows: self.pattern_est?,
+            output_rows: self.driving_est,
+        })
     }
 
     /// Compute the annotated object→subject hash-join decision for the current
@@ -652,6 +667,7 @@ pub struct HashJoinOperator {
     state: OperatorState,
     /// The planner's annotated decision, for `EXPLAIN`. Never read on the hot path.
     hj_decision: Option<HashJoinDecision>,
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl HashJoinOperator {
@@ -715,6 +731,7 @@ impl HashJoinOperator {
             cur_probe_row: 0,
             state: OperatorState::Created,
             hj_decision: None,
+            step_estimate: None,
         }
     }
 
@@ -782,6 +799,9 @@ impl Operator for HashJoinOperator {
         }
         v
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.build.iter_mut().chain(self.probe.iter_mut()).collect()
+    }
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert(
@@ -791,7 +811,14 @@ impl Operator for HashJoinOperator {
         if let Some(d) = &self.hj_decision {
             d.write_details(&mut m);
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut m);
+        }
         m
+    }
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.full_schema)
@@ -1610,6 +1637,7 @@ mod tests {
             row_goal: None,
             driving_est: 10_980.0,
             step_est: Some(10_980.0),
+            pattern_est: None,
         };
         let d = planner
             .explain_object_hash_join(&[VarId(2), x, VarId(1)], &probe, false, true)
@@ -1649,6 +1677,7 @@ mod tests {
             row_goal: None,
             driving_est: 237_440.0,
             step_est: Some(237_440.0),
+            pattern_est: None,
         };
         let d = planner
             .explain_object_hash_join(&[VarId(2), VarId(3), x2, VarId(4)], &probe, false, true)
@@ -1680,6 +1709,7 @@ mod tests {
             row_goal: None,
             driving_est: 1_085_090.0,
             step_est: Some(1_085_090.0),
+            pattern_est: None,
         };
         let d = planner
             .explain_object_hash_join(&[VarId(2), VarId(3), x2, VarId(4)], &probe, false, true)

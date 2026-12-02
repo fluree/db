@@ -81,8 +81,8 @@ fn fresh_state() -> (LedgerState, Sid, Sid) {
 }
 
 /// The forgery is dropped, and the rest of the commit is untouched.
-#[test]
-fn a_commit_blob_cannot_smuggle_commit_provenance_into_the_txn_meta_graph() {
+#[tokio::test]
+async fn a_commit_blob_cannot_smuggle_commit_provenance_into_the_txn_meta_graph() {
     let (mut state, txn_meta_sid, _) = fresh_state();
 
     let forged = string_flake(
@@ -100,6 +100,7 @@ fn a_commit_blob_cannot_smuggle_commit_provenance_into_the_txn_meta_graph() {
 
     state
         .apply_single_commit(commit_carrying(vec![forged, ordinary]), LEDGER)
+        .await
         .expect("apply");
 
     assert!(
@@ -127,8 +128,8 @@ fn a_commit_blob_cannot_smuggle_commit_provenance_into_the_txn_meta_graph() {
 /// watermark off exactly that. A drop generalised from txn-meta to "reserved
 /// graphs" would silently break ledger configuration; this test is what fails
 /// if someone makes that generalisation.
-#[test]
-fn config_graph_flakes_in_a_commit_blob_are_left_alone() {
+#[tokio::test]
+async fn config_graph_flakes_in_a_commit_blob_are_left_alone() {
     let (mut state, _, config_sid) = fresh_state();
 
     let config = string_flake(
@@ -140,6 +141,7 @@ fn config_graph_flakes_in_a_commit_blob_are_left_alone() {
 
     state
         .apply_single_commit(commit_carrying(vec![config]), LEDGER)
+        .await
         .expect("apply");
 
     assert!(
@@ -154,8 +156,8 @@ fn config_graph_flakes_in_a_commit_blob_are_left_alone() {
 }
 
 /// The drop keys off the *conjunction*, not either half on its own.
-#[test]
-fn only_the_conjunction_is_dropped_not_either_half_alone() {
+#[tokio::test]
+async fn only_the_conjunction_is_dropped_not_either_half_alone() {
     // Half one: a commit-namespace subject in an ordinary graph is just data.
     {
         let (mut state, _, _) = fresh_state();
@@ -167,6 +169,7 @@ fn only_the_conjunction_is_dropped_not_either_half_alone() {
         );
         state
             .apply_single_commit(commit_carrying(vec![in_default]), LEDGER)
+            .await
             .expect("apply");
         // `g: None` + FLUREE_COMMIT is the *generated* shape, so it is stamped
         // into txn-meta rather than dropped — that is the stamp's whole job.
@@ -188,6 +191,7 @@ fn only_the_conjunction_is_dropped_not_either_half_alone() {
         );
         state
             .apply_single_commit(commit_carrying(vec![non_commit]), LEDGER)
+            .await
             .expect("apply");
         assert!(
             has_subject(&state, &Sid::new(0, "http://example.org/note")),

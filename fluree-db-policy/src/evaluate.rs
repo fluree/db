@@ -133,6 +133,14 @@ impl ClassState {
 /// checks. See the `class_cache` field docs for what the state holds.
 type ClassCache = Arc<RwLock<HashMap<ClassState, HashMap<Sid, Vec<Sid>>>>>;
 
+/// A version of a model ledger a policy was read from: its `t` and head
+/// commit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PolicyModelHead {
+    pub t: i64,
+    pub commit_id: Option<fluree_db_core::ContentId>,
+}
+
 /// Policy context for evaluation
 ///
 /// Holds the policy wrapper, grounded identity, and class cache.
@@ -172,6 +180,11 @@ pub struct PolicyContext {
     /// `GraphId` is ledger-local and `Sid` namespaces are per-ledger, so an
     /// entry borrowed from another ledger collides rather than misses.
     class_cache: ClassCache,
+    /// The version of each model ledger its policies, or the class hierarchy
+    /// they are expanded over, were read from. A write's other checks read
+    /// those models at these versions too. Empty for a policy read from no
+    /// other ledger.
+    model_heads: Arc<std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>>,
 }
 
 impl PolicyContext {
@@ -185,7 +198,24 @@ impl PolicyContext {
             identity: grounded_identity,
             reasoned: false,
             class_cache: Arc::new(RwLock::new(HashMap::new())),
+            model_heads: Arc::default(),
         }
+    }
+
+    /// This context, recording the model ledger versions it was read from.
+    pub fn with_model_heads(
+        mut self,
+        heads: std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>,
+    ) -> Self {
+        self.model_heads = Arc::new(heads);
+        self
+    }
+
+    /// The model ledger versions this context was read from.
+    pub fn model_heads(
+        &self,
+    ) -> &std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead> {
+        &self.model_heads
     }
 
     /// This context, for a query that reads reasoned facts. It shares the

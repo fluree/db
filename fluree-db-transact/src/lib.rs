@@ -32,7 +32,6 @@
 //! ```
 
 pub mod address;
-mod cell_edits;
 pub mod commit;
 pub mod commit_flakes;
 pub mod current_facts;
@@ -46,6 +45,7 @@ mod list_edits;
 pub mod lists;
 pub mod lower_cypher_update;
 pub mod lower_sparql_update;
+mod matched_lists;
 pub mod namespace;
 pub mod parse;
 pub mod raw_txn_upload;
@@ -83,7 +83,7 @@ pub use generate::FlakeGenerator;
 pub use ir::{
     AddressName, GraphMgmtOp, GraphName, GraphScope, GraphSel, GraphTarget, InlineValues,
     RelationshipDelete, TemplateGraph, TemplateTerm, TemplateTripleTerm, TripleTemplate, Txn,
-    TxnOpts, TxnType, WriteGraphs,
+    TxnOpts, TxnType, ValuesCell, WriteGraphs,
 };
 pub use lower_sparql_update::{
     lower_sparql_update, lower_sparql_update_ast, lower_sparql_update_request, LowerError,
@@ -103,8 +103,8 @@ pub use parse::{
 };
 pub use raw_txn_upload::PendingRawTxnUpload;
 pub use stage::{
-    drop_needs_unrestricted_identity, enforce_modify_policy, generate_txn_id, stage, stage_flakes,
-    stage_with_graph_delta, StageOptions, DELETE_WITNESSED_SITE,
+    drop_needs_unrestricted_identity, enforce_modify_policy, generate_txn_id, graphs_dropped_by,
+    stage, stage_flakes, stage_with_graph_delta, StageOptions, DELETE_WITNESSED_SITE,
 };
 pub use staged_dicts::{
     attach_binary_provider, attach_staged_dicts, detach_binary_provider, graphs_to_hide,

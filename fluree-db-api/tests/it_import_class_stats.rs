@@ -80,7 +80,6 @@ async fn bulk_import_ref_classes_covers_more_than_64_classes() {
         .import(&ttl_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -170,7 +169,6 @@ ex:bob a ex:Person ;
         .import(&ttl_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -282,7 +280,6 @@ GRAPH <http://example.org/g/hr> {
         .import(&trig_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -367,7 +364,6 @@ async fn bulk_import_rdf_type_star_count_from_class_stats() {
         .import(&ttl_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await

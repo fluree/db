@@ -24,8 +24,8 @@
 
 use fluree_db_core::index_schema::{IndexSchema, SchemaPredicateInfo, SchemaPredicates};
 use fluree_db_core::index_stats::{
-    ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
-    IndexStats, PropertyStatEntry,
+    ClassPlacement, ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry,
+    GraphStatsEntry, IndexStats, PropertyStatEntry, CLASS_UNION_GRAPH,
 };
 use fluree_db_core::sid::Sid;
 use std::io;
@@ -170,8 +170,26 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
 
     // Classes. The ledger-wide table is the union of the graphs' tables
     // (`union_per_graph_classes`), so once graphs carry classes it is derived
-    // on decode rather than stored a second time.
-    let graphs_carry_classes = graphs.iter().any(|g| g.classes.is_some());
+    // on decode rather than stored a second time. Once the per-graph tables
+    // are in the statistics store, the root keeps the union in the class
+    // tail under its own graph id, or, once it too is in the store, nothing.
+    let union_tail: Vec<(fluree_db_core::GraphId, &[ClassStatEntry])>;
+    let graph_classes: Vec<_> = match stats.class_placement {
+        ClassPlacement::Inline => stats.per_graph_classes().collect(),
+        ClassPlacement::DetailInStore => {
+            // Written even empty: a union known to hold no class is not
+            // one unknown.
+            union_tail = stats
+                .classes
+                .as_deref()
+                .map(|c| (CLASS_UNION_GRAPH, c))
+                .into_iter()
+                .collect();
+            union_tail
+        }
+        ClassPlacement::AllInStore => Vec::new(),
+    };
+    let graphs_carry_classes = !graph_classes.is_empty() || stats.class_placement.detail_in_store();
     let classes = match stats.classes.as_deref() {
         Some(classes) if !graphs_carry_classes => classes,
         _ => &[],
@@ -196,12 +214,17 @@ pub fn encode_stats(stats: &IndexStats) -> Vec<u8> {
 
     // Historical tail (see `encode_historical_tail` for the evolution rules).
     encode_historical_tail(&mut buf, stats);
-    if graphs_carry_classes {
-        fluree_db_core::stats_wire::encode_class_tail(&mut buf, &sorted_graphs);
+    if !graph_classes.is_empty() {
+        fluree_db_core::stats_wire::encode_class_tail(&mut buf, &graph_classes);
     }
     if let Some(links) = &stats.links {
         fluree_db_core::stats_wire::encode_link_tail(&mut buf, links);
     }
+    fluree_db_core::stats_wire::encode_integer_tail(
+        &mut buf,
+        stats.graphs.as_deref().unwrap_or(&[]),
+    );
+    fluree_db_core::stats_wire::encode_value_tail(&mut buf, stats.graphs.as_deref().unwrap_or(&[]));
 
     buf
 }
@@ -583,6 +606,7 @@ mod tests {
     #[test]
     fn test_stats_empty_round_trip() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 0,
             size: 0,
             properties: None,
@@ -590,6 +614,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -605,6 +630,7 @@ mod tests {
     #[test]
     fn test_stats_with_graphs_round_trip() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 50_000,
             size: 1_000_000,
             properties: None,
@@ -624,6 +650,8 @@ mod tests {
                             datatypes: vec![(3, 8_000), (7, 2_000)],
                             observed_datatypes: vec![3, 7],
                             historical_datatypes: vec![],
+                            integers: None,
+                            values: None,
                         },
                         GraphPropertyStatEntry {
                             p_id: 5,
@@ -634,20 +662,24 @@ mod tests {
                             datatypes: vec![(1, 30_000)],
                             observed_datatypes: vec![1],
                             historical_datatypes: vec![],
+                            integers: None,
+                            values: None,
                         },
-                    ],
+                    ]
+                    .into(),
                     classes: None,
                 },
                 GraphStatsEntry {
                     g_id: 1,
                     flakes: 10_000,
                     size: 200_000,
-                    properties: vec![],
+                    properties: vec![].into(),
                     classes: None,
                 },
             ]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -669,6 +701,7 @@ mod tests {
     #[test]
     fn test_stats_with_agg_properties_round_trip() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 500,
             properties: Some(vec![
@@ -697,6 +730,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -712,6 +746,7 @@ mod tests {
     #[test]
     fn test_stats_with_classes_round_trip() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 200,
             size: 1000,
             properties: None,
@@ -745,6 +780,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -802,8 +838,8 @@ mod tests {
                 g_id,
                 flakes: 10,
                 size: 0,
-                properties: vec![],
-                classes,
+                properties: vec![].into(),
+                classes: classes.map(Into::into),
             };
         vec![
             graph(
@@ -863,6 +899,7 @@ mod tests {
     fn per_graph_class_tables_round_trip_through_the_class_tail() {
         let graphs = class_tables();
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 30,
             size: 0,
             properties: None,
@@ -870,6 +907,7 @@ mod tests {
             graphs: Some(graphs.clone()),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
         let bytes = encode_stats(&stats);
         let (via_core, consumed) =
@@ -887,7 +925,7 @@ mod tests {
                 assert_eq!(got.g_id, want.g_id);
                 assert_eq!(
                     format!("{:?}", got.classes),
-                    format!("{:?}", want.classes.as_deref().map(sorted_classes)),
+                    format!("{:?}", want.classes.as_deref().map(|c| sorted_classes(c))),
                     "graph {}",
                     want.g_id
                 );
@@ -895,11 +933,208 @@ mod tests {
         }
     }
 
+    fn integer_stats() -> IndexStats {
+        use fluree_db_core::integer_summary::IntegerSummary;
+        let prop = |p_id: u32, integers: Option<IntegerSummary>| GraphPropertyStatEntry {
+            p_id,
+            count: 10,
+            ndv_values: 4,
+            ndv_subjects: 10,
+            last_modified_t: 3,
+            datatypes: vec![(3, 10)],
+            observed_datatypes: vec![3],
+            historical_datatypes: Vec::new(),
+            integers: integers.map(Box::new),
+            values: None,
+        };
+        let graph = |g_id, properties: Vec<GraphPropertyStatEntry>| GraphStatsEntry {
+            g_id,
+            flakes: 20,
+            size: 0,
+            properties: properties.into(),
+            classes: None,
+        };
+        let full = IntegerSummary {
+            integers: 10,
+            others: 0,
+            sum: -i128::from(i64::MAX) * 3,
+        };
+        IndexStats {
+            graph_classes: None,
+            flakes: 40,
+            size: 0,
+            properties: None,
+            classes: None,
+            graphs: Some(vec![
+                graph(0, vec![prop(1, Some(full)), prop(2, None)]),
+                graph(
+                    5,
+                    vec![prop(1, Some(IntegerSummary::EMPTY)), prop(9, Some(full))],
+                ),
+            ]),
+            historical_since_t: Some(0),
+            links: None,
+            class_placement: Default::default(),
+        }
+    }
+
+    fn summaries_of(
+        stats: &IndexStats,
+    ) -> Vec<(
+        u32,
+        u32,
+        Option<fluree_db_core::integer_summary::IntegerSummary>,
+    )> {
+        stats
+            .graphs
+            .iter()
+            .flatten()
+            .flat_map(|g| {
+                g.properties
+                    .iter()
+                    .map(move |p| (g.g_id, p.p_id, p.integers.as_deref().copied()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn integer_summaries_round_trip_through_every_decoder() {
+        let stats = integer_stats();
+        let bytes = encode_stats(&stats);
+        let (via_core, consumed) =
+            fluree_db_core::stats_wire::decode_stats(&bytes, GraphWidth::Wide).unwrap();
+        assert_eq!(consumed, bytes.len());
+        for decoded in [decode_stats(&bytes, GraphWidth::Wide).unwrap(), via_core] {
+            assert_eq!(summaries_of(&decoded), summaries_of(&stats));
+        }
+    }
+
+    /// Exact tables round-trip through both decoders after the integer
+    /// tail; a table novelty made inexact is not written, and a reader that
+    /// predates the tail sees every table unknown.
+    #[test]
+    fn exact_value_tables_round_trip_through_every_decoder() {
+        use fluree_db_core::value_counts::{ValueCount, ValueCounts, ValueTable};
+        let table = |exact| ValueTable {
+            counts: std::sync::Arc::new(
+                ValueCounts::from_values(
+                    [
+                        ValueCount {
+                            o_type: 3,
+                            o_key: 7,
+                            count: 6,
+                        },
+                        ValueCount {
+                            o_type: 0x8007,
+                            o_key: 1 << 40,
+                            count: 4,
+                        },
+                    ],
+                    8,
+                )
+                .unwrap(),
+            ),
+            exact,
+        };
+        let plain = integer_stats();
+        let mut stats = plain.clone();
+        let graphs = stats.graphs.as_mut().unwrap();
+        graphs[0].properties.make_mut()[1].values = Some(table(true));
+        graphs[1].properties.make_mut()[0].values = Some(table(false));
+        graphs[1].properties.make_mut()[1].values = Some(table(true));
+        let tables = |stats: &IndexStats| -> Vec<(u32, u32, Option<ValueTable>)> {
+            stats
+                .graphs
+                .iter()
+                .flatten()
+                .flat_map(|g| {
+                    g.properties
+                        .iter()
+                        .map(move |p| (g.g_id, p.p_id, p.values.clone()))
+                })
+                .collect()
+        };
+        let mut want = tables(&stats);
+        want[2].2 = None;
+
+        let bytes = encode_stats(&stats);
+        let (via_core, consumed) =
+            fluree_db_core::stats_wire::decode_stats(&bytes, GraphWidth::Wide).unwrap();
+        assert_eq!(consumed, bytes.len());
+        for decoded in [decode_stats(&bytes, GraphWidth::Wide).unwrap(), via_core] {
+            assert_eq!(tables(&decoded), want);
+            assert_eq!(summaries_of(&decoded), summaries_of(&stats));
+        }
+        let without = encode_stats(&plain);
+        assert_eq!(&bytes[..without.len()], &without[..]);
+        assert_eq!(bytes[without.len()], 5, "the value tail follows");
+    }
+
+    /// A reader that predates the integer tail stops at it, so every summary
+    /// reads as unknown.
+    #[test]
+    fn a_reader_without_the_integer_tail_sees_every_summary_unknown() {
+        let with = integer_stats();
+        let mut without = with.clone();
+        for p in without
+            .graphs
+            .iter_mut()
+            .flatten()
+            .flat_map(|g| g.properties.make_mut())
+        {
+            p.integers = None;
+        }
+        let with = encode_stats(&with);
+        let without = encode_stats(&without);
+        assert!(with.len() > without.len());
+        assert_eq!(&with[..without.len()], &without[..]);
+        assert_eq!(with[without.len()], 4, "the integer tail follows");
+    }
+
+    #[test]
+    fn an_integer_tail_naming_a_missing_entry_is_rejected() {
+        let stats = integer_stats();
+        let bytes = encode_stats(&stats);
+        let mut fewer = stats.clone();
+        // Drop graph 5's property 9 but keep the tail that names it.
+        let tail_start = {
+            let mut none = stats.clone();
+            for p in none
+                .graphs
+                .iter_mut()
+                .flatten()
+                .flat_map(|g| g.properties.make_mut())
+            {
+                p.integers = None;
+            }
+            encode_stats(&none).len()
+        };
+        fewer.graphs.as_mut().unwrap()[1]
+            .properties
+            .make_mut()
+            .pop();
+        for p in fewer
+            .graphs
+            .iter_mut()
+            .flatten()
+            .flat_map(|g| g.properties.make_mut())
+        {
+            p.integers = None;
+        }
+        let mut forged = encode_stats(&fewer);
+        forged.extend_from_slice(&bytes[tail_start..]);
+        assert!(
+            fluree_db_core::stats_wire::decode_stats(&forged, GraphWidth::Wide).is_err(),
+            "a summary for an entry the stats lack"
+        );
+    }
+
     /// A reader that predates the class tail parses up to it and stops; what
     /// it sees must be exactly the stats without class tables.
     #[test]
     fn a_reader_without_the_class_tail_sees_no_classes() {
         let with = IndexStats {
+            graph_classes: None,
             flakes: 30,
             size: 0,
             properties: None,
@@ -907,6 +1142,7 @@ mod tests {
             graphs: Some(class_tables()),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         };
         let mut without = with.clone();
         for g in without.graphs.iter_mut().flatten() {
@@ -983,8 +1219,8 @@ mod tests {
             g_id,
             flakes: 10,
             size: 0,
-            properties: vec![],
-            classes: Some(classes),
+            properties: vec![].into(),
+            classes: Some(classes.into()),
         };
         let graphs = vec![
             graph(0, vec![class("Org", 2), class("Person", 3)]),
@@ -992,6 +1228,7 @@ mod tests {
         ];
         let union = fluree_db_core::index_stats::union_per_graph_classes(&graphs);
         let built = IndexStats {
+            graph_classes: None,
             flakes: 20,
             size: 0,
             properties: None,
@@ -999,6 +1236,7 @@ mod tests {
             graphs: Some(graphs),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let imported = IndexStats {
             classes: None,
@@ -1028,6 +1266,7 @@ mod tests {
     #[test]
     fn test_stats_determinism() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 100,
             size: 500,
             properties: Some(vec![
@@ -1056,6 +1295,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes1 = encode_stats(&stats);
@@ -1066,6 +1306,7 @@ mod tests {
     #[test]
     fn test_stats_with_len() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 42,
             size: 100,
             properties: None,
@@ -1074,11 +1315,12 @@ mod tests {
                 g_id: 0,
                 flakes: 42,
                 size: 100,
-                properties: vec![],
+                properties: vec![].into(),
                 classes: None,
             }]),
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
 
         let bytes = encode_stats(&stats);
@@ -1103,6 +1345,7 @@ mod tests {
     #[test]
     fn every_stats_decoder_rederives_the_observed_datatype_tags() {
         let stats = IndexStats {
+            graph_classes: None,
             flakes: 3,
             size: 30,
             properties: Some(vec![PropertyStatEntry {
@@ -1120,6 +1363,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         };
         let bytes = encode_stats(&stats);
         let expected = vec![1u8, 7];
@@ -1156,6 +1400,7 @@ mod tests {
     /// wire, these would come back empty.
     fn stats_with_historical() -> IndexStats {
         IndexStats {
+            graph_classes: None,
             flakes: 3,
             size: 30,
             properties: Some(vec![PropertyStatEntry {
@@ -1182,11 +1427,15 @@ mod tests {
                     datatypes: vec![(1, 2), (7, 1)],
                     observed_datatypes: vec![1, 7],
                     historical_datatypes: vec![1, 7, 9],
-                }],
+                    integers: None,
+                    values: None,
+                }]
+                .into(),
                 classes: None,
             }]),
             historical_since_t: Some(2),
             links: None,
+            class_placement: Default::default(),
         }
     }
 
@@ -1348,7 +1597,7 @@ mod tests {
         stats.properties.as_mut().unwrap()[0]
             .historical_datatypes
             .clear();
-        stats.graphs.as_mut().unwrap()[0].properties[0]
+        stats.graphs.as_mut().unwrap()[0].properties.make_mut()[0]
             .historical_datatypes
             .clear();
 

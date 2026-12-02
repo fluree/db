@@ -260,7 +260,8 @@ impl SequentialStager {
         self.current = None;
         if !result.view.graph_drops().is_empty() {
             let mut ns_registry = result.ns_registry.clone();
-            self.drop_graphs(result.view.graph_drops(), &mut ns_registry);
+            self.drop_graphs(result.view.graph_drops(), &mut ns_registry)
+                .await;
         }
         // The staged delta, which includes graphs `GRAPH ?g` templates resolved
         // to; needed to advance the virtual state between operations.
@@ -366,7 +367,7 @@ impl SequentialStager {
     /// fold is judged against and layered over — reads without it. A graph
     /// the request itself introduced is simply not registered, unless a later
     /// operation writes it again.
-    fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
+    async fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
         let mut graphs: FxHashSet<Option<Sid>> = FxHashSet::default();
         let mut of_original: Vec<GraphId> = Vec::new();
         for &g_id in g_ids {
@@ -408,7 +409,9 @@ impl SequentialStager {
         }
 
         if !of_original.is_empty() {
-            self.original.apply_graph_drops(&of_original, self.final_t);
+            self.original
+                .apply_graph_drops(&of_original, self.final_t)
+                .await;
             fluree_db_transact::hide_dropped_graphs(&mut self.original);
             self.drops.extend(of_original);
         }
@@ -674,6 +677,74 @@ pub(crate) async fn load_transaction_config(
         .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))
 }
 
+/// How `ledger` stores lists, read from its config at its head, the state a
+/// transaction stages on. A data model this release does not know refuses
+/// the write: storing under the wrong model would corrupt the ledger.
+pub(crate) async fn list_storage_for_write(
+    ledger: &LedgerState,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    let model = config_resolver::resolve_data_model(&ledger.snapshot, &*ledger.novelty, ledger.t())
+        .await
+        .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))?;
+    match model {
+        None => Ok(fluree_db_core::ledger_config::ListStorage::Compact),
+        Some(model) => model.list_storage().map_err(|unknown| {
+            fluree_db_transact::TransactError::UnsupportedFeature(format!(
+                "the ledger's data model holds {}, which this release does not know, so it \
+                 writes nothing to the ledger",
+                unknown.join(", ")
+            ))
+        }),
+    }
+}
+
+/// [`list_storage_for_write`], memoized on the ledger's handle. The setting
+/// is read from the config graph, which changes only when the config-write
+/// marker advances; the index `t` in the key covers a reindex resetting it.
+async fn list_storage_cached(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    let handle = match fluree.ledger_manager() {
+        Some(mgr) => mgr.get_loaded_handle(&ledger.snapshot.ledger_id).await,
+        None => None,
+    };
+    let key = (ledger.snapshot.t, ledger.novelty.config_write_t);
+    if let Some(hit) = match &handle {
+        Some(handle) => handle.list_storage_cache_get(key).await,
+        None => None,
+    } {
+        return Ok(hit);
+    }
+    let storage = list_storage_for_write(ledger).await?;
+    if let Some(handle) = handle {
+        handle.list_storage_cache_put(key, storage).await;
+    }
+    Ok(storage)
+}
+
+/// How a write stores lists: as the ledger stored them before the request
+/// the write is an operation of, else at the head it stages on.
+async fn write_list_storage(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+    request: Option<&RequestGovernance>,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    match request {
+        Some(request) => request.list_storage().await,
+        None => list_storage_cached(fluree, ledger).await,
+    }
+}
+
 /// The config SHACL and uniqueness enforce a staged transaction under, read
 /// once per transaction from its pre-transaction state. A transaction that
 /// writes only system graphs reads none: neither governs `#config` or
@@ -734,6 +805,10 @@ impl ConfigRead {
 pub(crate) struct RequestGovernance {
     state: LedgerState,
     config: ConfigRead,
+    /// How the ledger stores lists, read from `state` on first use: an
+    /// operation that rewrites the setting does not change how a later one
+    /// stores its lists.
+    list_storage: Arc<tokio::sync::OnceCell<fluree_db_core::ledger_config::ListStorage>>,
     /// The model-ledger heads the request has read, shared by its clones.
     model_heads: Arc<parking_lot::Mutex<HashMap<LedgerId, crate::cross_ledger::ModelHead>>>,
     /// The policy every operation, and the request's merged result, is
@@ -746,6 +821,7 @@ impl RequestGovernance {
         Self {
             state,
             config: ConfigRead::default(),
+            list_storage: Arc::default(),
             model_heads: Arc::default(),
             policy: policy.cloned().map(Arc::new),
         }
@@ -753,6 +829,18 @@ impl RequestGovernance {
 
     pub(crate) fn policy(&self) -> Option<&crate::PolicyContext> {
         self.policy.as_deref()
+    }
+
+    async fn list_storage(
+        &self,
+    ) -> std::result::Result<
+        fluree_db_core::ledger_config::ListStorage,
+        fluree_db_transact::TransactError,
+    > {
+        self.list_storage
+            .get_or_try_init(|| list_storage_for_write(&self.state))
+            .await
+            .copied()
     }
 
     /// The resolution context for one of the request's operations: it reads
@@ -849,11 +937,24 @@ fn stored_shacl_policy(
             Some(iri)
         };
         let resolved = config_resolver::resolve_effective_config(config, graph_iri);
-        if let Some(shacl) = config_resolver::merge_shacl_opts(
+        let merged = config_resolver::merge_shacl_opts(
             &resolved,
             ctx.requested_validation_mode,
             ctx.request_identity.as_ref(),
-        ) {
+        )
+        .map_err(
+            |refused| fluree_db_transact::TransactError::RequestOverrideRefused {
+                setting: "SHACL validation mode warn (opts.validationMode, \
+                          # PRAGMA validation-mode)"
+                    .to_string(),
+                graph: match graph_iri {
+                    None => "the default graph".to_string(),
+                    Some(iri) => format!("graph <{iri}>"),
+                },
+                control: refused.control.to_string(),
+            },
+        )?;
+        if let Some(shacl) = merged {
             if shacl.enabled {
                 map.insert(
                     g_id,
@@ -1860,14 +1961,17 @@ fn inline_shapes_policy(
                 .then(|| named_graph_iri(view, ctx.graph_delta, g_id))
                 .flatten();
             let resolved = config_resolver::resolve_effective_config(config, graph_iri);
-            if let Some(shacl) = &resolved.shacl {
-                if !shacl
-                    .override_control
-                    .permits_override(ctx.request_identity.as_ref())
-                {
+            // Inline shapes only add constraints to the request's own write,
+            // so a group that names no control admits them.
+            if let Some(control) = resolved
+                .shacl
+                .as_ref()
+                .and_then(|s| s.override_control.as_ref())
+            {
+                if !control.permits_override(ctx.request_identity.as_ref()) {
                     return Err(fluree_db_transact::TransactError::RequestOverrideRefused {
                         setting: "inline SHACL shapes (opts.shapes)".to_string(),
-                        control: match shacl.override_control {
+                        control: match control {
                             OverrideControl::None => "f:OverrideNone",
                             OverrideControl::IdentityRestricted { .. } => "f:IdentityRestricted",
                             OverrideControl::AllowAll => "f:OverrideAll",
@@ -3132,16 +3236,18 @@ impl crate::Fluree {
         let inline_unique_properties = txn.opts.unique_properties.clone();
         let ledger_id = ledger.snapshot.ledger_id.clone();
         let base_t = ledger.t();
+        let tracker = options.tracker;
+        let policy = options.policy_ctx;
         let mut resolve_ctx = match request {
             Some(request) => request.resolve_ctx(&ledger_id, self),
             None => crate::cross_ledger::ResolveCtx::new(&ledger_id, self)
                 .with_data_state(ledger.clone()),
-        };
-        let tracker = options.tracker;
-        let policy = options.policy_ctx;
+        }
+        .with_policy_heads(policy);
         #[cfg(feature = "shacl")]
         let shacl_request = ShaclRequest::take(&mut txn, policy);
 
+        let options = options.with_list_storage(write_list_storage(self, &ledger, request).await?);
         // The staged delta, not the Txn's: it includes graphs `GRAPH ?g`
         // templates resolved to, and drives per-graph config lookup.
         //
@@ -4501,12 +4607,17 @@ impl crate::Fluree {
         let base_t = ledger.t();
         let txn_id = generate_txn_id();
 
+        let list_storage = write_list_storage(self, &ledger, request)
+            .await
+            .map_err(ApiError::from)?;
+
         // Parse Turtle directly to flakes
         let parse_span =
             tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = turtle.len());
         let parsed = {
             let _g = parse_span.enter();
-            let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone());
+            let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone())
+                .with_list_storage(list_storage);
             fluree_graph_turtle::parse(turtle, &mut sink).map(|()| sink.into_flakes_and_lists())
         };
         let flakes = match parsed {
@@ -4516,7 +4627,7 @@ impl crate::Fluree {
                 // An insert retracts nothing, so every list member the ledger
                 // holds survives it.
                 flakes.extend(
-                    fluree_db_transact::lists::store_lists(&ledger, lists, &txn_id, |_| false, &[])
+                    fluree_db_transact::lists::store_lists(&ledger, lists, &txn_id, |_| false)
                         .await
                         .map_err(ApiError::from)?,
                 );
@@ -4565,7 +4676,8 @@ impl crate::Fluree {
             Some(request) => request.resolve_ctx(&ledger_id_owned, self),
             None => crate::cross_ledger::ResolveCtx::new(&ledger_id_owned, self)
                 .with_data_state(view.base().clone()),
-        };
+        }
+        .with_policy_heads(policy);
         let checked = check_staged_write(
             &mut view,
             &mut ns_registry,

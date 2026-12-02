@@ -188,6 +188,16 @@ pub struct LedgerSnapshot {
     /// them. `None` when the snapshot wasn't loaded from a root, or was
     /// decoded by [`Self::from_root_bytes`] without one.
     index_root_id: Option<ContentId>,
+    /// The predicates the stats were re-keyed by as they entered
+    /// ([`Self::with_canonical_predicate_keys`]): what class tables read
+    /// later from the index's statistics store are re-keyed by too.
+    stats_predicate_keys: Arc<HashMap<Sid, Sid>>,
+    /// Where the class tables the index keeps in its statistics store are
+    /// found once read: the store's. See [`Self::forget_graph_stats`].
+    class_tables: Option<Arc<dyn crate::index_stats::ClassTableSource>>,
+    /// The graphs whose class tables have been taken out of the stats'
+    /// ledger-wide union since they entered, so none is taken twice.
+    class_union_forgotten: Arc<std::collections::HashSet<crate::GraphId>>,
 }
 
 impl Clone for LedgerSnapshot {
@@ -212,6 +222,9 @@ impl Clone for LedgerSnapshot {
             has_list_meta: self.has_list_meta,
             prev_index: self.prev_index.clone(),
             index_root_id: self.index_root_id.clone(),
+            stats_predicate_keys: self.stats_predicate_keys.clone(),
+            class_tables: self.class_tables.clone(),
+            class_union_forgotten: self.class_union_forgotten.clone(),
         }
     }
 }
@@ -277,6 +290,9 @@ impl LedgerSnapshot {
             has_list_meta: Some(false),
             prev_index: None,
             index_root_id: None,
+            stats_predicate_keys: Arc::default(),
+            class_tables: None,
+            class_union_forgotten: Arc::default(),
         }
     }
 
@@ -328,10 +344,14 @@ impl LedgerSnapshot {
             has_list_meta: meta.has_list_meta,
             prev_index: meta.prev_index,
             index_root_id: meta.index_root_id,
+            stats_predicate_keys: Arc::default(),
+            class_tables: None,
+            class_union_forgotten: Arc::default(),
         };
-        snapshot.stats = meta
+        let stats = meta
             .stats
             .map(|stats| snapshot.with_canonical_predicate_keys(stats));
+        snapshot.stats = stats;
         Ok(snapshot)
     }
 
@@ -366,7 +386,10 @@ impl LedgerSnapshot {
 
     /// Take the stats of the index root `root_id`, keeping the two together.
     pub fn set_index_root_stats(&mut self, stats: Option<Arc<IndexStats>>, root_id: ContentId) {
-        self.stats = stats.map(|stats| self.with_canonical_predicate_keys(stats));
+        self.stats_predicate_keys = Arc::default();
+        self.class_union_forgotten = Arc::default();
+        let stats = stats.map(|stats| self.with_canonical_predicate_keys(stats));
+        self.stats = stats;
         self.index_root_id = Some(root_id);
     }
 
@@ -379,7 +402,7 @@ impl LedgerSnapshot {
     /// reads its lookup miss as an absent predicate, and novelty's counts for
     /// it land in a second entry. Every predicate a class usage names has a
     /// property entry, so the property table is the whole key set.
-    fn with_canonical_predicate_keys(&self, stats: Arc<IndexStats>) -> Arc<IndexStats> {
+    fn with_canonical_predicate_keys(&mut self, stats: Arc<IndexStats>) -> Arc<IndexStats> {
         let keys: HashMap<Sid, Sid> = stats
             .properties
             .iter()
@@ -391,11 +414,59 @@ impl LedgerSnapshot {
             })
             .collect();
         if keys.is_empty() {
+            self.stats_predicate_keys = Arc::default();
             return stats;
         }
         let mut stats = Arc::unwrap_or_clone(stats);
         stats.rekey_predicates(&keys);
+        self.stats_predicate_keys = Arc::new(keys);
         Arc::new(stats)
+    }
+
+    /// The predicates the stats were re-keyed by as they entered, stored Sid
+    /// to canonical. Class tables read later from the index's statistics
+    /// store need the same ([`crate::index_stats::rekey_class_predicates`]).
+    pub fn stats_predicate_keys(&self) -> &HashMap<Sid, Sid> {
+        &self.stats_predicate_keys
+    }
+
+    /// Whether the ledger-wide class union is kept in the index's statistics
+    /// store and not yet read from it.
+    pub fn needs_class_union(&self) -> bool {
+        self.stats.as_ref().is_some_and(|s| {
+            s.class_placement == crate::index_stats::ClassPlacement::AllInStore
+                && s.classes.is_none()
+        })
+    }
+
+    /// Read the ledger-wide class union this snapshot is still missing
+    /// ([`Self::needs_class_union`]) through its class-table source, for
+    /// [`Self::fill_class_union`]. `None` when it is not missing, or cannot
+    /// be read (logged).
+    pub async fn read_class_union(&self) -> Option<Vec<crate::index_stats::ClassStatEntry>> {
+        use crate::index_stats::CLASS_UNION_GRAPH;
+        if !self.needs_class_union() {
+            return None;
+        }
+        let source = self.class_tables.as_ref()?;
+        let keys = &self.stats_predicate_keys;
+        if let Err(e) = source.read(&[CLASS_UNION_GRAPH], keys).await {
+            tracing::warn!(error = %e, "class union still unreadable");
+            return None;
+        }
+        Some(source.class_table(CLASS_UNION_GRAPH, keys)?.to_vec())
+    }
+
+    /// Fill the ledger-wide class union read from the index's statistics
+    /// store, keyed by [`Self::stats_predicate_keys`] as the rest of the
+    /// stats were.
+    pub fn fill_class_union(&mut self, classes: Vec<crate::index_stats::ClassStatEntry>) {
+        if !self.needs_class_union() {
+            return;
+        }
+        if let Some(stats) = self.stats.as_mut() {
+            Arc::make_mut(stats).classes = Some(classes);
+        }
     }
 
     /// Attach a range provider for binary index queries.
@@ -647,21 +718,83 @@ impl LedgerSnapshot {
         self.graph_registry.revive(graph_iris, t);
     }
 
+    /// Where the class tables the index keeps in its statistics store are
+    /// found once read: what [`Self::forget_graph_stats`] takes out of the
+    /// ledger-wide union for a graph dropped after the index.
+    pub fn set_class_table_source(
+        &mut self,
+        source: Option<Arc<dyn crate::index_stats::ClassTableSource>>,
+    ) {
+        self.class_tables = source;
+    }
+
+    /// Graph `g_id`'s class table as the index's statistics store holds it,
+    /// if it has been read ([`Self::set_class_table_source`]).
+    pub fn stored_class_table(
+        &self,
+        g_id: crate::GraphId,
+    ) -> Option<crate::index_stats::SharedList<crate::index_stats::ClassStatEntry>> {
+        self.class_tables
+            .as_ref()?
+            .class_table(g_id, &self.stats_predicate_keys)
+    }
+
+    /// Read the class tables of `g_ids` that the index keeps in its
+    /// statistics store, unless already read, so that
+    /// [`Self::forget_graph_stats`] can take them out of the union. A no-op
+    /// when the root keeps them; one that cannot be read leaves the union as
+    /// it was. Call before applying a drop of `g_ids`.
+    pub async fn read_class_tables(&self, g_ids: &[crate::GraphId]) {
+        let in_store = self
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.class_placement.detail_in_store());
+        if !in_store || g_ids.is_empty() {
+            return;
+        }
+        let Some(source) = self.class_tables.as_ref() else {
+            tracing::warn!("class tables kept in the store, with no source to read them");
+            return;
+        };
+        if let Err(e) = source.read(g_ids, &self.stats_predicate_keys).await {
+            tracing::warn!(error = %e, "class tables of dropped graphs unreadable; union kept");
+        }
+    }
+
     /// Forget the index statistics of `g_ids`: a reader answering from them
     /// (the count shortcuts) would count facts a drop took. They come back
     /// with the next index build, which counts what the graphs hold then.
+    ///
+    /// Their class tables also leave the ledger-wide union, once each. A
+    /// table the index keeps in its statistics store must have been read
+    /// first ([`Self::read_class_tables`]); one that has not leaves the
+    /// union as it was, as before tables left it at all, until a later call
+    /// finds it read.
     pub fn forget_graph_stats(&mut self, g_ids: &[crate::GraphId]) {
+        if g_ids.is_empty() {
+            return;
+        }
+        // A whole-ledger drop names every graph: membership by set.
+        let g_ids: std::collections::HashSet<crate::GraphId> = g_ids.iter().copied().collect();
+        self.forget_class_union(&g_ids);
         let Some(stats) = self.stats.as_mut() else {
             return;
         };
         let held = stats
             .graphs
             .as_ref()
-            .is_some_and(|graphs| graphs.iter().any(|g| g_ids.contains(&g.g_id)));
+            .is_some_and(|graphs| graphs.iter().any(|g| g_ids.contains(&g.g_id)))
+            || stats
+                .graph_classes
+                .as_ref()
+                .is_some_and(|held| held.iter().any(|(g_id, _)| g_ids.contains(g_id)));
         if !held {
             return;
         }
         let stats = Arc::make_mut(stats);
+        if let Some(held) = stats.graph_classes.as_mut() {
+            held.retain(|(g_id, _)| !g_ids.contains(g_id));
+        }
         let (mut flakes, mut size) = (0u64, 0u64);
         if let Some(graphs) = stats.graphs.as_mut() {
             graphs.retain(|g| {
@@ -675,6 +808,78 @@ impl LedgerSnapshot {
         }
         stats.flakes = stats.flakes.saturating_sub(flakes);
         stats.size = stats.size.saturating_sub(size);
+    }
+
+    fn forget_class_union(&mut self, g_ids: &std::collections::HashSet<crate::GraphId>) {
+        let Some(stats) = self.stats.as_ref().filter(|s| s.classes.is_some()) else {
+            return;
+        };
+        let pending = g_ids
+            .iter()
+            .filter(|g| !self.class_union_forgotten.contains(g));
+        let mut forgotten = Vec::new();
+        let mut tables = Vec::new();
+        if stats.class_placement.detail_in_store() {
+            for &g_id in pending {
+                let Some(table) = self
+                    .class_tables
+                    .as_ref()
+                    .and_then(|s| s.class_table(g_id, &self.stats_predicate_keys))
+                else {
+                    continue;
+                };
+                forgotten.push(g_id);
+                tables.extend((!table.is_empty()).then_some(table));
+            }
+        } else {
+            forgotten.extend(pending.copied());
+            // One pass over the graphs, not a search per dropped graph.
+            let held = stats
+                .graphs
+                .iter()
+                .flatten()
+                .filter_map(|g| g.classes.as_ref().map(|c| (g.g_id, c)))
+                .chain(stats.graph_classes.iter().flatten().map(|(g, c)| (*g, c)));
+            for (g_id, table) in held {
+                if g_ids.contains(&g_id)
+                    && !self.class_union_forgotten.contains(&g_id)
+                    && !table.is_empty()
+                {
+                    tables.push(table.clone());
+                }
+            }
+        }
+        if forgotten.is_empty() {
+            return;
+        }
+        Arc::make_mut(&mut self.class_union_forgotten).extend(forgotten);
+        if tables.is_empty() {
+            return;
+        }
+        let tables: Vec<&[crate::index_stats::ClassStatEntry]> =
+            tables.iter().map(|t| t.as_slice()).collect();
+        let stats = Arc::make_mut(self.stats.as_mut().expect("checked above"));
+        if let Some(union) = stats.classes.as_mut() {
+            crate::index_stats::subtract_class_tables(union, &tables);
+        }
+    }
+
+    /// Whether this snapshot's per-graph stats are still to be read from its
+    /// index's statistics store.
+    pub fn needs_graph_stats(&self) -> bool {
+        self.stats.as_ref().is_some_and(|s| s.graphs_unfilled())
+    }
+
+    /// Fill the per-graph stats from the index's statistics store
+    /// ([`IndexStats::fill_graphs`]), then forget the graphs a commit after
+    /// the index dropped, as replaying that commit did before they were here.
+    pub fn fill_graph_stats(&mut self, graphs: Vec<crate::index_stats::GraphStatsEntry>) {
+        let Some(stats) = self.stats.as_mut() else {
+            return;
+        };
+        Arc::make_mut(stats).fill_graphs(graphs);
+        let dropped = self.graph_registry.dropped_after(self.t);
+        self.forget_graph_stats(&dropped);
     }
 
     /// Whether user namespace codes have been allocated (any code >= USER_START).
@@ -767,6 +972,19 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     let flags_ext = bytes[6];
     let has_term_dict_section = version == 4 && flags_ext & FLAG_EXT_HAS_TERM_DICT != 0;
     let has_graph_drops_section = flags_ext & FLAG_EXT_GRAPH_DROPS != 0;
+    // Second extended-flags byte at bytes[7] (v5 only): the statistics store.
+    const FLAG_EXT2_HAS_STATS_STORE: u8 = 1 << 0;
+    const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
+    let has_stats_store_section = version == 4 && bytes[7] & FLAG_EXT2_HAS_STATS_STORE != 0;
+    let graph_stats_in_store =
+        has_stats_store_section && bytes[7] & FLAG_EXT2_GRAPH_STATS_IN_STORE != 0;
+    // The per-graph class tables, and maybe their union, in the statistics
+    // store's class objects, whose references follow the store's.
+    const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
+    const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
+    let class_detail_in_store = version == 4 && bytes[7] & FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0;
+    let class_union_in_store =
+        class_detail_in_store && bytes[7] & FLAG_EXT2_CLASS_UNION_IN_STORE != 0;
     let has_list_meta = if flags_ext & FLAG_EXT_LIST_META_TRACKED == 0 {
         None
     } else {
@@ -1124,11 +1342,22 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     let stats = if flags & FLAG_HAS_STATS != 0 {
         let stats_len = read_u32(bytes, &mut pos)? as usize;
         ensure(bytes, pos, stats_len, "stats section")?;
-        let (s, _consumed) = stats_wire::decode_stats(
+        let (mut s, _consumed) = stats_wire::decode_stats(
             &bytes[pos..pos + stats_len],
             stats_wire::GraphWidth::for_root_version(version),
         )?;
         pos += stats_len;
+        if graph_stats_in_store {
+            s.mark_graphs_in_store();
+        }
+        if class_detail_in_store {
+            s.class_placement = if class_union_in_store {
+                s.classes = None;
+                crate::index_stats::ClassPlacement::AllInStore
+            } else {
+                crate::index_stats::ClassPlacement::DetailInStore
+            };
+        }
         Some(Arc::new(s))
     } else {
         None
@@ -1187,6 +1416,39 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     } else {
         Vec::new()
     };
+
+    // Statistics store references: hot tag (+ CID), then segments.
+    if has_stats_store_section {
+        if read_u8(bytes, &mut pos)? == 1 {
+            skip_cid(bytes, &mut pos)?;
+        }
+        for _ in 0..read_u32(bytes, &mut pos)? {
+            // first and last keys, entry count
+            ensure(bytes, pos, 20, "stats store segment ref")?;
+            pos += 20;
+            skip_cid(bytes, &mut pos)?;
+        }
+    }
+    // Class store references: hot tag (+ CID), then segments, each two keys
+    // (`g_id u32, ns_code u16, name: u32 length + bytes`), a record count and
+    // a CID.
+    if class_detail_in_store {
+        if read_u8(bytes, &mut pos)? == 1 {
+            skip_cid(bytes, &mut pos)?;
+        }
+        for _ in 0..read_u32(bytes, &mut pos)? {
+            for _ in 0..2 {
+                ensure(bytes, pos, 6, "class store segment key")?;
+                pos += 6;
+                let name_len = read_u32(bytes, &mut pos)? as usize;
+                ensure(bytes, pos, name_len, "class store segment key name")?;
+                pos += name_len;
+            }
+            ensure(bytes, pos, 4, "class store segment ref")?;
+            pos += 4;
+            skip_cid(bytes, &mut pos)?;
+        }
+    }
 
     // Trailing-byte sentinel: any unread bytes after the last section
     // indicate a future format extension or a writer bug. Surface that
@@ -1248,6 +1510,158 @@ pub async fn load_ledger_snapshot(
 mod tests {
     use super::*;
     use fluree_vocab::namespaces::EMPTY;
+
+    /// Dropping a graph from a snapshot whose statistics another snapshot
+    /// shares leaves that snapshot's statistics as they were, and the other
+    /// graphs' property and class tables shared between the two.
+    #[test]
+    fn forgetting_a_dropped_graph_keeps_the_other_tables_shared() {
+        use crate::index_stats::{
+            ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry, SharedList,
+        };
+        let entry = |g_id: crate::GraphId| GraphStatsEntry {
+            g_id,
+            flakes: 10,
+            size: 100,
+            properties: vec![GraphPropertyStatEntry {
+                p_id: 1,
+                count: 10,
+                ndv_values: 10,
+                ndv_subjects: 10,
+                last_modified_t: 1,
+                datatypes: vec![(1, 10)],
+                observed_datatypes: vec![1],
+                historical_datatypes: vec![],
+                integers: None,
+                values: None,
+            }]
+            .into(),
+            classes: Some(
+                vec![ClassStatEntry {
+                    class_sid: Sid::new(EMPTY, "C"),
+                    count: 1,
+                    properties: Vec::new(),
+                }]
+                .into(),
+            ),
+        };
+        let mut db = LedgerSnapshot::genesis("test:main");
+        db.set_index_root_stats(
+            Some(Arc::new(IndexStats {
+                flakes: 30,
+                size: 300,
+                graphs: Some(vec![entry(2), entry(3), entry(4)]),
+                ..IndexStats::default()
+            })),
+            ContentId::new(ContentKind::IndexRoot, b"root"),
+        );
+        let old = db.clone();
+        db.forget_graph_stats(&[3]);
+
+        let graphs = |s: &LedgerSnapshot| s.stats.as_ref().unwrap().graphs.clone().unwrap();
+        let ids = |g: &[GraphStatsEntry]| g.iter().map(|g| g.g_id).collect::<Vec<_>>();
+        let (before, after) = (graphs(&old), graphs(&db));
+        assert_eq!(
+            ids(&before),
+            [2, 3, 4],
+            "the old snapshot keeps the dropped graph"
+        );
+        assert_eq!(old.stats.as_ref().unwrap().flakes, 30);
+        assert_eq!(ids(&after), [2, 4]);
+        assert_eq!(db.stats.as_ref().unwrap().flakes, 20);
+        for (was, is) in [(&before[0], &after[0]), (&before[2], &after[1])] {
+            assert!(SharedList::ptr_eq(&was.properties, &is.properties));
+            assert!(SharedList::ptr_eq(
+                was.classes.as_ref().unwrap(),
+                is.classes.as_ref().unwrap()
+            ));
+        }
+    }
+
+    /// A dropped graph's class table leaves the ledger-wide union once,
+    /// read from the stats inline or from the store's tables once read; a
+    /// class another graph shares stays with that graph's counts.
+    #[test]
+    fn forgetting_a_dropped_graph_takes_its_classes_out_of_the_union() {
+        use crate::index_stats::{
+            union_class_stat_slices, ClassPlacement, ClassPropertyUsage, ClassStatEntry,
+            ClassTableSource, GraphStatsEntry, SharedList,
+        };
+        let class = |name: &str, count: u64| ClassStatEntry {
+            class_sid: Sid::new(EMPTY, name),
+            count,
+            properties: vec![ClassPropertyUsage {
+                property_sid: Sid::new(EMPTY, "p"),
+                datatypes: vec![(1, count)],
+                langs: vec![("en".to_string(), count)],
+                ref_classes: Vec::new(),
+            }],
+        };
+        let g1 = vec![class("A", 2), class("C", 3)];
+        let g2 = vec![class("B", 1), class("C", 4)];
+        let union = union_class_stat_slices(&[&g1, &g2]).unwrap();
+        let entry = |g_id, classes: Option<Vec<ClassStatEntry>>| GraphStatsEntry {
+            g_id,
+            flakes: 1,
+            size: 0,
+            properties: SharedList::default(),
+            classes: classes.map(Into::into),
+        };
+        struct Store(Vec<(crate::GraphId, Vec<ClassStatEntry>)>);
+        #[async_trait::async_trait]
+        impl ClassTableSource for Store {
+            async fn read(
+                &self,
+                _g_ids: &[crate::GraphId],
+                _keys: &HashMap<Sid, Sid>,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn class_table(
+                &self,
+                g_id: crate::GraphId,
+                _keys: &HashMap<Sid, Sid>,
+            ) -> Option<SharedList<ClassStatEntry>> {
+                self.0
+                    .iter()
+                    .find(|(g, _)| *g == g_id)
+                    .map(|(_, c)| c.clone().into())
+            }
+        }
+        let root = |placement, inline: bool| {
+            let mut db = LedgerSnapshot::genesis("test:main");
+            db.set_index_root_stats(
+                Some(Arc::new(IndexStats {
+                    classes: Some(union.clone()),
+                    graphs: Some(vec![
+                        entry(1, inline.then(|| g1.clone())),
+                        entry(2, inline.then(|| g2.clone())),
+                    ]),
+                    class_placement: placement,
+                    ..IndexStats::default()
+                })),
+                ContentId::new(ContentKind::IndexRoot, b"root"),
+            );
+            db
+        };
+        let expected = union_class_stat_slices(&[&g2]).unwrap();
+        let classes = |db: &LedgerSnapshot| db.stats.as_ref().unwrap().classes.clone().unwrap();
+
+        let mut inline = root(ClassPlacement::Inline, true);
+        inline.forget_graph_stats(&[1]);
+        assert_eq!(classes(&inline), expected);
+
+        // Not read yet: the union stays, and a later call takes it out.
+        let mut stored = root(ClassPlacement::DetailInStore, false);
+        stored.forget_graph_stats(&[1]);
+        assert_eq!(classes(&stored), union);
+        stored.set_class_table_source(Some(Arc::new(Store(vec![(1, g1.clone())]))));
+        stored.forget_graph_stats(&[1]);
+        assert_eq!(classes(&stored), expected);
+        // Once only.
+        stored.forget_graph_stats(&[1]);
+        assert_eq!(classes(&stored), expected);
+    }
 
     #[test]
     fn test_from_root_bytes_rejects_non_fir6() {
@@ -1453,11 +1867,8 @@ mod tests {
                 g_id: 0,
                 flakes: 0,
                 size: 0,
-                properties: Vec::new(),
-                classes: Some(vec![class(
-                    "http://c.example/B",
-                    &[Sid::new(200, "deep/p")],
-                )]),
+                properties: Default::default(),
+                classes: Some(vec![class("http://c.example/B", &[Sid::new(200, "deep/p")])].into()),
             }]),
             ..IndexStats::default()
         });

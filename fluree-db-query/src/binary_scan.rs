@@ -19,7 +19,7 @@ use fluree_db_binary_index::{
     BinaryGraphView, BinaryIndexStore, CachedOverlaySegment, ColumnBatch, ColumnProjection,
     LeafletCache, OverlayOp,
 };
-use fluree_db_core::o_type::{DecodeKind, OType};
+use fluree_db_core::o_type::OType;
 use fluree_db_core::range::range_with_overlay_tracked;
 use fluree_db_core::range::resolve_current_flakes;
 use fluree_db_core::subject_id::SubjectId;
@@ -427,8 +427,9 @@ impl EncodedPreFilter {
                 !(is_ref && s_id == o_key)
             }
             EncodedPreFilter::ObjectStringPrefix { id_ranges } => {
-                let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::StringDict {
+                // Other string-keyed types (`xsd:anyURI`, `xsd:token`, ...)
+                // share the dictionary but `STRSTARTS` does not read them.
+                if !OType::from_u16(o_type).is_string_dict_text() {
                     return false;
                 }
                 let Ok(str_id) = u32::try_from(o_key) else {
@@ -3060,13 +3061,20 @@ impl Operator for BinaryScanOperator {
                 //   back to the full base scan + overlay merge + post-filter.
                 //
                 // The post-filter below stays as the correctness backstop.
+                // A history read emits every event, including types no live
+                // row holds, so only a snapshot read is narrowed.
                 let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
                     || has_numeric_bound(&bounds.upper))
                     && ctx.overlay_free_single_graph()
+                    && !ctx.is_history_range()
+                    && !self.mode.is_history()
                 {
-                    crate::fast_count::predicate_uniform_o_type(store_ref, self.g_id, p_id)
-                        .map(OType::from_u16)
-                        .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
+                    let replay_to = (ctx.to_t < store_ref.max_t()).then_some(ctx.to_t);
+                    crate::fast_count::predicate_uniform_o_type(
+                        store_ref, self.g_id, p_id, replay_to,
+                    )
+                    .map(OType::from_u16)
+                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
                 } else {
                     None
                 };

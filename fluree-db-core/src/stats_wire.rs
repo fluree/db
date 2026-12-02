@@ -10,7 +10,9 @@ use crate::index_stats::{
     ClassPropertyUsage, ClassRefCount, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry,
     IndexStats, LinkStatEntry, PropertyStatEntry,
 };
+use crate::integer_summary::IntegerSummary;
 use crate::sid::Sid;
+use crate::value_counts::{ValueCounts, ValueTable};
 use crate::GraphId;
 use std::io;
 
@@ -162,6 +164,8 @@ fn decode_graph_property(data: &[u8], pos: &mut usize) -> io::Result<GraphProper
         datatypes,
         observed_datatypes,
         historical_datatypes: Vec::new(),
+        integers: None,
+        values: None,
     })
 }
 
@@ -263,8 +267,16 @@ fn apply_historical_tail(stats: &mut IndexStats, tail: Option<HistoricalTail>) {
             })
             .collect();
         for graph in &mut *graphs {
-            for prop in &mut graph.properties {
-                if let Some(tags) = by_key.remove(&(graph.g_id, prop.p_id)) {
+            let g_id = graph.g_id;
+            if !graph
+                .properties
+                .iter()
+                .any(|p| by_key.contains_key(&(g_id, p.p_id)))
+            {
+                continue;
+            }
+            for prop in graph.properties.make_mut() {
+                if let Some(tags) = by_key.remove(&(g_id, prop.p_id)) {
                     prop.historical_datatypes = tags;
                 }
             }
@@ -310,17 +322,24 @@ fn read_count(data: &[u8], pos: &mut usize) -> io::Result<(usize, usize)> {
 ///       [n: varint] n × [len: varint][lang bytes][count: varint]
 ///       [n: varint] n × [ref class index: varint][count: varint]
 /// ```
-pub fn encode_class_tail(buf: &mut Vec<u8>, graphs: &[&GraphStatsEntry]) {
+pub fn encode_class_tail(buf: &mut Vec<u8>, graphs: &[(GraphId, &[ClassStatEntry])]) {
+    let borrowed: Vec<(GraphId, Vec<&ClassStatEntry>)> = graphs
+        .iter()
+        .map(|(g_id, classes)| (*g_id, classes.iter().collect()))
+        .collect();
+    encode_class_tail_refs(buf, &borrowed);
+}
+
+/// [`encode_class_tail`] over borrowed entries, for a writer whose class
+/// entries are not laid out as one slice per graph.
+pub fn encode_class_tail_refs(buf: &mut Vec<u8>, graphs: &[(GraphId, Vec<&ClassStatEntry>)]) {
     use crate::commit::codec::varint::encode_varint;
     use std::collections::{BTreeSet, HashMap};
 
-    let with_classes: Vec<(GraphId, &[ClassStatEntry])> = graphs
-        .iter()
-        .filter_map(|g| g.classes.as_deref().map(|c| (g.g_id, c)))
-        .collect();
+    let with_classes = graphs;
     let mut sids: BTreeSet<&Sid> = BTreeSet::new();
-    for (_, classes) in &with_classes {
-        for class in *classes {
+    for (_, classes) in with_classes {
+        for class in classes {
             sids.insert(&class.class_sid);
             for usage in &class.properties {
                 sids.insert(&usage.property_sid);
@@ -354,12 +373,12 @@ pub fn encode_class_tail(buf: &mut Vec<u8>, graphs: &[&GraphStatsEntry]) {
         prev = Some(sid);
     }
 
-    let mut with_classes = with_classes;
+    let mut with_classes: Vec<&(GraphId, Vec<&ClassStatEntry>)> = with_classes.iter().collect();
     with_classes.sort_by_key(|(g_id, _)| *g_id);
     encode_varint(with_classes.len() as u64, buf);
     for (g_id, classes) in with_classes {
         buf.extend_from_slice(&g_id.to_le_bytes());
-        let mut classes: Vec<&ClassStatEntry> = classes.iter().collect();
+        let mut classes: Vec<&ClassStatEntry> = classes.to_vec();
         classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
         encode_varint(classes.len() as u64, buf);
         let mut prev_class = 0u64;
@@ -426,6 +445,149 @@ pub fn encode_link_tail(buf: &mut Vec<u8>, links: &[LinkStatEntry]) {
     }
 }
 
+/// Wire tag identifying the integer-summary tail.
+const INTEGER_TAIL_TAG: u8 = 4;
+
+/// Append each graph property's integer summary, for the entries that have
+/// one. Written after the other tails; a reader that predates it stops at
+/// this tag and sees every summary as unknown. Nothing is written when no
+/// entry has a summary.
+///
+/// ```text
+/// [tag: u8 = 4]
+/// [entry_count: varint]
+///   per entry, by (g_id, p_id): [g_id: varint][p_id: varint][IntegerSummary]
+/// ```
+pub fn encode_integer_tail(buf: &mut Vec<u8>, graphs: &[GraphStatsEntry]) {
+    use crate::commit::codec::varint::encode_varint;
+    let mut entries: Vec<(GraphId, u32, &IntegerSummary)> = graphs
+        .iter()
+        .flat_map(|g| {
+            g.properties
+                .iter()
+                .filter_map(move |p| p.integers.as_deref().map(|s| (g.g_id, p.p_id, s)))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|&(g_id, p_id, _)| (g_id, p_id));
+    buf.push(INTEGER_TAIL_TAG);
+    encode_varint(entries.len() as u64, buf);
+    for (g_id, p_id, summary) in entries {
+        encode_varint(u64::from(g_id), buf);
+        encode_varint(u64::from(p_id), buf);
+        summary.encode(buf);
+    }
+}
+
+/// Wire tag identifying the value-frequency tail.
+const VALUE_TAIL_TAG: u8 = 5;
+
+/// Append each graph property's exact value table, for the entries that
+/// have one, after the integer tail; a reader that predates it stops at this
+/// tag and sees every table as unknown. Nothing is written when no entry has
+/// a table. Only exact tables are written: the root's stats are the index
+/// snapshot's.
+///
+/// ```text
+/// [tag: u8 = 5]
+/// [entry_count: varint]
+///   per entry, by (g_id, p_id): [g_id: varint][p_id: varint][ValueCounts]
+/// ```
+pub fn encode_value_tail(buf: &mut Vec<u8>, graphs: &[GraphStatsEntry]) {
+    use crate::commit::codec::varint::encode_varint;
+    let mut entries: Vec<(GraphId, u32, &ValueCounts)> = graphs
+        .iter()
+        .flat_map(|g| {
+            g.properties.iter().filter_map(move |p| {
+                p.values
+                    .as_ref()
+                    .filter(|t| t.exact)
+                    .map(|t| (g.g_id, p.p_id, &*t.counts))
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|&(g_id, p_id, _)| (g_id, p_id));
+    buf.push(VALUE_TAIL_TAG);
+    encode_varint(entries.len() as u64, buf);
+    for (g_id, p_id, counts) in entries {
+        encode_varint(u64::from(g_id), buf);
+        encode_varint(u64::from(p_id), buf);
+        counts.encode(buf);
+    }
+}
+
+/// The graph property `key` names, for a tail decoder.
+fn tail_entry(
+    graphs: &mut [GraphStatsEntry],
+    key: (u64, u64),
+) -> Option<&mut GraphPropertyStatEntry> {
+    let gi = u32::try_from(key.0)
+        .ok()
+        .and_then(|g_id| graphs.binary_search_by_key(&g_id, |g| g.g_id).ok())?;
+    let props = graphs[gi].properties.make_mut();
+    let p_id = u32::try_from(key.1).ok()?;
+    let pi = props.binary_search_by_key(&p_id, |p| p.p_id).ok()?;
+    Some(&mut props[pi])
+}
+
+/// Decode the value tail written by [`encode_value_tail`] (tag already
+/// consumed) onto `graphs`, each of whose entries it must name.
+fn decode_value_tail(
+    data: &[u8],
+    pos: &mut usize,
+    graphs: &mut [GraphStatsEntry],
+) -> io::Result<()> {
+    let invalid =
+        |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("value tail: {what}"));
+    let (n, _) = read_count(data, pos)?;
+    let mut prev: Option<(u64, u64)> = None;
+    for _ in 0..n {
+        let key = (read_varint(data, pos)?, read_varint(data, pos)?);
+        if prev.is_some_and(|p| p >= key) {
+            return Err(invalid(format!("{key:?} out of order")));
+        }
+        prev = Some(key);
+        let counts = ValueCounts::decode(data, pos).map_err(|e| invalid(e.to_string()))?;
+        let entry = tail_entry(graphs, key)
+            .ok_or_else(|| invalid(format!("{key:?} names no entry the stats hold")))?;
+        entry.values = Some(ValueTable {
+            counts: std::sync::Arc::new(counts),
+            exact: true,
+        });
+    }
+    Ok(())
+}
+
+/// Decode the integer tail written by [`encode_integer_tail`] (tag already
+/// consumed) onto `graphs`, each of whose entries it must name.
+fn decode_integer_tail(
+    data: &[u8],
+    pos: &mut usize,
+    graphs: &mut [GraphStatsEntry],
+) -> io::Result<()> {
+    let invalid =
+        |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("integer tail: {what}"));
+    let (n, _) = read_count(data, pos)?;
+    let mut prev: Option<(u64, u64)> = None;
+    for _ in 0..n {
+        let key = (read_varint(data, pos)?, read_varint(data, pos)?);
+        if prev.is_some_and(|p| p >= key) {
+            return Err(invalid(format!("{key:?} out of order")));
+        }
+        prev = Some(key);
+        let summary = IntegerSummary::decode(data, pos).map_err(|e| invalid(e.to_string()))?;
+        let entry = tail_entry(graphs, key)
+            .ok_or_else(|| invalid(format!("{key:?} names no entry the stats hold")))?;
+        entry.integers = Some(Box::new(summary));
+    }
+    Ok(())
+}
+
 /// Decode the link tail written by [`encode_link_tail`] (tag already consumed).
 fn decode_link_tail(data: &[u8], pos: &mut usize) -> io::Result<Vec<LinkStatEntry>> {
     let (n, cap) = read_count(data, pos)?;
@@ -448,6 +610,28 @@ fn decode_link_tail(data: &[u8], pos: &mut usize) -> io::Result<Vec<LinkStatEntr
         });
     }
     Ok(links)
+}
+
+/// The class tables [`encode_class_tail`] wrote to `data`, tag included and
+/// nothing after: the body of a statistics store class object. Unlike a
+/// root's stats section, an entry with a zero count and no properties is
+/// kept, since in a store it records a class gone from its graph.
+pub fn decode_class_tables(data: &[u8]) -> io::Result<Vec<(GraphId, Vec<ClassStatEntry>)>> {
+    let mut pos = 0;
+    if read_u8(data, &mut pos)? != CLASS_TAIL_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "class tables: missing class tail tag",
+        ));
+    }
+    let tables = decode_class_tail(data, &mut pos, GraphWidth::Wide)?;
+    if pos != data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("class tables: {} trailing bytes", data.len() - pos),
+        ));
+    }
+    Ok(tables)
 }
 
 /// Decode the class tail written by [`encode_class_tail`] (tag already
@@ -666,8 +850,8 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             g_id,
             flakes: g_flakes,
             size: g_size,
-            properties,
-            classes: graph_classes,
+            properties: properties.into(),
+            classes: graph_classes.map(Into::into),
         });
     }
 
@@ -718,6 +902,7 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
     // (the root length-prefixes the stats section, so the rest is skipped).
     let mut tail = None;
     let mut links = None;
+    let mut graph_classes = Vec::new();
     while pos < data.len() {
         match data[pos] {
             HISTORICAL_TAIL_TAG => tail = decode_historical_tail(data, &mut pos, width)?,
@@ -727,19 +912,49 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             }
             CLASS_TAIL_TAG => {
                 pos += 1;
-                for (g_id, classes) in decode_class_tail(data, &mut pos, width)? {
-                    let graph = graphs.iter_mut().find(|g| g.g_id == g_id).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("class tail names graph {g_id}, which the stats do not hold"),
-                        )
-                    })?;
-                    graph.classes = (!classes.is_empty()).then_some(classes);
-                }
+                graph_classes = decode_class_tail(data, &mut pos, width)?;
+                // A union with no classes is known to be empty; a graph's
+                // empty table says nothing its absence would not.
+                graph_classes.retain(|(g_id, classes)| {
+                    !classes.is_empty() || *g_id == crate::index_stats::CLASS_UNION_GRAPH
+                });
+            }
+            INTEGER_TAIL_TAG => {
+                pos += 1;
+                decode_integer_tail(data, &mut pos, &mut graphs)?;
+            }
+            VALUE_TAIL_TAG => {
+                pos += 1;
+                decode_value_tail(data, &mut pos, &mut graphs)?;
             }
             _ => pos = data.len(),
         }
     }
+    // A root whose per-graph class tables are in the statistics store keeps
+    // their ledger-wide union in the tail under its own graph id.
+    let mut union = graph_classes
+        .iter()
+        .position(|(g_id, _)| *g_id == crate::index_stats::CLASS_UNION_GRAPH)
+        .map(|i| graph_classes.remove(i).1);
+    let union_tail = union.is_some();
+    // A root that holds per-graph stats holds each class table's graph among
+    // them; one whose statistics store holds them keeps the tables apart.
+    let graph_classes = if graphs.is_empty() {
+        graph_classes
+    } else {
+        for (g_id, classes) in graph_classes {
+            let i = graphs
+                .binary_search_by_key(&g_id, |g| g.g_id)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("class tail names graph {g_id}, which the stats do not hold"),
+                    )
+                })?;
+            graphs[i].classes = Some(classes.into());
+        }
+        Vec::new()
+    };
 
     let mut stats = IndexStats {
         flakes,
@@ -750,18 +965,35 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             Some(agg_props)
         },
         // Not stored when graphs carry classes; see the binary-index encoder.
-        classes: if classes.is_empty() {
+        classes: if !classes.is_empty() {
+            Some(classes)
+        } else if union.is_some() {
+            union.take()
+        } else if graph_classes.is_empty() {
             crate::index_stats::union_per_graph_classes(&graphs)
         } else {
-            Some(classes)
+            let slices: Vec<&[ClassStatEntry]> =
+                graph_classes.iter().map(|(_, c)| c.as_slice()).collect();
+            crate::index_stats::union_class_stat_slices(&slices)
         },
         graphs: if graphs.is_empty() {
             None
         } else {
             Some(graphs)
         },
+        graph_classes: (!graph_classes.is_empty()).then(|| {
+            graph_classes
+                .into_iter()
+                .map(|(g_id, classes)| (g_id, classes.into()))
+                .collect()
+        }),
         historical_since_t: None,
         links,
+        class_placement: if union_tail {
+            crate::index_stats::ClassPlacement::DetailInStore
+        } else {
+            crate::index_stats::ClassPlacement::Inline
+        },
     };
     apply_historical_tail(&mut stats, tail);
 

@@ -1,3 +1,16 @@
+/// Validate the complete expanded RDF IRI, including percent escapes.
+pub fn validate_absolute(value: &str) -> crate::Result<()> {
+    iri_string::types::IriStr::new(value)
+        .map(|_| ())
+        .map_err(|_| crate::JsonLdError::InvalidIri { iri: value.into() })
+}
+
+/// A base or relative reference must be well-formed before resolving its
+/// path, since removing a dot segment can otherwise erase a malformed part.
+pub(crate) fn valid_reference(value: &str) -> bool {
+    iri_string::types::IriReferenceStr::new(value).is_ok()
+}
+
 /// Parse a compact IRI like "schema:name" into (prefix, suffix).
 /// Returns None if not a valid compact IRI.
 ///
@@ -7,10 +20,14 @@
 ///
 /// Special case: ":suffix" is valid with prefix = ":"
 pub fn parse_prefix(s: &str) -> Option<(String, String)> {
+    split_prefix(s).map(|(prefix, suffix)| (prefix.into(), suffix.into()))
+}
+
+pub(crate) fn split_prefix(s: &str) -> Option<(&str, &str)> {
     // Special case: prefix is ":"
     if s.starts_with(':') && s.len() > 1 {
         let suffix = &s[1..];
-        return Some((":".to_string(), suffix.to_string()));
+        return Some((":", suffix));
     }
 
     // Find the first colon
@@ -33,7 +50,7 @@ pub fn parse_prefix(s: &str) -> Option<(String, String)> {
             return None;
         }
 
-        return Some((prefix.to_string(), suffix.to_string()));
+        return Some((prefix, suffix));
     }
 
     None

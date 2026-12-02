@@ -963,6 +963,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
   "commit_t": 42,
   "index_head_id": "bafy...indexCid",
   "index_t": 40,
+  "index_seq": 7,
   "default_context": null,
   "retracted": false,
   "config_id": "bafy...configCid"
@@ -973,6 +974,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
 |-------|-------------|
 | `ledger_id` | Canonical ledger ID (e.g., "mydb:main") |
 | `name` | Ledger name without branch (e.g., "mydb") |
+| `index_seq` | Revision of the index head: rises with every change of it, so it orders heads where `index_t` repeats or falls. `0` when not recorded |
 | `config_id` | CID of the `LedgerConfig` object (origin discovery), if set |
 
 **Status Codes:**
@@ -1715,7 +1717,7 @@ Content-Type: application/json
 
 ### GET/POST /explain
 
-Return a query plan without executing the query. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
+Return a query plan without executing the query, or with `analyze=true` run it and report what executed. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
 
 **URL:**
 ```
@@ -1728,6 +1730,7 @@ POST /explain[/{ledger...}]
 - SPARQL body: returns the plan for the parsed SPARQL query. On the ledger-scoped endpoint (`/explain/{ledger}`) a `FROM` must name the path's ledger, optionally with a time pin (`FROM <mydb:main@t:5>`), and the plan is for that snapshot.
 - A time pin in the path (`/explain/{ledger}@t:5`) plans against that snapshot, with the same forms and rules as [`/query/{ledger}`](#post-queryledger). On a pinned path a SPARQL `FROM` must repeat the pin.
 - Cypher body (`Content-Type: application/cypher`): returns the plan for the lowered Cypher query. Accepts raw Cypher or the `{"cypher": "...", "params": {...}}` envelope — `$param` references are substituted before lowering, exactly like `/query`. Ledger-scoped endpoint only (the connection-scoped `/explain` returns 400 for Cypher).
+- `analyze=true` (ledger-scoped endpoint, SPARQL without `FROM`): runs the query, under the caller's identity and the `fluree-max-fuel` header as `/query` would, and returns the operator tree that executed, with actual rows and inclusive time per node. See [Explain Analyze](../query/explain.md#explain-analyze). Other lanes, the connection-scoped `/explain` and the query endpoints return 400 for it, as does a request under a policy (a ledger's configured default included). The report is diagnostic output whose shape can change between releases.
 - SPARQL UPDATE is rejected (HTTP 400) — use `/update` for updates.
 - Same ledger-scope enforcement for Bearer tokens as `/query`.
 
@@ -1737,7 +1740,7 @@ A JSON object describing the logical / physical plan. Shape mirrors the query en
 
 **Status Codes:**
 - `200 OK` — plan returned
-- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, or a malformed or conflicting time pin
+- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, a malformed or conflicting time pin, or `analyze=true` where it does not run (including a fuel limit it exceeds)
 - `401 Unauthorized` — authentication required and missing
 - `404 Not Found` — ledger not found or not authorized
 
@@ -2010,6 +2013,7 @@ POST /create
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `ledger` | string | Yes | Ledger ID (e.g., "mydb" or "mydb:main") |
+| `lists` | string | No | How the ledger stores lists, fixed for its life: `"compact"` (default) or `"rdf"` ([Lists](../concepts/lists.md)). `"rdf"` records the setting by the ledger's first transaction, so the response has `t` 1 and that commit |
 
 A name holds one ledger. The branch in `ledger` becomes the new ledger's root
 branch; further branches come from [`POST /branch`](#post-branch). Creating

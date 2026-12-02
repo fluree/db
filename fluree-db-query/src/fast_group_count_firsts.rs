@@ -202,6 +202,9 @@ impl Operator for PredicateGroupCountFirstsOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -222,14 +225,27 @@ impl Operator for PredicateGroupCountFirstsOperator {
             Some(IndexScope::One(member))
                 if member.index_is_current() && !member.store().is_pooled(member.g_id()) =>
             {
-                let grouped = crate::fast_path_common::answer_or_decline(group_count_v6(
-                    member.store(),
-                    member.g_id(),
-                    &self.predicate,
-                    self.limit,
-                    &ctx.cancellation,
-                    &ctx.tracker,
-                ))?;
+                let from_table =
+                    crate::fast_path_common::exact_value_table(ctx, &member, &self.predicate)
+                        .map(|(_, table)| group_count_from_table(&table, self.limit));
+                stamp_fast_path(
+                    GROUP_BY_OBJECT_COUNT_TABLE_SITE,
+                    match from_table {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+                let grouped = match from_table {
+                    Some(groups) => Some(groups),
+                    None => crate::fast_path_common::answer_or_decline(group_count_v6(
+                        member.store(),
+                        member.g_id(),
+                        &self.predicate,
+                        self.limit,
+                        &ctx.cancellation,
+                        &ctx.tracker,
+                    ))?,
+                };
                 if grouped.is_some() {
                     one_graph_answered = true;
                     self.emit_g_id = member.g_id();
@@ -509,10 +525,31 @@ const GROUP_BY_OBJECT_COUNT_TOPK_SITE: &str = "group_by_object_count_topk";
 
 /// `fast-path outcome` site of the grouped object count over a default graph
 /// of several graphs, or of none.
+/// The one-graph grouped count answered from the entry's exact value table.
+pub(crate) const GROUP_BY_OBJECT_COUNT_TABLE_SITE: &str = "group_by_object_count_table";
+
+/// [`group_count_v6`]'s answer from an exact value table: the `limit`
+/// groups best by (count DESC, `o_type` ASC, `o_key` ASC).
+fn group_count_from_table(
+    table: &fluree_db_core::value_counts::ValueCounts,
+    limit: usize,
+) -> Vec<(u16, u64, i64)> {
+    let mut groups: Vec<(u16, u64, i64)> = table
+        .values()
+        .iter()
+        .map(|v| (v.o_type, v.o_key, v.count as i64))
+        .collect();
+    groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    groups.truncate(limit);
+    groups
+}
+
 pub(crate) const GROUP_BY_OBJECT_COUNT_TOPK_UNION_SITE: &str = "group_by_object_count_topk_union";
 
 /// `fast-path outcome` site of the bound-object count over a default graph of
 /// several graphs, or of none.
+/// The one-graph bound-object count read from the entry's exact value table.
+pub(crate) const PREDICATE_OBJECT_COUNT_TABLE_SITE: &str = "predicate_object_count_table";
 pub(crate) const PREDICATE_OBJECT_COUNT_UNION_SITE: &str = "predicate_object_count_union";
 
 /// The stats view a bound-object count reads observed datatypes from. Built
@@ -538,6 +575,9 @@ impl Operator for PredicateObjectCountFirstsOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -560,6 +600,15 @@ impl Operator for PredicateObjectCountFirstsOperator {
                 if member.index_is_current() && !member.store().is_pooled(member.g_id()) =>
             {
                 let stats_view = object_count_stats_view(ctx, member.store(), member.g_id());
+                let table =
+                    crate::fast_path_common::exact_value_table(ctx, &member, &self.predicate);
+                stamp_fast_path(
+                    PREDICATE_OBJECT_COUNT_TABLE_SITE,
+                    match table {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
                 count_bound_object_v6(
                     ctx.active_snapshot,
                     member.store(),
@@ -567,6 +616,7 @@ impl Operator for PredicateObjectCountFirstsOperator {
                     &self.predicate,
                     &self.object,
                     stats_view.as_deref(),
+                    table.as_ref().map(|(_, t)| &**t),
                     &ctx.cancellation,
                     &ctx.tracker,
                 )
@@ -738,10 +788,16 @@ fn count_bound_object_v6(
     predicate: &Ref,
     object: &Term,
     stats_view: Option<&fluree_db_core::StatsView>,
+    table: Option<&fluree_db_core::value_counts::ValueCounts>,
     cancellation: &QueryCancellation,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<i64> {
     let p_id = resolve_predicate_id_v6(predicate, store)?;
+    // The exact table, when the entry has one, holds each key's rows.
+    let count_key = |o_type: u16, o_key: u64| match table {
+        Some(t) => Ok(t.count_of(o_type, o_key) as i64),
+        None => count_object_key_v6(store, g_id, p_id, o_type, o_key, cancellation, tracker),
+    };
 
     // A bare number counts every numeric datatype holding an equal value: one
     // (o_type, o_key) per datatype the predicate carries, and the NumBig
@@ -769,15 +825,7 @@ fn count_bound_object_v6(
             let o_key = o_key.ok_or_else(|| {
                 QueryError::Internal("NumBig rows need the decoded-value filter".to_string())
             })?;
-            total += count_object_key_v6(
-                store,
-                g_id,
-                p_id,
-                o_type.as_u16(),
-                o_key,
-                cancellation,
-                tracker,
-            )?;
+            total += count_key(o_type.as_u16(), o_key)?;
         }
         return Ok(total);
     }
@@ -791,15 +839,7 @@ fn count_bound_object_v6(
     else {
         return Ok(0);
     };
-    count_object_key_v6(
-        store,
-        g_id,
-        p_id,
-        target_o_type,
-        target_o_key,
-        cancellation,
-        tracker,
-    )
+    count_key(target_o_type, target_o_key)
 }
 
 /// Rows of predicate `p_id` whose object is exactly `(target_o_type, target_o_key)`.
@@ -1351,6 +1391,9 @@ impl Operator for GroupByObjectStarTopKOperator {
             .as_deref()
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
     }
     fn schema(&self) -> &[VarId] {
         &self.schema

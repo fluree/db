@@ -249,6 +249,20 @@ pub async fn execute_sweep<S>(storage: &S, plan: &SweepPlan) -> SweepResult
 where
     S: Storage,
 {
+    execute_sweep_while(storage, plan, &|| true).await
+}
+
+/// [`execute_sweep`], issuing each batch of deletes only while `held` says
+/// the exclusion the plan relies on still stands — an index fence window can
+/// lapse. Deletes not issued are recorded as failures, for the next run.
+pub async fn execute_sweep_while<S>(
+    storage: &S,
+    plan: &SweepPlan,
+    held: &(dyn Fn() -> bool + Sync),
+) -> SweepResult
+where
+    S: Storage,
+{
     use futures::stream::StreamExt;
 
     // A backlog is the whole reason a sweep runs, so the delete count is the
@@ -262,7 +276,20 @@ where
     let batches: Vec<_> = plan
         .orphans
         .chunks(RELEASE_BATCH)
-        .map(|chunk| storage.delete_many(chunk))
+        .map(|chunk| async move {
+            if !held() {
+                return chunk
+                    .iter()
+                    .map(|address| {
+                        let lapsed = fluree_db_core::Error::io(
+                            "the sweep's index fence window lapsed".to_string(),
+                        );
+                        (address.clone(), lapsed)
+                    })
+                    .collect();
+            }
+            storage.delete_many(chunk).await
+        })
         .collect();
     let failed: Vec<Vec<(String, fluree_db_core::Error)>> = futures::stream::iter(batches)
         .buffer_unordered(RELEASE_CONCURRENCY)

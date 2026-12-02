@@ -289,6 +289,11 @@ fn cache_key(db: &GraphDb) -> Option<SchemaCacheKey> {
     if db.policy_enforcer().is_some_and(|p| !p.is_root()) {
         return None;
     }
+    // A class union the index keeps in its store and that could not be read
+    // derives a schema without types; it is not kept past the union's return.
+    if db.snapshot.needs_class_union() {
+        return None;
+    }
     Some(SchemaCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
         graph_id: db.graph_id,
@@ -812,7 +817,11 @@ async fn shacl_enforced(db: &GraphDb) -> bool {
     };
     resolved
         .as_ref()
-        .and_then(|resolved| crate::config_resolver::merge_shacl_opts(resolved, None, None))
+        .and_then(|resolved| {
+            crate::config_resolver::merge_shacl_opts(resolved, None, None)
+                .ok()
+                .flatten()
+        })
         .is_some_and(|shacl| shacl.enabled)
 }
 

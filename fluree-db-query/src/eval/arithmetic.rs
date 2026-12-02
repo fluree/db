@@ -62,7 +62,10 @@ pub fn eval_negate<R: RowAccess>(
         .eval_to_comparable(row, ctx)?
         .map(ComparableValue::coerce_numeric_operand)
     {
-        Some(ComparableValue::Long(n)) => Ok(Some(ComparableValue::Long(-n))),
+        Some(ComparableValue::Long(n)) => Ok(Some(n.checked_neg().map_or_else(
+            || ComparableValue::BigInt(Box::new(-num_bigint::BigInt::from(n))),
+            ComparableValue::Long,
+        ))),
         Some(ComparableValue::Double(d)) => Ok(Some(ComparableValue::Double(-d))),
         Some(ComparableValue::Float(f)) => Ok(Some(ComparableValue::Float(-f))),
         Some(ComparableValue::BigInt(n)) => Ok(Some(ComparableValue::BigInt(Box::new(-(*n))))),

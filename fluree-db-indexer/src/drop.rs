@@ -244,6 +244,7 @@ mod tests {
             prev_index,
             garbage,
             sketch_ref: None,
+            stats_store: None,
             has_annotations: false,
             has_list_meta: None,
             legacy_annotation_arena: None,
@@ -254,6 +255,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 

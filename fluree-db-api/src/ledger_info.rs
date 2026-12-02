@@ -125,6 +125,19 @@ pub struct LedgerInfo {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub config_diagnostics: Vec<crate::config_resolver::ConfigDiagnostic>,
+
+    /// Native-only: the ledger's data model (`f:dataModel`).
+    #[serde(rename = "dataModel", default, skip_serializing_if = "Option::is_none")]
+    pub data_model: Option<DataModelInfo>,
+}
+
+/// A ledger's data model, as ledger info reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataModelInfo {
+    /// How the ledger stores lists, `compact` or `rdf` (`f:listStorage`), or
+    /// `unknown` for a data model this release does not know.
+    #[serde(rename = "listStorage")]
+    pub list_storage: String,
 }
 
 impl LedgerInfo {
@@ -631,7 +644,27 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     // Determine graph display name
     let graph_name = graph_display_name(g_id, binary_store.as_deref());
 
-    let indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    let mut indexed = ledger.snapshot.stats.clone().unwrap_or_default();
+    // A graph's class table the index keeps in its statistics store: read
+    // it, so the merge below has the base to file novelty onto.
+    if let Some(store) = binary_store
+        .as_deref()
+        .filter(|_| indexed.class_placement.detail_in_store())
+    {
+        match store
+            .load_class_tables(&[g_id], ledger.snapshot.stats_predicate_keys(), None)
+            .await
+        {
+            Ok(()) => {
+                if let Some(classes) =
+                    store.class_table(g_id, ledger.snapshot.stats_predicate_keys())
+                {
+                    Arc::make_mut(&mut indexed).put_graph_classes(g_id, classes);
+                }
+            }
+            Err(e) => tracing::warn!(g_id, error = %e, "class table unreadable; left unknown"),
+        }
+    }
     let stats_lookup = LedgerInfoStatsLookup {
         store: binary_store.as_deref(),
         runtime_small_dicts: Some(&ledger.runtime_small_dicts),
@@ -672,7 +705,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         };
 
     // Pre-index fallback: if no graph stats from index, try loading the pre-index manifest
-    if stats.graphs.is_none() {
+    if stats.graphs.is_none() && !stats.graphs_unfilled() {
         let namespace = ledger.storage_namespace();
         let manifest_addr_primary = format!(
             "fluree:file://{}/stats/pre-index-stats.json",
@@ -771,6 +804,30 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         }
     };
 
+    // 8. List storage, fixed when the ledger was created.
+    let list_storage = match crate::config_resolver::resolve_data_model(
+        &ledger.snapshot,
+        ledger.novelty.as_ref(),
+        ledger.t(),
+    )
+    .await
+    {
+        Ok(model) => Some(
+            match model.map_or(Ok(crate::ListStorage::Compact), |m| {
+                m.list_storage().map_err(|_| ())
+            }) {
+                Ok(crate::ListStorage::Compact) => "compact",
+                Ok(crate::ListStorage::Rdf) => "rdf",
+                Err(()) => "unknown",
+            }
+            .to_string(),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "ledger list storage unavailable");
+            None
+        }
+    };
+
     Ok(LedgerInfo {
         ledger_id: None,
         t: None,
@@ -784,6 +841,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
         index,
         source: None,
         config_diagnostics,
+        data_model: list_storage.map(|list_storage| DataModelInfo { list_storage }),
     }
     .into_json())
 }
@@ -984,7 +1042,11 @@ fn build_graph_scoped_stats(
 
     // Classes: always from graph-scoped GraphStatsEntry.
     let classes = if let Some(entry) = graph_entry {
-        decode_class_stats(&entry.classes, compactor, schema_index)?
+        decode_class_stats(
+            entry.classes.as_deref().map(Vec::as_slice),
+            compactor,
+            schema_index,
+        )?
     } else {
         BTreeMap::new()
     };
@@ -2083,6 +2145,7 @@ pub fn build_virtual_ledger_info(
         source: Some(source),
         // A graph source has no config graph.
         config_diagnostics: Vec::new(),
+        data_model: None,
     }
 }
 
@@ -2808,7 +2871,7 @@ fn decode_graph_property_stats(
 
 /// Decode class statistics with IRI compaction, including types/langs/ref-classes.
 fn decode_class_stats(
-    classes: &Option<Vec<ClassStatEntry>>,
+    classes: Option<&[ClassStatEntry]>,
     compactor: &IriCompactor,
     schema_index: &SchemaIndex,
 ) -> Result<BTreeMap<String, ClassInfo>> {
@@ -3024,6 +3087,8 @@ pub fn parse_pre_index_manifest(bytes: &[u8]) -> std::result::Result<Vec<GraphSt
                 last_modified_t,
                 observed_datatypes: fluree_db_core::PropertyStatEntry::tags_of(&datatypes),
                 historical_datatypes: Vec::new(),
+                integers: None,
+                values: None,
                 datatypes,
             });
         }
@@ -3032,7 +3097,7 @@ pub fn parse_pre_index_manifest(bytes: &[u8]) -> std::result::Result<Vec<GraphSt
             g_id,
             flakes,
             size,
-            properties,
+            properties: properties.into(),
             classes: None,
         });
     }
@@ -4086,6 +4151,7 @@ mod tests {
             commit_t: 42,
             index_head_id: Some(index_cid),
             index_t: 40,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             source_branch: None,
@@ -4122,6 +4188,7 @@ mod tests {
             commit_t: 10,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             default_context: None,
             retracted: true,
             source_branch: None,
