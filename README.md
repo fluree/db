@@ -94,7 +94,7 @@ Systems with time travel, triple-level policy and reasoning are assumed to trade
   </picture>
 </p>
 
-**At Wikidata scale.** On the [full Wikidata dump](https://github.com/fluree/benchmark-db/blob/main/benchmarks/wgpb/reports/wikidata-all/REPORT.md) (21.1B distinct triples), Fluree v4.2.7 completes all 850/850 WGPB graph-pattern queries with a 14.4 ms geometric mean. On [Wikidata-truthy](https://github.com/fluree/benchmark-db/blob/main/benchmarks/sparqloscope/reports/wikidata-truthy/REPORT.md) (8.18B triples), Fluree v4.2.8 answers 105/105 SPARQLoscope queries with a 270.9 ms geometric mean; QLever answers 91/105 and takes 14.1× as long.
+**At Wikidata scale.** On the [full Wikidata dump](https://github.com/fluree/benchmark-db/blob/main/benchmarks/wgpb/reports/wikidata-all/REPORT.md) (21.1B distinct triples), Fluree v4.2.7 completes all 850/850 WGPB graph-pattern queries with a 14.4 ms geometric mean. On [Wikidata-truthy](https://github.com/fluree/benchmark-db/blob/main/benchmarks/sparqloscope/reports/wikidata-truthy/REPORT.md) (8.18B triples), Fluree v4.2.8 answers 105/105 SPARQLoscope queries with a 270.9 ms geometric mean; QLever answers 91/105, and its P=2 geometric mean, which counts a failed query as 2× the 300 s timeout, is 14.1× Fluree's.
 
 <sub>Fluree v4.2.8, measured 2026-11-19. Other engines were measured earlier on the same instance type (Pokec peers: 2026-09-11); each report lists versions, dates and caveats. The chart is linear up to 500 ms; slower engines are clipped and labeled.</sub>
 <!-- BENCH:END -->
