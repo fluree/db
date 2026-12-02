@@ -10,10 +10,10 @@ use risc0_zkvm::{InnerReceipt, Receipt, VerifierContext};
 /// guest adds its id here; an id is removed only when no stored proof uses
 /// it. See `fluree-prover/README.md` for the build each one records.
 pub const REDACT_IMAGE_IDS: &[[u32; 8]] = &[
-    // Transform version 1: risc0 3.0.6, guest builder r0.1.97.0 (by digest).
+    // Transform version 1: risc0 3.1.0, guest builder r0.1.97.0 (by digest).
     [
-        0x3d5e870e, 0x231cd031, 0xcbd6b000, 0xd7217a70, 0x2b332819, 0x64bcc77a, 0xa9964401,
-        0xeb16df1b,
+        0xc54e6dbc, 0xa8927ae3, 0x87fe51e3, 0x8f2bbe7b, 0xb9caeceb, 0xf7c0360f, 0xc20f1f3c,
+        0x1dd477d7,
     ],
 ];
 
