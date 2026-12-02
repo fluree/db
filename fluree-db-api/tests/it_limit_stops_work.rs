@@ -574,7 +574,7 @@ async fn optional_limit_coalesces_one_small_seed() {
 
     let query = "PREFIX ex: <http://example.org/ns/>\n\
                  SELECT ?p ?e WHERE { ?p ex:name ?n OPTIONAL { ?p ex:email ?e } }";
-    for (modifiers, max_seed) in [("", 2 * PEOPLE), ("LIMIT 10", 1024)] {
+    for (modifiers, max_seed) in [("", 2 * PEOPLE), ("LIMIT 10", 10)] {
         let (spans, guard) = span_capture::init_test_tracing();
         rows(&fluree, &view, &format!("{query} {modifiers}")).await;
         drop(guard);
@@ -682,6 +682,133 @@ async fn limit_sizes_the_bound_object_lanes_first_window() {
     assert_eq!(object_probe_windows(&spans), vec![2, 16, 128, 878]);
     let all = rows(&fluree, &view, &select(&sparse, "")).await;
     assert_eq!(all.len(), PEOPLE / 100);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|row| all.contains(row)), "{got:?}");
+}
+
+/// Keys of each wildcard probe, with its direction, in the order they ran.
+fn wildcard_probe_windows(spans: &span_capture::SpanStore) -> Vec<(String, usize)> {
+    spans
+        .find_events("batched wildcard join engaged")
+        .iter()
+        .map(|e| {
+            (
+                e.fields["direction"].clone(),
+                e.fields["accum_len"].parse().expect("accum_len"),
+            )
+        })
+        .collect()
+}
+
+/// A wildcard probe reads only the leaflets holding its keys, in either
+/// direction, so a `LIMIT` sizes its first window directly. Each hop of a
+/// chain holding back a 1,024-row window instead reads every edge of the hop
+/// before it: the whole neighbourhood two hops out, for one row.
+#[tokio::test]
+async fn limit_sizes_the_wildcard_lanes_first_window() {
+    const NODES: usize = 3000;
+    const FAN_OUT: usize = 12;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/wildcard-lane-limit:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let graph: Vec<JsonValue> = (0..NODES)
+        .map(|i| {
+            let to = |k: usize| json!({"@id": format!("ex:n{}", (i * 7 + k * 131 + 1) % NODES)});
+            json!({
+                "@id": format!("ex:n{i}"),
+                "ex:knows": (0..FAN_OUT / 2).map(to).collect::<Vec<_>>(),
+                "ex:likes": (FAN_OUT / 2..FAN_OUT).map(to).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let view = fluree.db(ledger_id).await.expect("view");
+
+    let chain = "ex:n0 ?p1 ?b . ?b ?p2 ?c . ?c ?p3 ?d . ?e ?p4 ?d";
+    let select = |where_: &str, modifiers: &str| {
+        format!("PREFIX ex: <http://example.org/ns/> SELECT ?d ?e WHERE {{ {where_} }} {modifiers}")
+    };
+    let one_key_per_hop = vec![
+        ("Outgoing".to_string(), 1),
+        ("Outgoing".to_string(), 1),
+        ("IncomingRefs".to_string(), 1),
+    ];
+
+    let (spans, guard) = span_capture::init_test_tracing();
+    let got = rows(&fluree, &view, &select(chain, "LIMIT 1")).await;
+    drop(guard);
+    assert_eq!(got.len(), 1);
+    assert_eq!(wildcard_probe_windows(&spans), one_key_per_hop);
+
+    // The same chain through JSON-LD.
+    let jsonld = json!({
+        "@context": ctx(),
+        "select": ["?d", "?e"],
+        "where": [
+            {"@id": "ex:n0", "?p1": {"@id": "?b"}},
+            {"@id": "?b", "?p2": {"@id": "?c"}},
+            {"@id": "?c", "?p3": {"@id": "?d"}},
+            {"@id": "?e", "?p4": {"@id": "?d"}},
+        ],
+        "limit": 1,
+    });
+    let (spans, guard) = span_capture::init_test_tracing();
+    let result = fluree
+        .query(&view, QueryInput::JsonLd(&jsonld))
+        .await
+        .expect("query");
+    drop(guard);
+    let twin = result.to_jsonld(&view.snapshot).expect("to_jsonld");
+    assert_eq!(twin.as_array().expect("rows").len(), 1);
+    assert_eq!(wildcard_probe_windows(&spans), one_key_per_hop);
+
+    // An OPTIONAL keeps every row of the chain it extends, so the chain is
+    // still planned for its first rows, and the OPTIONAL is seeded with them.
+    let optional = format!("{chain} OPTIONAL {{ ?d ex:nick ?nick . ?e ex:nick ?nick }}");
+    let (spans, guard) = span_capture::init_test_tracing();
+    let got = rows(&fluree, &view, &select(&optional, "LIMIT 1")).await;
+    drop(guard);
+    assert_eq!(got.len(), 1);
+    assert_eq!(wildcard_probe_windows(&spans), one_key_per_hop);
+    let jsonld_optional = {
+        let mut query = jsonld.clone();
+        query["where"].as_array_mut().expect("where").push(json!([
+            "optional",
+            {"@id": "?d", "ex:nick": "?nick"},
+            {"@id": "?e", "ex:nick": "?nick"},
+        ]));
+        query
+    };
+    let (spans, guard) = span_capture::init_test_tracing();
+    let result = fluree
+        .query(&view, QueryInput::JsonLd(&jsonld_optional))
+        .await
+        .expect("query");
+    drop(guard);
+    let twin = result.to_jsonld(&view.snapshot).expect("to_jsonld");
+    assert_eq!(twin.as_array().expect("rows").len(), 1);
+    assert_eq!(wildcard_probe_windows(&spans), one_key_per_hop);
+
+    // Few rows survive the filter, so the windows widen until the `LIMIT` is
+    // met, and the rows are the full drain's.
+    let sparse = format!("{chain} FILTER(STRENDS(STR(?e), \"n77\"))");
+    let (spans, guard) = span_capture::init_test_tracing();
+    let got = rows(&fluree, &view, &select(&sparse, "LIMIT 2")).await;
+    drop(guard);
+    let windows = wildcard_probe_windows(&spans);
+    assert_eq!(windows[0], ("Outgoing".to_string(), 2), "{windows:?}");
+    assert!(
+        windows.iter().any(|(_, keys)| *keys > 2),
+        "expected a widened window: {windows:?}"
+    );
+    let all = rows(&fluree, &view, &select(&sparse, "")).await;
     assert_eq!(got.len(), 2);
     assert!(got.iter().all(|row| all.contains(row)), "{got:?}");
 }
