@@ -350,3 +350,121 @@ async fn a_capped_closure_fails_a_query_under_a_view_policy() {
         "{msg}"
     );
 }
+
+/// A restricted caller's inline `ontology` is refused, at the top level
+/// and in `opts`, with the query's own mode and under the ledger's default
+/// one: `ex:ssn rdfs:subPropertyOf ex:identifier` under OWL2-RL derives a
+/// visible `ex:identifier` from the SSN the policy hides. An unrestricted
+/// caller still brings one.
+#[tokio::test]
+async fn a_restricted_caller_may_not_bring_an_inline_ontology() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/policy-inputs/ontology:main";
+    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({"@context": context(), "@graph": [
+                {"@id": "ex:alice", "ex:name": "Alice", "ex:ssn": "111-11-1111"}
+            ]}),
+        )
+        .await
+        .expect("seed")
+        .ledger;
+    // OWL2-RL by default, which a query may override.
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <urn:fluree:{ledger_id}#config> {{
+                <urn:config:main> rdf:type f:LedgerConfig ;
+                                  f:reasoningDefaults <urn:config:reasoning> .
+                <urn:config:reasoning> f:reasoningModes f:owl2rl .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("config");
+    let loaded = fluree.ledger(ledger_id).await.expect("load");
+
+    let ontology = json!({
+        "@context": {"ex": EX, "rdfs": "http://www.w3.org/2000/01/rdf-schema#"},
+        "@id": "ex:ssn",
+        "rdfs:subPropertyOf": {"@id": "ex:identifier"}
+    });
+    let hiding_ssn = json!({
+        "policy": [{
+            "@id": "ex:hideSsn",
+            "f:required": true,
+            "f:onProperty": [{"@id": format!("{EX}ssn")}],
+            "f:action": "f:view",
+            "f:allow": false
+        }],
+        "default-allow": true
+    });
+    let identifiers = |extra: Value, opts: Value| {
+        let mut query = json!({
+            "@context": context(),
+            "from": ledger_id,
+            "select": "?id",
+            "where": {"@id": "ex:alice", "ex:identifier": "?id"},
+            "opts": opts
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            if key == "opts" {
+                for (k, v) in value.as_object().expect("opts") {
+                    query["opts"][k] = v.clone();
+                }
+            } else {
+                query[key] = value.clone();
+            }
+        }
+        query
+    };
+
+    let root = fluree
+        .query_connection(&identifiers(
+            json!({"reasoning": "owl2rl", "ontology": ontology.clone()}),
+            json!({}),
+        ))
+        .await
+        .expect("an unrestricted caller brings an ontology");
+    assert_eq!(
+        normalize_rows(&root.to_jsonld(&loaded.snapshot).expect("to_jsonld")),
+        vec![json!("111-11-1111")]
+    );
+
+    for (extra, what) in [
+        (
+            json!({"reasoning": "owl2rl", "ontology": ontology.clone()}),
+            "the query's own mode",
+        ),
+        (
+            json!({"ontology": ontology.clone()}),
+            "the ledger's default mode",
+        ),
+        (
+            json!({"opts": {"ontology": ontology.clone()}}),
+            "in opts, the ledger's default mode",
+        ),
+    ] {
+        let result = fluree
+            .query_connection(&identifiers(extra, hiding_ssn.clone()))
+            .await;
+        let err = match result {
+            Ok(rows) => panic!(
+                "{what}: the hidden SSN surfaced: {}",
+                rows.to_jsonld(&loaded.snapshot).expect("to_jsonld")
+            ),
+            Err(err) => err,
+        };
+        assert_eq!(err.status_code(), 400, "{what}: {err}");
+        assert!(
+            err.to_string()
+                .contains("a query's inline ontology needs an unrestricted view"),
+            "{what}: {err}"
+        );
+    }
+}

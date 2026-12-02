@@ -336,6 +336,11 @@ Semantics:
   axioms. Where the config's modes are forced on the request, an
   inline `ontology` is refused (see
   [Configured reasoning a query may not change](#configured-reasoning-a-query-may-not-change)).
+- **Unrestricted callers only.** Under a non-root view policy, an inline
+  `ontology` is refused with a 400, as query-time rules are: the axioms are
+  the caller's, and a derived fact is judged by its own predicate, so an
+  axiom could surface hidden values under a visible one (see
+  [Reasoning under access policy](#reasoning-under-access-policy)).
 - **Namespace-scoped.** IRIs the snapshot already knows reuse
   their codes; previously-unseen IRIs allocate request-scoped
   codes that are discarded with the response — the on-disk
@@ -565,6 +570,8 @@ Reasoning composes with view policy, but mind the contract when both are on:
 - A caller who does not ask for reasoning is judged on stored facts, so a deny on a derived class does not reach their plain queries. Where that matters, set the ledger's reasoning defaults (`f:reasoningDefaults`) with `f:overrideControl` `f:OverrideNone`, so a query cannot turn reasoning off (one that asks for `"none"` is refused); see [Override control](../ledger-config/override-control.md).
 
 **Query-time rules are admin-only.** Under a non-root view policy, a query that supplies `rules` is refused with a 400 — a restricted caller cannot inject inference rules (a rule with a viewable head could launder hidden data) — and so is one whose ledger config denies query-time rules for the request (`f:allowQueryTimeRules false`). A query that names its stored rules with `rulesFrom` chooses the rules too, and is refused in the same places. Database-stored `f:rule` definitions and OWL/RDFS reasoning are administrator-controlled and still apply. See [Policy in queries → Reasoning](../security/policy-in-queries.md#reasoning-rdfs--owl--datalog).
+
+**So is an inline ontology.** Under a non-root view policy, a query's `ontology` is refused with a 400: its axioms are the caller's, and under OWL 2 RL `ex:ssn rdfs:subPropertyOf ex:identifier` would surface a hidden SSN as a visible identifier. A schema the ledger configures (`f:schemaSource`) is administrator-controlled and still applies.
 
 **So are the time the rules read and the budget they run under.** Under a non-root view policy, a query's `reasoningTime` (`# PRAGMA reasoning-time:`) and `reasoningBudget` (`# PRAGMA reasoning-max-*:`) are refused with a 400 too: the ledger's rules read `NOW()` and `TODAY()`, a budget can stop them before they finish, and a policy reading derived facts reads what they derive, so a caller choosing either would choose what it may see. For the same reason a closure the ledger's own budget caps fails a query under a non-root view policy (400, naming the cap) rather than answering from incomplete reasoning; raise the budget in the ledger's config (`f:reasoningMaxFacts`, `f:reasoningMaxSeconds`, `f:reasoningMaxMemoryMb`) if it fires.
 

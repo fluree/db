@@ -1769,6 +1769,8 @@ impl Fluree {
         let caller_rules = CallerRules::of(&executable.reasoning.modes);
         // Likewise the evaluation time and the budget the query itself sets.
         let caller_time = executable.reasoning.modes.evaluation_time.is_some();
+        // And the inline ontology it brings.
+        let caller_ontology = executable.reasoning.modes.ontology.is_some();
         let caller_budget = {
             let modes = &executable.reasoning.modes;
             modes.max_facts.is_some()
@@ -1955,6 +1957,16 @@ impl Fluree {
                     "reasoningBudget",
                     "a budget can stop the ledger's rules before they derive what a policy \
                      reading derived facts relies on",
+                ));
+            }
+            // An inline ontology is caller-supplied axioms: under OWL2-RL a
+            // `rdfs:subPropertyOf` from a hidden property to a visible one
+            // re-expresses hidden values, as a caller-supplied rule does.
+            if caller_ontology {
+                return Err(reasoning_input_under_policy(
+                    "inline ontology",
+                    "a caller-supplied axiom could derive a visible fact from data the \
+                     policy hides",
                 ));
             }
         }
