@@ -339,8 +339,7 @@ async fn a_capped_closure_fails_a_query_under_a_view_policy() {
     let err = fluree
         .query_connection(&names_query(ledger_id, hiding_restricted()))
         .await
-        .err()
-        .expect("a restricted caller is not answered from a capped closure");
+        .expect_err("a restricted caller is not answered from a capped closure");
     assert_eq!(err.status_code(), 400, "{err}");
     let msg = err.to_string();
     assert!(
