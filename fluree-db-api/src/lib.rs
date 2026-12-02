@@ -5854,6 +5854,7 @@ impl Fluree {
     fn clear_decoded(&self) {
         self.leaflet_cache().clear();
         crate::ontology_imports::global_schema_bundle_cache().clear();
+        fluree_db_query::binary_scan::clear_translated_overlay_ops();
     }
 
     /// Disconnect the Fluree system, performing best-effort cleanup

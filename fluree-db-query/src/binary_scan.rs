@@ -4007,6 +4007,37 @@ impl TranslationCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .put(key, value);
     }
+
+    fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn held_for(&self, ledger_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
+            .count()
+    }
+}
+
+/// Drop every overlay translation this process keeps across executions.
+/// Each is novelty's flakes in index form, values included: when stored
+/// history is erased or replaced in place, none may outlive it here.
+pub fn clear_translated_overlay_ops() {
+    global_translation_cache().clear();
+    crate::fast_path_common::shared_ops_clear();
+}
+
+/// Overlay translations kept across executions for `ledger_id`.
+#[doc(hidden)]
+pub fn translated_overlay_ops_held(ledger_id: &str) -> usize {
+    global_translation_cache().held_for(ledger_id)
+        + crate::fast_path_common::shared_ops_held_for(ledger_id)
 }
 
 /// Overlay translation product memoized per query execution (see

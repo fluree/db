@@ -2825,6 +2825,21 @@ fn shared_ops_put(key: SharedOpsKey, ops: &SharedOverlayOps) {
     }
 }
 
+pub(crate) fn shared_ops_clear() {
+    let mut shared = shared_ops().lock();
+    shared.entries.clear();
+    shared.bytes = 0;
+}
+
+pub(crate) fn shared_ops_held_for(ledger_id: &str) -> usize {
+    shared_ops()
+        .lock()
+        .entries
+        .iter()
+        .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
+        .count()
+}
+
 /// Fate of a base row checked against a predicate's overlay ops.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowFate {
