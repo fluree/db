@@ -2608,6 +2608,7 @@ mod tests {
             db_stats: None,
             db_schema: None,
             stats_store: None,
+            class_store: None,
             prev_index,
             term_dict: None,
             pooled_graphs: Vec::new(),

@@ -464,6 +464,13 @@ pub struct StatsCompactionPolicy {
     pub normal_steps: usize,
     /// Entries a base segment holds before it splits.
     pub segment_target_entries: usize,
+    /// The most bytes the per-graph class tables may take in the index
+    /// root's stats section; past it they move to the statistics store's
+    /// class family, until a full rebuild decides again.
+    pub class_detail_inline_bytes: usize,
+    /// The same for the ledger-wide class union, once the per-graph tables
+    /// are in the store.
+    pub class_union_inline_bytes: usize,
 }
 
 impl Default for StatsCompactionPolicy {
@@ -473,6 +480,8 @@ impl Default for StatsCompactionPolicy {
             hot_ceiling_entries: 15_000,
             normal_steps: 1,
             segment_target_entries: 50_000,
+            class_detail_inline_bytes: 1 << 20,
+            class_union_inline_bytes: 1 << 20,
         }
     }
 }

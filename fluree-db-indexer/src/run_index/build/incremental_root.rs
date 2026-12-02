@@ -297,6 +297,20 @@ impl IncrementalRootBuilder {
         self.root.sketch_ref = cid;
     }
 
+    /// Point the new root at its class family, retiring every object of the
+    /// base's that `refs` no longer names.
+    pub fn set_class_store(&mut self, refs: Option<fluree_db_binary_index::ClassStoreRefs>) {
+        let kept: HashSet<&ContentId> = refs
+            .iter()
+            .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
+            .collect();
+        if let Some(old) = &self.root.class_store {
+            self.replaced_cids
+                .extend(old.cids().filter(|cid| !kept.contains(*cid)).cloned());
+        }
+        self.root.class_store = refs;
+    }
+
     /// Replace the statistics store references.
     ///
     /// **GC note**: records every object the old references held that the
@@ -448,6 +462,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 
@@ -506,6 +521,42 @@ mod tests {
         assert_eq!(root.sketch_ref, None);
         garbage.sort();
         let mut want = vec![cid(b"hot-1"), cid(b"b"), cid(b"legacy")];
+        want.sort();
+        assert_eq!(garbage, want, "segment a is kept; the rest is garbage");
+    }
+
+    #[test]
+    fn set_class_store_retires_what_the_new_refs_drop() {
+        use fluree_db_binary_index::format::class_store::ClassKey;
+        use fluree_db_binary_index::{ClassSegmentRef, ClassStoreRefs};
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let seg = |g_id, tag: &[u8]| {
+            let key = ClassKey {
+                g_id,
+                class: fluree_db_core::Sid::new(100, "C"),
+            };
+            ClassSegmentRef {
+                first: key.clone(),
+                last: key,
+                records: 1,
+                cid: cid(tag),
+            }
+        };
+        let mut root = minimal_root();
+        root.class_store = Some(ClassStoreRefs {
+            hot: Some(cid(b"hot-1")),
+            segments: vec![seg(1, b"a"), seg(5, b"b")],
+        });
+        let mut b = IncrementalRootBuilder::from_old_root(root, "test");
+        let new = ClassStoreRefs {
+            hot: None,
+            segments: vec![seg(1, b"a"), seg(5, b"b2")],
+        };
+        b.set_class_store(Some(new.clone()));
+        let (root, mut garbage) = b.build();
+        assert_eq!(root.class_store, Some(new));
+        garbage.sort();
+        let mut want = vec![cid(b"hot-1"), cid(b"b")];
         want.sort();
         assert_eq!(garbage, want, "segment a is kept; the rest is garbage");
     }

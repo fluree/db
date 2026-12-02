@@ -302,6 +302,7 @@ pub(super) fn planner_stats(
         graph_classes: None,
         historical_since_t: indexed.historical_since_t,
         links: super::finalize_links(indexed, snapshot, HashMap::new()),
+        class_placement: indexed.class_placement,
     };
     if graphs.is_empty() || indexed.graphs_unfilled() {
         stats.graphs = indexed.graphs.clone();

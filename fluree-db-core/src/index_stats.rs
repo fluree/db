@@ -36,7 +36,7 @@ fn classes_sorted(classes: &[ClassStatEntry]) -> bool {
 }
 
 /// Put `classes` and their nested lists in canonical order.
-fn sort_classes(classes: &mut [ClassStatEntry]) {
+pub fn sort_classes(classes: &mut [ClassStatEntry]) {
     classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
     for class in classes {
         class
@@ -53,6 +53,14 @@ fn sort_classes(classes: &mut [ClassStatEntry]) {
 }
 
 impl<T> SharedList<T> {
+    /// The table itself, copied only if another snapshot holds it.
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        Arc::unwrap_or_clone(self.0)
+    }
+
     /// The table to change, copied first if another snapshot holds it.
     pub fn make_mut(&mut self) -> &mut Vec<T>
     where
@@ -315,6 +323,39 @@ pub struct IndexStats {
     /// Live `rdf:reifies` links per inner predicate. `None` when the stats
     /// predate the count, which consumers must read as unknown.
     pub links: Option<Vec<LinkStatEntry>>,
+    /// Where the per-graph class tables and their ledger-wide union are kept.
+    pub class_placement: ClassPlacement,
+}
+
+/// The graph id the ledger-wide class union is kept under where per-graph
+/// class tables are (a root's class tail, the statistics store): past every
+/// real graph id.
+pub const CLASS_UNION_GRAPH: GraphId = GraphId::MAX;
+
+/// Where an index keeps its per-graph class tables and their ledger-wide
+/// union ([`IndexStats::classes`]). Small tables stay in the index root;
+/// once they outgrow it they move to the index's statistics store, and stay
+/// there until a full rebuild decides again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClassPlacement {
+    /// Both here: the per-graph tables in [`IndexStats::graphs`] or
+    /// [`IndexStats::graph_classes`], the union in [`IndexStats::classes`].
+    #[default]
+    Inline,
+    /// The per-graph tables are in the statistics store, read per graph on
+    /// demand, and not here; the union is here.
+    DetailInStore,
+    /// The per-graph tables and the union are both in the statistics store.
+    /// [`IndexStats::classes`] is filled from it when the index is attached,
+    /// and unknown until then.
+    AllInStore,
+}
+
+impl ClassPlacement {
+    /// Whether the per-graph class tables are kept in the statistics store.
+    pub fn detail_in_store(self) -> bool {
+        self != Self::Inline
+    }
 }
 
 impl IndexStats {
@@ -462,6 +503,34 @@ impl IndexStats {
         self.distribute_total_size_by_flakes(self.size);
     }
 
+    /// Hold `classes` as graph `g_id`'s class table, read apart from these
+    /// stats (from the statistics store's class family): in its graph's
+    /// entry once [`Self::graphs`] is filled, else with the tables held for
+    /// the fill.
+    pub fn put_graph_classes(&mut self, g_id: GraphId, classes: SharedList<ClassStatEntry>) {
+        if let Some(held) = self.graph_classes.as_mut() {
+            match held.binary_search_by_key(&g_id, |(g, _)| *g) {
+                Ok(i) => held[i].1 = classes,
+                Err(i) => held.insert(i, (g_id, classes)),
+            }
+            return;
+        }
+        let graphs = self.graphs.get_or_insert_with(Vec::new);
+        match graphs.binary_search_by_key(&g_id, |g| g.g_id) {
+            Ok(i) => graphs[i].classes = Some(classes),
+            Err(i) => graphs.insert(
+                i,
+                GraphStatsEntry {
+                    g_id,
+                    flakes: 0,
+                    size: 0,
+                    properties: SharedList::default(),
+                    classes: Some(classes),
+                },
+            ),
+        }
+    }
+
     /// The per-graph class tables, wherever they are held: in
     /// [`Self::graphs`] once filled, else in [`Self::graph_classes`].
     pub fn per_graph_classes(&self) -> impl Iterator<Item = (GraphId, &[ClassStatEntry])> {
@@ -510,19 +579,121 @@ impl IndexStats {
             .filter(|classes| names_key(classes))
             .flat_map(|classes| classes.make_mut().iter_mut());
         for class in self.classes.iter_mut().flatten().chain(graph_classes) {
-            let mut rekeyed = false;
-            for usage in &mut class.properties {
-                if let Some(to) = keys.get(&usage.property_sid) {
-                    usage.property_sid = to.clone();
-                    rekeyed = true;
+            rekey_class(class, keys);
+        }
+    }
+}
+
+/// Where a snapshot finds a graph's class table when its stats do not hold
+/// it: the index's statistics store, through what its store has read.
+#[async_trait::async_trait]
+pub trait ClassTableSource: Send + Sync {
+    /// `g_id`'s table if it has been read under the predicate keys `keys`
+    /// (the snapshot's); `None` when unknown here.
+    fn class_table(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<Sid, Sid>,
+    ) -> Option<SharedList<ClassStatEntry>>;
+
+    /// Read the tables of `g_ids` from the statistics store under `keys`,
+    /// unless already read, for [`Self::class_table`] to answer.
+    async fn read(&self, g_ids: &[GraphId], keys: &HashMap<Sid, Sid>) -> std::io::Result<()>;
+}
+
+/// Take `tables`' counts out of `union`, which sums them among others: the
+/// inverse of [`union_class_stat_slices`] for tables leaving it. A class or
+/// property left counting nothing goes. `union` is in canonical order
+/// ([`sort_classes`]), and stays so.
+///
+/// Emptied classes and properties stay in place until every table is taken
+/// out, then go in one pass: removing each as it empties would shift the rest
+/// every time, quadratic when the tables hold most of the union.
+pub fn subtract_class_tables(union: &mut Vec<ClassStatEntry>, tables: &[&[ClassStatEntry]]) {
+    fn subtract<K: PartialEq>(into: &mut Vec<(K, u64)>, from: &[(K, u64)]) {
+        for (key, count) in from {
+            if let Some(i) = into.iter().position(|(k, _)| k == key) {
+                into[i].1 = into[i].1.saturating_sub(*count);
+                if into[i].1 == 0 {
+                    into.remove(i);
                 }
             }
-            if rekeyed {
-                class
+        }
+    }
+    let mut touched = Vec::new();
+    for table in tables {
+        for entry in *table {
+            let Ok(i) = union.binary_search_by(|u| u.class_sid.cmp(&entry.class_sid)) else {
+                continue;
+            };
+            touched.push(i);
+            let class = &mut union[i];
+            class.count = class.count.saturating_sub(entry.count);
+            for usage in &entry.properties {
+                let Ok(j) = class
                     .properties
-                    .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
+                    .binary_search_by(|p| p.property_sid.cmp(&usage.property_sid))
+                else {
+                    continue;
+                };
+                let held = &mut class.properties[j];
+                subtract(&mut held.datatypes, &usage.datatypes);
+                subtract(&mut held.langs, &usage.langs);
+                for target in &usage.ref_classes {
+                    if let Some(k) = held
+                        .ref_classes
+                        .iter()
+                        .position(|r| r.class_sid == target.class_sid)
+                    {
+                        let r = &mut held.ref_classes[k];
+                        r.count = r.count.saturating_sub(target.count);
+                        if r.count == 0 {
+                            held.ref_classes.remove(k);
+                        }
+                    }
+                }
             }
         }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    let mut emptied = false;
+    for i in touched {
+        let class = &mut union[i];
+        class.properties.retain(|held| {
+            !(held.datatypes.is_empty() && held.langs.is_empty() && held.ref_classes.is_empty())
+        });
+        emptied |= class.count == 0 && class.properties.is_empty();
+    }
+    if emptied {
+        union.retain(|class| !(class.count == 0 && class.properties.is_empty()));
+    }
+}
+
+/// Key each predicate `keys` names by the Sid it maps to in `classes`'
+/// property usages: [`IndexStats::rekey_predicates`] for a class table read
+/// apart from the rest of the stats.
+pub fn rekey_class_predicates(classes: &mut [ClassStatEntry], keys: &HashMap<Sid, Sid>) {
+    if keys.is_empty() {
+        return;
+    }
+    for class in classes {
+        rekey_class(class, keys);
+    }
+}
+
+fn rekey_class(class: &mut ClassStatEntry, keys: &HashMap<Sid, Sid>) {
+    let mut rekeyed = false;
+    for usage in &mut class.properties {
+        if let Some(to) = keys.get(&usage.property_sid) {
+            usage.property_sid = to.clone();
+            rekeyed = true;
+        }
+    }
+    if rekeyed {
+        class
+            .properties
+            .sort_by(|a, b| a.property_sid.cmp(&b.property_sid));
     }
 }
 
@@ -532,7 +703,7 @@ impl IndexStats {
 ///
 /// Tracks property usage patterns for instances of this class.
 /// Used for query optimization (selectivity estimation) and schema inference.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassStatEntry {
     /// The class SID (target of rdf:type assertions).
     pub class_sid: Sid,
@@ -552,7 +723,7 @@ pub struct ClassStatEntry {
 /// - ontology / schema visualization (class→property edges, ref target classes)
 /// - datatype distribution (which datatypes appear for this property on instances of this class)
 /// - language tag distribution (which language tags appear for this property on instances of this class)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassPropertyUsage {
     /// The property SID.
     pub property_sid: Sid,
@@ -572,7 +743,7 @@ pub struct ClassPropertyUsage {
 }
 
 /// Reference target class counts for a class-scoped property.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassRefCount {
     /// Target class SID (rdf:type of the referenced object).
     pub class_sid: Sid,
@@ -750,5 +921,56 @@ pub fn union_class_stat_slices(slices: &[&[ClassStatEntry]]) -> Option<Vec<Class
         None
     } else {
         Some(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(i: usize, count: u64, properties: &[(&str, u64)]) -> ClassStatEntry {
+        ClassStatEntry {
+            class_sid: Sid::new(100, format!("C{i:07}")),
+            count,
+            properties: properties
+                .iter()
+                .map(|(p, n)| ClassPropertyUsage {
+                    property_sid: Sid::new(100, p),
+                    datatypes: vec![(1, *n)],
+                    langs: Vec::new(),
+                    ref_classes: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A table holding most of a 400,000-class union leaves it in one pass:
+    /// the even classes go whole, the odd ones lose one instance and one
+    /// property. Removing each emptied class as it emptied took over 30 s here,
+    /// against under a second.
+    #[test]
+    fn a_table_holding_most_of_the_union_leaves_it_in_one_pass() {
+        const N: usize = 400_000;
+        let union_of = |i| class(i, 2, &[("p0", 2), ("p1", 1)]);
+        let mut union: Vec<_> = (0..N).map(union_of).collect();
+        let table: Vec<_> = (0..N)
+            .map(|i| {
+                if i % 2 == 0 {
+                    union_of(i)
+                } else {
+                    class(i, 1, &[("p0", 2)])
+                }
+            })
+            .chain(std::iter::once(class(N, 1, &[("p0", 1)])))
+            .collect();
+        let started = std::time::Instant::now();
+        subtract_class_tables(&mut union, &[&table]);
+        let elapsed = started.elapsed();
+        let want: Vec<_> = (1..N)
+            .step_by(2)
+            .map(|i| class(i, 1, &[("p1", 1)]))
+            .collect();
+        assert!(union == want, "the odd classes, less one instance and p0");
+        assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
     }
 }

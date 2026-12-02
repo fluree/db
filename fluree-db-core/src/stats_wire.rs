@@ -323,13 +323,23 @@ fn read_count(data: &[u8], pos: &mut usize) -> io::Result<(usize, usize)> {
 ///       [n: varint] n × [ref class index: varint][count: varint]
 /// ```
 pub fn encode_class_tail(buf: &mut Vec<u8>, graphs: &[(GraphId, &[ClassStatEntry])]) {
+    let borrowed: Vec<(GraphId, Vec<&ClassStatEntry>)> = graphs
+        .iter()
+        .map(|(g_id, classes)| (*g_id, classes.iter().collect()))
+        .collect();
+    encode_class_tail_refs(buf, &borrowed);
+}
+
+/// [`encode_class_tail`] over borrowed entries, for a writer whose class
+/// entries are not laid out as one slice per graph.
+pub fn encode_class_tail_refs(buf: &mut Vec<u8>, graphs: &[(GraphId, Vec<&ClassStatEntry>)]) {
     use crate::commit::codec::varint::encode_varint;
     use std::collections::{BTreeSet, HashMap};
 
     let with_classes = graphs;
     let mut sids: BTreeSet<&Sid> = BTreeSet::new();
     for (_, classes) in with_classes {
-        for class in *classes {
+        for class in classes {
             sids.insert(&class.class_sid);
             for usage in &class.properties {
                 sids.insert(&usage.property_sid);
@@ -363,12 +373,12 @@ pub fn encode_class_tail(buf: &mut Vec<u8>, graphs: &[(GraphId, &[ClassStatEntry
         prev = Some(sid);
     }
 
-    let mut with_classes = with_classes.to_vec();
+    let mut with_classes: Vec<&(GraphId, Vec<&ClassStatEntry>)> = with_classes.iter().collect();
     with_classes.sort_by_key(|(g_id, _)| *g_id);
     encode_varint(with_classes.len() as u64, buf);
     for (g_id, classes) in with_classes {
         buf.extend_from_slice(&g_id.to_le_bytes());
-        let mut classes: Vec<&ClassStatEntry> = classes.iter().collect();
+        let mut classes: Vec<&ClassStatEntry> = classes.to_vec();
         classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
         encode_varint(classes.len() as u64, buf);
         let mut prev_class = 0u64;
@@ -600,6 +610,28 @@ fn decode_link_tail(data: &[u8], pos: &mut usize) -> io::Result<Vec<LinkStatEntr
         });
     }
     Ok(links)
+}
+
+/// The class tables [`encode_class_tail`] wrote to `data`, tag included and
+/// nothing after: the body of a statistics store class object. Unlike a
+/// root's stats section, an entry with a zero count and no properties is
+/// kept, since in a store it records a class gone from its graph.
+pub fn decode_class_tables(data: &[u8]) -> io::Result<Vec<(GraphId, Vec<ClassStatEntry>)>> {
+    let mut pos = 0;
+    if read_u8(data, &mut pos)? != CLASS_TAIL_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "class tables: missing class tail tag",
+        ));
+    }
+    let tables = decode_class_tail(data, &mut pos, GraphWidth::Wide)?;
+    if pos != data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("class tables: {} trailing bytes", data.len() - pos),
+        ));
+    }
+    Ok(tables)
 }
 
 /// Decode the class tail written by [`encode_class_tail`] (tag already
@@ -881,7 +913,11 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             CLASS_TAIL_TAG => {
                 pos += 1;
                 graph_classes = decode_class_tail(data, &mut pos, width)?;
-                graph_classes.retain(|(_, classes)| !classes.is_empty());
+                // A union with no classes is known to be empty; a graph's
+                // empty table says nothing its absence would not.
+                graph_classes.retain(|(g_id, classes)| {
+                    !classes.is_empty() || *g_id == crate::index_stats::CLASS_UNION_GRAPH
+                });
             }
             INTEGER_TAIL_TAG => {
                 pos += 1;
@@ -894,6 +930,13 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
             _ => pos = data.len(),
         }
     }
+    // A root whose per-graph class tables are in the statistics store keeps
+    // their ledger-wide union in the tail under its own graph id.
+    let mut union = graph_classes
+        .iter()
+        .position(|(g_id, _)| *g_id == crate::index_stats::CLASS_UNION_GRAPH)
+        .map(|i| graph_classes.remove(i).1);
+    let union_tail = union.is_some();
     // A root that holds per-graph stats holds each class table's graph among
     // them; one whose statistics store holds them keeps the tables apart.
     let graph_classes = if graphs.is_empty() {
@@ -924,6 +967,8 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
         // Not stored when graphs carry classes; see the binary-index encoder.
         classes: if !classes.is_empty() {
             Some(classes)
+        } else if union.is_some() {
+            union.take()
         } else if graph_classes.is_empty() {
             crate::index_stats::union_per_graph_classes(&graphs)
         } else {
@@ -944,6 +989,11 @@ pub fn decode_stats(data: &[u8], width: GraphWidth) -> io::Result<(IndexStats, u
         }),
         historical_since_t: None,
         links,
+        class_placement: if union_tail {
+            crate::index_stats::ClassPlacement::DetailInStore
+        } else {
+            crate::index_stats::ClassPlacement::Inline
+        },
     };
     apply_historical_tail(&mut stats, tail);
 

@@ -59,6 +59,7 @@ fn indexer_config() -> IndexerConfig {
             hot_ceiling_entries: 4,
             normal_steps: 1,
             segment_target_entries: 3,
+            ..fluree_db_indexer::StatsCompactionPolicy::default()
         })
 }
 
@@ -443,7 +444,6 @@ async fn an_import_counts_each_duplicated_statement_once() {
         .threads(2)
         .chunk_size_mb(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .execute()
         .await
         .expect("import");

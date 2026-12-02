@@ -264,6 +264,7 @@ mod tests {
             graphs: None,
             historical_since_t: None,
             links: None,
+            class_placement: Default::default(),
         }
     }
 

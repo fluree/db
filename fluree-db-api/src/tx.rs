@@ -260,7 +260,8 @@ impl SequentialStager {
         self.current = None;
         if !result.view.graph_drops().is_empty() {
             let mut ns_registry = result.ns_registry.clone();
-            self.drop_graphs(result.view.graph_drops(), &mut ns_registry);
+            self.drop_graphs(result.view.graph_drops(), &mut ns_registry)
+                .await;
         }
         // The staged delta, which includes graphs `GRAPH ?g` templates resolved
         // to; needed to advance the virtual state between operations.
@@ -366,7 +367,7 @@ impl SequentialStager {
     /// fold is judged against and layered over — reads without it. A graph
     /// the request itself introduced is simply not registered, unless a later
     /// operation writes it again.
-    fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
+    async fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
         let mut graphs: FxHashSet<Option<Sid>> = FxHashSet::default();
         let mut of_original: Vec<GraphId> = Vec::new();
         for &g_id in g_ids {
@@ -408,7 +409,9 @@ impl SequentialStager {
         }
 
         if !of_original.is_empty() {
-            self.original.apply_graph_drops(&of_original, self.final_t);
+            self.original
+                .apply_graph_drops(&of_original, self.final_t)
+                .await;
             fluree_db_transact::hide_dropped_graphs(&mut self.original);
             self.drops.extend(of_original);
         }

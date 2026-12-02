@@ -81,6 +81,21 @@ pub(crate) fn procedure_call_query(
     // the full catalog unfiltered — the same as today's behavior.
     let policy = policy.filter(|p| !p.is_root());
 
+    // Labels come from the class union; one the index keeps in its store
+    // that could not be read is unknown, not empty.
+    if matches!(name.as_str(), "db.labels" | "db.schema.visualization")
+        && snapshot.needs_class_union()
+    {
+        return Err(ApiError::cypher(
+            format!(
+                "procedure `{}` needs the ledger's class statistics, which could not be read \
+                 from the index; retry once storage is reachable",
+                call.name
+            ),
+            Vec::new(),
+        ));
+    }
+
     let (columns, rows): (&[&str], Vec<Vec<Expr>>) = match name.as_str() {
         "db.labels" => {
             require_no_args(call)?;

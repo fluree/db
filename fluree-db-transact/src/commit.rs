@@ -876,7 +876,7 @@ pub async fn build_commit(
     graph_drops.sort_unstable();
     graph_drops.dedup();
     if !graph_drops.is_empty() {
-        base.apply_graph_drops(&graph_drops, base.t() + 1);
+        base.apply_graph_drops(&graph_drops, base.t() + 1).await;
         crate::staged_dicts::hide_dropped_graphs(&mut base);
     }
     let registry = &base.snapshot.graph_registry;

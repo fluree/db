@@ -1296,6 +1296,53 @@ fn resolve_named_graph(
         .map(|g_id| (g_id, ns_registry.sid_for_iri(iri)))
 }
 
+/// The graphs `op` drops on `ledger` (DROP's targets, MOVE's source),
+/// resolved as staging resolves them, for a caller that reads their class
+/// tables before taking the write lock
+/// ([`fluree_db_core::LedgerSnapshot::read_class_tables`]). Staging resolves
+/// them again and decides; a graph it refuses to drop is only read early.
+pub fn graphs_dropped_by(ledger: &LedgerState, op: &GraphMgmtOp) -> Vec<GraphId> {
+    let binary_store = ledger_binary_store(ledger);
+    let graph_names = HeadGraphNames::new(&ledger.snapshot.graph_registry, binary_store.as_deref());
+    let this_ledger = TargetLedger::new(&ledger.snapshot.ledger_id, &graph_names);
+    let registry = &ledger.snapshot.graph_registry;
+    let named = |iri: &str| {
+        let iri = this_ledger
+            .graph_management_iri(iri)
+            .unwrap_or_else(|| iri.to_string());
+        registry
+            .assigned_graph_id(&iri)
+            .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id))
+    };
+    match op {
+        GraphMgmtOp::Drop { target, .. } => match target {
+            GraphTarget::Default => vec![0],
+            GraphTarget::Graph(iri) => named(iri).into_iter().collect(),
+            GraphTarget::Named | GraphTarget::All => {
+                let user = registry
+                    .iter_entries()
+                    .map(|(g_id, _)| g_id)
+                    .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID && !registry.is_dropped(*g_id));
+                matches!(target, GraphTarget::All)
+                    .then_some(0)
+                    .into_iter()
+                    .chain(user)
+                    .collect()
+            }
+        },
+        GraphMgmtOp::Transfer {
+            from,
+            to,
+            drop_src: true,
+            ..
+        } if from != to => match from {
+            GraphSel::Default => vec![0],
+            GraphSel::Graph(iri) => named(iri).into_iter().collect(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 /// The refusal a policed (non-root) identity gets for an operation that
 /// drops a graph: the drop takes facts and history the identity's policy may
 /// not let it see, let alone modify. It leads with the standard modify
@@ -1825,7 +1872,7 @@ async fn stage_graph_mgmt(
         // graphs held.
         let mut ledger = ledger;
         if !drops.is_empty() {
-            ledger.apply_graph_drops(&drops, new_t);
+            ledger.apply_graph_drops(&drops, new_t).await;
             crate::staged_dicts::hide_dropped_graphs(&mut ledger);
         }
         Ok((

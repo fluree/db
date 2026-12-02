@@ -18,15 +18,16 @@ use super::run_record::RunSortOrder;
 use super::run_record_v2::{RunRecordV2, RECORD_V2_NARROW_WIRE_SIZE, RECORD_V2_WIRE_SIZE};
 use super::stats_wire;
 use super::wire_helpers::{
-    ensure_bytes, io_err, read_cid, read_dict_pack_refs, read_dict_tree_refs, read_i64_at,
-    read_stats_store_refs, read_string, read_string_array, read_term_dict_refs, read_u16_at,
-    read_u32_at, read_u64_at, read_u8_at, write_cid, write_dict_pack_refs, write_dict_tree_refs,
-    write_stats_store_refs, write_str, write_string_array, write_term_dict_refs, BinaryGarbageRef,
-    BinaryPrevIndexRef, DictRefs, FulltextArenaRef, GraphArenaRefs, NumBigArenaRef, NumBigChunkRef,
+    ensure_bytes, io_err, read_cid, read_class_store_refs, read_dict_pack_refs,
+    read_dict_tree_refs, read_i64_at, read_stats_store_refs, read_string, read_string_array,
+    read_term_dict_refs, read_u16_at, read_u32_at, read_u64_at, read_u8_at, write_cid,
+    write_class_store_refs, write_dict_pack_refs, write_dict_tree_refs, write_stats_store_refs,
+    write_str, write_string_array, write_term_dict_refs, BinaryGarbageRef, BinaryPrevIndexRef,
+    ClassStoreRefs, DictRefs, FulltextArenaRef, GraphArenaRefs, NumBigArenaRef, NumBigChunkRef,
     SpatialArenaRef, StatsStoreRefs, TermDictRefs, VectorDictRef,
 };
 use fluree_db_core::index_schema::IndexSchema;
-use fluree_db_core::index_stats::IndexStats;
+use fluree_db_core::index_stats::{ClassPlacement, IndexStats};
 use fluree_vocab::{fluree, geo, rdf, xsd};
 
 // ============================================================================
@@ -330,6 +331,9 @@ pub struct IndexRoot {
     pub sketch_ref: Option<ContentId>,
     /// The statistics store's objects (v5 only).
     pub stats_store: Option<StatsStoreRefs>,
+    /// The statistics store's class objects, once the per-graph class tables
+    /// outgrow the root ([`IndexStats::class_placement`]; v5 only).
+    pub class_store: Option<ClassStoreRefs>,
 
     // ── Edge-annotation gate ──────────────────────────────────────
     /// Sticky bit: `true` once any `f:reifies*` flake (assertion or
@@ -775,6 +779,11 @@ impl IndexRoot {
     /// The per-graph property stats are the statistics store's, not the
     /// stats section's (see [`IndexStats::graphs_unfilled`]).
     const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
+    /// The per-graph class tables are in the statistics store's class
+    /// objects, whose references follow the statistics store's.
+    const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
+    /// Their ledger-wide union is there too, not in the stats section.
+    const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
 
     /// The decimal-encoding policy this root writes under. Equivalent to reading
     /// [`decimal_encoding`](Self::decimal_encoding) directly; provided as the
@@ -987,6 +996,24 @@ impl IndexRoot {
                 flags_ext2 |= Self::FLAG_EXT2_GRAPH_STATS_IN_STORE;
             }
         }
+        let class_placement = self
+            .stats
+            .as_ref()
+            .map_or(ClassPlacement::Inline, |s| s.class_placement);
+        // A root that says its class tables are in the store must say where,
+        // and one that keeps them inline names no class objects: either
+        // mismatch would publish class statistics no reader can reach.
+        assert_eq!(
+            class_placement.detail_in_store(),
+            self.class_store.is_some(),
+            "class placement {class_placement:?} disagrees with the class store references"
+        );
+        if wide && class_placement.detail_in_store() {
+            flags_ext2 |= Self::FLAG_EXT2_CLASS_DETAIL_IN_STORE;
+            if class_placement == ClassPlacement::AllInStore {
+                flags_ext2 |= Self::FLAG_EXT2_CLASS_UNION_IN_STORE;
+            }
+        }
         buf.push(flags_ext2);
         buf.extend_from_slice(&self.index_t.to_le_bytes());
         buf.extend_from_slice(&self.base_t.to_le_bytes());
@@ -1185,6 +1212,9 @@ impl IndexRoot {
         // ---- Optional (v5): statistics store ----
         if let (true, Some(refs)) = (wide, &self.stats_store) {
             write_stats_store_refs(&mut buf, refs);
+        }
+        if let (true, Some(refs)) = (wide, &self.class_store) {
+            write_class_store_refs(&mut buf, refs);
         }
 
         buf
@@ -1559,10 +1589,23 @@ impl IndexRoot {
         } else {
             None
         };
+        let class_store = if wide && data[7] & Self::FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0 {
+            Some(read_class_store_refs(data, &mut pos)?)
+        } else {
+            None
+        };
         let mut stats = stats;
         if let Some(stats) = stats.as_mut() {
             if stats_store.is_some() && data[7] & Self::FLAG_EXT2_GRAPH_STATS_IN_STORE != 0 {
                 stats.mark_graphs_in_store();
+            }
+            if class_store.is_some() {
+                stats.class_placement = if data[7] & Self::FLAG_EXT2_CLASS_UNION_IN_STORE != 0 {
+                    stats.classes = None;
+                    ClassPlacement::AllInStore
+                } else {
+                    ClassPlacement::DetailInStore
+                };
             }
         }
 
@@ -1610,6 +1653,7 @@ impl IndexRoot {
             garbage,
             sketch_ref,
             stats_store,
+            class_store,
             has_annotations,
             legacy_annotation_arena,
             term_dict,
@@ -1724,6 +1768,9 @@ impl IndexRoot {
             ids.push(sketch.clone());
         }
         if let Some(ref store) = self.stats_store {
+            ids.extend(store.cids().cloned());
+        }
+        if let Some(ref store) = self.class_store {
             ids.extend(store.cids().cloned());
         }
 
@@ -1995,6 +2042,7 @@ mod tests {
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             pool: None,
+            class_store: None,
         }
     }
 
@@ -2103,6 +2151,122 @@ mod tests {
         root.stats_store = None;
         let decoded = IndexRoot::decode(&root.encode()).unwrap();
         assert_eq!(decoded.stats_store, None);
+    }
+
+    /// Class tables round-trip in each placement, through both root
+    /// decoders: inline per graph; per-graph tables in the store with the
+    /// union in the stats section; both in the store, the union unknown
+    /// until read from it. The class store's objects reach GC.
+    #[test]
+    fn class_tables_round_trip_in_each_placement() {
+        use crate::format::class_store::ClassKey;
+        use crate::{ClassSegmentRef, ClassStoreRefs};
+        use fluree_db_core::index_stats::{ClassPlacement, ClassStatEntry};
+        use fluree_db_core::{ContentKind, Sid};
+        let class = |n: &str, count| ClassStatEntry {
+            class_sid: Sid::new(100, n),
+            count,
+            properties: Vec::new(),
+        };
+        let cid = |tag: &[u8]| ContentId::new(ContentKind::StatsSketch, tag);
+        let refs = ClassStoreRefs {
+            hot: Some(cid(b"class-hot")),
+            segments: vec![ClassSegmentRef {
+                first: ClassKey {
+                    g_id: 0,
+                    class: Sid::new(100, "Org"),
+                },
+                last: ClassKey {
+                    g_id: 9,
+                    class: Sid::new(100, "Person"),
+                },
+                records: 2,
+                cid: cid(b"class-seg"),
+            }],
+        };
+        let union = vec![class("Org", 3), class("Person", 5)];
+        // A segment key with a name past u16 lengths reads back whole.
+        let mut refs = refs;
+        refs.segments[0].last.class = Sid::new(100, "P".repeat(70_000));
+        let mut root = minimal_root_v6();
+        root.stats_store = Some(StatsStoreRefs::default());
+
+        root.stats = Some(IndexStats {
+            flakes: 8,
+            classes: Some(union.clone()),
+            graph_classes: Some(vec![(0, union.clone().into())]),
+            class_placement: ClassPlacement::Inline,
+            ..Default::default()
+        });
+        let bytes = root.encode();
+        let stats = IndexRoot::decode(&bytes).unwrap().stats.unwrap();
+        assert_eq!(stats.class_placement, ClassPlacement::Inline);
+        assert_eq!(stats.classes.as_deref(), Some(union.as_slice()));
+        assert_eq!(stats.per_graph_classes().count(), 1);
+
+        for placement in [ClassPlacement::DetailInStore, ClassPlacement::AllInStore] {
+            root.class_store = Some(refs.clone());
+            root.stats = Some(IndexStats {
+                flakes: 8,
+                classes: Some(union.clone()),
+                graph_classes: Some(Vec::new()),
+                class_placement: placement,
+                ..Default::default()
+            });
+            let bytes = root.encode();
+            let decoded = IndexRoot::decode(&bytes).unwrap();
+            assert_eq!(decoded.class_store, Some(refs.clone()));
+            let ids = decoded.all_cas_ids();
+            for c in refs.cids() {
+                assert!(ids.contains(c), "{c} unreachable");
+            }
+            let core = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .expect("core metadata decode")
+                .stats
+                .expect("stats");
+            for stats in [decoded.stats.unwrap(), (*core).clone()] {
+                assert_eq!(stats.class_placement, placement);
+                assert_eq!(stats.per_graph_classes().count(), 0, "{placement:?}");
+                let expected = (placement == ClassPlacement::DetailInStore).then_some(&union);
+                assert_eq!(stats.classes.as_ref(), expected, "{placement:?}");
+            }
+        }
+
+        // A union known to hold no class reads back known, not unknown.
+        root.class_store = Some(refs.clone());
+        for union in [Some(Vec::new()), None] {
+            root.stats = Some(IndexStats {
+                flakes: 8,
+                classes: union.clone(),
+                graph_classes: Some(Vec::new()),
+                class_placement: ClassPlacement::DetailInStore,
+                ..Default::default()
+            });
+            let bytes = root.encode();
+            let core = fluree_db_core::LedgerSnapshot::from_root_bytes(&bytes)
+                .unwrap()
+                .stats
+                .unwrap();
+            for stats in [
+                IndexRoot::decode(&bytes).unwrap().stats.unwrap(),
+                (*core).clone(),
+            ] {
+                assert_eq!(stats.classes, union, "{union:?}");
+            }
+        }
+    }
+
+    /// A root whose class placement and class store references disagree is
+    /// never encoded: it would publish class statistics no reader can reach.
+    #[test]
+    #[should_panic(expected = "disagrees with the class store references")]
+    fn a_class_placement_without_references_is_refused() {
+        let mut root = minimal_root_v6();
+        root.stats = Some(IndexStats {
+            class_placement: fluree_db_core::index_stats::ClassPlacement::DetailInStore,
+            ..Default::default()
+        });
+        root.encode();
     }
 
     /// Per-graph stats round-trip in either place: inline in the stats
@@ -2345,6 +2509,7 @@ mod tests {
             }]),
             historical_since_t: Some(0),
             links: None,
+            class_placement: Default::default(),
         });
         root.schema = Some(IndexSchema {
             t: 4,

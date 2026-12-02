@@ -784,7 +784,13 @@ impl LedgerHandle {
     pub async fn snapshot(&self) -> LedgerView {
         self.touch();
         self.compact_if_needed().await;
-        let state = self.inner.state.read().await;
+        let mut state = self.inner.state.read().await;
+        if state.snapshot.needs_class_union() {
+            let missing = Arc::clone(&state.snapshot);
+            drop(state);
+            self.fill_missing_class_union(&missing).await;
+            state = self.inner.state.read().await;
+        }
         let binary_store = self.inner.binary_store.read().await.clone();
         let mut snap = LedgerView::from_state(&state);
         snap.binary_store = binary_store;
@@ -794,6 +800,19 @@ impl LedgerHandle {
         );
         snap
         // Locks released here
+    }
+
+    /// Read again the class union `snapshot`, the cached head's, is missing:
+    /// the install could not read it (a storage error then), and it would
+    /// otherwise stay unknown until the next index.
+    async fn fill_missing_class_union(&self, snapshot: &LedgerSnapshot) {
+        let Some(union) = snapshot.read_class_union().await else {
+            return;
+        };
+        let mut state = self.inner.state.write().await;
+        if state.snapshot.index_root_id() == snapshot.index_root_id() {
+            Arc::make_mut(&mut state.snapshot).fill_class_union(union);
+        }
     }
 
     /// The cached head's graph names, for resolving a request's dataset
@@ -1060,7 +1079,6 @@ impl LedgerHandle {
             None
         };
         let handed_off = written.is_some();
-        drop(written);
         drop(prev_store);
 
         // Build metadata-only LedgerSnapshot from FIR6 root.
@@ -1075,6 +1093,23 @@ impl LedgerHandle {
             if db.needs_graph_stats() {
                 db.fill_graph_stats(graphs);
             }
+        }
+        fill_class_union(&mut db, &store, written.as_ref()).await;
+        drop(written);
+        db.set_class_table_source(store.class_table_source());
+        let index_t = db.t;
+        // The class tables of graphs dropped after this index, read before
+        // the lock so installing does no I/O under it. A drop committed
+        // meanwhile is found under the lock below, and read before installing.
+        let mut read_drops: std::collections::HashSet<fluree_db_core::GraphId> =
+            std::collections::HashSet::new();
+        if store.class_tables_in_store() {
+            let dropped = {
+                let head = self.inner.state.read().await;
+                dropped_after_index(&db.graph_registry, &head.snapshot.graph_registry, index_t)
+            };
+            read_drops.extend(dropped.iter().copied());
+            db.read_class_tables(&dropped).await;
         }
 
         // Exclusive lock: apply snapshot (trims novelty, rebuilds dict_novelty),
@@ -1092,12 +1127,28 @@ impl LedgerHandle {
         // formatted write to a shared writer.
         let load_us = load_started.elapsed().as_micros() as u64;
         let wait_started = Instant::now();
-        let state_guard = self
-            .inner
-            .state
-            .write()
-            .instrument(tracing::debug_span!("index_install_wait"))
-            .await;
+        let state_guard = loop {
+            let guard = self
+                .inner
+                .state
+                .write()
+                .instrument(tracing::debug_span!("index_install_wait"))
+                .await;
+            if !store.class_tables_in_store() {
+                break guard;
+            }
+            let unread: Vec<fluree_db_core::GraphId> =
+                dropped_after_index(&db.graph_registry, &guard.snapshot.graph_registry, index_t)
+                    .into_iter()
+                    .filter(|g_id| read_drops.insert(*g_id))
+                    .collect();
+            if unread.is_empty() {
+                break guard;
+            }
+            // Read outside the lock, then take it again.
+            drop(guard);
+            db.read_class_tables(&unread).await;
+        };
         let wait_us = wait_started.elapsed().as_micros() as u64;
         let install_started = Instant::now();
         let ledger_id = self.id().to_string();
@@ -1124,6 +1175,7 @@ impl LedgerHandle {
             }
             let apply_us = phase.elapsed().as_micros() as u64;
             let phase = Instant::now();
+            forget_dropped_class_union(&mut state.snapshot, index_t);
 
             // Sync namespace codes between store and snapshot (bimap validation).
             crate::ns_helpers::sync_store_and_snapshot_ns(
@@ -1720,6 +1772,9 @@ async fn attach_binary_store_only(
         }
     }
     fill_graph_stats(state, &store, root.stats_store.as_ref(), &index_cid, prev).await;
+    if state.snapshot.index_root_id() == Some(&index_cid) {
+        attach_store_class_stats(&mut state.snapshot, &store, root.index_t).await;
+    }
     state.dict_novelty = Arc::new(DictNovelty::with_watermarks(
         state.snapshot.subject_watermarks.clone(),
         state.snapshot.string_watermark,
@@ -1794,6 +1849,140 @@ async fn fill_graph_stats(
     }
     if let Some(graphs) = read_graph_stats(store, refs, index_cid, prev, None).await {
         Arc::make_mut(&mut state.snapshot).fill_graph_stats(graphs);
+    }
+}
+
+/// Attach what an index's statistics store keeps of `snapshot`'s class
+/// stats, when it keeps the per-graph tables ([`attach_class_stats`]),
+/// through `store`. Every loader of a root that attaches its store calls
+/// this, but the live install, which reads before its lock and forgets
+/// under it.
+pub(crate) async fn attach_store_class_stats(
+    snapshot: &mut Arc<LedgerSnapshot>,
+    store: &BinaryIndexStore,
+    index_t: i64,
+) {
+    let Some(cs) = store.content_store() else {
+        return;
+    };
+    if !store.class_tables_in_store() {
+        return;
+    }
+    attach_class_stats(Arc::make_mut(snapshot), store.class_tables(), cs, index_t).await;
+}
+
+/// Attach what a root's class family (`tables`) keeps of `snapshot`'s
+/// class stats: the ledger-wide union if the family keeps it, where the
+/// per-graph tables are found once read, and the tables of the graphs
+/// dropped after the index, which leave the union. A union that cannot be
+/// read stays unknown, which a class-scoped policy refuses; a dropped
+/// graph's table that cannot be read leaves the union as it was.
+pub(crate) async fn attach_class_stats(
+    snapshot: &mut LedgerSnapshot,
+    tables: &fluree_db_binary_index::read::class_tables::ClassTables,
+    cs: &Arc<dyn ContentStore>,
+    index_t: i64,
+) {
+    use fluree_db_binary_index::format::class_store::UNION_GRAPH;
+    if !tables.in_store() {
+        return;
+    }
+    let keys = snapshot.stats_predicate_keys().clone();
+    if snapshot.needs_class_union() {
+        match tables.load(cs.as_ref(), None, &[UNION_GRAPH], &keys).await {
+            Ok(_) => {
+                if let Some(union) = tables.cached(UNION_GRAPH, &keys) {
+                    snapshot.fill_class_union(union.to_vec());
+                }
+            }
+            Err(e) => tracing::warn!(
+                index = ?snapshot.index_root_id(),
+                error = %e,
+                "class store unreadable; class union left unknown"
+            ),
+        }
+    }
+    snapshot.set_class_table_source(Some(Arc::new(
+        fluree_db_binary_index::read::class_tables::StoredClassTables::new(
+            tables.clone(),
+            Arc::clone(cs),
+        ),
+    )));
+    let dropped = snapshot.graph_registry.dropped_after(index_t);
+    if !dropped.is_empty() {
+        snapshot.read_class_tables(&dropped).await;
+        snapshot.forget_graph_stats(&dropped);
+    }
+}
+
+/// The graphs dropped after `index_t`, numbered as the incoming `root`
+/// registry numbers them: its own, and the `head`'s carried by IRI, as an
+/// install carries them. Reads the drop records only, never the registries
+/// whole.
+fn dropped_after_index(
+    root: &fluree_db_core::GraphRegistry,
+    head: &fluree_db_core::GraphRegistry,
+    index_t: i64,
+) -> Vec<fluree_db_core::GraphId> {
+    let mut dropped = root.dropped_after(index_t);
+    dropped.extend(
+        head.dropped_after(index_t)
+            .into_iter()
+            .filter_map(|g_id| root.droppable_graph_of(head, g_id)),
+    );
+    dropped.sort_unstable();
+    dropped.dedup();
+    dropped
+}
+
+/// Take the class tables of the graphs dropped after the index out of the
+/// snapshot's ledger-wide union, when the index keeps them in its statistics
+/// store, from what has been read of them (each once:
+/// [`LedgerSnapshot::forget_graph_stats`]). No I/O: read them first.
+fn forget_dropped_class_union(snapshot: &mut Arc<LedgerSnapshot>, index_t: i64) {
+    if !snapshot
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store())
+    {
+        return;
+    }
+    let dropped = snapshot.graph_registry.dropped_after(index_t);
+    if !dropped.is_empty() {
+        Arc::make_mut(snapshot).forget_graph_stats(&dropped);
+    }
+}
+
+/// Fill the snapshot's ledger-wide class union from its root's statistics
+/// store, when the root keeps it there. One that cannot be read stays
+/// unknown, which the planner estimates around and a class-scoped policy
+/// refuses to evaluate without.
+async fn fill_class_union(
+    snapshot: &mut LedgerSnapshot,
+    store: &BinaryIndexStore,
+    written: Option<&fluree_db_binary_index::read::written::WrittenObjects>,
+) {
+    use fluree_db_binary_index::format::class_store::UNION_GRAPH;
+    if !snapshot.needs_class_union() {
+        return;
+    }
+    let keys = snapshot.stats_predicate_keys().clone();
+    let union = match store
+        .load_class_tables(&[UNION_GRAPH], &keys, written)
+        .await
+    {
+        Ok(()) => store.class_table(UNION_GRAPH, &keys),
+        Err(e) => {
+            tracing::warn!(
+                index = ?snapshot.index_root_id(),
+                error = %e,
+                "class store unreadable; class union left unknown"
+            );
+            None
+        }
+    };
+    if let Some(union) = union {
+        snapshot.fill_class_union(union.to_vec());
     }
 }
 
@@ -3476,6 +3665,22 @@ impl LedgerManager {
                     return Ok(NotifyResult::Reloaded);
                 }
 
+                // The class tables of graphs these commits drop, read before
+                // the lock: applying a drop reads them again under it, from
+                // what this read left in the store's cache.
+                if commits.iter().any(|c| !c.graph_drops.is_empty()) {
+                    let view = handle.snapshot().await;
+                    let dropped: Vec<fluree_db_core::GraphId> = commits
+                        .iter()
+                        .flat_map(|c| {
+                            view.snapshot
+                                .graph_registry
+                                .graph_ids_of_drops(&c.graph_drops)
+                        })
+                        .collect();
+                    view.snapshot.read_class_tables(&dropped).await;
+                }
+
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 let translation_prefetch: Option<(
                     Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -3494,6 +3699,32 @@ impl LedgerManager {
                             alias = %input.ledger_id,
                             local_t, current_t,
                             "incremental catch-up: state advanced concurrently, falling back to reload"
+                        );
+                        drop(write_guard);
+                        self.reload(&input.ledger_id).await?;
+                        return Ok(NotifyResult::Reloaded);
+                    }
+                    // The dropped graphs' class tables were read into the store
+                    // the state had then. An index installed since serves
+                    // another, which has not read them: reload, which reads
+                    // them as it loads.
+                    let snapshot = &write_guard.state().snapshot;
+                    let in_store = snapshot
+                        .stats
+                        .as_ref()
+                        .is_some_and(|s| s.class_placement.detail_in_store());
+                    if in_store
+                        && commits
+                            .iter()
+                            .flat_map(|c| {
+                                snapshot.graph_registry.graph_ids_of_drops(&c.graph_drops)
+                            })
+                            .any(|g_id| snapshot.stored_class_table(g_id).is_none())
+                    {
+                        tracing::debug!(
+                            alias = %input.ledger_id,
+                            "incremental catch-up: dropped graphs' class tables unread in the \
+                             current index, falling back to reload"
                         );
                         drop(write_guard);
                         self.reload(&input.ledger_id).await?;
@@ -3544,6 +3775,7 @@ impl LedgerManager {
                         if let Err(e) = write_guard
                             .state_mut()
                             .apply_single_commit(commit, &ledger_id_canonical)
+                            .await
                         {
                             apply_err = Some(ApiError::internal(format!("apply commit: {e}")));
                             break;

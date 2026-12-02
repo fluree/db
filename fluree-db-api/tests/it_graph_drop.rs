@@ -1017,7 +1017,7 @@ async fn push_and_pull_apply_drops_as_the_writer_did() {
                 commit.id = Some(fluree_db_core::ContentId::new(
                     fluree_db_core::ContentKind::Commit, &bytes.0,
                 ));
-                caught_up.apply_single_commit(commit, main).unwrap();
+                caught_up.apply_single_commit(commit, main).await.unwrap();
                 fluree_db_transact::hide_dropped_graphs(&mut caught_up);
             }
             assert_eq!(drop_records(&caught_up.snapshot.graph_registry), expected_drops, "peer catch-up");

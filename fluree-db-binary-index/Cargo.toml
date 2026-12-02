@@ -25,6 +25,7 @@ fluree-vocab = { path = "../fluree-vocab" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+async-trait.workspace = true
 tracing.workspace = true
 
 # Index format dependencies
@@ -61,7 +62,6 @@ regex = "1"
 rust-stemmers = "1.2"
 
 [dev-dependencies]
-async-trait.workspace = true
 criterion = "0.5"
 crossbeam-epoch = "0.9"
 fluree-db-novelty = { path = "../fluree-db-novelty" }

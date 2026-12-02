@@ -466,6 +466,20 @@ async fn build_policy_context_from_opts_inner(
     // be wrong; a Deny that loses the property the same way is not. Left on
     // the estimate lane anyway — an uncached per-query builder cannot afford
     // base probes — but the exposure is a count-drift one, not a no-op.
+    // A view class policy covers the properties the ledger-wide class union
+    // credits to its classes. An index that keeps the union in its
+    // statistics store and could not read it would leave such a policy
+    // covering only `@id` and `rdf:type`, so a deny would stop applying.
+    if snapshot.needs_class_union()
+        && restrictions
+            .iter()
+            .any(|r| r.target_mode == TargetMode::OnClass && r.action != PolicyAction::Modify)
+    {
+        return Err(ApiError::internal(
+            "a class policy needs the ledger's class statistics, which its index keeps in \
+             its statistics store and could not be read",
+        ));
+    }
     let stats: Option<Arc<IndexStats>> = if restrictions.is_empty() {
         // Empty policy sets never consult stats. Avoid scanning accumulated
         // novelty while preserving the default-allow/root decision below.
