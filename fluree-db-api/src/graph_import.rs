@@ -711,14 +711,6 @@ where
             "an R2RML source can be materialized only into a new ledger",
         )));
     }
-    // The ledger's statistics, its class union among them, would publish as
-    // known while missing the graph; class-scoped policies trust the union.
-    if !config.collect_id_stats {
-        return Err(ImportError::Refused(String::from(
-            "an import into a graph of an existing ledger collects statistics for it; \
-             collect_id_stats(false) applies only to a new ledger",
-        )));
-    }
     let ledger = LedgerId::parse(ledger_id).map_err(|e| ImportError::Api(e.into()))?;
     let alias = ledger.to_string();
     let graph_iri = graph_import_target(&alias, graph_iri)?;

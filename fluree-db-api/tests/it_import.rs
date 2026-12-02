@@ -282,7 +282,6 @@ ex:bob a ex:User ;
         .import(&ttl_path)
         .threads(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await
@@ -298,7 +297,7 @@ ex:bob a ex:User ;
     // Stats should be present in the loaded LedgerSnapshot
     assert!(
         ledger.snapshot.stats.is_some(),
-        "stats should be populated after import with collect_id_stats=true"
+        "stats should be populated after import"
     );
     let stats = ledger.snapshot.stats.as_ref().unwrap();
     assert!(stats.flakes > 0, "should have flake count in stats");
@@ -3276,7 +3275,6 @@ async fn import_deduplicates_repeated_statements_across_chunks() {
         .threads(2)
         .chunk_size_mb(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .cleanup(false)
         .execute()
         .await

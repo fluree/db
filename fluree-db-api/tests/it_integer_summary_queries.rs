@@ -493,32 +493,6 @@ async fn sum_and_avg_answer_from_the_summary_only_where_the_index_alone_answers(
     )
     .await;
 
-    // An import that kept no ID statistics has no summaries to read.
-    let no_stats_dir = tempfile::tempdir().expect("tmpdir");
-    let ttl = no_stats_dir.path().join("data.ttl");
-    std::fs::write(&ttl, DATA).expect("write data");
-    let no_stats =
-        FlureeBuilder::file(no_stats_dir.path().join("db").to_string_lossy().to_string())
-            .build()
-            .expect("build Fluree");
-    no_stats
-        .create("intsum-nostats:main")
-        .import(&ttl)
-        .collect_id_stats(false)
-        .execute()
-        .await
-        .expect("import");
-    check(
-        &no_stats,
-        "intsum-nostats:main",
-        None,
-        "no ID stats",
-        &with_lane(cases(), Lane::NotSummary),
-        &store,
-        &mut failures,
-    )
-    .await;
-
     drop(tracing_guard);
     assert!(
         failures.is_empty(),

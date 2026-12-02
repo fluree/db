@@ -198,16 +198,6 @@ pub struct ImportConfig {
     pub cleanup_local_files: bool,
     /// Whether to zstd-compress commit blobs. Default: true.
     pub compress_commits: bool,
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    ///
-    /// When enabled, the import resolver performs per-op stats collection (HLL NDV,
-    /// datatype counts, and optional class/property attribution) while resolving commit
-    /// blobs to run records. This can be CPU-intensive and may reduce peak import
-    /// throughput, but produces richer `stats.json` for the query planner.
-    ///
-    /// When disabled, `stats.json` falls back to cheaper summaries derived from the
-    /// SPOT index build results (flake counts only).
-    pub collect_id_stats: bool,
     /// Publish nameservice head every N chunks during import. Default: 50.
     /// 0 disables periodic checkpoints.
     pub publish_every: usize,
@@ -321,7 +311,6 @@ impl Default for ImportConfig {
             publish: true,
             cleanup_local_files: true,
             compress_commits: true,
-            collect_id_stats: true,
             publish_every: 50,
             memory_budget_mb: 0,
             chunk_size_mb: 0,
@@ -3273,12 +3262,6 @@ impl<'a> ImportBuilder<'a> {
         self
     }
 
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    pub fn collect_id_stats(mut self, v: bool) -> Self {
-        self.config.collect_id_stats = v;
-        self
-    }
-
     /// First-line interpretation for ndjson/jsonl sources: whether line 1 is a
     /// shared `@context` map or the first node. No effect on other formats.
     /// Default: [`FirstLineContextPolicy::Auto`].
@@ -4044,8 +4027,6 @@ struct IndexBuildInput<'a> {
     dt_width: u8,
     /// Predicate ID for rdf:type (for inline class stats during index build).
     rdf_type_p_id: u32,
-    /// Whether to collect ID-based stats during import index build.
-    collect_id_stats: bool,
     /// Turtle @prefix IRI → short prefix name, for IRI compaction in display.
     prefix_map: &'a HashMap<String, String>,
     /// User-defined named graph g_ids (>= 2) to build index segments for.
@@ -4125,7 +4106,6 @@ where
             p_width: import_result.p_width,
             dt_width: import_result.dt_width,
             rdf_type_p_id: import_result.rdf_type_p_id,
-            collect_id_stats: config.collect_id_stats,
             prefix_map: &import_result.prefix_map,
             named_g_ids: import_result.named_g_ids,
             ns_split_mode: import_result.ns_split_mode,
@@ -6843,16 +6823,13 @@ where
             stage: "Generating per-order runs",
         });
 
-        // Stats collection (optional): collect ID-based property stats while generating runs.
-        let disable_import_id_stats = env_flag("FLUREE_IMPORT_DISABLE_ID_STATS");
+        // ID-based property and class stats, collected while generating runs.
+        // Always: a ledger published without them would have no class union,
+        // and a class-scoped view policy would cover only `@id` and `rdf:type`.
         let disable_import_ref_target_stats = env_flag("FLUREE_IMPORT_DISABLE_REF_TARGET_STATS");
-        let v3_collect_id_stats = input.collect_id_stats && !disable_import_id_stats;
         let v3_rdf_type_p_id = input.rdf_type_p_id;
 
-        if input.collect_id_stats && disable_import_id_stats {
-            tracing::warn!("ID stats disabled for import via FLUREE_IMPORT_DISABLE_ID_STATS");
-        }
-        if input.collect_id_stats && disable_import_ref_target_stats {
+        if disable_import_ref_target_stats {
             tracing::warn!(
             "ref-target class stats disabled for import via FLUREE_IMPORT_DISABLE_REF_TARGET_STATS"
         );
@@ -6889,7 +6866,7 @@ where
                 ),
                 ImportError,
             > {
-                let mut stats_hook = v3_collect_id_stats.then(|| {
+                let mut stats_hook = Some({
                     let mut hook = fluree_db_indexer::stats::IdStatsHook::new();
                     hook.set_rdf_type_p_id(v3_rdf_type_p_id);
                     if disable_import_ref_target_stats {

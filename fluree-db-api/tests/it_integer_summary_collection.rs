@@ -444,7 +444,6 @@ async fn an_import_counts_each_duplicated_statement_once() {
         .threads(2)
         .chunk_size_mb(1)
         .memory_budget_mb(256)
-        .collect_id_stats(true)
         .execute()
         .await
         .expect("import");
