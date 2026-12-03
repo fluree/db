@@ -154,8 +154,8 @@ pub enum GovernanceArtifact {
     /// [`ShapesArtifactWire::translate_to_schema_bundle_flakes`]
     /// against the *staged* `NamespaceRegistry` (not D's base
     /// snapshot) so IRIs the in-flight transaction introduced are
-    /// encodable. M-only IRIs that D has never seen are dropped
-    /// silently — those shapes can't apply to data D doesn't have.
+    /// encodable. An IRI in a namespace D holds nothing under
+    /// encodes to a term that matches no data in D.
     Shapes(ShapesArtifactWire),
     /// Datalog rule definitions in JSON-LD form. Each entry is
     /// the raw `f:rule` body the model ledger stored as
@@ -355,10 +355,11 @@ impl SchemaArtifactWire {
 /// Translating against the wrong context drops everything and the
 /// shape silently doesn't apply.
 ///
-/// IRIs the staged registry hasn't seen are dropped silently —
-/// the shape couldn't apply to data D doesn't have anyway, and
-/// allocating a fresh namespace code for an M-only IRI would
-/// introduce namespace churn into D for no benefit.
+/// An IRI whose namespace the staged registry has no code for is
+/// encoded without allocating one, as `Sid(EMPTY, iri)` (or
+/// `Sid(OVERFLOW, iri)` once D's table is full): a term that names
+/// the IRI and matches no data in D. M's own namespace for its
+/// shapes is the usual case.
 #[derive(Debug, Clone)]
 pub struct ShapesArtifactWire {
     /// Provenance for diagnostics and cache key derivation.
@@ -383,14 +384,15 @@ impl ShapesArtifactWire {
     /// `staged_ns` is the `NamespaceRegistry` that the staging
     /// pipeline carries — it has D's snapshot namespaces *plus*
     /// any IRIs the in-flight transaction has registered. Encoding
-    /// is lookup-only (`NamespaceRegistry::lookup_sid_for_iri`);
-    /// unknown IRIs drop their triples rather than allocating
-    /// fresh codes in D.
+    /// never allocates a code in D
+    /// (`NamespaceRegistry::encode_iri_with_fallback`). The result
+    /// holds for that registry only: a namespace D registers later
+    /// changes how its IRIs encode.
     ///
     /// Literal object values reconstruct via the same datatype
     /// dispatch the schema translator uses — xsd:integer → Long,
-    /// xsd:boolean → Boolean, etc.; unknown datatypes fall back
-    /// to `FlakeValue::String`.
+    /// xsd:boolean → Boolean, etc. A literal whose datatype IRI has
+    /// no code on D fails the translation.
     pub fn translate_to_schema_bundle_flakes(
         &self,
         staged_ns: &fluree_db_transact::namespace::NamespaceRegistry,
@@ -402,23 +404,14 @@ impl ShapesArtifactWire {
 
         let mut collected: Vec<Flake> = Vec::with_capacity(self.triples.len());
         for t in &self.triples {
-            let (Some(s_sid), Some(p_sid)) = (
-                staged_ns.lookup_sid_for_iri(&t.s),
-                staged_ns.lookup_sid_for_iri(&t.p),
-            ) else {
-                continue;
-            };
+            let s_sid = staged_ns.encode_iri_with_fallback(&t.s);
+            let p_sid = staged_ns.encode_iri_with_fallback(&t.p);
             let (o_value, dt_sid, meta) = match &t.o {
-                WireObject::Ref(o_iri) => {
-                    let Some(o_sid) = staged_ns.lookup_sid_for_iri(o_iri) else {
-                        continue;
-                    };
-                    (
-                        fluree_db_core::FlakeValue::Ref(o_sid),
-                        Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
-                        None,
-                    )
-                }
+                WireObject::Ref(o_iri) => (
+                    fluree_db_core::FlakeValue::Ref(staged_ns.encode_iri_with_fallback(o_iri)),
+                    Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
+                    None,
+                ),
                 WireObject::Literal {
                     value,
                     datatype,
