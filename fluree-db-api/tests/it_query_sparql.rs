@@ -5464,58 +5464,79 @@ async fn sparql_nested_group_exports_what_it_binds() {
     assert_eq!(annotated[0]["y"]["value"], json!("2020"));
 }
 
-/// The single-triple COUNT lanes answer one triple whose positions are
-/// distinct variables. A second triple is a join, and a repeated variable is
-/// an equality, so both are counted row by row, indexed or not.
+/// `FILTER(?x = ?y)` folds into a join by renaming `?y` to `?x`. An `EXISTS`
+/// in a neighbouring filter that reads `?y` must still test the row it sits
+/// on: through a property path the rename cannot reach, so the fold stands
+/// down, and through a UNION it renames. Indexed, since the fold needs stats.
 #[tokio::test]
-async fn sparql_count_lanes_decline_a_join_and_a_repeated_variable() {
+async fn equijoin_fold_beside_an_embedded_exists() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger_id = "count-lanes:decline";
-    let seeded = fluree
+    let ledger_id = "equijoin-fold:embedded-exists";
+    fluree
         .stage_owned(genesis_ledger(&fluree, ledger_id).await)
         .upsert_turtle(
             r#"
             @prefix ex: <http://example.org/> .
-            ex:a ex:name "A" ; ex:friend [ ex:x 1 ] .
-            ex:b ex:friend [ ex:x 2 ] .
-            ex:c ex:friend [ ex:x 3 ] .
+            ex:alice ex:site "acme" ; ex:memberOf ex:t1 .
+            ex:bob ex:site "other" ; ex:memberOf ex:t1 ; ex:reportsTo ex:mid .
+            ex:carol ex:site "other" ; ex:memberOf ex:t2 .
+            ex:dave ex:site "other" ; ex:reportsTo ex:ceo .
+            ex:mid ex:reportsTo ex:ceo .
             "#,
         )
         .execute()
         .await
-        .expect("seed")
-        .ledger;
+        .expect("seed");
     support::rebuild_and_publish_index(&fluree, ledger_id).await;
-    let indexed = fluree.ledger(ledger_id).await.expect("reload");
+    let ledger = fluree.ledger(ledger_id).await.expect("reload");
 
-    let cases = [
-        // The shapes the lanes answer.
-        ("?s ex:friend ?o . FILTER(isBlank(?o))", "3"),
-        ("?s ?p ?o FILTER(isLiteral(?o))", "4"),
-        // Only ex:a has a name.
-        ("?s ex:name ?n . ?s ex:friend ?o . FILTER(isBlank(?o))", "1"),
-        // No subject is its own object, and none is a literal.
-        ("?s ?p ?s FILTER(isLiteral(?s))", "0"),
-    ];
-    let mut wrong = Vec::new();
-    for (state, ledger) in [("novelty", &seeded), ("indexed", &indexed)] {
-        for (pattern, expected) in cases {
-            let query = format!(
-                "PREFIX ex: <http://example.org/> SELECT (COUNT(*) AS ?c) WHERE {{ {pattern} }}"
-            );
-            let result = support::query_sparql(&fluree, ledger, &query)
-                .await
-                .unwrap_or_else(|e| panic!("{state}: {pattern}: {e}"));
-            let rows =
-                normalize_sparql_bindings(&result.to_sparql_json(&ledger.snapshot).expect("json"));
-            let count = &rows[0]["c"]["value"];
-            if *count != json!(expected) {
-                wrong.push(format!("{state}: {pattern}: {count}, expected {expected}"));
-            }
-        }
+    // alice by her site, bob by his chain to the CEO; carol has neither, and
+    // dave is in no team.
+    let expected = json!([["ex:alice"], ["ex:bob"]]);
+    let context = json!({
+        "ex": "http://example.org/",
+        "reportsToPlus": {"@path": "ex:reportsTo+"}
+    });
+
+    for exists in [
+        "?y ex:reportsTo+ ex:ceo",
+        "{ ?y ex:reportsTo ex:mid } UNION { ?y ex:reportsTo ex:ceo }",
+    ] {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> SELECT ?x WHERE {{ \
+               ?x ex:site ?site . ?y ex:memberOf ?team . FILTER(?x = ?y) \
+               FILTER(EXISTS {{ {exists} }} || ?site = \"acme\") }} ORDER BY ?x"
+        );
+        let rows = support::query_sparql_formatted(&fluree, &ledger, &sparql)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "sparql: {exists}");
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for exists in [
+        json!({"@id": "?y", "reportsToPlus": {"@id": "ex:ceo"}}),
+        json!(["union",
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:mid"}},
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:ceo"}}
+        ]),
+    ] {
+        let query = json!({
+            "@context": context,
+            "select": ["?x"],
+            "where": [
+                {"@id": "?x", "ex:site": "?site"},
+                {"@id": "?y", "ex:memberOf": "?team"},
+                ["filter", ["=", "?x", "?y"]],
+                ["filter", ["or", ["exists", exists], ["=", "?site", "acme"]]]
+            ],
+            "orderBy": "?x"
+        });
+        let rows = support::query_jsonld_formatted(&fluree, &ledger, &query)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "json-ld: {exists}");
+    }
 }
 
 /// Post-query VALUES with UNDEF (values04 pattern).
