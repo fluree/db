@@ -2876,9 +2876,9 @@ fn cached_ops_entry(
     Ok(computed)
 }
 
-/// A translation of fewer ops than this is made again by each execution:
-/// walking a few flakes costs less than keeping them.
-const SHARED_OPS_MIN: usize = 64;
+/// Bytes an entry is charged beyond its ops, for its key and its place in
+/// the LRU: a predicate with no novelty is kept too, and must still count.
+const SHARED_OPS_ENTRY_BYTES: usize = 160;
 /// Estimated bytes the translations kept across executions may hold; past
 /// it the least recently read are dropped.
 const SHARED_OPS_MAX_BYTES: usize = 32 << 20;
@@ -2950,6 +2950,7 @@ fn shared_ops() -> &'static parking_lot::Mutex<SharedOps> {
 
 fn shared_ops_bytes(ops: &SharedOverlayOps) -> usize {
     std::mem::size_of_val::<[fluree_db_binary_index::read::types::OverlayOp]>(ops)
+        + SHARED_OPS_ENTRY_BYTES
 }
 
 fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
@@ -2958,7 +2959,7 @@ fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
 
 fn shared_ops_put(key: SharedOpsKey, ops: &SharedOverlayOps) {
     let bytes = shared_ops_bytes(ops);
-    if ops.len() < SHARED_OPS_MIN || bytes > SHARED_OPS_MAX_BYTES / 4 {
+    if bytes > SHARED_OPS_MAX_BYTES / 4 {
         return;
     }
     let mut shared = shared_ops().lock();
