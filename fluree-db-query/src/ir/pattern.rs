@@ -666,9 +666,10 @@ impl Pattern {
     ///
     /// This walks every variant that is structurally a container of
     /// `Vec<Pattern>` — Optional, Minus, Exists, NotExists, Graph, Service,
-    /// Subquery — plus each branch of Union (`f` is called per branch). Leaf
-    /// variants (Triple, Filter, Bind, Values, PropertyPath, IndexSearch,
-    /// VectorSearch, R2rml, GeoSearch, S2Search) pass through unchanged.
+    /// Subquery, DefaultGraphSource, an EdgeAnnotation's body — plus each
+    /// branch of Union (`f` is called per branch). Leaf variants pass through
+    /// unchanged. The match names every variant, so a new one is decided here
+    /// rather than passed through as a leaf.
     ///
     /// The IR is honest about what's a container; callers decide which
     /// containers their semantics permit recursing into. A site that does
@@ -711,7 +712,20 @@ impl Pattern {
             Pattern::DefaultGraphSource { patterns } => Pattern::DefaultGraphSource {
                 patterns: f(patterns),
             },
-            other => other,
+            leaf @ (Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Filter(_)
+            | Pattern::Bind { .. }
+            | Pattern::Unwind { .. }
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::ShortestPath(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::R2rml(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_)) => leaf,
         }
     }
 
@@ -978,27 +992,39 @@ impl Pattern {
     /// nested patterns) calls `target`. Mirrors [`Expression::contains_function`]
     /// at the pattern level.
     pub fn contains_function(&self, target: &Function) -> bool {
+        let any = |patterns: &[Pattern]| patterns.iter().any(|p| p.contains_function(target));
         match self {
-            Pattern::Filter(expr) => expr.contains_function(target),
-            Pattern::Bind { expr, .. } => expr.contains_function(target),
+            Pattern::Filter(expr) | Pattern::Bind { expr, .. } => expr.contains_function(target),
             Pattern::Unwind { list, .. } => list.contains_function(target),
-            Pattern::Exists(inner) | Pattern::NotExists(inner) | Pattern::Minus(inner) => {
-                inner.iter().any(|p| p.contains_function(target))
+            Pattern::ShortestPath(sp) => sp
+                .node_filter
+                .as_ref()
+                .is_some_and(|nf| nf.predicate.contains_function(target)),
+            Pattern::Optional(inner)
+            | Pattern::Minus(inner)
+            | Pattern::Exists(inner)
+            | Pattern::NotExists(inner)
+            | Pattern::Graph {
+                patterns: inner, ..
             }
-            Pattern::Optional(inner) => inner.iter().any(|p| p.contains_function(target)),
-            Pattern::Union(branches) => branches
-                .iter()
-                .any(|branch| branch.iter().any(|p| p.contains_function(target))),
-            Pattern::Graph { patterns, .. } => patterns.iter().any(|p| p.contains_function(target)),
-            Pattern::Subquery(sq) => sq.patterns.iter().any(|p| p.contains_function(target)),
-            Pattern::EdgeAnnotation { body, .. } => {
-                body.iter().any(|p| p.contains_function(target))
-            }
-            Pattern::DefaultGraphSource { patterns, .. } => {
-                patterns.iter().any(|p| p.contains_function(target))
-            }
-            // Other pattern variants cannot contain general expressions.
-            _ => false,
+            | Pattern::DefaultGraphSource { patterns: inner }
+            | Pattern::EdgeAnnotation { body: inner, .. } => any(inner),
+            Pattern::Union(branches) => branches.iter().any(|branch| any(branch)),
+            Pattern::Subquery(sq) => any(&sq.patterns),
+            Pattern::Service(sp) => any(&sp.patterns),
+            Pattern::R2rml(scan) => scan
+                .consumed_filter
+                .as_ref()
+                .is_some_and(|filter| filter.contains_function(target)),
+            Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_) => false,
         }
     }
 }
