@@ -87,6 +87,95 @@ fn title_query(ledger_id: &str, extra: Value) -> Value {
     query
 }
 
+/// An OWL 2 RL pass that fails leaves a closure with nothing it would have
+/// derived, which a policy can depend on as it can on what a budget cut off.
+/// A query under a view policy fails rather than answer from it, with datalog
+/// beside it or alone, on both surfaces; an unrestricted caller is answered
+/// from what the rules derive.
+#[tokio::test]
+async fn a_failed_owl_pass_fails_a_query_under_a_view_policy() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/policy-inputs/owl-failed:main";
+    // A property expression nested past the reasoner's limit fails the
+    // OWL 2 RL pass outright.
+    let mut graph: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({"@id": format!("ex:p{i}"), "owl:inverseOf": {"@id": format!("ex:p{}", i + 1)}})
+        })
+        .collect();
+    graph.extend([
+        json!({
+            "@id": "ex:R", "@type": "owl:Restriction",
+            "owl:onProperty": {"@id": "ex:p0"},
+            "owl:someValuesFrom": {"@id": "ex:Thing"}
+        }),
+        json!({"@id": "ex:a", "ex:parent": {"@id": "ex:b"}}),
+        stored_rule(
+            "ex:childRule",
+            json!({
+                "@context": {"ex": EX},
+                "where": {"@id": "?x", "ex:parent": "?y"},
+                "insert": {"@id": "?y", "ex:child": {"@id": "?x"}}
+            }),
+        ),
+    ]);
+    let mut context = context();
+    context["owl"] = json!("http://www.w3.org/2002/07/owl#");
+    let ledger = genesis_ledger(&fluree, ledger_id);
+    fluree
+        .insert(ledger, &json!({"@context": context, "@graph": graph}))
+        .await
+        .expect("seed");
+    let query = |reasoning: Value| {
+        json!({
+            "@context": {"ex": EX},
+            "select": "?x",
+            "where": {"@id": "ex:b", "ex:child": "?x"},
+            "reasoning": reasoning
+        })
+    };
+    let both = json!(["owl2rl", "datalog"]);
+
+    let view = fluree.db(ledger_id).await.expect("load");
+    let root = fluree
+        .query(&view, &query(both.clone()))
+        .await
+        .expect("an unrestricted caller is answered from what the rules derive");
+    assert_eq!(
+        normalize_rows(&root.to_jsonld(&view.snapshot).expect("to_jsonld")),
+        vec![json!("ex:a")]
+    );
+
+    let policy = GovernanceOptions {
+        policy: Some(json!([{"f:action": "f:view", "f:allow": true}])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let restricted = fluree.wrap_policy(view, &policy).await.expect("wrap");
+    let sparql = "# PRAGMA reasoning: owl2rl, datalog\nPREFIX ex: <http://example.org/>\n\
+                  SELECT ?x WHERE { ex:b ex:child ?x }";
+    for (result, what) in [
+        (
+            fluree.query(&restricted, &query(both)).await,
+            "with datalog",
+        ),
+        (
+            fluree.query(&restricted, &query(json!("owl2rl"))).await,
+            "alone",
+        ),
+        (fluree.query(&restricted, sparql).await, "SPARQL"),
+    ] {
+        let err = match result {
+            Ok(_) => panic!("{what}: answered from incomplete reasoning"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("OWL 2 RL") && err.contains("not answered from incomplete reasoning"),
+            "{what}: {err}"
+        );
+    }
+}
+
 /// A time before the grant expired: what the caller would choose to regain
 /// access.
 const BEFORE_EXPIRY: &str = "2019-06-01T00:00:00Z";

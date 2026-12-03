@@ -408,6 +408,15 @@ pub async fn prepare_execution_with_config(
             // so a rule the budget stopped may be one that hides data. A
             // cached closure is judged the same way.
             if query.reasoning.under_view_policy {
+                // Reasoning went on without an OWL 2 RL pass that failed: its
+                // closure is partial too.
+                if let Some(reason) = &derived_outcome.failed {
+                    return Err(crate::error::QueryError::Internal(format!(
+                        "{reason}, and under a view policy a query is not answered from \
+                         incomplete reasoning: a policy can depend on what it would have \
+                         derived"
+                    )));
+                }
                 if let Some(diag) = derived_outcome.diagnostics.as_ref().filter(|d| d.capped) {
                     return Err(crate::error::QueryError::ResourceLimit(format!(
                         "the reasoning budget ({}) ran out before reasoning was complete, and \
