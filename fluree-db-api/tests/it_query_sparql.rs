@@ -5412,6 +5412,58 @@ async fn sparql_bind_scoping() {
     );
 }
 
+/// A nested `{ }` group hands the query around it every variable it binds:
+/// the name a `GRAPH ?g` binds, and an annotated triple's positions.
+#[tokio::test]
+async fn sparql_nested_group_exports_what_it_binds() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "nested-group:exports").await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:alice ex:knows ex:bob {| ex:since 2020 |} .
+            GRAPH <http://example.org/g1> { ex:a ex:v "one" . }
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let rows = |query: &'static str| {
+        let (fluree, ledger) = (&fluree, &ledger);
+        async move {
+            let result = support::query_sparql(fluree, ledger, query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            normalize_sparql_bindings(&result.to_sparql_json(&ledger.snapshot).expect("json"))
+        }
+    };
+
+    let graph = rows(
+        r#"PREFIX ex: <http://example.org/>
+           SELECT ?g WHERE { { GRAPH ?g { ?s ex:v ?o } FILTER(?o = "one") } }"#,
+    )
+    .await;
+    assert_eq!(
+        graph,
+        vec![json!({"g": {"type": "uri", "value": "http://example.org/g1"}})]
+    );
+
+    let annotated = rows(
+        r"PREFIX ex: <http://example.org/>
+          SELECT ?f ?y WHERE { { ex:alice ex:knows ?f {| ex:since ?y |} . FILTER(?y > 2000) } }",
+    )
+    .await;
+    assert_eq!(annotated.len(), 1, "{annotated:?}");
+    assert_eq!(
+        annotated[0]["f"],
+        json!({"type": "uri", "value": "http://example.org/bob"})
+    );
+    assert_eq!(annotated[0]["y"]["value"], json!("2020"));
+}
+
 /// Post-query VALUES with UNDEF (values04 pattern).
 /// UNDEF acts as wildcard for that variable position.
 #[tokio::test]
