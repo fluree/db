@@ -1862,3 +1862,248 @@ async fn a_write_reads_its_constraints_at_its_policys_model_version() {
         "under the policy read after the commit"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum WriteLane {
+    JsonLd,
+    Turtle,
+}
+
+/// One write to `data_id` under the policy `opts` and the ledger's config
+/// select, built on the ledger as it stands before the write.
+async fn write_under_policy(
+    fluree: &fluree_db_api::Fluree,
+    data_id: &str,
+    opts: &GovernanceOptions,
+    lane: WriteLane,
+    (jsonld, turtle): (&serde_json::Value, &str),
+) -> fluree_db_api::Result<()> {
+    let data = fluree.ledger(data_id).await.expect("D");
+    let policy = fluree_db_api::build_transact_policy_context(
+        fluree,
+        &data.snapshot,
+        data.novelty.as_ref(),
+        Some(data.novelty.as_ref()),
+        data.t(),
+        opts,
+    )
+    .await
+    .expect("policy")
+    .expect("a policy governs the write");
+    drop(data);
+    let graph = fluree.graph(data_id);
+    let write = graph.transact();
+    let write = match lane {
+        WriteLane::JsonLd => write.insert(jsonld),
+        WriteLane::Turtle => write.insert_turtle(turtle),
+    };
+    write.policy(policy).commit().await.map(|_| ())
+}
+
+/// A modify rule whose target sits in a namespace the write is the first to
+/// register on the data ledger, and the same rule once the namespace is
+/// registered.
+#[tokio::test]
+async fn modify_rule_targets_in_a_new_namespace() {
+    const F: &str = "https://ns.flur.ee/db#";
+    let inline = |action: &str, target: &str, iri: &str| GovernanceOptions {
+        policy: Some(json!([{
+            "@id": "http://example.org/ns/rule",
+            format!("{F}action"): [{"@id": format!("{F}{action}")}],
+            format!("{F}{target}"): [{"@id": iri}],
+            format!("{F}allow"): false
+        }])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let model = |action: &str, target: &str, iri: &str| {
+        format!(
+            "<http://example.org/ns/rule> a f:AccessPolicy ; f:action f:{action} ; \
+             f:{target} <{iri}> ; f:allow false ."
+        )
+    };
+    let grade = "http://hr.example/grade";
+    let record = "http://hr.example/Record";
+    let grade_write = (
+        json!({"@id": "http://example.org/ns/alice", grade: 123}),
+        format!("<http://example.org/ns/alice> <{grade}> 123 ."),
+    );
+    let record_write = (
+        json!({"@id": "http://example.org/ns/r1", "@type": record}),
+        format!("<http://example.org/ns/r1> a <{record}> ."),
+    );
+    // (label, the model ledger's rule or an inline one, the refused write)
+    let cases = [
+        (
+            "model rule on a property",
+            Some(model("modify", "onProperty", grade)),
+            GovernanceOptions::default(),
+            &grade_write,
+        ),
+        (
+            "inline rule on a property",
+            None,
+            inline("modify", "onProperty", grade),
+            &grade_write,
+        ),
+        (
+            "model rule on a class",
+            Some(model("create", "onClass", record)),
+            GovernanceOptions::default(),
+            &record_write,
+        ),
+        (
+            "inline rule on a class",
+            None,
+            inline("create", "onClass", record),
+            &record_write,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for (label, model_rule, opts, (jsonld, turtle)) in &cases {
+        for lane in [WriteLane::JsonLd, WriteLane::Turtle] {
+            for registered in [false, true] {
+                n += 1;
+                let fluree = FlureeBuilder::memory().build_memory();
+                let data_id = format!("test/cross-ledger-e2e/new-ns-data-{n}:main");
+                let config = match model_rule {
+                    None => String::new(),
+                    Some(rule) => {
+                        let model_id = format!("test/cross-ledger-e2e/new-ns-model-{n}:main");
+                        let policy_graph_iri = "http://example.org/governance/policy";
+                        fluree
+                            .stage_owned(genesis_ledger(&fluree, &model_id).await)
+                            .upsert_turtle(&format!(
+                                "@prefix f: <https://ns.flur.ee/db#> .
+                                 GRAPH <{policy_graph_iri}> {{ {rule} }}"
+                            ))
+                            .execute()
+                            .await
+                            .expect("seed M policy graph");
+                        format!(
+                            r"
+                            GRAPH <{config_iri}> {{
+                                <urn:cfg:main> rdf:type f:LedgerConfig .
+                                <urn:cfg:main> f:policyDefaults <urn:cfg:policy> .
+                                <urn:cfg:policy> f:defaultAllow true .
+                                <urn:cfg:policy> f:policySource <urn:cfg:policy-ref> .
+                                <urn:cfg:policy-ref> rdf:type f:GraphRef ;
+                                                     f:graphSource <urn:cfg:policy-src> .
+                                <urn:cfg:policy-src> f:ledger <{model_id}> ;
+                                                     f:graphSelector <{policy_graph_iri}> .
+                            }}",
+                            config_iri = config_graph_iri(&data_id),
+                        )
+                    }
+                };
+                let registers = if registered {
+                    "<http://example.org/ns/seed> <http://hr.example/other> 1 ."
+                } else {
+                    "<http://example.org/ns/seed> <http://example.org/ns/other> 1 ."
+                };
+                fluree
+                    .stage_owned(genesis_ledger(&fluree, &data_id).await)
+                    .upsert_turtle(&format!(
+                        "@prefix f:   <https://ns.flur.ee/db#> .
+                         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                         {registers}
+                         {config}"
+                    ))
+                    .execute()
+                    .await
+                    .expect("seed D");
+
+                match write_under_policy(&fluree, &data_id, opts, lane, (jsonld, turtle)).await {
+                    Err(fluree_db_api::ApiError::Transact(
+                        fluree_db_api::TransactError::PolicyViolation(_),
+                    )) => {}
+                    other => failures.push(format!(
+                        "{label}, {lane:?}, namespace registered before: {registered}: {:?}",
+                        other.map(|()| "committed")
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A post-state condition naming a property in a namespace the write is the
+/// first to register reads the write's own flakes, as it does once the
+/// namespace is registered.
+#[tokio::test]
+async fn post_state_condition_in_a_new_namespace() {
+    let approved = "http://hr.example/approved";
+    let locked = "http://hr.example/locked";
+    // (label, the condition, the write, whether the condition holds for it)
+    let cases = [
+        (
+            "sparql, holds",
+            json!({"@type": "f:sparql", "@value": format!("ASK {{ $this <{approved}> true }}")}),
+            json!({"@id": "http://example.org/ns/doc1", approved: true}),
+            true,
+        ),
+        (
+            "json-ld, holds",
+            json!({"@type": "@json", "@value": {"where": {"@id": "?$this", approved: true}}}),
+            json!({"@id": "http://example.org/ns/doc1", approved: true}),
+            true,
+        ),
+        (
+            "sparql, does not hold",
+            json!({"@type": "f:sparql", "@value": format!(
+                "ASK {{ $this ?p ?o FILTER NOT EXISTS {{ $this <{locked}> true }} }}"
+            )}),
+            json!({"@id": "http://example.org/ns/doc1", locked: true}),
+            false,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for (label, condition, doc, holds) in &cases {
+        for registered in [false, true] {
+            n += 1;
+            let fluree = FlureeBuilder::memory().build_memory();
+            let data_id = format!("test/cross-ledger-e2e/post-state-new-ns-{n}:main");
+            let registers = if registered {
+                "<http://example.org/ns/seed> <http://hr.example/other> 1 ."
+            } else {
+                "<http://example.org/ns/seed> <http://example.org/ns/other> 1 ."
+            };
+            fluree
+                .stage_owned(genesis_ledger(&fluree, &data_id).await)
+                .upsert_turtle(registers)
+                .execute()
+                .await
+                .expect("seed D");
+            let opts = GovernanceOptions {
+                policy: Some(json!([
+                    {"@id": "ex:viewAll", "f:action": "f:view", "f:allow": true},
+                    {"@id": "ex:conditional", "f:action": "f:modify",
+                     "f:queryState": {"@id": "f:postState"}, "f:query": condition}
+                ])),
+                default_allow: Some(false),
+                ..Default::default()
+            };
+            let written =
+                write_under_policy(&fluree, &data_id, &opts, WriteLane::JsonLd, (doc, "")).await;
+            let as_expected = match &written {
+                Ok(()) => *holds,
+                Err(fluree_db_api::ApiError::Transact(
+                    fluree_db_api::TransactError::PolicyViolation(_),
+                )) => !*holds,
+                Err(_) => false,
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "{label}, namespace registered before: {registered}: {:?}",
+                    written.map(|()| "committed")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
