@@ -307,10 +307,8 @@ struct LedgerHandleInner {
     writer: Arc<tokio::sync::Mutex<()>>,
     /// Held by the request catching this ledger up
     /// ([`LedgerManager::catch_up`]).
-    #[cfg(feature = "iceberg")]
     catch_up: tokio::sync::Mutex<()>,
     /// How many of those catch-ups have failed.
-    #[cfg(feature = "iceberg")]
     failed_catch_ups: AtomicU64,
     /// Ledger ID (e.g., "mydb:main")
     ledger_id: LedgerId,
@@ -494,9 +492,7 @@ impl LedgerHandle {
             inner: Arc::new(LedgerHandleInner {
                 state: Arc::new(RwLock::new(state)),
                 writer: Arc::new(tokio::sync::Mutex::new(())),
-                #[cfg(feature = "iceberg")]
                 catch_up: tokio::sync::Mutex::new(()),
-                #[cfg(feature = "iceberg")]
                 failed_catch_ups: AtomicU64::new(0),
                 ledger_id,
                 last_access: AtomicU64::new(monotonic_secs()),
@@ -3137,7 +3133,6 @@ impl LedgerManager {
     /// One call per ledger catches up at a time. Concurrent ones would each
     /// load the same commits, and all but the first to apply them would find
     /// the state advanced and reload the ledger.
-    #[cfg(feature = "iceberg")]
     pub(crate) async fn catch_up(&self, ledger_id: &LedgerId, t: i64) -> Result<Option<NsRecord>> {
         let Some(handle) = self.get_loaded_handle(ledger_id).await else {
             return Ok(None);
@@ -3165,7 +3160,6 @@ impl LedgerManager {
         caught_up
     }
 
-    #[cfg(feature = "iceberg")]
     async fn catch_up_now(&self, ledger_id: &LedgerId) -> Result<Option<NsRecord>> {
         // Taken before the record is read, as `notify_planned` requires.
         let planned_on = self.line_of(ledger_id).await;
@@ -3210,7 +3204,7 @@ impl LedgerManager {
 // Tests
 // ============================================================================
 
-#[cfg(all(test, feature = "iceberg"))]
+#[cfg(test)]
 #[path = "../tests/support/recording_ns.rs"]
 #[allow(dead_code)]
 mod recording_ns;
@@ -3225,7 +3219,6 @@ mod tests {
 
     /// An instance whose cached copy of `ledger` is three commits behind one
     /// sharing its storage, the nameservice it reads, and the current `t`.
-    #[cfg(feature = "iceberg")]
     async fn instance_behind(
         ledger: &str,
     ) -> (
@@ -3255,7 +3248,6 @@ mod tests {
     /// Requests that find one cached ledger behind together catch it up once:
     /// one reads the record and applies its commits, and the rest wait for it
     /// and find the ledger caught up, rather than reload it.
-    #[cfg(feature = "iceberg")]
     #[tokio::test]
     async fn concurrent_requests_catch_a_ledger_up_once() {
         use super::recording_ns::Asked;
@@ -3281,7 +3273,6 @@ mod tests {
 
     /// When a catch-up fails, the requests waiting for it go on at their own
     /// version rather than each fail in turn. A later one tries again.
-    #[cfg(feature = "iceberg")]
     #[tokio::test]
     async fn requests_waiting_for_a_failed_catch_up_do_not_repeat_it() {
         let ledger = id("catch-up-fails:main");
@@ -3307,7 +3298,6 @@ mod tests {
     /// A request that waited while the ledger was caught up past its version
     /// gets the newer record, whose version is the cached one. A cancelled
     /// catch-up lets the next request take its turn.
-    #[cfg(feature = "iceberg")]
     #[tokio::test]
     async fn a_waiting_request_takes_a_newer_version_or_a_cancelled_turn() {
         let ledger = id("catch-up-newer:main");

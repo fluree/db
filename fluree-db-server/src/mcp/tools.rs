@@ -38,6 +38,19 @@ fn authorize(
     extract_principal(context).filter(|p| p.can_read(ledger))
 }
 
+/// Whether `principal` may read every ledger `query` reads beyond the
+/// tool's `ledger` (the ledger a `# PRAGMA rules-from:` names, whose stored
+/// rules the query reasons with). A query that does not parse, or whose
+/// pragma does not, reads no other ledger: it fails where it runs.
+fn reads_beyond_ledger_in_scope(principal: &McpPrincipal, query: &str) -> bool {
+    let Some(ast) = fluree_db_sparql::parse_sparql(query).ast else {
+        return true;
+    };
+    fluree_db_api::sparql_ledgers_beyond_dataset(&ast).map_or(true, |ledgers| {
+        ledgers.iter().all(|id| principal.can_read(id))
+    })
+}
+
 /// Parse a tool's `ledger` argument once, so the scope check and the load
 /// see the same ledger. A `@` time suffix is refused rather than stripped:
 /// the loaders refuse it too, and `sparql_query` takes `t` instead. The error
@@ -152,6 +165,10 @@ impl FlureeToolService {
         let Some(principal) = authorize(&context, address.id()) else {
             return Ok(ledger_not_found());
         };
+        // The same answer for a ledger the query reads beyond `ledger`.
+        if !reads_beyond_ledger_in_scope(&principal, &req.query) {
+            return Ok(ledger_not_found());
+        }
         // The principal's identity drives policy enforcement.
         let identity = principal.identity.as_deref();
 

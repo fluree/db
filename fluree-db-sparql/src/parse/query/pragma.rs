@@ -8,17 +8,21 @@ use crate::lex::Comment;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     Query,
+    /// Queries only, and it chooses what a query derives. A write evaluates
+    /// no reasoning, so on an update its refusal says so.
+    Reasoning,
     Update,
     Both,
 }
 
 /// Every pragma name, in the order the unknown-name error lists them.
 const NAMES: &[(&str, Form)] = &[
-    ("reasoning", Form::Query),
-    ("reasoning-max-facts", Form::Query),
-    ("reasoning-max-seconds", Form::Query),
-    ("reasoning-max-memory-mb", Form::Query),
-    ("reasoning-time", Form::Query),
+    ("reasoning", Form::Reasoning),
+    ("reasoning-max-facts", Form::Reasoning),
+    ("reasoning-max-seconds", Form::Reasoning),
+    ("reasoning-max-memory-mb", Form::Reasoning),
+    ("reasoning-time", Form::Reasoning),
+    ("rules-from", Form::Reasoning),
     ("include-system-facts", Form::Query),
     ("union-default-graph", Form::Query),
     ("min-t", Form::Query),
@@ -36,6 +40,15 @@ const NAMES: &[(&str, Form)] = &[
 /// Every pragma name the parser accepts, for hosts that must handle each one.
 pub fn pragma_names() -> impl Iterator<Item = &'static str> {
     NAMES.iter().map(|(name, _)| *name)
+}
+
+/// The pragmas that choose what a query derives ([`Form::Reasoning`]).
+#[cfg(test)]
+pub(super) fn reasoning_pragma_names() -> impl Iterator<Item = &'static str> {
+    NAMES
+        .iter()
+        .filter(|(_, form)| *form == Form::Reasoning)
+        .map(|(name, _)| *name)
 }
 
 /// Collect the `# PRAGMA` directives among `comments`, with an error
@@ -107,7 +120,7 @@ impl Request<'_> {
         match (form, self.is_update) {
             // A write evaluates no reasoning: say so, since an update whose
             // WHERE names a derived fact otherwise just matches nothing.
-            (Form::Query, true) if name.starts_with("reasoning") => {
+            (Form::Reasoning, true) => {
                 return Err(format!(
                     "pragma `{name}` applies to queries, not updates: a write does not \
                      evaluate reasoning, so an update's WHERE matches stored facts only"
@@ -132,6 +145,9 @@ impl Request<'_> {
             "reasoning-max-seconds" => pragmas.reasoning_max_seconds = Some(value.to_string()),
             "reasoning-max-memory-mb" => pragmas.reasoning_max_memory_mb = Some(value.to_string()),
             "reasoning-time" => pragmas.reasoning_time = Some(value.to_string()),
+            // A ledger address; validates during lowering, as the reasoning
+            // values do.
+            "rules-from" => pragmas.rules_from = Some(value.to_string()),
             "include-system-facts" => pragmas.include_system_facts = Some(boolean(name, value)?),
             "union-default-graph" => pragmas.union_default_graph = Some(boolean(name, value)?),
             "min-t" => {

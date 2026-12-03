@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::CrossLedgerError;
 use fluree_db_core::ledger_config::GraphSourceRef;
-use fluree_db_core::LedgerId;
+use fluree_db_core::{LedgerId, TimeSpec};
 use std::sync::Arc;
 
 /// Resolve a cross-ledger `GraphSourceRef` to a term-neutral artifact.
@@ -118,9 +118,264 @@ pub async fn resolve_graph_ref(
     // different alias spelling.
     reject_if_reserved_graph(&canonical_ledger_id, graph_iri)?;
 
+    resolve_at(
+        kind,
+        canonical_ledger_id.as_str(),
+        graph_iri,
+        head,
+        true,
+        ctx,
+    )
+    .await
+}
+
+/// Resolve the graph a query's `rulesFrom` names, in the ledger it names,
+/// at its pin (the head when it has none), to the rules stored there.
+///
+/// It takes the path a configured cross-ledger `f:rulesSource` takes, with
+/// the query's pin: the ledger is canonicalized through the nameservice, a
+/// system graph is refused, and the read is memoized and cached under the
+/// head it resolved to. An unpinned read takes the request's head of that
+/// ledger ([`capture_model_head`]), so policy, its schema and the rules read
+/// one version of it. A pinned read resolves its own head ([`pinned_head`]),
+/// against the ledger as published where this instance's copy of it is
+/// behind, and neither reads nor sets the request's.
+///
+/// What it names is the request's, not the config's, so a ledger or graph
+/// that is not there is reported as the same mistake in a query's own `from`
+/// is ([`rules_from_error`]), not as a missing upstream.
+#[cfg(test)]
+pub(crate) async fn resolve_rules_from(
+    rules_from: &fluree_db_query::ir::RulesFrom,
+    ctx: &mut ResolveCtx<'_>,
+) -> crate::error::Result<Arc<ResolvedGraph>> {
+    let at = rules_from_head(rules_from, ctx).await?;
+    read_rules_from(rules_from, at, ctx).await
+}
+
+/// Where a `rulesFrom` reads its rules, settled before they are read: the
+/// rules ledger's canonical id and the head the pin (or the request)
+/// resolves to. [`read_rules_from`] reads them there; between the two, the
+/// caller decides whether this request may read that ledger at all.
+pub(crate) struct RulesFromHead {
+    pub(crate) ledger_id: LedgerId,
+    pub(crate) head: ModelHead,
+    cacheable: bool,
+}
+
+/// The first half of [`resolve_rules_from`]: canonicalize the ledger a
+/// `rulesFrom` names, refuse a system graph, and resolve its pin (or take
+/// the request's head of it), reading none of its graphs.
+pub(crate) async fn rules_from_head(
+    rules_from: &fluree_db_query::ir::RulesFrom,
+    ctx: &mut ResolveCtx<'_>,
+) -> crate::error::Result<RulesFromHead> {
+    let model = rules_from.ledger().as_str();
+    let graph_iri = rules_from.graph_iri();
+    let (ledger_id, head, cacheable) = match rules_from.at() {
+        None | Some(TimeSpec::Latest) => {
+            let (id, head) = capture_model_head(model, graph_iri, ctx)
+                .await
+                .map_err(rules_from_error)?;
+            reject_if_reserved_graph(&id, graph_iri).map_err(rules_from_error)?;
+            (id, head, true)
+        }
+        Some(spec) => {
+            let published = live_model_head(model, graph_iri, ctx)
+                .await
+                .map_err(rules_from_error)?;
+            // Before the pin reads the ledger's storage.
+            reject_if_reserved_graph(&published.ledger_id, graph_iri).map_err(rules_from_error)?;
+            let head = pinned_head(ctx, &published, spec).await?;
+            // Without a commit the key names a `t` alone, which a later
+            // rebase can give other contents: read it, but don't keep it
+            // past this request.
+            let cacheable = head.commit_id.is_some();
+            (published.ledger_id, head, cacheable)
+        }
+    };
+    Ok(RulesFromHead {
+        ledger_id,
+        head,
+        cacheable,
+    })
+}
+
+/// The second half of [`resolve_rules_from`]: read the rules of the graph a
+/// `rulesFrom` names at the head [`rules_from_head`] settled.
+pub(crate) async fn read_rules_from(
+    rules_from: &fluree_db_query::ir::RulesFrom,
+    at: RulesFromHead,
+    ctx: &mut ResolveCtx<'_>,
+) -> crate::error::Result<Arc<ResolvedGraph>> {
+    resolve_at(
+        ArtifactKind::Rules,
+        at.ledger_id.as_str(),
+        rules_from.graph_iri(),
+        at.head,
+        at.cacheable,
+        ctx,
+    )
+    .await
+    .map_err(rules_from_error)
+}
+
+/// A resolution failure of a `rulesFrom`, reported as the caller's mistake
+/// where it is one, as a query's own `from` reports it: a ledger that is not
+/// on this instance is `NotFound` (404, `LedgerNotFound`), a graph it does
+/// not hold at the state read is `GraphNotFound` (404), and a system graph
+/// named by its IRI is refused as the `#config` / `#txn-meta` keywords are
+/// (400). A configured `f:rulesSource` names its upstream in the ledger's
+/// config, so the same failures stay 502s there. Any other failure (a rule
+/// value of another datatype, a cycle, a read that fails) is the rules
+/// ledger's, not the request's, and stays a cross-ledger failure.
+fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
+    use crate::error::ApiError;
+    match e {
+        CrossLedgerError::ModelLedgerMissing { ledger_id } => {
+            ApiError::NotFound(format!("{ledger_id} (the ledger rulesFrom names)"))
+        }
+        CrossLedgerError::GraphMissingAtT {
+            ledger_id,
+            graph_iri,
+            resolved_t,
+        } => ApiError::GraphNotFound(format!(
+            "{graph_iri} in ledger '{ledger_id}' at t={resolved_t} (the graph rulesFrom names)"
+        )),
+        CrossLedgerError::ReservedGraphSelected { graph_iri } => ApiError::invalid_query(format!(
+            "rulesFrom names the system graph <{graph_iri}>, which holds no rules; name \
+                 the graph that holds the f:rule values"
+        )),
+        other => ApiError::CrossLedger(other),
+    }
+}
+
+/// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
+/// given, `@commit:` its commit's `t`, `@time:` / `@recorded:` the last
+/// commit at or before that time), and the commit at that `t`.
+///
+/// The pin resolves against this instance's cached copy of the ledger. That
+/// copy is behind `published`, the head the nameservice holds, once another
+/// instance sharing the storage commits to the ledger. A pin the copy
+/// answers for good (a `t` it holds, a commit it holds, a time before its
+/// last commit) is answered from it. One later commits can change (a `t`
+/// past its head, a commit it does not hold, a time at or after its last
+/// commit) is resolved against the ledger as published when that is past the
+/// copy: such a pin is refused only when the published ledger does not hold
+/// it either. `published` is the head the caller read to find the ledger, so
+/// this reads no more of the nameservice to decide, and nothing at all for a
+/// pin the copy answers.
+///
+/// To read it as published, the copy is brought up to the published record
+/// ([`LedgerManager::catch_up`](crate::ledger_manager::LedgerManager::catch_up):
+/// one request per ledger at a time, the rest wait for it), so the next pin
+/// reads the copy, and so does the materializer this one goes on to. Where
+/// that cannot be done (no ledger cache, a catch-up that failed, a copy on a
+/// history the published head is not in), the published ledger is loaded for
+/// this request.
+async fn pinned_head(
+    ctx: &ResolveCtx<'_>,
+    published: &fluree_db_nameservice::LiveHead,
+    spec: &TimeSpec,
+) -> crate::error::Result<ModelHead> {
+    let id = &published.ledger_id;
+    let handle = ctx.fluree.ledger_cached(id.as_str()).await?;
+    let cached = handle.snapshot().await.to_ledger_state();
+    let t = crate::time_resolve::resolve_time_spec(&cached, spec).await;
+    if published.commit.t > cached.t()
+        && crate::time_resolve::later_commits_can_change(spec, &t, cached.t())
+    {
+        tracing::debug!(
+            ledger = %id,
+            cached_t = cached.t(),
+            published_t = published.commit.t,
+            "rulesFrom pin past the cached copy; resolving it against the published ledger"
+        );
+        let state = match caught_up(ctx, published).await? {
+            Some(state) => state,
+            None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
+        };
+        let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
+        return head_at(&state, id, t).await;
+    }
+    head_at(&cached, id, t?).await
+}
+
+/// The cached copy of the ledger `published` is the head of, brought up to
+/// its nameservice record; `None` where the copy does not reach it.
+async fn caught_up(
+    ctx: &ResolveCtx<'_>,
+    published: &fluree_db_nameservice::LiveHead,
+) -> crate::error::Result<Option<crate::LedgerState>> {
+    let id = &published.ledger_id;
+    let Some(manager) = ctx.fluree.ledger_manager() else {
+        return Ok(None);
+    };
+    if let Err(error) = Box::pin(manager.catch_up(id, published.commit.t)).await {
+        tracing::warn!(
+            ledger = %id,
+            %error,
+            "could not bring the cached rules ledger up to its nameservice record"
+        );
+        return Ok(None);
+    }
+    let handle = ctx.fluree.ledger_handle(id).await?;
+    let state = handle.snapshot().await.to_ledger_state();
+    let reached = state.t() > published.commit.t
+        || (state.t() == published.commit.t && state.head_commit_id == published.commit.id);
+    Ok(reached.then_some(state))
+}
+
+/// The head at `t` of the ledger `state` holds at its head: a `t` past that
+/// head is refused, as reading a ledger there is. The commit is left out,
+/// rather than guessed, where the history does not name one commit at that
+/// `t` (a rebased ledger can hold two).
+async fn head_at(
+    state: &crate::LedgerState,
+    canonical_ledger_id: &LedgerId,
+    t: i64,
+) -> crate::error::Result<ModelHead> {
+    let head_t = state.t();
+    if t > head_t {
+        return Err(crate::error::ApiError::Ledger(
+            fluree_db_ledger::LedgerError::future_time(canonical_ledger_id.as_str(), t, head_t),
+        ));
+    }
+    if t < 1 {
+        return Err(crate::error::ApiError::invalid_query(format!(
+            "rulesFrom pins ledger '{canonical_ledger_id}' at t={t}; a ledger's first commit \
+             is t=1"
+        )));
+    }
+    if t == head_t {
+        return Ok(ModelHead {
+            t,
+            commit_id: state.head_commit_id.clone(),
+        });
+    }
+    let commit_id =
+        crate::ledger_view::resolve_t_to_commit_id(&state.snapshot, &*state.novelty, t, head_t)
+            .await
+            .map_err(|e| tracing::debug!(t, error = %e, "rulesFrom pin names no single commit"))
+            .ok();
+    Ok(ModelHead { t, commit_id })
+}
+
+/// Resolve `graph_iri` of the canonical model ledger at `head` to a `kind`
+/// artifact: memo, governance cache, cycle check, materializer. `cacheable`
+/// false keeps the result out of the per-instance governance cache (it is
+/// still memoized for the request).
+async fn resolve_at(
+    kind: ArtifactKind,
+    canonical_ledger_id: &str,
+    graph_iri: &str,
+    head: ModelHead,
+    cacheable: bool,
+    ctx: &mut ResolveCtx<'_>,
+) -> Result<Arc<ResolvedGraph>, CrossLedgerError> {
     let key: ResolutionKey = (
         kind,
-        canonical_ledger_id.clone().to_string(),
+        canonical_ledger_id.to_string(),
         graph_iri.to_string(),
         head.clone(),
     );
@@ -139,7 +394,10 @@ pub async fn resolve_graph_ref(
     // references the same (M, graph, t). Writeback below on miss.
     // The per-request memo is populated alongside so subsequent
     // resolutions in this same request short-circuit at (5a).
-    if let Some(hit) = ctx.fluree.governance_cache().get(&key) {
+    if let Some(hit) = cacheable
+        .then(|| ctx.fluree.governance_cache().get(&key))
+        .flatten()
+    {
         ctx.memo.insert(key.clone(), hit.clone());
         return Ok(hit);
     }
@@ -151,7 +409,7 @@ pub async fn resolve_graph_ref(
 
     // Materialize. Slice 3 provides the dispatch shape; the actual
     // projector lands in slice 4.
-    let materialize_result = materialize(kind, &canonical_ledger_id, graph_iri, &head, ctx).await;
+    let materialize_result = materialize(kind, canonical_ledger_id, graph_iri, &head, ctx).await;
 
     // Always pop active, even on error, so a failure deeper in the
     // chain doesn't leave stale entries that trip cycle detection
@@ -175,7 +433,9 @@ pub async fn resolve_graph_ref(
     // work, not duplicate semantics. Single-flight is a possible
     // future optimization but not a correctness requirement.
     ctx.memo.insert(key.clone(), arc.clone());
-    ctx.fluree.governance_cache().insert(key, arc.clone());
+    if cacheable {
+        ctx.fluree.governance_cache().insert(key, arc.clone());
+    }
     Ok(arc)
 }
 
@@ -198,21 +458,7 @@ pub(crate) async fn capture_model_head(
     if let Some((id, head)) = looked_up.and_then(|id| ctx.resolved_heads.get_key_value(id)) {
         return Ok((id.clone(), head.clone()));
     }
-    let live = match ctx.fluree.nameservice().live_head(model).await {
-        Ok(Some(live)) => live,
-        Ok(None) => {
-            return Err(CrossLedgerError::ModelLedgerMissing {
-                ledger_id: model.to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(CrossLedgerError::TranslationFailed {
-                ledger_id: model.to_string(),
-                graph_iri: graph_iri.to_string(),
-                detail: format!("nameservice lookup failed: {e}"),
-            });
-        }
-    };
+    let live = live_model_head(model, graph_iri, ctx).await?;
     let head = ctx
         .resolved_heads
         .entry(live.ledger_id.clone())
@@ -221,6 +467,30 @@ pub(crate) async fn capture_model_head(
     ctx.looked_up
         .insert(model.to_string(), live.ledger_id.clone());
     Ok((live.ledger_id, head))
+}
+
+/// The nameservice's live head of the model ledger `model` names: one read,
+/// refused as missing when the ledger is unknown, retracted or a graph
+/// source. [`capture_model_head`] keeps it as the request's head of the
+/// model; a pinned `rulesFrom` takes the canonical id from it, and the head
+/// only to resolve a pin its cached copy of the ledger cannot
+/// ([`pinned_head`]), neither reading nor setting the request's head.
+async fn live_model_head(
+    model: &str,
+    graph_iri: &str,
+    ctx: &ResolveCtx<'_>,
+) -> Result<fluree_db_nameservice::LiveHead, CrossLedgerError> {
+    match ctx.fluree.nameservice().live_head(model).await {
+        Ok(Some(live)) => Ok(live),
+        Ok(None) => Err(CrossLedgerError::ModelLedgerMissing {
+            ledger_id: model.to_string(),
+        }),
+        Err(e) => Err(CrossLedgerError::TranslationFailed {
+            ledger_id: model.to_string(),
+            graph_iri: graph_iri.to_string(),
+            detail: format!("nameservice lookup failed: {e}"),
+        }),
+    }
 }
 
 /// Dispatch per `ArtifactKind` to the subsystem-specific projector.
@@ -459,6 +729,107 @@ mod tests {
                 assert_eq!(phase, "Phase 4");
             }
             other => panic!("expected UnsupportedFeature for f:rollbackGuard, got {other:?}"),
+        }
+    }
+
+    /// Commit one stored rule, `ex:<name>`, to the rules graph of `ledger`,
+    /// and return the head that commit made.
+    async fn commit_rule(
+        fluree: &crate::Fluree,
+        ledger: crate::LedgerState,
+        name: &str,
+    ) -> (crate::LedgerState, ModelHead) {
+        let result = fluree
+            .update(
+                ledger,
+                &serde_json::json!({
+                    "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                    "insert": [["graph", RULES_GRAPH, {
+                        "@id": format!("ex:{name}"),
+                        "f:rule": {"@type": "@json", "@value": {
+                            "@context": {"ex": "http://example.org/"},
+                            "where": {"@id": "?a", "ex:score": "?s"},
+                            "insert": {"@id": "?a", "@type": "ex:Scored"}
+                        }}
+                    }]]
+                }),
+            )
+            .await
+            .expect("store a rule");
+        let head = ModelHead {
+            t: result.receipt.t,
+            commit_id: Some(result.receipt.commit_id),
+        };
+        (result.ledger, head)
+    }
+
+    const RULES_GRAPH: &str = "http://example.org/rules";
+
+    fn rules_from(text: &str) -> fluree_db_query::ir::RulesFrom {
+        fluree_db_query::ir::RulesFrom::parse(text).expect("a rulesFrom address")
+    }
+
+    /// An unpinned `rulesFrom` reads the rules ledger at the request's head
+    /// of it, the one an earlier stage (a policy wrap) captured, or else the
+    /// live head, which it then captures for the rest of the request. A
+    /// pinned one reads its pin and neither reads nor sets the request's
+    /// heads. A ledger that is not there is a 404 either way.
+    #[tokio::test]
+    async fn rules_from_reads_the_requests_head_unless_pinned() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger = fluree.create_ledger("rules").await.unwrap();
+        let (ledger, first) = commit_rule(&fluree, ledger, "r1").await;
+        let (_, second) = commit_rule(&fluree, ledger, "r2").await;
+        let rules = id("rules:main");
+        let data = id("d:main");
+        let unpinned = rules_from(&format!("rules:main#{RULES_GRAPH}"));
+        let read_at = |resolved: &ResolvedGraph| ModelHead {
+            t: resolved.resolved_t,
+            commit_id: resolved.commit_id.clone(),
+        };
+
+        // The request already reads the rules ledger at its first commit.
+        let mut ctx = ResolveCtx::with_resolved_heads(
+            &data,
+            &fluree,
+            [(rules.clone(), first.clone())].into(),
+        );
+        let resolved = resolve_rules_from(&unpinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the request's head");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&first));
+        assert_eq!(ctx.looked_up.get("rules:main"), Some(&rules));
+
+        // A fresh request captures the live head.
+        let mut ctx = ResolveCtx::new(&data, &fluree);
+        let resolved = resolve_rules_from(&unpinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), second, "the live head");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&second));
+
+        // A pin reads its own head, beside a captured one or none.
+        let pinned = rules_from(&format!("rules:main@t:{}#{RULES_GRAPH}", first.t));
+        let mut ctx = ResolveCtx::with_resolved_heads(
+            &data,
+            &fluree,
+            [(rules.clone(), second.clone())].into(),
+        );
+        let resolved = resolve_rules_from(&pinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the pin");
+        assert_eq!(ctx.resolved_heads.get(&rules), Some(&second));
+        assert!(ctx.looked_up.is_empty());
+        let mut ctx = ResolveCtx::new(&data, &fluree);
+        let resolved = resolve_rules_from(&pinned, &mut ctx).await.unwrap();
+        assert_eq!(read_at(&resolved), first, "the pin");
+        assert!(ctx.resolved_heads.is_empty() && ctx.looked_up.is_empty());
+
+        for missing in [
+            format!("nope:main#{RULES_GRAPH}"),
+            format!("nope:main@t:1#{RULES_GRAPH}"),
+        ] {
+            let mut ctx = ResolveCtx::new(&data, &fluree);
+            let err = resolve_rules_from(&rules_from(&missing), &mut ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), 404, "{missing}: {err}");
         }
     }
 }
