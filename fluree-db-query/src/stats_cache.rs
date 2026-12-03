@@ -236,43 +236,17 @@ fn stats_view_for_db_in(
         Arc::new(view)
     };
 
-    // The view is a function of the index root the snapshot's stats and
-    // schema came from, and `(ledger_id, snapshot.t)` doesn't
-    // name that root: a ledger dropped and created again under its name can
-    // reach the same `t` with different data, and the leaflet cache outlives
-    // the drop. The root's content id does name it, and stays the same across
-    // reloads of one root (a historical read loads its store again on every
-    // call). Root-derived content with no root id to name it can't be told
-    // apart from another snapshot's at the same `t`, so it's built rather
-    // than shared.
-    let index_root = db.snapshot.index_root_id();
-    if index_root.is_none() && db.snapshot.stats.is_some() {
+    // The view is built from the whole ledger, and is costly to build: it is
+    // kept under the name every replay of one state shares. A historical read
+    // loads its store and replays its novelty again on every call.
+    let Ok(state) = fluree_db_core::ReadState::of_ledger_lineage(db) else {
         return Some(build_view());
-    }
+    };
 
-    // epoch() is a monotonic counter incremented on each overlay mutation
-    // (e.g. novelty commit), so the same ledger, root and query `t` with
-    // different overlay contents have different epochs. A replay of the same
-    // commits reaches the same epoch, which keeps historical reads that
-    // replay novelty on every call on one view.
-    //
-    // The fields are hashed as they are rather than formatted into a string:
-    // this runs on every query, hit or miss.
+    // This runs on every query, hit or miss.
     let mut key = Xxh3::new();
     key.update(b"stats-view\0");
-    key.update(db.snapshot.ledger_id.as_str().as_bytes());
-    key.update(&[0]);
-    key.update(&db.snapshot.t.to_le_bytes());
-    key.update(&db.t.to_le_bytes());
-    match index_root {
-        Some(root) => {
-            let digest = root.as_cid().hash().digest();
-            key.update(&[1, digest.len() as u8]);
-            key.update(digest);
-        }
-        None => key.update(&[0]),
-    }
-    key.update(&db.overlay.epoch().to_le_bytes());
+    key.update(&state.digest().to_le_bytes());
     key.update(&[
         u8::from(db.runtime_small_dicts.is_some() || binary_store.is_some()),
         // The vouch only changes the view when the class counts can be
