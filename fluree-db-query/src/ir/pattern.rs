@@ -553,6 +553,14 @@ pub fn values_column_all_undef(rows: &[Vec<Binding>], col: usize) -> bool {
             .all(|row| matches!(row.get(col), Some(Binding::Unbound)))
 }
 
+/// What `BIND(expr AS var)` mentions: the variables its expression reads, and
+/// its target, which it checks for equality once something else has bound it.
+pub fn bind_referenced_vars(var: VarId, expr: &Expression) -> Vec<VarId> {
+    let mut vars = expr.referenced_vars();
+    vars.push(var);
+    vars
+}
+
 /// Variables some pattern of `patterns` may bind (the planner's
 /// `must_bind_vars` gives the ones bound on every row).
 pub fn produced_vars_of(patterns: &[Pattern]) -> HashSet<VarId> {
@@ -782,7 +790,6 @@ impl Pattern {
             }
             Pattern::ShortestPath(sp) => {
                 debug_assert!(!sp.referenced_vars().contains(&old), "{UNHANDLED}");
-                debug_assert!(sp.path_var != old, "{UNHANDLED}");
             }
             Pattern::IndexSearch(p) => {
                 debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
@@ -835,10 +842,16 @@ impl Pattern {
         }
     }
 
-    /// Variables mentioned anywhere in this pattern, recursively. Includes
-    /// vars referenced by filters and bind expressions, vars in subquery
-    /// bodies (not just their SELECT lists), and vars used as inputs by
-    /// search-adapter patterns.
+    /// Variables mentioned anywhere in this pattern, recursively, once per
+    /// mention. Includes vars referenced by filters and bind expressions, vars
+    /// in subquery bodies (not just their SELECT lists), and vars used as
+    /// inputs by search-adapter patterns.
+    ///
+    /// This is the planner's one answer to "what does this pattern read": the
+    /// join-variable count (`collect_var_stats`) and the columns a step keeps
+    /// for the patterns after it are both taken from it. A variable left out
+    /// is trimmed before the pattern runs, and the join it stood for becomes
+    /// a cartesian product.
     pub fn referenced_vars(&self) -> Vec<VarId> {
         match self {
             Pattern::Triple(tp) => tp.referenced_vars(),
@@ -848,11 +861,7 @@ impl Pattern {
                 .iter()
                 .flat_map(|branch| branch.iter().flat_map(Pattern::referenced_vars))
                 .collect(),
-            Pattern::Bind { var, expr } => {
-                let mut vars = expr.referenced_vars();
-                vars.push(*var);
-                vars
-            }
+            Pattern::Bind { var, expr } => bind_referenced_vars(*var, expr),
             Pattern::Unwind { var, list } => {
                 let mut vars = list.referenced_vars();
                 vars.push(*var);
