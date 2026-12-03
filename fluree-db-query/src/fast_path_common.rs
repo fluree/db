@@ -3584,7 +3584,8 @@ pub fn star_probe_lane_plan(
         tracing::debug!("star probe: SPOT branch absent with novelty present; declining");
         return Ok(ProbeLanePlan::Decline);
     }
-    fluree_db_binary_index::read::types::sort_overlay_ops(&mut merged, RunSortOrder::Spot);
+    // Each predicate's ops are already a run in SPOT order.
+    fluree_db_binary_index::read::types::sort_overlay_ops_stable(&mut merged, RunSortOrder::Spot);
     Ok(ProbeLanePlan::Merge(merged.into()))
 }
 
