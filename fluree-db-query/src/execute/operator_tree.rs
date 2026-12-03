@@ -1300,7 +1300,12 @@ fn detect_count_rows_with_encoded_filters(
     let mut filters: Vec<&crate::ir::Expression> = Vec::new();
     for p in &query.patterns {
         match p {
-            Pattern::Triple(tp) => triple = Some(tp),
+            // A second triple is a join the single scan cannot count.
+            Pattern::Triple(tp) => {
+                if triple.replace(tp).is_some() {
+                    return None;
+                }
+            }
             Pattern::Filter(expr) => filters.push(expr),
             _ => return None,
         }
@@ -1967,10 +1972,15 @@ fn detect_count_literal_objects(query: &Query) -> Option<VarId> {
         (Pattern::Triple(tp), Pattern::Filter(expr)) => (tp, expr),
         _ => return None,
     };
-    let Ref::Var(_sv) = &tp.s else { return None };
-    let Ref::Var(_pv) = &tp.p else { return None };
+    let Ref::Var(sv) = &tp.s else { return None };
+    let Ref::Var(pv) = &tp.p else { return None };
     let Term::Var(ov) = &tp.o else { return None };
     if tp.dtc.is_some() {
+        return None;
+    }
+    // As `detect_count_blank_node_subjects`: the count reads whole-permutation
+    // metadata and cannot honour a repeated variable.
+    if sv == pv || sv == ov || pv == ov {
         return None;
     }
 

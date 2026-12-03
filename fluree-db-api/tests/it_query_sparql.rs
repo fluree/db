@@ -5464,6 +5464,60 @@ async fn sparql_nested_group_exports_what_it_binds() {
     assert_eq!(annotated[0]["y"]["value"], json!("2020"));
 }
 
+/// The single-triple COUNT lanes answer one triple whose positions are
+/// distinct variables. A second triple is a join, and a repeated variable is
+/// an equality, so both are counted row by row, indexed or not.
+#[tokio::test]
+async fn sparql_count_lanes_decline_a_join_and_a_repeated_variable() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "count-lanes:decline";
+    let seeded = fluree
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:a ex:name "A" ; ex:friend [ ex:x 1 ] .
+            ex:b ex:friend [ ex:x 2 ] .
+            ex:c ex:friend [ ex:x 3 ] .
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let indexed = fluree.ledger(ledger_id).await.expect("reload");
+
+    let cases = [
+        // The shapes the lanes answer.
+        ("?s ex:friend ?o . FILTER(isBlank(?o))", "3"),
+        ("?s ?p ?o FILTER(isLiteral(?o))", "4"),
+        // Only ex:a has a name.
+        ("?s ex:name ?n . ?s ex:friend ?o . FILTER(isBlank(?o))", "1"),
+        // No subject is its own object, and none is a literal.
+        ("?s ?p ?s FILTER(isLiteral(?s))", "0"),
+    ];
+    let mut wrong = Vec::new();
+    for (state, ledger) in [("novelty", &seeded), ("indexed", &indexed)] {
+        for (pattern, expected) in cases {
+            let query = format!(
+                "PREFIX ex: <http://example.org/> SELECT (COUNT(*) AS ?c) WHERE {{ {pattern} }}"
+            );
+            let result = support::query_sparql(&fluree, ledger, &query)
+                .await
+                .unwrap_or_else(|e| panic!("{state}: {pattern}: {e}"));
+            let rows =
+                normalize_sparql_bindings(&result.to_sparql_json(&ledger.snapshot).expect("json"));
+            let count = &rows[0]["c"]["value"];
+            if *count != json!(expected) {
+                wrong.push(format!("{state}: {pattern}: {count}, expected {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Post-query VALUES with UNDEF (values04 pattern).
 /// UNDEF acts as wildcard for that variable position.
 #[tokio::test]
