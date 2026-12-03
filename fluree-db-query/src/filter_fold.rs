@@ -315,13 +315,21 @@ fn predicate_ref_only(pred: &Ref, stats: &StatsView) -> bool {
     }
 }
 
-/// True if the dropped variable appears only in patterns that
-/// [`Pattern::substitute_var`] can rewrite (triple / filter / bind). Any other
-/// top-level pattern (property path, search adapter, container, VALUES, …) that
-/// references it makes the fold ineligible.
+/// True if every mention of the dropped variable sits where
+/// [`Pattern::substitute_var`] renames it: a triple, or a filter or bind whose
+/// embedded pattern lists (an `EXISTS` body) pass this same test. Any other
+/// pattern (property path, search adapter, container, VALUES, …) that mentions
+/// it makes the fold ineligible.
 fn drop_safe_to_substitute(patterns: &[Pattern], drop: VarId) -> bool {
     patterns.iter().all(|p| match p {
-        Pattern::Triple(_) | Pattern::Filter(_) | Pattern::Bind { .. } => true,
+        Pattern::Triple(_) => true,
+        Pattern::Filter(expr) | Pattern::Bind { expr, .. } => {
+            let mut safe = true;
+            expr.for_each_embedded_patterns(&mut |embedded| {
+                safe &= drop_safe_to_substitute(embedded, drop);
+            });
+            safe
+        }
         other => !other.referenced_vars().contains(&drop),
     })
 }
@@ -595,5 +603,28 @@ mod tests {
             .patterns
             .iter()
             .any(|p| matches!(p, Pattern::Filter(_))));
+    }
+
+    #[test]
+    fn does_not_fold_when_an_embedded_exists_holds_the_dropped_var_in_a_path() {
+        // `FILTER(EXISTS { ?f2 feature+ <p1> })` beside the equality: the rename
+        // cannot reach a property path, so folding would leave the path reading
+        // a variable nothing binds.
+        let mut query = shared_feature_query(Function::Eq);
+        let path = crate::ir::PropertyPathPattern::new(
+            Ref::Var(VarId(1)),
+            feature_pred(),
+            crate::ir::PathModifier::OneOrMore,
+            Ref::Sid(Sid::new(FEAT, "p1")),
+        );
+        query.patterns.push(Pattern::Filter(Expression::Exists {
+            patterns: vec![Pattern::PropertyPath(path)],
+            negated: false,
+        }));
+
+        fold_equijoin_filters(&mut query, Some(&stats_with_feature_ref_only(true)));
+
+        assert_eq!(query.patterns.len(), 4);
+        assert_eq!(count_input_var(&query), Some(VarId(1)));
     }
 }
