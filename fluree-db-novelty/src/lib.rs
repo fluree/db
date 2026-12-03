@@ -263,6 +263,84 @@ pub const DEFAULT_TIER_WIDTH: usize = 16;
 /// not part of the observable novelty contract.
 static NEXT_SEG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The subjects and reference objects of a segment's flakes, as a Bloom
+/// filter. A read of one subject's flakes, or of the flakes that point at one
+/// subject, finds none in most segments; the filter says so without the two
+/// binary searches of the segment that would.
+struct TermFilter {
+    words: Box<[u64]>,
+    /// Bit count less one; the bit count is a power of two.
+    mask: u64,
+}
+
+impl TermFilter {
+    const PROBES: u64 = 4;
+    const BITS_PER_TERM: usize = 12;
+
+    fn of(flakes: &[Flake]) -> Self {
+        let mut keys: Vec<u64> = Vec::with_capacity(flakes.len());
+        for flake in flakes {
+            keys.push(Self::key(&flake.s));
+            if let fluree_db_core::FlakeValue::Ref(o) = &flake.o {
+                keys.push(Self::key(o));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let bits = (keys.len() * Self::BITS_PER_TERM)
+            .next_power_of_two()
+            .max(64);
+        let mask = bits as u64 - 1;
+        let mut words = vec![0u64; bits / 64].into_boxed_slice();
+        for key in keys {
+            for bit in Self::bits(key, mask) {
+                words[(bit / 64) as usize] |= 1 << (bit % 64);
+            }
+        }
+        Self { words, mask }
+    }
+
+    fn key(term: &Sid) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        term.hash(&mut hasher);
+        // The probes read the low bits and step by the high ones.
+        let mut key = hasher.finish();
+        key ^= key >> 33;
+        key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        key ^ (key >> 33)
+    }
+
+    fn bits(key: u64, mask: u64) -> impl Iterator<Item = u64> {
+        let step = (key >> 32) | 1;
+        (0..Self::PROBES).map(move |i| key.wrapping_add(i.wrapping_mul(step)) & mask)
+    }
+
+    /// False only when no flake has `term` as its subject or reference object.
+    fn may_hold(&self, term: &Sid) -> bool {
+        Self::bits(Self::key(term), self.mask)
+            .all(|bit| self.words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
+    }
+}
+
+/// The one term every flake in `(first, rhs]` of `index` shares as its
+/// subject or its reference object, when the bounds pin one: a subject in
+/// SPOT order, a reference object in OPST order or under one predicate in
+/// POST order.
+fn bracketed_term<'a>(index: IndexType, first: &'a Flake, rhs: &Flake) -> Option<&'a Sid> {
+    use fluree_db_core::FlakeValue::Ref;
+    match index {
+        IndexType::Spot => (first.s == rhs.s).then_some(&first.s),
+        IndexType::Post | IndexType::Opst => match (&first.o, &rhs.o) {
+            (Ref(lo), Ref(hi)) if lo == hi && (index == IndexType::Opst || first.p == rhs.p) => {
+                Some(lo)
+            }
+            _ => None,
+        },
+        IndexType::Psot => None,
+    }
+}
+
 /// An immutable, append-only batch of novelty flakes for one graph.
 ///
 /// Owns its flakes and four locally-sorted index orders (vectors of local
@@ -274,6 +352,7 @@ struct Segment {
     /// The planner stats sums of this segment's flakes, computed on first
     /// use and kept with the segment: see `runtime_stats::segment_sums`.
     planner_sums: runtime_stats::SegmentSumsSlot,
+    terms: TermFilter,
     flakes: Vec<Flake>,
     spot: Vec<u32>,
     psot: Vec<u32>,
@@ -324,6 +403,7 @@ impl Segment {
         Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             flakes,
             spot,
             psot,
@@ -403,6 +483,7 @@ impl Segment {
         Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             flakes,
             spot,
             psot,
@@ -448,6 +529,7 @@ impl Segment {
         Some(Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             spot: filter(&self.spot),
             psot: filter(&self.psot),
             post: filter(&self.post),
@@ -513,6 +595,10 @@ impl Segment {
     /// entirely, which collapses point/narrow fan-out when segments are mostly
     /// disjoint by key (does nothing for full scans or heavily overlapping
     /// ranges — there is no segment to skip).
+    ///
+    /// Segments overlap by key far more often than they share a term, so a
+    /// range bracketed to one subject or reference object asks the segment's
+    /// [`TermFilter`] first.
     fn may_overlap(
         &self,
         index: IndexType,
@@ -524,6 +610,17 @@ impl Segment {
         let (Some(&lo), Some(&hi)) = (ids.first(), ids.last()) else {
             return false;
         };
+        if !leftmost {
+            if let Some(term) = first
+                .zip(rhs)
+                .and_then(|(f, r)| bracketed_term(index, f, r))
+            {
+                if !self.terms.may_hold(term) {
+                    debug_assert!(self.range(index, first, rhs, leftmost).is_empty());
+                    return false;
+                }
+            }
+        }
         let seg_min = &self.flakes[lo as usize];
         let seg_max = &self.flakes[hi as usize];
         // Entirely above the inclusive upper bound?
@@ -3802,5 +3899,97 @@ mod tests {
         if !EXPECTED.is_empty() {
             assert_eq!(got.as_slice(), EXPECTED, "novelty contract digest changed");
         }
+    }
+
+    /// A read bracketed to one subject, or to one reference object, skips a
+    /// segment that holds no flake of it, and never one that does.
+    #[test]
+    fn a_bracketed_read_skips_segments_without_the_term() {
+        let subject = |i: usize| Sid::new(7, format!("item{i:04}"));
+        let target = |i: usize| Sid::new(8, format!("target{i:04}"));
+        let points_at = Sid::new(3, "pointsAt");
+        let flakes: Vec<Flake> = (0..400)
+            .step_by(2)
+            .flat_map(|i| {
+                [
+                    Flake::new(
+                        subject(i),
+                        Sid::new(3, "rank"),
+                        FlakeValue::Long(i as i64),
+                        Sid::new(2, "long"),
+                        1,
+                        true,
+                        None,
+                    ),
+                    Flake::new(
+                        subject(i),
+                        points_at.clone(),
+                        FlakeValue::Ref(target(i)),
+                        Sid::new(1, "id"),
+                        1,
+                        true,
+                        None,
+                    ),
+                ]
+            })
+            .collect();
+        let segment = Segment::build(flakes, false);
+
+        let bounds = |s: (Sid, Sid), p: (Sid, Sid), o: (FlakeValue, FlakeValue)| {
+            (
+                Flake::new(s.0, p.0, o.0, Sid::min(), i64::MIN, false, None),
+                Flake::new(
+                    s.1,
+                    p.1,
+                    o.1,
+                    Sid::max(),
+                    i64::MAX,
+                    true,
+                    Some(FlakeMeta::max()),
+                ),
+            )
+        };
+        let any_s = || (Sid::min(), Sid::max());
+        let any_p = || (Sid::min(), Sid::max());
+        let any_o = || (FlakeValue::min(), FlakeValue::max());
+        let reads = |i: usize| {
+            let o = (FlakeValue::Ref(target(i)), FlakeValue::Ref(target(i)));
+            [
+                (
+                    IndexType::Spot,
+                    bounds((subject(i), subject(i)), any_p(), any_o()),
+                ),
+                (
+                    IndexType::Post,
+                    bounds(any_s(), (points_at.clone(), points_at.clone()), o.clone()),
+                ),
+                (IndexType::Opst, bounds(any_s(), any_p(), o)),
+            ]
+        };
+        let overlaps = |index: IndexType, (first, rhs): &(Flake, Flake)| {
+            segment.may_overlap(index, Some(first), Some(rhs), false)
+        };
+
+        for i in (0..400).step_by(2) {
+            for (index, read) in reads(i) {
+                assert!(overlaps(index, &read), "{index:?} read of held term {i}");
+                assert!(!segment
+                    .range(index, Some(&read.0), Some(&read.1), false)
+                    .is_empty());
+            }
+        }
+        // Odd terms sort between held ones, so the key range alone keeps
+        // every one of these reads.
+        let mut skipped = 0;
+        for i in (1..399).step_by(2) {
+            for (index, read) in reads(i) {
+                skipped += usize::from(!overlaps(index, &read));
+            }
+        }
+        assert!(skipped > 3 * 199 * 9 / 10, "skipped {skipped} of 597");
+
+        // A predicate bracket pins no term.
+        let by_predicate = bounds(any_s(), (points_at.clone(), points_at.clone()), any_o());
+        assert!(overlaps(IndexType::Psot, &by_predicate));
     }
 }
