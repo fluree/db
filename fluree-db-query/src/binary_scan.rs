@@ -4324,6 +4324,7 @@ fn translate_segment_cached(
         ops: ops.into(),
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
+        dictionary: dict_novelty.map_or([0; 3], |dn| dn.frontier()),
     });
     if let Some(c) = cache {
         c.insert_segment_ops(cache_key, Arc::clone(&entry));

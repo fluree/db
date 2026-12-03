@@ -192,6 +192,12 @@ pub struct CachedOverlaySegment {
     pub ops: Arc<[OverlayOp]>,
     pub untranslated: Arc<[Flake]>,
     pub ephemeral_preds: Arc<std::collections::HashMap<Sid, u32>>,
+    /// The translating dictionary's
+    /// [`frontier`](fluree_db_core::dict_novelty::DictNovelty::frontier). An
+    /// op can name an entry a later commit added (a duration's text, once
+    /// some commit writes it as a string), which a reader on an earlier
+    /// dictionary cannot decode.
+    pub dictionary: [usize; 3],
 }
 
 impl CachedOverlaySegment {

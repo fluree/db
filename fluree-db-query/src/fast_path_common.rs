@@ -2549,6 +2549,11 @@ fn predicate_ops_by_segment(
     }
     let cache = store.leaflet_cache()?;
     store.sid_to_p_id(pred_sid)?;
+    // A layered dictionary's own ids are its view's.
+    if dict_novelty.parent().is_some() {
+        return None;
+    }
+    let dictionary = dict_novelty.frontier();
     let overlay = ctx.overlay();
     let segments = overlay.overlay_segments(g_id);
     if segments.len() == 1 && segments[0].seg_id == u64::MAX {
@@ -2570,6 +2575,10 @@ fn predicate_ops_by_segment(
             pred_sid,
         );
         let kept = match cache.get_segment_ops(key) {
+            // Translated on a later dictionary than this read's.
+            Some(kept) if kept.dictionary.iter().zip(dictionary).any(|(&k, d)| k > d) => {
+                return None;
+            }
             Some(kept) => kept,
             None => {
                 let mut segment_ops = Vec::new();
@@ -2605,7 +2614,6 @@ fn predicate_ops_by_segment(
                     continue;
                 }
                 translated += 1;
-                sort_overlay_ops_stable(&mut segment_ops, order);
                 let kept = Arc::new(match failed {
                     // A value the encoding can't hold stays that way for the
                     // store, so the segment keeps the flake, and no ops: the
@@ -2614,14 +2622,19 @@ fn predicate_ops_by_segment(
                         ops: Arc::from([]),
                         untranslated: Arc::from([flake]),
                         ephemeral_preds: Default::default(),
+                        dictionary,
                     },
                     // Any other failure may be this context's dictionaries.
                     Some(_) => return None,
-                    None => CachedOverlaySegment {
-                        ops: segment_ops.into(),
-                        untranslated: Arc::from([]),
-                        ephemeral_preds: Default::default(),
-                    },
+                    None => {
+                        sort_overlay_ops_stable(&mut segment_ops, order);
+                        CachedOverlaySegment {
+                            ops: segment_ops.into(),
+                            untranslated: Arc::from([]),
+                            ephemeral_preds: Default::default(),
+                            dictionary,
+                        }
+                    }
                 });
                 cache.insert_segment_ops(key, Arc::clone(&kept));
                 kept
