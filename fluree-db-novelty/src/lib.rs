@@ -1992,6 +1992,32 @@ impl OverlayProvider for Novelty {
             }
         }
     }
+
+    fn for_each_overlay_segment_range_flake(
+        &self,
+        g_id: GraphId,
+        seg_id: u64,
+        seg_idx: usize,
+        index: IndexType,
+        first: &Flake,
+        rhs: &Flake,
+        callback: &mut dyn FnMut(&Flake),
+    ) {
+        if let Some(Some(segs)) = self.graphs.get(g_id) {
+            if let Some(seg) = segs.get(seg_idx) {
+                debug_assert_eq!(
+                    seg.seg_id, seg_id,
+                    "seg_idx/seg_id misaligned — caller mixed overlay snapshots"
+                );
+                if seg.may_overlap(index, Some(first), Some(rhs), false) {
+                    let flakes = &seg.flakes;
+                    for &local in seg.range(index, Some(first), Some(rhs), false) {
+                        callback(&flakes[local as usize]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // =============================================================================

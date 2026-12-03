@@ -260,6 +260,30 @@ pub trait OverlayProvider: Send + Sync {
     ) {
         self.for_each_overlay_flake(g_id, index, None, None, true, i64::MAX, callback);
     }
+
+    /// [`Self::for_each_overlay_segment_flake`] over `(first, rhs]` of the
+    /// segment's `index` order: a seek, where that walks the whole segment.
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_overlay_segment_range_flake(
+        &self,
+        g_id: GraphId,
+        _seg_id: u64,
+        _seg_idx: usize,
+        index: IndexType,
+        first: &Flake,
+        rhs: &Flake,
+        callback: &mut dyn FnMut(&Flake),
+    ) {
+        self.for_each_overlay_flake(
+            g_id,
+            index,
+            Some(first),
+            Some(rhs),
+            false,
+            i64::MAX,
+            callback,
+        );
+    }
 }
 
 /// Null overlay - no extra flakes
