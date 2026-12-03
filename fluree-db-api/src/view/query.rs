@@ -2094,7 +2094,8 @@ impl Fluree {
     ///
     /// The answer at a commit never changes, so it is kept: a pin before the
     /// rules ledger's head opens the ledger there (index and commits) once,
-    /// not on every request.
+    /// not on every request. One that read another ledger, as a cross-ledger
+    /// `f:policySource` does, can change with that ledger, and is not kept.
     ///
     /// A view no policy was applied to (an embedder querying a plain view)
     /// runs unrestricted everywhere, so no ledger is checked for it.
@@ -2117,11 +2118,9 @@ impl Fluree {
                 let rules_ledger = self
                     .load_graph_db_at_commit(at.ledger_id.as_str(), at.head.t, commit)
                     .await?;
-                let unrestricted = self
-                    .wrap_policy_as(rules_ledger, governance)
-                    .await?
-                    .is_root();
-                if let Some(key) = key {
+                let governed = self.wrap_policy_as(rules_ledger, governance).await?;
+                let unrestricted = governed.is_root();
+                if let Some(key) = key.filter(|_| governed.model_heads().is_empty()) {
                     self.governance_cache().record_view(key, unrestricted);
                 }
                 unrestricted

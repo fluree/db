@@ -61,7 +61,9 @@ pub struct GovernanceCache {
 /// commit: the ledger, the commit, and the policy inputs by content
 /// (`ViewGovernance::digest`). A commit's config and policies never change,
 /// so neither does the answer, and a request that reads the rules of a
-/// ledger at a past commit does not open the ledger there to ask again.
+/// ledger at a past commit does not open the ledger there to ask again. A
+/// policy read from another ledger moves with that ledger, so an answer that
+/// read one is not kept.
 pub(crate) type ViewVerdictKey = (LedgerId, ContentId, [u8; 32]);
 
 impl GovernanceCache {

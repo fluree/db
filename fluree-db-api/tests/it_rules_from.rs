@@ -1156,6 +1156,93 @@ async fn a_pinned_rules_ledger_is_opened_for_policy_once() {
     assert_eq!(answer.expect_err("restricted").status_code(), 400);
 }
 
+/// Whether the caller sees the rules ledger unrestricted is asked again when
+/// the ledger its policies are read from may have moved: R's commit has not
+/// changed, and its answer has.
+#[tokio::test]
+async fn a_rules_ledgers_policy_is_read_again_where_another_ledger_holds_it() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, policy_id, data_id) = (
+        "test/rules-from/governed-rules:main",
+        "test/rules-from/governing:main",
+        "test/rules-from/governed-data:main",
+    );
+    let policies = "http://example.org/policies";
+    let governing = genesis_ledger(&fluree, policy_id);
+    fluree
+        .stage_owned(governing)
+        .upsert_turtle(&format!(
+            "@prefix ex: <{EX}> . GRAPH <{policies}> {{ ex:doc ex:note ex:none . }}"
+        ))
+        .execute()
+        .await
+        .expect("a policy graph with no policies");
+    store_rules(&fluree, rules_id, RULES_GRAPH, vec![rule_r1()], true).await;
+    let cfg = config_iri(rules_id);
+    fluree
+        .stage_owned(fluree.ledger(rules_id).await.expect("load R"))
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            GRAPH <{cfg}> {{
+                <urn:cfg:main>       rdf:type         f:LedgerConfig ;
+                                     f:policyDefaults <urn:cfg:policy> .
+                <urn:cfg:policy>     f:defaultAllow   true ;
+                                     f:policyClass    f:AccessPolicy ;
+                                     f:policySource   <urn:cfg:policy-ref> .
+                <urn:cfg:policy-ref> rdf:type         f:GraphRef ;
+                                     f:graphSource    <urn:cfg:policy-src> .
+                <urn:cfg:policy-src> f:ledger         <{policy_id}> ;
+                                     f:graphSelector  <{policies}> .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("R's policy source");
+    data_ledger(&fluree, data_id, "").await;
+    let query = json!({
+        "@context": {"ex": EX},
+        "from": data_id,
+        "select": "?a",
+        "where": {"@id": "?a", "@type": "ex:Candidate"},
+        "rulesFrom": format!("{rules_id}#{RULES_GRAPH}")
+    });
+    for what in ["no policy restricts the caller on R", "and again"] {
+        let rows = fluree.query_connection(&query).await.expect(what);
+        assert_eq!(rows.row_count(), 1, "{what}");
+    }
+
+    let governing = fluree.ledger(policy_id).await.expect("load the policies");
+    fluree
+        .stage_owned(governing)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            @prefix ex:  <{EX}> .
+            GRAPH <{policies}> {{
+                ex:hideRules rdf:type     f:AccessPolicy ;
+                             f:action     f:view ;
+                             f:onProperty f:rule ;
+                             f:allow      false .
+            }}"
+        ))
+        .execute()
+        .await
+        .expect("a policy restricting R");
+    let err = fluree
+        .query_connection(&query)
+        .await
+        .expect_err("the caller is restricted on R now");
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(
+        err.to_string()
+            .contains("rules named with rulesFrom need an unrestricted view"),
+        "{err}"
+    );
+}
+
 /// `rulesFrom` lets a caller choose the rules a run reasons with, so it is
 /// admin-only exactly where query-time `rules` are: refused, naming it,
 /// under a non-root view policy and where the ledger's config denies
