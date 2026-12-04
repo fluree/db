@@ -486,29 +486,42 @@ fn predicate_otype_uniform(
             }
         }
     }
-    if crate::fast_path_common::overlay_has_novelty(ctx) {
-        let Some(pred_sid) = store.predicate_sid(p_id) else {
-            return Ok(false);
-        };
-        // Requires an Arc'd store for the shared ops cache.
-        let Some(store_arc) = ctx.binary_store.as_ref() else {
-            return Ok(false);
-        };
-        let Some(ops) = crate::fast_path_common::cached_overlay_ops(
-            ctx,
-            store_arc,
-            g_id,
-            fluree_db_binary_index::format::run_record::RunSortOrder::Post,
-            &pred_sid,
-        )?
-        else {
-            return Ok(false);
-        };
-        if ops.iter().any(|op| op.o_type != ot16) {
-            return Ok(false);
-        }
+    predicate_novelty_all_of_type(ctx, store, g_id, p_id, ot16)
+}
+
+/// Whether every novelty op of `p_id` in `g_id` carries `ot16`: true with
+/// none, false when they can't be read.
+fn predicate_novelty_all_of_type(
+    ctx: &ExecutionContext<'_>,
+    store: &BinaryIndexStore,
+    g_id: GraphId,
+    p_id: u32,
+    ot16: u16,
+) -> Result<bool> {
+    if !crate::fast_path_common::graph_has_novelty(ctx, g_id) {
+        return Ok(true);
     }
-    Ok(true)
+    // The shared ops cache keys on the context's own store.
+    let (Some(pred_sid), Some(store_arc)) = (store.predicate_sid(p_id), ctx.binary_store.as_ref())
+    else {
+        return Ok(false);
+    };
+    let Some(ops) = crate::fast_path_common::cached_overlay_ops(
+        ctx,
+        store_arc,
+        g_id,
+        fluree_db_binary_index::format::run_record::RunSortOrder::Post,
+        &pred_sid,
+    )?
+    else {
+        return Ok(false);
+    };
+    // One predicate's ops in POST order lead with the type.
+    let uniform = [ops.first(), ops.last()]
+        .into_iter()
+        .flatten()
+        .all(|op| op.o_type == ot16);
+    Ok(uniform)
 }
 
 pub(crate) fn compile_encoded_pre_filters_and_prune_inline_ops(
@@ -3068,36 +3081,57 @@ impl Operator for BinaryScanOperator {
                 // Numeric range narrowing is unsafe in general (cross-type:
                 // `?o > 10` matches integer 11 AND decimal 11.5, stored under
                 // different o_types). It's safe only when the predicate is
-                // *uniformly* one order-preserving numeric type AND there is no
-                // overlay:
+                // *uniformly* one order-preserving numeric type, in the index
+                // and in novelty:
                 //
                 // - **Uniform base** (manifest extent min_o_type == max_o_type,
                 //   o_key-ordered — any inline integer subtype, double/float, or
                 //   inline decimal) means no other-typed *base* rows to miss.
-                // - **Overlay-free** is required because novelty can add a
+                // - **Uniform novelty** is required because novelty can add a
                 //   matching value of a *different* type (e.g. integer 100 to a
                 //   decimal predicate). Its translated overlay op sorts outside
                 //   the narrowed o_type/o_key window and would be dropped before
                 //   the post-filter could rescue it. (Temporal narrowing doesn't
                 //   need this: cross-type values can't satisfy a temporal filter,
-                //   so dropping them is harmless.) With overlay present we fall
-                //   back to the full base scan + overlay merge + post-filter.
+                //   so dropping them is harmless.) With such an op pending we
+                //   fall back to the full base scan + overlay merge + post-filter.
                 //
                 // The post-filter below stays as the correctness backstop.
                 // A history read emits every event, including types no live
                 // row holds, so only a snapshot read is narrowed.
                 let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
                     || has_numeric_bound(&bounds.upper))
-                    && ctx.overlay_free_single_graph()
+                    && ctx.reads_exactly_one_graph()
                     && !ctx.is_history_range()
                     && !self.mode.is_history()
                 {
                     let replay_to = (ctx.to_t < store_ref.max_t()).then_some(ctx.to_t);
-                    crate::fast_count::predicate_uniform_o_type(
+                    let uniform = crate::fast_count::predicate_uniform_o_type(
                         store_ref, self.g_id, p_id, replay_to,
                     )
                     .map(OType::from_u16)
-                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
+                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot));
+                    match uniform {
+                        Some(ot) if ctx.overlay_free_single_graph() => Some(ot),
+                        // The context's own overlay is this scan's graph's.
+                        Some(ot)
+                            if self.g_id == ctx.binary_g_id
+                                && matches!(
+                                    ctx.active_graphs(),
+                                    crate::dataset::ActiveGraphs::Single
+                                )
+                                && predicate_novelty_all_of_type(
+                                    ctx,
+                                    store_ref,
+                                    self.g_id,
+                                    p_id,
+                                    ot.as_u16(),
+                                )? =>
+                        {
+                            Some(ot)
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -3112,6 +3146,7 @@ impl Operator for BinaryScanOperator {
                         range_max_okey = enc(v);
                     }
                     if range_min_okey.is_some() || range_max_okey.is_some() {
+                        stamp_numeric_range_seek();
                         range_o_type = Some(pred_ot.as_u16());
                         filter.o_type = Some(pred_ot.as_u16());
                     }
@@ -5159,6 +5194,15 @@ pub(crate) fn resolve_bound_datatype(
         |iri| Some(ctx.active_snapshot.encode_datatype(iri)),
         |dt| store.and_then(|store| string_keyed_otype(otype_from_dt_sid(dt, store), dt, store)),
     );
+}
+
+/// Routing stamp: a scan seeks the key window of a numeric range bound (a
+/// pushed `FILTER(?o > 10)`) rather than reading every value of the predicate.
+const NUMERIC_RANGE_SEEK_SITE: &str = "numeric_range_seek";
+
+fn stamp_numeric_range_seek() {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
+    stamp_fast_path(NUMERIC_RANGE_SEEK_SITE, FastPathOutcome::Proceed);
 }
 
 fn stamp_string_bound_seek() {
