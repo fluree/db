@@ -177,7 +177,9 @@ folder's tables. Folders whose names begin with `_` or `.` are passed over. A
 table whose folder name contains a `.` is listed with the reason no mapping can
 name it (map it with an explicit `tables` entry). It reads with
 the same credentials a table under the root is read with, and stops at a fixed
-number of folders (`truncated` says so).
+number of folders (`truncated` says so). It walks two levels: a table deeper than
+that is still mapped by its dotted name (`a.b.c` is `<root>/a/b/c`) but is not
+listed, and `truncated` does not count it.
 
 Access control on the tables themselves (OneLake security roles, row- or
 column-level rules defined in Fabric) is enforced by Azure against that

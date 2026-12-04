@@ -3,11 +3,12 @@
 //!
 //! A root has no catalog to ask, so its tables are found the way the names
 //! reach them: a folder holding `_delta_log` is a table. `<root>/<table>` is
-//! named `table`, and `<root>/<schema>/<table>` is named `schema.table`; a
-//! table deeper than that has no name under the root, so the walk stops
-//! there. It never descends into a table (its partition folders are not
-//! tables), and skips folders named `_…` or `.…`, which Spark, Databricks and
-//! Fabric keep for their own bookkeeping.
+//! named `table`, and `<root>/<schema>/<table>` is named `schema.table`. The
+//! walk stops at those two levels: a deeper table is still mapped by its name
+//! (`a.b.c` is `<root>/a/b/c`), but is not listed, and the listing does not
+//! say it is short for that. It never descends into a table (its partition
+//! folders are not tables), and skips folders named `_…` or `.…`, which
+//! Spark, Databricks and Fabric keep for their own bookkeeping.
 
 use std::sync::Arc;
 

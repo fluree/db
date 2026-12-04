@@ -30,7 +30,7 @@ fn lake() -> tempfile::TempDir {
         ".trash/old/_delta_log",
         // No dotted name reaches it, so it is listed and said.
         "raw.events/_delta_log",
-        // Deeper than a name reaches.
+        // Mapped by its name, `deep.a.b`, but deeper than the listing walks.
         "deep/a/b/_delta_log",
         "empty/nothing",
     ] {
