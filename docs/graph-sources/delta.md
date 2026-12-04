@@ -100,7 +100,8 @@ CLI running locally.
 
 For creating an identity and granting it access on ADLS Gen2, OneLake or
 Databricks, step by step, see
-[Connecting to lakehouse platforms](lakehouse-platforms.md).
+[Connecting to lakehouse platforms](lakehouse-platforms.md). Azure means the
+public cloud; see [Limitations](#limitations).
 
 **S3.** `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and
 `AWS_SESSION_TOKEN`) from the environment, a web-identity token, or the
@@ -568,7 +569,10 @@ back.
 ## Limitations
 
 - **Storage**: S3 (and S3-compatible endpoints), ADLS Gen2, OneLake and the
-  local filesystem. Azure sovereign clouds are not addressable.
+  local filesystem. Azure sovereign clouds (Azure Government, Azure China) are
+  not addressable: storage hosts are the public cloud's, and a service
+  principal signs in, with a secret or a certificate, at the public cloud's
+  Entra (`login.microsoftonline.com`).
 - **`ORDER BY … LIMIT`** is not pushed down; see [Performance](#performance).
 - **`fluree materialize`**, the bulk twin builder, reads Iceberg sources only.
   Materialization into a native ledger is [available](#materialization).
