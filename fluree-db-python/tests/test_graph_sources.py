@@ -523,6 +523,16 @@ def test_a_credential_is_kept_out_of_repr():
     assert "app" in repr(fluree.OAuth2(None, "app", "oauth-xyz"))
 
 
+def test_an_azure_principal_takes_a_secret_or_a_certificate():
+    for both_or_neither in [
+        {},
+        {"client_secret": "s", "certificate": fluree.EnvVar("SP_CERT")},
+    ]:
+        with pytest.raises(InvalidRequestError, match="exactly one"):
+            fluree.AzureServicePrincipal("tenant", "app", **both_or_neither)
+    fluree.AzureServicePrincipal("tenant", "app", certificate=fluree.EnvVar("SP_CERT"))
+
+
 def test_delta_tables_beneath_a_root(conn):
     sales = conn.map_delta("sales", SALES_MAPPING, root=str(DELTA_FIXTURES.resolve()))
     assert sales.kind == "delta"

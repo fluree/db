@@ -287,6 +287,13 @@ class AzureServicePrincipal:
     client_secret: Secret | None = field(default=None, repr=False)
     certificate: Secret | None = field(default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        if (self.client_secret is None) == (self.certificate is None):
+            raise InvalidRequestError(
+                "an AzureServicePrincipal signs in with a client_secret or a certificate: "
+                "give exactly one"
+            )
+
     def _json(self) -> dict[str, Any]:
         secret, certificate = self.client_secret, self.certificate
         return {
