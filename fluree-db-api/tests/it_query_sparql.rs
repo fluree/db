@@ -5412,6 +5412,133 @@ async fn sparql_bind_scoping() {
     );
 }
 
+/// A nested `{ }` group hands the query around it every variable it binds:
+/// the name a `GRAPH ?g` binds, and an annotated triple's positions.
+#[tokio::test]
+async fn sparql_nested_group_exports_what_it_binds() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "nested-group:exports").await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:alice ex:knows ex:bob {| ex:since 2020 |} .
+            GRAPH <http://example.org/g1> { ex:a ex:v "one" . }
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let rows = |query: &'static str| {
+        let (fluree, ledger) = (&fluree, &ledger);
+        async move {
+            let result = support::query_sparql(fluree, ledger, query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            normalize_sparql_bindings(&result.to_sparql_json(&ledger.snapshot).expect("json"))
+        }
+    };
+
+    let graph = rows(
+        r#"PREFIX ex: <http://example.org/>
+           SELECT ?g WHERE { { GRAPH ?g { ?s ex:v ?o } FILTER(?o = "one") } }"#,
+    )
+    .await;
+    assert_eq!(
+        graph,
+        vec![json!({"g": {"type": "uri", "value": "http://example.org/g1"}})]
+    );
+
+    let annotated = rows(
+        r"PREFIX ex: <http://example.org/>
+          SELECT ?f ?y WHERE { { ex:alice ex:knows ?f {| ex:since ?y |} . FILTER(?y > 2000) } }",
+    )
+    .await;
+    assert_eq!(annotated.len(), 1, "{annotated:?}");
+    assert_eq!(
+        annotated[0]["f"],
+        json!({"type": "uri", "value": "http://example.org/bob"})
+    );
+    assert_eq!(annotated[0]["y"]["value"], json!("2020"));
+}
+
+/// `FILTER(?x = ?y)` folds into a join by renaming `?y` to `?x`. An `EXISTS`
+/// in a neighbouring filter that reads `?y` must still test the row it sits
+/// on: through a property path the rename cannot reach, so the fold stands
+/// down, and through a UNION it renames. Indexed, since the fold needs stats.
+#[tokio::test]
+async fn equijoin_fold_beside_an_embedded_exists() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "equijoin-fold:embedded-exists";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:alice ex:site "acme" ; ex:memberOf ex:t1 .
+            ex:bob ex:site "other" ; ex:memberOf ex:t1 ; ex:reportsTo ex:mid .
+            ex:carol ex:site "other" ; ex:memberOf ex:t2 .
+            ex:dave ex:site "other" ; ex:reportsTo ex:ceo .
+            ex:mid ex:reportsTo ex:ceo .
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed");
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let ledger = fluree.ledger(ledger_id).await.expect("reload");
+
+    // alice by her site, bob by his chain to the CEO; carol has neither, and
+    // dave is in no team.
+    let expected = json!([["ex:alice"], ["ex:bob"]]);
+    let context = json!({
+        "ex": "http://example.org/",
+        "reportsToPlus": {"@path": "ex:reportsTo+"}
+    });
+
+    for exists in [
+        "?y ex:reportsTo+ ex:ceo",
+        "{ ?y ex:reportsTo ex:mid } UNION { ?y ex:reportsTo ex:ceo }",
+    ] {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> SELECT ?x WHERE {{ \
+               ?x ex:site ?site . ?y ex:memberOf ?team . FILTER(?x = ?y) \
+               FILTER(EXISTS {{ {exists} }} || ?site = \"acme\") }} ORDER BY ?x"
+        );
+        let rows = support::query_sparql_formatted(&fluree, &ledger, &sparql)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "sparql: {exists}");
+    }
+
+    for exists in [
+        json!({"@id": "?y", "reportsToPlus": {"@id": "ex:ceo"}}),
+        json!(["union",
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:mid"}},
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:ceo"}}
+        ]),
+    ] {
+        let query = json!({
+            "@context": context,
+            "select": ["?x"],
+            "where": [
+                {"@id": "?x", "ex:site": "?site"},
+                {"@id": "?y", "ex:memberOf": "?team"},
+                ["filter", ["=", "?x", "?y"]],
+                ["filter", ["or", ["exists", exists], ["=", "?site", "acme"]]]
+            ],
+            "orderBy": "?x"
+        });
+        let rows = support::query_jsonld_formatted(&fluree, &ledger, &query)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "json-ld: {exists}");
+    }
+}
+
 /// Post-query VALUES with UNDEF (values04 pattern).
 /// UNDEF acts as wildcard for that variable position.
 #[tokio::test]
