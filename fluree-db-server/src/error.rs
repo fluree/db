@@ -96,6 +96,13 @@ pub enum ServerError {
     /// role as `NoveltyBackpressure`.
     #[error("{0}")]
     LeaderChanged(String),
+
+    /// A multi-query response passed its size limit (400 +
+    /// `err:db/ResponseTooLarge`), as a single answer past the response-size
+    /// limit does. Carries the envelope's message, which names the alias
+    /// that passed it.
+    #[error("{0}")]
+    ResponseTooLarge(String),
 }
 
 impl ServerError {
@@ -122,6 +129,7 @@ impl ServerError {
             ServerError::CommitContention(_) => errors::COMMIT_CONTENTION,
             ServerError::IndexNotLoaded(_) => errors::INDEX_NOT_LOADED,
             ServerError::LeaderChanged(_) => errors::LEADER_CHANGED,
+            ServerError::ResponseTooLarge(_) => errors::RESPONSE_TOO_LARGE,
         }
     }
 
@@ -137,7 +145,8 @@ impl ServerError {
             | ServerError::Json(_)
             | ServerError::BadRequest(_)
             | ServerError::InvalidHeader(_)
-            | ServerError::SparqlUpdateLower(_) => StatusCode::BAD_REQUEST,
+            | ServerError::SparqlUpdateLower(_)
+            | ServerError::ResponseTooLarge(_) => StatusCode::BAD_REQUEST,
             ServerError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             ServerError::NotFound(_) => StatusCode::NOT_FOUND,
             ServerError::NotAcceptable(_) => StatusCode::NOT_ACCEPTABLE,
