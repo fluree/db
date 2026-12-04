@@ -198,6 +198,9 @@ pub struct CachedOverlaySegment {
     /// some commit writes it as a string), which a reader on an earlier
     /// dictionary cannot decode.
     pub dictionary: [usize; 3],
+    /// For ops assembled from several segments, their ids in overlay order;
+    /// empty for one segment's own.
+    pub segments: Arc<[u64]>,
 }
 
 impl CachedOverlaySegment {
@@ -216,7 +219,8 @@ impl CachedOverlaySegment {
                 .keys()
                 .map(|s| s.name_str().len())
                 .sum::<usize>();
-        std::mem::size_of::<Self>() + ARC_SLICE_OVERHEAD + ops + untranslated + eph
+        let segments = std::mem::size_of_val::<[u64]>(&self.segments);
+        std::mem::size_of::<Self>() + ARC_SLICE_OVERHEAD + ops + untranslated + eph + segments
     }
 }
 
