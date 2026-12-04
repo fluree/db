@@ -177,7 +177,8 @@ struct Walk {
 /// What one folder holds.
 struct Folders {
     has_log: bool,
-    /// Sub-folders that may be schemas or tables, sorted.
+    /// Sub-folders that may be schemas or tables, sorted. None for a table,
+    /// which is never descended into.
     children: Vec<String>,
 }
 
@@ -187,29 +188,39 @@ impl Walk {
             .fold(self.base.clone(), |p, segment| p.join(segment.as_str()))
     }
 
+    /// A table is told by its log's first page, so its data files are never
+    /// listed: a folder listing collects every page, objects included, and
+    /// an unpartitioned table's top level holds all of them.
     async fn folders(&self, folder: &Path) -> Result<Folders> {
+        let failed = |e: delta_kernel::object_store::Error| DeltaError::RootListing {
+            root: self.root.clone(),
+            message: e.to_string(),
+        };
+        let mut log = self.store.list(Some(&folder.clone().join(DELTA_LOG)));
+        if log.next().await.transpose().map_err(failed)?.is_some() {
+            return Ok(Folders {
+                has_log: true,
+                children: Vec::new(),
+            });
+        }
+        drop(log);
         let listed = self
             .store
             .list_with_delimiter(Some(folder))
             .await
-            .map_err(|e| DeltaError::RootListing {
-                root: self.root.clone(),
-                message: e.to_string(),
-            })?;
-        let mut has_log = false;
-        let mut children = Vec::new();
-        for prefix in listed.common_prefixes {
-            let Some(name) = prefix.filename() else {
-                continue;
-            };
-            if name == DELTA_LOG {
-                has_log = true;
-            } else if !name.starts_with(['_', '.']) {
-                children.push(name.to_string());
-            }
-        }
+            .map_err(failed)?;
+        let mut children: Vec<String> = listed
+            .common_prefixes
+            .iter()
+            .filter_map(|prefix| prefix.filename())
+            .filter(|name| !name.starts_with(['_', '.']))
+            .map(str::to_string)
+            .collect();
         children.sort();
-        Ok(Folders { has_log, children })
+        Ok(Folders {
+            has_log: false,
+            children,
+        })
     }
 
     /// Each of `names` under `prefix`, listed, in order.
