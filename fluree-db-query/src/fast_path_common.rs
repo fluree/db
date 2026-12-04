@@ -3667,6 +3667,43 @@ pub fn object_probe_lane_plan(
     Ok(ProbeLanePlan::Merge(object_ops))
 }
 
+/// Plan a walk of one predicate's POST rows under the active overlay: the
+/// predicate's resolved ops in POST order, for a reader that reconciles every
+/// row it walks.
+pub fn post_walk_lane_plan(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    pred_sid: &Sid,
+    output: LaneOutput,
+) -> Result<ProbeLanePlan> {
+    if let Some(plan) = probe_lane_admission(ctx, &[pred_sid], output) {
+        return Ok(plan);
+    }
+    if eager_declines_unindexed(ctx, store, pred_sid) {
+        return Ok(ProbeLanePlan::Decline);
+    }
+    let Some(ops) = cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Post, pred_sid)?
+    else {
+        tracing::debug!("POST walk: overlay flake translation failed; declining");
+        return Ok(ProbeLanePlan::Decline);
+    };
+    if ops.is_empty() {
+        return Ok(ProbeLanePlan::Clean);
+    }
+    if store.sid_to_p_id(pred_sid).is_none() {
+        tracing::debug!("POST walk: predicate exists only in novelty; declining");
+        return Ok(ProbeLanePlan::Decline);
+    }
+    if store
+        .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
+        .is_none()
+    {
+        tracing::debug!("POST walk: POST branch absent with novelty present; declining");
+        return Ok(ProbeLanePlan::Decline);
+    }
+    Ok(ProbeLanePlan::Merge(ops))
+}
+
 /// Plan a multi-predicate SPOT star probe under the active overlay.
 ///
 /// Fetches each predicate's resolved ops, declines if any predicate is
