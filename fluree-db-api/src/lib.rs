@@ -229,7 +229,8 @@ pub use import::{
 };
 pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{
-    redact_graph_source_config, redact_graph_source_record_config, LedgerInfoBuilder,
+    is_secret_config_key, redact_graph_source_config, redact_graph_source_record_config,
+    LedgerInfoBuilder,
 };
 pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{

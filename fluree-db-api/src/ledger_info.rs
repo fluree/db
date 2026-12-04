@@ -1206,7 +1206,7 @@ pub fn gs_record_to_jsonld(record: &GraphSourceRecord) -> JsonValue {
 /// Object keys whose values are secrets and must never reach a client.
 /// A key is secret when its lowercased name matches this list EXACTLY, or
 /// ends in one of the credential-family suffixes `_token` / `_secret` /
-/// `_password` — so an `id_token`, `access_token`, or `bearer_token` added
+/// `_password` / `_certificate` — so an `id_token`, `access_token`, or `bearer_token` added
 /// to some config later is redacted by default instead of leaking until
 /// someone extends the list. Applies at every depth of a stored config JSON
 /// tree. This mirrors the redacting `Debug` impls added at the config secret
@@ -1249,7 +1249,13 @@ fn holds_service_account_key(map: &serde_json::Map<String, JsonValue>) -> bool {
     map.get("source").and_then(JsonValue::as_str) == Some("service_account")
 }
 
-fn is_secret_config_key(key: &str) -> bool {
+/// Whether a graph-source config's read-outs mask the value under `key`
+/// (an exact name of the secret list above, or a credential-family suffix),
+/// at any depth.
+/// For an embedder masking config in its own read-outs, so a key added here
+/// reaches it too. A Google service account's `key` is secret only inside
+/// the object that says it is one, which a key alone cannot tell.
+pub fn is_secret_config_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     SECRET_CONFIG_KEYS.iter().any(|s| *s == lower)
         || lower.ends_with("_token")
