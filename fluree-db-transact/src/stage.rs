@@ -3221,7 +3221,14 @@ fn materialize_encoded_bindings_for_txn(
         return Ok(batch);
     };
 
-    let gv = fluree_db_binary_index::BinaryGraphView::new(Arc::clone(&store), g_id);
+    // The view the WHERE's scans bind ids from: a subject or string minted
+    // since the last index is named by the dictionary novelty alone.
+    let gv = fluree_db_binary_index::BinaryGraphView::with_novelty(
+        Arc::clone(&store),
+        g_id,
+        Some(Arc::clone(&ledger.dict_novelty)),
+    )
+    .with_namespace_codes_fallback(Some(ledger.snapshot.shared_namespaces()));
 
     let (schema, mut columns, len) = batch.into_parts();
 
