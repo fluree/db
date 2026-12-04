@@ -332,6 +332,14 @@ impl SequentialStager {
                 flakes_i,
                 &ns_delta,
                 graph_iris.iter().map(String::as_str),
+                // Against the index, as a commit registers them.
+                |dict, flakes| {
+                    fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+                        dict,
+                        store.as_deref(),
+                        flakes.iter(),
+                    )
+                },
             )?;
             // A graph an earlier operation dropped exists again once this one
             // writes it, as it will once the request commits.
