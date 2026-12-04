@@ -12,6 +12,7 @@ use crate::{DocError, Result};
 use fluree_doc_model::{to_doco, to_text, DocoOptions, DocumentInfo, Element, Notes, PageSize};
 use fluree_doc_pdf::document::AnalyzeOptions;
 use fluree_doc_pdf::escalate::{CropHints, Readings};
+use fluree_doc_pdf::{ExtractOptions, PageBudget};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 /// The pinned `fluree-doc-parse` revision (see the workspace `Cargo.toml`).
 /// Part of every parse-cache fingerprint: bump it with the pin so cached
 /// output from an older engine is never served as current.
-pub const DOC_PARSE_REV: &str = "8a6587629c922b1fcfc4b3f286f0022b5131469d";
+pub const DOC_PARSE_REV: &str = "12385493b1c93d396910d07c8cd7938b0cc126c4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -207,12 +208,14 @@ pub fn parse_bytes(
         SourceKind::Markdown => {
             let text = String::from_utf8(data)
                 .map_err(|e| DocError::Parse(format!("{stem}: not UTF-8: {e}")))?;
-            (fluree_doc_markdown::parse(&text), Notes::default(), vec![])
+            let els = fluree_doc_markdown::parse(&text).map_err(|e| failed(&e))?;
+            (els, Notes::default(), vec![])
         }
         SourceKind::Html => {
             let text = fluree_doc_html::decode(&data);
             let info = fluree_doc_html::info(&text);
-            (fluree_doc_html::parse(&text), declared(info), vec![])
+            let els = fluree_doc_html::parse(&text).map_err(|e| failed(&e))?;
+            (els, declared(info), vec![])
         }
         SourceKind::Docx => {
             let (els, info) = fluree_doc_docx::parse_with_info(&data).map_err(|e| failed(&e))?;
@@ -288,6 +291,12 @@ fn emit(
         doc_iri: Some(opts.doc_iri.clone()),
         pages,
         unread: notes.unread,
+        // Said in the notes, not kept as facts: a region the router sent a
+        // reader to may be a photograph it took for text.
+        unread_regions: Vec::new(),
+        unread_images: notes.unread_images,
+        warnings: notes.warnings,
+        ocr_readings: notes.ocr,
         running_text: notes.running_text,
         info: notes.info,
         attachments: notes.attachments,
@@ -312,11 +321,19 @@ fn parse_pdf(
     stem: &str,
     opts: &ParseOptions,
 ) -> Result<ParsedDocument> {
-    let raw = hayro_syntax::Pdf::new(Arc::new(data.clone()))
-        .map_err(|e| DocError::Parse(format!("{stem}: {e:?}")))?;
+    let failed = |e: &dyn std::fmt::Display| DocError::Parse(format!("{stem}: {e}"));
+    // Measures the page tree before the parser walks it: a crafted one
+    // opened directly by `hayro_syntax` overflows the stack.
+    let raw = fluree_doc_pdf::open(data).map_err(|e| failed(&e))?;
     let outline = fluree_doc_pdf::outline::extract(&raw);
-    let mut doc =
-        fluree_doc_pdf::extract_bytes(data).map_err(|e| DocError::Parse(format!("{stem}: {e}")))?;
+    let mut extract_opts = ExtractOptions::default();
+    // Keys an image for an OCR engine to read once; nothing here runs one.
+    extract_opts.key_images = false;
+    // The document's budget: spent by its pages as they are read, then by
+    // the copies DoCO writes of its tables' cells.
+    let mut budget = PageBudget::default();
+    let mut doc = fluree_doc_pdf::extract_pdf_within(&raw, &extract_opts, &mut budget)
+        .map_err(|e| failed(&e))?;
     let analyze_opts = AnalyzeOptions {
         // The splice replaces anchors, so they must be there to replace.
         emit_anchors: opts.vlm.is_some(),
@@ -366,6 +383,11 @@ fn parse_pdf(
         fluree_doc_pdf::arbiter::scrub_furniture(&mut analysis.elements, &analysis.furniture);
     }
 
+    // Once the elements are final. Past the budget the document is read
+    // short, and the pages left out are listed as unread.
+    fluree_doc_pdf::spend_table_copies(&mut doc, &mut analysis.elements, &mut budget)
+        .map_err(|e| failed(&e))?;
+
     // After the tiers: an escalated reading replaces the text an anchor has
     // to be found in.
     fluree_doc_pdf::link::attach(
@@ -391,6 +413,8 @@ fn parse_pdf(
         .collect();
     let notes = Notes {
         unread: fluree_doc_pdf::unread_pages(&doc, &analysis.elements),
+        unread_regions: fluree_doc_pdf::unread_regions(&doc, &analysis.elements),
+        warnings: fluree_doc_pdf::parse_warnings(&doc),
         // A bare page number identifies nothing; the rest of the running
         // block is the document's own name for itself.
         running_text: analysis
@@ -441,7 +465,8 @@ fn parse_image(
         })
         .ok_or_else(|| DocError::Unsupported(format!("{stem}: not a recognised image")))?;
     let reading = vlm.read_image(data, mime)?.unwrap_or_default();
-    let elements = fluree_doc_markdown::parse(&reading);
+    let elements = fluree_doc_markdown::parse(&reading)
+        .map_err(|e| DocError::Parse(format!("{stem}: {e}")))?;
     Ok(emit(
         &elements,
         Vec::new(),
