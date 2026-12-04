@@ -3815,6 +3815,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "reqwest 0.13.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

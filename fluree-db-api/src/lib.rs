@@ -315,7 +315,8 @@ pub use graph_source::{
 
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
-    AzureAuth as DeltaAzureAuth, DeltaIoConfig, UnityConfig as DeltaUnityConfig,
+    check_client_certificate_pem, AzureAuth as DeltaAzureAuth, DeltaIoConfig,
+    UnityConfig as DeltaUnityConfig,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{

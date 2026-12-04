@@ -9,10 +9,15 @@
 //! `object_store` has no such credential, so the store is handed this one.
 //!
 //! The certificate arrives as PEM text holding the private key (PKCS#8 or
-//! PKCS#1, unencrypted) and the certificate the app registration holds: the
-//! first `CERTIFICATE` block, as `az ad sp create-for-rbac --create-cert`,
-//! Key Vault's PEM download and `openssl pkcs12 -nodes` all write it. Parsing
-//! it never quotes the text into an error.
+//! PKCS#1, unencrypted, RSA of 2048 bits or more) and the certificate the app
+//! registration holds, as `az ad sp create-for-rbac --create-cert`, Key
+//! Vault's PEM download and `openssl pkcs12 -nodes` all write it. A bundle may
+//! carry its issuers too: the certificate is the one whose public key is the
+//! private key's. Parsing it never quotes the text into an error.
+//!
+//! [`check_client_certificate_pem`] runs the same reading without a network,
+//! for a caller to refuse a certificate when it is given rather than at its
+//! first sign-in.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,37 +64,106 @@ impl SigningCertificate {
     pub(crate) fn from_pem(text: &str) -> Result<Self> {
         let invalid = |what: &str| DeltaError::Config(format!("Azure client certificate: {what}"));
         let not_pem = || invalid("is not PEM text (expected a private key and a certificate)");
+        let not_rsa = || invalid("the private key is not an RSA key");
+        let encrypted = || {
+            invalid(
+                "the private key is encrypted; export it without a password \
+                 (openssl pkcs12 -in cert.pfx -nodes -clcerts)",
+            )
+        };
         let blocks = pem::parse_many(text).map_err(|_| not_pem())?;
         if blocks.is_empty() {
             return Err(not_pem());
         }
-        let certificate = blocks
-            .iter()
-            .find(|b| b.tag() == "CERTIFICATE")
-            .ok_or_else(|| {
-                invalid("holds no CERTIFICATE block; include the certificate with the key")
-            })?;
         let key = blocks
             .iter()
             .find(|b| b.tag().ends_with("PRIVATE KEY"))
             .ok_or_else(|| invalid("holds no private key; include the key with the certificate"))?;
-        let key = match key.tag() {
-            "PRIVATE KEY" | "RSA PRIVATE KEY" => {
-                jsonwebtoken::EncodingKey::from_rsa_pem(pem::encode(key).as_bytes())
-                    .map_err(|_| invalid("the private key is not an RSA key"))?
-            }
-            "ENCRYPTED PRIVATE KEY" => {
-                return Err(invalid(
-                    "the private key is encrypted; export it without a password \
-                     (openssl pkcs12 -in cert.pfx -nodes)",
-                ))
-            }
-            _ => return Err(invalid("the private key is not an RSA key")),
-        };
+        // The legacy OpenSSL form encrypts under the plain tag and says so in
+        // a header.
+        if key
+            .headers()
+            .get("Proc-Type")
+            .is_some_and(|t| t.contains("ENCRYPTED"))
+        {
+            return Err(encrypted());
+        }
+        let pair = match key.tag() {
+            "PRIVATE KEY" => ring::signature::RsaKeyPair::from_pkcs8(key.contents()),
+            "RSA PRIVATE KEY" => ring::signature::RsaKeyPair::from_der(key.contents()),
+            "ENCRYPTED PRIVATE KEY" => return Err(encrypted()),
+            _ => return Err(not_rsa()),
+        }
+        .map_err(|rejected| match rejected.to_string().as_str() {
+            "TooSmall" => invalid(
+                "the RSA key is shorter than 2048 bits, which cannot sign an assertion; \
+                 register a certificate with a longer key",
+            ),
+            "TooLarge" => invalid("the RSA key is longer than 8192 bits, which cannot sign"),
+            _ => not_rsa(),
+        })?;
+        let mut certificates = blocks
+            .iter()
+            .filter(|b| b.tag() == "CERTIFICATE")
+            .peekable();
+        if certificates.peek().is_none() {
+            return Err(invalid(
+                "holds no CERTIFICATE block; include the certificate with the key",
+            ));
+        }
+        let certificate = certificates
+            .find(|c| holds_public_key(c.contents(), pair.public().as_ref()))
+            .ok_or_else(|| {
+                invalid(
+                    "none of its certificates is the private key's; include the certificate \
+                     issued for this key (openssl pkcs12 -clcerts writes only that one)",
+                )
+            })?;
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem::encode(key).as_bytes())
+            .map_err(|_| not_rsa())?;
         let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(certificate.contents()));
-        Ok(Self { key, thumbprint })
+        let signer = Self { key, thumbprint };
+        // Whatever the signer refuses, refused now rather than at a sign-in.
+        signer.sign(&serde_json::json!({}))?;
+        Ok(signer)
     }
+
+    fn sign(&self, claims: &impl serde::Serialize) -> Result<String> {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::PS256);
+        header.typ = Some("JWT".to_string());
+        header.x5t_s256 = Some(self.thumbprint.clone());
+        jsonwebtoken::encode(&header, claims, &self.key).map_err(|_| {
+            DeltaError::Config("Azure client certificate: the assertion could not be signed".into())
+        })
+    }
+}
+
+/// Whether the certificate `der` holds `public_key` (a DER `RSAPublicKey`) as
+/// its subject's key: the `subjectPublicKey` BIT STRING, byte for byte. DER
+/// has one encoding of a key, and only the subject's key is held whole.
+fn holds_public_key(der: &[u8], public_key: &[u8]) -> bool {
+    let content = public_key.len() + 1;
+    let mut field = vec![0x03];
+    if content < 0x80 {
+        field.push(content as u8);
+    } else {
+        let length = content.to_be_bytes();
+        let length = &length[length.iter().take_while(|b| **b == 0).count()..];
+        field.push(0x80 | length.len() as u8);
+        field.extend_from_slice(length);
+    }
+    field.push(0);
+    field.extend_from_slice(public_key);
+    der.windows(field.len()).any(|w| w == field.as_slice())
+}
+
+/// Read `text` as an Entra client certificate, as a sign-in would, without
+/// signing in: PEM holding an unencrypted RSA private key of 2048 bits or
+/// more and the certificate issued for it. For a caller taking the PEM from a
+/// user, to refuse it when it is given.
+pub fn check_client_certificate_pem(text: &str) -> Result<()> {
+    SigningCertificate::from_pem(text).map(drop)
 }
 
 #[derive(serde::Serialize)]
@@ -178,12 +252,7 @@ impl ClientCertificate {
             iat: issued,
             exp: now + ASSERTION_LIFETIME_SECS,
         };
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::PS256);
-        header.typ = Some("JWT".to_string());
-        header.x5t_s256 = Some(self.signer.thumbprint.clone());
-        jsonwebtoken::encode(&header, &claims, &self.signer.key).map_err(|_| {
-            DeltaError::Config("Azure client certificate: the assertion could not be signed".into())
-        })
+        self.signer.sign(&claims)
     }
 
     fn unreachable(&self, error: &reqwest::Error) -> DeltaError {
@@ -309,6 +378,9 @@ mod tests {
     const CERT: &str = include_str!("../tests/testdata/azure_cert/cert.pem");
     const PUBLIC_KEY: &str = include_str!("../tests/testdata/azure_cert/public-key.pem");
     const EC_KEY: &str = include_str!("../tests/testdata/azure_cert/ec-key.pem");
+    const OTHER_CERT: &str = include_str!("../tests/testdata/azure_cert/other-cert.pem");
+    const KEY_1024: &str = include_str!("../tests/testdata/azure_cert/key-1024.pem");
+    const CERT_1024: &str = include_str!("../tests/testdata/azure_cert/cert-1024.pem");
 
     fn bundle() -> String {
         format!("{KEY_PKCS8}{CERT}")
@@ -354,6 +426,19 @@ mod tests {
         }
     }
 
+    /// A bundle carrying an issuer before the app's certificate, as a chain
+    /// export may, names the app's.
+    #[test]
+    fn the_certificate_is_the_one_issued_for_the_key() {
+        let signer =
+            SigningCertificate::from_pem(&format!("{OTHER_CERT}{KEY_PKCS8}{CERT}")).unwrap();
+        assert_eq!(signer.thumbprint, expected_thumbprint());
+        let said = SigningCertificate::from_pem(&format!("{KEY_PKCS8}{OTHER_CERT}"))
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("none of its certificates"), "{said}");
+    }
+
     #[test]
     fn what_cannot_sign_in_is_refused_without_quoting_the_text() {
         for (text, says) in [
@@ -367,6 +452,15 @@ mod tests {
                 ),
                 "encrypted",
             ),
+            (
+                format!(
+                    "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+                     DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAA\n\
+                     -----END RSA PRIVATE KEY-----\n{CERT}"
+                ),
+                "encrypted",
+            ),
+            (format!("{KEY_1024}{CERT_1024}"), "shorter than 2048 bits"),
         ] {
             let said = SigningCertificate::from_pem(&text).unwrap_err().to_string();
             assert!(said.contains(says), "{said}");

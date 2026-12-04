@@ -136,7 +136,7 @@ A principal in a tenant that issues no client secrets signs in with a
 certificate instead: `azure_client_certificate_env` / `azure_client_certificate`
 (`--azure-client-certificate-env` / `--azure-client-certificate-file`) hold one
 PEM text with the certificate registered on the app and its **unencrypted RSA**
-private key (`openssl pkcs12 -in cert.pfx -nodes` turns a Key Vault `.pfx` into
+private key (`openssl pkcs12 -in cert.pfx -nodes -clcerts` turns a Key Vault `.pfx` into
 it). Fluree signs a client assertion with the key (PS256, with the certificate's
 `x5t#S256` thumbprint) and sends Entra only the assertion. A server never takes
 the certificate literally, since the key would leave its holder and be stored
@@ -144,8 +144,12 @@ there: name a server environment variable (`azure_client_certificate_env`), or,
 embedding Fluree, pass a secret reference resolved by its `SecretResolver` or a
 literal to the Rust API. The tenant must be
 named, by id or domain, not `common` or `organizations`. Give a secret or a
-certificate, never both. An encrypted key, an EC key, or a certificate without
-its key is refused when the source is read.
+certificate, never both. The bundle may carry the issuers' certificates too;
+the one issued for the key is used. An encrypted key, an EC key, an RSA key under
+2048 bits, or a bundle without the key's certificate is refused: when the source
+is mapped for a literal, and at the first read for a variable or a reference. An
+embedding application can run `check_client_certificate_pem` on PEM text it takes
+from a user, without signing in.
 
 What the identity needs:
 

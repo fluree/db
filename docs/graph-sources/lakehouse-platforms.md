@@ -72,7 +72,7 @@ cat cert.pem key.pem > fluree-reader.pem
 
 A certificate kept in Key Vault downloads with its key as a `.pfx`
 (`az keyvault secret download --encoding base64 --file cert.pfx …`, which needs
-an exportable key); `openssl pkcs12 -in cert.pfx -nodes -passin pass: -out
+an exportable key); `openssl pkcs12 -in cert.pfx -nodes -clcerts -passin pass: -out
 fluree-reader.pem` converts it. Map with `--azure-client-certificate-env` (or
 `--azure-client-certificate-file fluree-reader.pem`) in place of the secret
 option.

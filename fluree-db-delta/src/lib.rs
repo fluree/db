@@ -20,6 +20,7 @@ mod store;
 pub mod table;
 mod unity;
 
+pub use azure_cert::check_client_certificate_pem;
 pub use catalog::{
     browse_unity, describe_unity_table, describe_unity_tables, BrowseDepth, DeclaredForeignKey,
     DescribedColumn, ListedTable, TableDescription, UnityListing,

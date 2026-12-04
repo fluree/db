@@ -233,7 +233,19 @@ impl DeltaCreateConfig {
         }
         self.to_gs_config("")
             .validate()
-            .map_err(|e| crate::ApiError::Config(e.to_string()))
+            .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        // Read once here, as given, rather than on every query that loads
+        // the stored config. A variable or a reference is read where it
+        // resolves, at the first sign-in.
+        if let Some(fluree_db_delta::AzureAuth::ClientCertificate {
+            certificate: fluree_db_iceberg::ConfigValue::Literal(text),
+            ..
+        }) = &self.io.azure
+        {
+            fluree_db_delta::check_client_certificate_pem(text)
+                .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -1227,6 +1239,26 @@ mod tests {
 
         config.root = Some("s3://lake/Tables".to_string());
         assert!(config.validate().is_err());
+    }
+
+    /// A certificate given as text is read when the source is mapped, not
+    /// at its first sign-in; one named by a variable is read where it
+    /// resolves.
+    #[test]
+    fn a_literal_certificate_that_cannot_sign_in_is_refused_when_mapped() {
+        let with = |certificate| {
+            let mut config =
+                DeltaCreateConfig::new("sales", "abfss://c@a.dfs.core.windows.net/t", "");
+            config.io.azure = Some(fluree_db_delta::AzureAuth::ClientCertificate {
+                tenant_id: "contoso.onmicrosoft.com".to_string(),
+                client_id: "app".to_string(),
+                certificate,
+            });
+            config.validate()
+        };
+        let e = with(fluree_db_iceberg::ConfigValue::literal("not pem")).unwrap_err();
+        assert!(e.to_string().contains("is not PEM"), "{e}");
+        with(fluree_db_iceberg::ConfigValue::from_env("SP_CERT")).unwrap();
     }
 
     #[test]
