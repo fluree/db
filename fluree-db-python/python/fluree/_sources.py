@@ -8,7 +8,7 @@ import json
 import os
 import warnings
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Union
 from typing import Literal as _Literal
@@ -43,7 +43,9 @@ def _secret(value: Secret) -> Any:
 class Bearer:
     """Authenticate with a static bearer token."""
 
-    token: Secret
+    # A credential: kept out of repr, which a notebook or a logged
+    # exception prints.
+    token: Secret = field(repr=False)
 
     def _json(self) -> dict[str, Any]:
         return {"type": "bearer", "token": _secret(self.token)}
@@ -57,7 +59,7 @@ class OAuth2:
 
     token_url: str | None
     client_id: str
-    client_secret: Secret
+    client_secret: Secret = field(repr=False)
     scope: str | None = None
     audience: str | None = None
 
@@ -282,8 +284,8 @@ class AzureServicePrincipal:
 
     tenant_id: str
     client_id: str
-    client_secret: Secret | None = None
-    certificate: Secret | None = None
+    client_secret: Secret | None = field(default=None, repr=False)
+    certificate: Secret | None = field(default=None, repr=False)
 
     def _json(self) -> dict[str, Any]:
         secret, certificate = self.client_secret, self.certificate
