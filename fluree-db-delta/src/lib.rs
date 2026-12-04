@@ -31,6 +31,6 @@ pub use error::{DeltaError, Result};
 pub use filter::{ColumnFilter, FilterOp, FilterValue};
 pub use lake_root::{list_root, RootListing};
 pub use table::{
-    DeltaBatchStream, DeltaChanges, DeltaSnapshot, DeltaTable, VersionSelector, CHANGE_TYPE_COLUMN,
-    COMMIT_VERSION_COLUMN,
+    DeltaBatchStream, DeltaChanges, DeltaSnapshot, DeltaTable, LoggedRows, VersionSelector,
+    CHANGE_TYPE_COLUMN, COMMIT_VERSION_COLUMN,
 };

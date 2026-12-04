@@ -1361,3 +1361,106 @@ async fn registration_warns_of_an_unsupported_reader_protocol() {
         .expect_err("an unsupported table is never read");
     assert!(err.to_string().contains("flureeUnknownFeature"), "{err}");
 }
+
+/// A Delta source's `info` has the shape a native ledger's has: classes and
+/// properties from the mapping, and each table's row count from its log, with
+/// a table whose deletion vectors make that count an over-count said to be
+/// one. Its tables version independently, so only a one-table source has a
+/// version.
+#[tokio::test]
+async fn delta_source_info_describes_its_tables_and_classes() {
+    let (fluree, gs) = source("delta-info").await;
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source(&gs)
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+
+    let source = &info["source"];
+    assert_eq!(source["virtual"], true, "{info}");
+    assert_eq!(source["type"], "Delta");
+    assert_eq!(
+        source["tables"],
+        serde_json::json!([
+            "column_mapping",
+            "deletion_vectors",
+            "dim_store",
+            "fact_order",
+            "in_commit_time"
+        ])
+    );
+    let root = fixtures().canonicalize().expect("fixtures dir");
+    assert_eq!(
+        source["catalog"]["table_location"],
+        root.to_str().unwrap(),
+        "{info}"
+    );
+    assert_eq!(
+        source["table-row-counts"],
+        serde_json::json!({
+            "column_mapping": 2,
+            "deletion_vectors": 4096,
+            "dim_store": 3,
+            "fact_order": 6,
+            "in_commit_time": 1
+        })
+    );
+    assert_eq!(
+        source["mor-approximate-tables"],
+        serde_json::json!(["deletion_vectors"])
+    );
+    assert!(source["snapshot"].is_null(), "{info}");
+    assert!(info["ledger"]["t"].is_null(), "{info}");
+
+    let classes = info["stats"]["classes"].as_object().expect("classes");
+    assert_eq!(
+        classes.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "http://example.org/Item",
+            "http://example.org/Mapped",
+            "http://example.org/Order",
+            "http://example.org/Reading",
+            "http://example.org/Store"
+        ]
+    );
+    // No key proves a row is one subject, so a count is a bound, never a guess.
+    let reading = &classes["http://example.org/Reading"];
+    assert!(reading["count"].is_null(), "{reading}");
+    assert_eq!(reading["count-upper-bound"], 4096);
+    assert_eq!(
+        classes["http://example.org/Order"]["properties"]["http://example.org/store"]
+            ["ref-classes-upper-bound"]["http://example.org/Store"],
+        6
+    );
+
+    // One table: its version is the source's.
+    let one = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        <http://example.org/mapping#Item>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "in_commit_time" ] ;
+            rr:subjectMap [ rr:template "http://example.org/item/{id}" ; rr:class ex:Item ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("delta-info-one", root.to_str().unwrap(), one);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source("delta-info-one:main")
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+    assert_eq!(info["source"]["snapshot"], 2, "{info}");
+    assert_eq!(info["ledger"]["t"], 2, "{info}");
+}

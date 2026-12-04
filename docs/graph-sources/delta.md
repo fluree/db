@@ -419,6 +419,16 @@ An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
 without `GROUP BY`) pushes its filter the same way. An aggregate that joins
 tables filters the table it aggregates over after reading it.
 
+**Info.** A Delta source's `info` has the shape an Iceberg source's has: its
+classes and properties come from the mapping, and `source.table-row-counts`
+from each table's latest log, without opening a data file. A table whose files
+carry deletion vectors has its count listed in `mor-approximate-tables`: the
+log records each file's rows, not how many a vector removes, so it is an upper
+bound. Tables are read concurrently within `FLUREE_ICEBERG_INFO_COUNT_BUDGET_MS`
+(default 10 s; `0` skips the counts); one that fails or overruns has no count,
+and the rest of `info` is unchanged. `source.snapshot` is the table's version when the
+source reads one table, and `null` otherwise.
+
 **Counts.** `COUNT` of a whole mapped table, with no filter or grouping, is
 answered from the row counts recorded in the transaction log without opening a
 data file — provided a key proves each row mints its own solution, every file
