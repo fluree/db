@@ -30,6 +30,8 @@ fn lake() -> tempfile::TempDir {
         ".trash/old/_delta_log",
         // No dotted name reaches it, so it is listed and said.
         "raw.events/_delta_log",
+        // Nor a table in a dotted folder, which is no schema either.
+        "sales.eu/orders/_delta_log",
         // Mapped by its name, `deep.a.b`, but deeper than the listing walks.
         "deep/a/b/_delta_log",
         "empty/nothing",
@@ -68,10 +70,26 @@ async fn a_root_lists_the_tables_its_names_reach() {
     let listing = list(lake.path(), None).await;
     assert_eq!(
         names(&listing),
-        ["orders", "raw.events", "sales.customers", "sales.items"]
+        [
+            "orders",
+            "raw.events",
+            "sales.customers",
+            "sales.items",
+            "sales.eu.orders"
+        ]
     );
     assert_eq!(listing.schemas, ["sales"]);
     assert!(!listing.truncated);
+    let folders = |name: &str| {
+        listing
+            .tables
+            .iter()
+            .find(|t| t.full_name == name)
+            .and_then(|t| t.path.clone())
+            .unwrap()
+    };
+    assert_eq!(folders("sales.eu.orders"), ["sales.eu", "orders"]);
+    assert_eq!(folders("sales.items"), ["sales", "items"]);
 
     let unreachable: Vec<_> = listing
         .tables
@@ -79,7 +97,7 @@ async fn a_root_lists_the_tables_its_names_reach() {
         .filter(|t| t.unreadable.is_some())
         .map(|t| t.full_name.as_str())
         .collect();
-    assert_eq!(unreachable, ["raw.events"]);
+    assert_eq!(unreachable, ["raw.events", "sales.eu.orders"]);
     assert!(listing
         .tables
         .iter()

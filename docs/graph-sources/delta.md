@@ -175,7 +175,8 @@ table, `schema.table` one folder down or a bare name directly under the root,
 and the folders holding tables are the schemas. With a `schema`, only that
 folder's tables. Folders whose names begin with `_` or `.` are passed over. A
 table whose folder name contains a `.` is listed with the reason no mapping can
-name it (map it with an explicit `tables` entry). It reads with
+name it (map it with an explicit `tables` entry; each listed table's `path` gives
+its folders beneath the root), and such a folder is not offered as a schema. It reads with
 the same credentials a table under the root is read with, and stops at a fixed
 number of folders (`truncated` says so). It walks two levels: a table deeper than
 that is still mapped by its dotted name (`a.b.c` is `<root>/a/b/c`) but is not

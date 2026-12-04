@@ -126,9 +126,11 @@ pub async fn list_root(
     );
 
     tables.sort();
+    // Only those `list_root` takes back: a dotted folder's tables are
+    // listed, with why no name reaches them, but it is not a schema.
     let mut schemas: Vec<String> = tables
         .iter()
-        .filter(|path| path.len() == 2)
+        .filter(|path| path.len() == 2 && addressable(&path[0]))
         .map(|path| path[0].clone())
         .collect();
     schemas.dedup();
@@ -161,6 +163,7 @@ fn listed(path: Vec<String>) -> ListedTable {
     });
     ListedTable {
         full_name: path.join("."),
+        path: Some(path),
         kind: "DELTA".to_string(),
         format: Some("DELTA".to_string()),
         comment: None,
