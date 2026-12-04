@@ -4555,31 +4555,24 @@ pub(crate) fn translate_one_flake_v3_pub(
     })
 }
 
-/// Resolve a subject Sid to s_id using persisted dict then DictNovelty.
+/// The id of subject `sid`, which a flake or a bound term names and so must
+/// have one: [`TermDicts::subject_id`], with a miss as an error.
 pub(crate) fn resolve_subject_v3(
     sid: &Sid,
     store: &BinaryIndexStore,
     dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
 ) -> std::io::Result<u64> {
-    // 1. Persisted (canonical encoding guarantees exact-parts match)
-    if let Some(id) = store.find_subject_id_by_parts(sid.namespace_code, &sid.name)? {
-        return Ok(id);
-    }
-    // 2. DictNovelty
-    if let Some(dn) = dict_novelty {
-        if dn.is_initialized() {
-            if let Some(id) = dn.subjects.find_subject(sid.namespace_code, &sid.name) {
-                return Ok(id);
-            }
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!(
-            "subject not found in persisted or novelty dict: ns={} name={}",
-            sid.namespace_code, sid.name
-        ),
-    ))
+    crate::object_binding::TermDicts::for_one_lookup(store, dict_novelty.map(|dn| &**dn))
+        .subject_id(sid.namespace_code, &sid.name)?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "subject not found in persisted or novelty dict: ns={} name={}",
+                    sid.namespace_code, sid.name
+                ),
+            )
+        })
 }
 
 /// Look up `value`'s string-dict id across the novelty and persisted dicts.

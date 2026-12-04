@@ -170,6 +170,7 @@ pub use join::{BindInstruction, NestedLoopJoinOperator, PatternPosition, UnifyIn
 pub use limit::LimitOperator;
 pub use materializer::{ComparableValue, JoinKey, JoinKeyMode, Materializer};
 pub use minus::MinusOperator;
+pub use object_binding::decode_binding;
 pub use offset::OffsetOperator;
 pub use operator::{BoxedOperator, Operator, OperatorState};
 pub use optional::OptionalOperator;

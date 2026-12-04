@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use fluree_db_binary_index::TermView;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::value_id::ObjKind;
-use fluree_db_core::{DatatypeConstraint, DatatypeDictId, FlakeValue, Sid};
+use fluree_db_core::{DatatypeDictId, FlakeValue, Sid};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -34,66 +34,23 @@ fn materialize_encoded_for_sort(
     gv: &TermView,
     assume_lex_sorted_string_ids: bool,
 ) -> Option<Binding> {
-    match b {
-        Binding::EncodedLit {
-            o_kind,
-            o_key,
-            p_id,
-            dt_id,
-            lang_id,
-            i_val,
-            t,
-            arena_g_id,
-        } => {
-            // Experiment: if string IDs are lex-order-preserving, keep EncodedLit for
-            // simple xsd:string values so ORDER BY can compare by raw o_key.
-            if assume_lex_sorted_string_ids
-                && *o_kind == ObjKind::LEX_ID.as_u8()
-                && *dt_id == DatatypeDictId::STRING.as_u16()
-                && *lang_id == 0
-            {
-                return None;
-            }
-
-            // TermView handles novelty watermark routing internally.
-            let val = gv
-                .decode_value_from_kind(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id)
-                .ok()?;
-            match val {
-                FlakeValue::Ref(sid) => Some(Binding::sid(sid)),
-                other => {
-                    let dt_sid = gv
-                        .store()
-                        .resolve_dt_id_sid_for_value(*dt_id, &other)
-                        .unwrap_or_else(|| Sid::new(0, ""));
-                    let meta = gv.store().decode_meta(*lang_id, *i_val);
-                    let dtc = match meta.and_then(|m| m.lang.map(Arc::from)) {
-                        Some(lang) => DatatypeConstraint::LangTag(lang),
-                        None => DatatypeConstraint::Explicit(dt_sid),
-                    };
-                    Some(Binding::Lit {
-                        val: other,
-                        dtc,
-                        t: Some(*t),
-                        op: None,
-                        p_id: Some(*p_id),
-                    })
-                }
-            }
-        }
-        Binding::EncodedSid { s_id, .. } => {
-            // TermView::resolve_subject_sid handles novelty routing
-            // and returns Sid directly (no IRI string + trie lookup).
-            let sid = gv.resolve_subject_sid(*s_id).ok()?;
-            Some(Binding::sid(sid))
-        }
-        Binding::EncodedPid { p_id } => {
-            // Resolve to Sid for correct namespace/name ordering
-            let iri = gv.store().resolve_predicate_iri(*p_id)?;
-            Some(Binding::sid(gv.store().encode_iri(iri)))
-        }
-        _ => None,
+    // Experiment: if string IDs are lex-order-preserving, keep EncodedLit for
+    // simple xsd:string values so ORDER BY can compare by raw o_key.
+    if assume_lex_sorted_string_ids
+        && matches!(
+            b,
+            Binding::EncodedLit { o_kind, dt_id, lang_id, .. }
+                if *o_kind == ObjKind::LEX_ID.as_u8()
+                    && *dt_id == DatatypeDictId::STRING.as_u16()
+                    && *lang_id == 0
+        )
+    {
+        return None;
     }
+    if !b.is_encoded() {
+        return None;
+    }
+    crate::object_binding::decode_binding(b, gv).ok()
 }
 
 /// Materialize encoded bindings in sort key columns before sorting.
@@ -900,6 +857,7 @@ impl Operator for SortOperator {
 #[cfg(test)]
 mod kept_string_tests {
     use super::*;
+    use fluree_db_core::DatatypeConstraint;
 
     /// A plain string the sort leaves encoded (lex-sorted string ids) against
     /// decoded literals of other types: SPARQL 1.2 orders literals by type
