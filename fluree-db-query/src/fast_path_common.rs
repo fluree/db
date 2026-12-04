@@ -4002,7 +4002,7 @@ pub fn build_overlay_cursor_for_subject_range(
 }
 
 /// Include the full fact identity internally whenever a cursor merges overlay rows.
-fn overlay_cursor_projection(
+pub(crate) fn overlay_cursor_projection(
     projection: ColumnProjection,
     overlay_active: bool,
 ) -> ColumnProjection {

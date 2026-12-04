@@ -717,6 +717,12 @@ path = "tests/it_query_sparql_indexed.rs"
 name = "it_range_semijoin"
 path = "tests/it_range_semijoin.rs"
 
+# Own binary: toggles the process-global fast-path kill switch.
+[[test]]
+name = "it_star_topk_novelty"
+path = "tests/it_star_topk_novelty.rs"
+required-features = ["native"]
+
 [[test]]
 name = "it_rebuild_fetch_counts"
 path = "tests/it_rebuild_fetch_counts.rs"
