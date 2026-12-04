@@ -1738,6 +1738,21 @@ impl<'a> ExecutionContext<'a> {
         Some(terms)
     }
 
+    /// [`Self::term_view`], or where the scope has none, the store's terms
+    /// through this context's dictionary novelty: for a reader that holds a
+    /// subject id of this context's store whatever graphs are active (a path
+    /// endpoint). `None` with no store.
+    pub(crate) fn store_term_view(&self) -> Option<TermView> {
+        self.term_view().or_else(|| {
+            let store = self.binary_store.as_ref()?;
+            Some(
+                TermView::new(Arc::clone(store), self.dict_novelty.clone())
+                    .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+                    .with_tracker(self.tracker.clone()),
+            )
+        })
+    }
+
     /// `f` over this scope's decoder ([`Self::term_view`]), built once per
     /// context: for a caller that decodes one value at a time, where building
     /// it per value would cost more than the decode under a union. `None`
