@@ -143,11 +143,7 @@ impl std::fmt::Debug for ClientCertificate {
 
 impl ClientCertificate {
     pub(crate) fn new(tenant_id: &str, client_id: &str, pem_text: &str) -> Result<Self> {
-        let http = fluree_db_iceberg::net::hardened_client_builder()
-            .timeout(TOKEN_TIMEOUT)
-            .build()
-            .map_err(|e| DeltaError::Config(format!("Azure sign-in client: {e}")))?;
-        Self::with_endpoint(tenant_id, client_id, pem_text, AUTHORITY, http)
+        Self::with_endpoint(tenant_id, client_id, pem_text, AUTHORITY, token_client()?)
     }
 
     /// `authority` is Entra's in production; a test names its own.
@@ -190,6 +186,21 @@ impl ClientCertificate {
         })
     }
 
+    fn unreachable(&self, error: &reqwest::Error) -> DeltaError {
+        let mut said = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            said.push_str(": ");
+            said.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        DeltaError::Config(format!(
+            "the certificate sign-in of client '{}' in tenant '{}' could not reach Microsoft \
+             Entra's token endpoint: {said}",
+            self.client_id, self.tenant_id
+        ))
+    }
+
     fn refused(&self, message: String) -> DeltaError {
         DeltaError::Config(format!(
             "Microsoft Entra refused the certificate sign-in of client '{}' in tenant '{}': \
@@ -212,7 +223,7 @@ impl ClientCertificate {
             ])
             .send()
             .await
-            .map_err(|e| self.refused(format!("the token endpoint did not answer ({e})")))?;
+            .map_err(|e| self.unreachable(&e))?;
         let status = response.status();
         let body = response
             .bytes()
@@ -235,6 +246,19 @@ impl ClientCertificate {
             expires: SystemTime::now() + Duration::from_secs(token.expires_in),
         })
     }
+}
+
+/// The client a sign-in is sent with. Not the SSRF-guarded one: the URL is
+/// Entra's own, with a validated tenant, and the guard's resolver also
+/// resolves a configured proxy, refusing one named by an internal host. So
+/// the proxy and the resolver are the system's, as for a client secret,
+/// whose sign-in `object_store` sends.
+fn token_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(TOKEN_TIMEOUT)
+        .build()
+        .map_err(|e| DeltaError::Config(format!("Azure sign-in client: {e}")))
 }
 
 #[async_trait]
@@ -434,6 +458,55 @@ mod tests {
         let provider = credential(&server, &bundle());
         provider.get_credential().await.unwrap();
         provider.get_credential().await.unwrap();
+    }
+
+    /// A proxy named by an internal host is reached through the same
+    /// resolver as a token endpoint so named: the system's.
+    #[tokio::test]
+    async fn the_token_endpoint_is_reached_by_a_name_that_resolves_to_an_internal_address() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "expires_in": 3599, "access_token": "storage-token",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let by_name = format!("http://localhost:{}", server.address().port());
+        let provider = ClientCertificate::with_endpoint(
+            TENANT,
+            CLIENT,
+            &bundle(),
+            &by_name,
+            token_client().unwrap(),
+        )
+        .unwrap();
+        provider.get_credential().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_not_reached_is_not_said_to_have_refused() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let error = ClientCertificate::with_endpoint(
+            TENANT,
+            CLIENT,
+            &bundle(),
+            &authority,
+            token_client().unwrap(),
+        )
+        .unwrap()
+        .get_credential()
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("could not reach"), "{error}");
+        assert!(
+            !error.contains("refused the certificate sign-in"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
