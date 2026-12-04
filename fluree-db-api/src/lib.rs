@@ -320,7 +320,8 @@ pub use fluree_db_delta::{
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
     BrowseDepth as DeltaBrowseDepth, DeclaredForeignKey as DeltaDeclaredForeignKey,
-    ListedTable as DeltaListedTable, UnityListing as DeltaUnityListing,
+    ListedTable as DeltaListedTable, RootListing as DeltaRootListing,
+    UnityListing as DeltaUnityListing,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_iceberg::ConfigValue as DeltaConfigValue;

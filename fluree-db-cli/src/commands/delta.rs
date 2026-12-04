@@ -44,6 +44,22 @@ fn read_mapping(source: &DeltaSourceArgs) -> CliResult<String> {
     })
 }
 
+/// The PEM text of `--azure-client-certificate-file`, if given.
+fn certificate_text(source: &DeltaSourceArgs) -> CliResult<Option<String>> {
+    source
+        .azure_client_certificate_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path).map_err(|e| {
+                CliError::Input(format!(
+                    "Failed to read Azure client certificate file '{}': {e}",
+                    path.display()
+                ))
+            })
+        })
+        .transpose()
+}
+
 fn mapping_media_type(source: &DeltaSourceArgs) -> Option<String> {
     source
         .r2rml_type
@@ -135,6 +151,11 @@ fn source_json(source: &DeltaSourceArgs) -> CliResult<Value> {
             ("azure_client_id", &source.azure_client_id),
             ("azure_client_secret", &source.azure_client_secret),
             ("azure_client_secret_env", &source.azure_client_secret_env),
+            ("azure_client_certificate", &certificate_text(source)?),
+            (
+                "azure_client_certificate_env",
+                &source.azure_client_certificate_env,
+            ),
         ],
     );
     s3_json(&source.s3, &mut body);
@@ -240,10 +261,18 @@ fn create_config(
         source.azure_client_secret_env.clone(),
     )
     .map_err(usage)?;
+    let certificate = fluree_db_api::secret_field(
+        "azure_client_certificate",
+        certificate_text(source)?,
+        "azure_client_certificate_env",
+        source.azure_client_certificate_env.clone(),
+    )
+    .map_err(usage)?;
     let azure = fluree_db_api::azure_auth(
         source.azure_tenant_id.clone(),
         source.azure_client_id.clone(),
         client_secret,
+        certificate,
     )
     .map_err(usage)?;
     Ok(fluree_db_api::DeltaCreateConfig {

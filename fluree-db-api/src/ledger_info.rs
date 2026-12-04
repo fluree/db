@@ -1232,6 +1232,12 @@ const SECRET_CONFIG_KEYS: &[&str] = &[
     // through this same list). Covered by the `_token` suffix rule too; kept
     // for explicitness.
     "refresh_token",
+    // An Entra principal's certificate as stored for a Delta lake root
+    // (`azure.certificate`, the flat `azure_client_certificate`): the PEM
+    // carries its private key. The `_certificate` suffix rule covers the
+    // flat spelling; listed for explicitness.
+    "certificate",
+    "azure_client_certificate",
 ];
 
 /// A Google service-account credential stores its key file under the generic
@@ -1249,6 +1255,7 @@ fn is_secret_config_key(key: &str) -> bool {
         || lower.ends_with("_token")
         || lower.ends_with("_secret")
         || lower.ends_with("_password")
+        || lower.ends_with("_certificate")
 }
 
 /// True iff `v` is EXACTLY `{"secret_ref": "<string>"}` — the wire shape of
@@ -3480,6 +3487,29 @@ mod tests {
         assert!(rendered.contains("https://stack.example"));
         assert!(rendered.contains("cli-client"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    /// An Entra principal's certificate is stored with its private key, so a
+    /// literal one is masked in either spelling; its reference stays readable.
+    #[test]
+    fn an_azure_client_certificate_is_redacted_and_its_reference_kept() {
+        let mut config = serde_json::json!({
+            "io": {
+                "azure": {
+                    "type": "client_certificate",
+                    "tenant_id": "tenant",
+                    "client_id": "app",
+                    "certificate": "pem-with-private-key"
+                }
+            },
+            "azure_client_certificate": "flat-pem-with-private-key",
+            "other": { "certificate": { "secret_ref": "fsec:v1:sm:u:c:cert" } }
+        });
+        assert!(redact_json_secrets(&mut config));
+        let rendered = config.to_string();
+        assert!(!rendered.contains("pem-with-private-key"));
+        assert!(rendered.contains("fsec:v1:sm:u:c:cert"));
+        assert!(rendered.contains("\"client_id\":\"app\""));
     }
 
     /// The credential-family suffix rule: token-ish keys nobody thought to

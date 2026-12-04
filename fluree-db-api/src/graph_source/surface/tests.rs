@@ -1252,18 +1252,29 @@ fn every_secret_of_every_auth_variant_is_masked_in_a_read_out() {
     }
     #[cfg(feature = "delta")]
     for value in every_value("SECRET-VALUE") {
-        let azure = fluree_db_delta::AzureAuth::ClientSecret {
-            tenant_id: "PUBLIC-TENANT".into(),
-            client_id: "PUBLIC-CLIENT".into(),
-            client_secret: value,
-        };
-        match &azure {
-            fluree_db_delta::AzureAuth::ClientSecret { .. } => {}
+        let every_azure = [
+            fluree_db_delta::AzureAuth::ClientSecret {
+                tenant_id: "PUBLIC-TENANT".into(),
+                client_id: "PUBLIC-CLIENT".into(),
+                client_secret: value.clone(),
+            },
+            fluree_db_delta::AzureAuth::ClientCertificate {
+                tenant_id: "PUBLIC-TENANT".into(),
+                client_id: "PUBLIC-CLIENT".into(),
+                certificate: value,
+            },
+        ];
+        for azure in every_azure {
+            // A new variant must join the list above.
+            match &azure {
+                fluree_db_delta::AzureAuth::ClientSecret { .. }
+                | fluree_db_delta::AzureAuth::ClientCertificate { .. } => {}
+            }
+            let delta = json!({"root": "s3://b/t", "io": {"azure": azure}});
+            let out = read_out(GraphSourceType::Delta, &delta);
+            assert_redacted(&out, &delta);
+            assert!(out.contains("PUBLIC-TENANT"), "{out}");
         }
-        let delta = json!({"root": "s3://b/t", "io": {"azure": azure}});
-        let out = read_out(GraphSourceType::Delta, &delta);
-        assert_redacted(&out, &delta);
-        assert!(out.contains("PUBLIC-TENANT"), "{out}");
     }
 }
 

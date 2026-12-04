@@ -1,0 +1,464 @@
+//! A Microsoft Entra service principal that signs in with a certificate.
+//!
+//! Many tenants refuse client secrets for workload identities and register a
+//! certificate instead. Signing in with one is the client-credentials grant
+//! with a signed client assertion in place of the secret (RFC 7523, Microsoft's
+//! "certificate credentials"): a short-lived JWT, signed with the
+//! certificate's private key and naming the certificate by its SHA-256
+//! thumbprint, exchanged at the tenant's token endpoint for a storage token.
+//! `object_store` has no such credential, so the store is handed this one.
+//!
+//! The certificate arrives as PEM text holding the private key (PKCS#8 or
+//! PKCS#1, unencrypted) and the certificate the app registration holds: the
+//! first `CERTIFICATE` block, as `az ad sp create-for-rbac --create-cert`,
+//! Key Vault's PEM download and `openssl pkcs12 -nodes` all write it. Parsing
+//! it never quotes the text into an error.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use delta_kernel::object_store::{
+    self as object_store, azure::AzureCredential, CredentialProvider,
+};
+use sha2::{Digest, Sha256};
+
+use crate::error::{DeltaError, Result};
+
+/// Where a public-cloud tenant issues tokens.
+const AUTHORITY: &str = "https://login.microsoftonline.com";
+/// Every Azure Storage endpoint, OneLake's included, takes this audience.
+const STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+/// Backdated so a host clock slightly ahead of Entra's is not refused.
+const CLOCK_SKEW_SECS: u64 = 60;
+/// Entra accepts an assertion for at most ten minutes; one is made per sign-in.
+const ASSERTION_LIFETIME_SECS: u64 = 600;
+/// Renewed this long before it expires, so no request carries a dying token.
+const REFRESH_MARGIN: Duration = Duration::from_secs(300);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The private key and the thumbprint of the certificate it belongs to.
+pub(crate) struct SigningCertificate {
+    key: jsonwebtoken::EncodingKey,
+    /// Base64url SHA-256 of the certificate's DER: the assertion's `x5t#S256`.
+    thumbprint: String,
+}
+
+/// Redacting: the key never prints.
+impl std::fmt::Debug for SigningCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningCertificate")
+            .field("thumbprint", &self.thumbprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SigningCertificate {
+    pub(crate) fn from_pem(text: &str) -> Result<Self> {
+        let invalid = |what: &str| DeltaError::Config(format!("Azure client certificate: {what}"));
+        let not_pem = || invalid("is not PEM text (expected a private key and a certificate)");
+        let blocks = pem::parse_many(text).map_err(|_| not_pem())?;
+        if blocks.is_empty() {
+            return Err(not_pem());
+        }
+        let certificate = blocks
+            .iter()
+            .find(|b| b.tag() == "CERTIFICATE")
+            .ok_or_else(|| {
+                invalid("holds no CERTIFICATE block; include the certificate with the key")
+            })?;
+        let key = blocks
+            .iter()
+            .find(|b| b.tag().ends_with("PRIVATE KEY"))
+            .ok_or_else(|| invalid("holds no private key; include the key with the certificate"))?;
+        let key = match key.tag() {
+            "PRIVATE KEY" | "RSA PRIVATE KEY" => {
+                jsonwebtoken::EncodingKey::from_rsa_pem(pem::encode(key).as_bytes())
+                    .map_err(|_| invalid("the private key is not an RSA key"))?
+            }
+            "ENCRYPTED PRIVATE KEY" => {
+                return Err(invalid(
+                    "the private key is encrypted; export it without a password \
+                     (openssl pkcs12 -in cert.pfx -nodes)",
+                ))
+            }
+            _ => return Err(invalid("the private key is not an RSA key")),
+        };
+        let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(certificate.contents()));
+        Ok(Self { key, thumbprint })
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Claims<'a> {
+    aud: &'a str,
+    iss: &'a str,
+    sub: &'a str,
+    jti: String,
+    nbf: u64,
+    iat: u64,
+    exp: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenRefusal {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+struct Held {
+    credential: Arc<AzureCredential>,
+    expires: SystemTime,
+}
+
+/// A store credential: a storage token, signed in for with the certificate
+/// and renewed as it nears expiry. Concurrent requests share one sign-in.
+pub(crate) struct ClientCertificate {
+    client_id: String,
+    tenant_id: String,
+    token_url: String,
+    signer: SigningCertificate,
+    http: reqwest::Client,
+    held: tokio::sync::Mutex<Option<Held>>,
+}
+
+impl std::fmt::Debug for ClientCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AzureClientCertificate({} in {})",
+            self.client_id, self.tenant_id
+        )
+    }
+}
+
+impl ClientCertificate {
+    pub(crate) fn new(tenant_id: &str, client_id: &str, pem_text: &str) -> Result<Self> {
+        let http = fluree_db_iceberg::net::hardened_client_builder()
+            .timeout(TOKEN_TIMEOUT)
+            .build()
+            .map_err(|e| DeltaError::Config(format!("Azure sign-in client: {e}")))?;
+        Self::with_endpoint(tenant_id, client_id, pem_text, AUTHORITY, http)
+    }
+
+    /// `authority` is Entra's in production; a test names its own.
+    pub(crate) fn with_endpoint(
+        tenant_id: &str,
+        client_id: &str,
+        pem_text: &str,
+        authority: &str,
+        http: reqwest::Client,
+    ) -> Result<Self> {
+        Ok(Self {
+            client_id: client_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            token_url: format!("{authority}/{tenant_id}/oauth2/v2.0/token"),
+            signer: SigningCertificate::from_pem(pem_text)?,
+            http,
+            held: tokio::sync::Mutex::default(),
+        })
+    }
+
+    fn assertion(&self) -> Result<String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let issued = now.saturating_sub(CLOCK_SKEW_SECS);
+        let claims = Claims {
+            aud: &self.token_url,
+            iss: &self.client_id,
+            sub: &self.client_id,
+            jti: format!("{:032x}", rand::random::<u128>()),
+            nbf: issued,
+            iat: issued,
+            exp: now + ASSERTION_LIFETIME_SECS,
+        };
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::PS256);
+        header.typ = Some("JWT".to_string());
+        header.x5t_s256 = Some(self.signer.thumbprint.clone());
+        jsonwebtoken::encode(&header, &claims, &self.signer.key).map_err(|_| {
+            DeltaError::Config("Azure client certificate: the assertion could not be signed".into())
+        })
+    }
+
+    fn refused(&self, message: String) -> DeltaError {
+        DeltaError::Config(format!(
+            "Microsoft Entra refused the certificate sign-in of client '{}' in tenant '{}': \
+             {message}",
+            self.client_id, self.tenant_id
+        ))
+    }
+
+    async fn sign_in(&self) -> Result<Held> {
+        let assertion = self.assertion()?;
+        let response = self
+            .http
+            .post(&self.token_url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.client_id.as_str()),
+                ("scope", STORAGE_SCOPE),
+                ("client_assertion_type", ASSERTION_TYPE),
+                ("client_assertion", assertion.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| self.refused(format!("the token endpoint did not answer ({e})")))?;
+        let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| self.refused(format!("the token response was cut off ({e})")))?;
+        if !status.is_success() {
+            // Entra's description leads with its AADSTS code, which says what
+            // to fix; the rest of it is trace and correlation ids.
+            let said = serde_json::from_slice::<TokenRefusal>(&body)
+                .ok()
+                .and_then(|r| r.error_description.or(r.error))
+                .and_then(|d| d.lines().next().map(str::to_string))
+                .unwrap_or_else(|| "no reason given".to_string());
+            return Err(self.refused(format!("{said} (HTTP {status})")));
+        }
+        let token: TokenResponse = serde_json::from_slice(&body)
+            .map_err(|_| self.refused("the token response is not a token".to_string()))?;
+        Ok(Held {
+            credential: Arc::new(AzureCredential::BearerToken(token.access_token)),
+            expires: SystemTime::now() + Duration::from_secs(token.expires_in),
+        })
+    }
+}
+
+#[async_trait]
+impl CredentialProvider for ClientCertificate {
+    type Credential = AzureCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<AzureCredential>> {
+        let mut held = self.held.lock().await;
+        if let Some(usable) = held
+            .as_ref()
+            .filter(|h| SystemTime::now() + REFRESH_MARGIN < h.expires)
+        {
+            return Ok(usable.credential.clone());
+        }
+        match self.sign_in().await {
+            Ok(fresh) => {
+                let credential = fresh.credential.clone();
+                *held = Some(fresh);
+                Ok(credential)
+            }
+            // Renewal starts inside the margin, so a token that failed to
+            // renew may still be good: read on with it rather than fail a
+            // request over an Entra blip.
+            Err(e) => match held.as_ref().filter(|h| SystemTime::now() < h.expires) {
+                Some(still_valid) => {
+                    tracing::warn!(error = %e, "Azure certificate sign-in did not renew; reading on with the held token");
+                    Ok(still_valid.credential.clone())
+                }
+                None => Err(object_store::Error::Generic {
+                    store: "MicrosoftAzure",
+                    source: Box::new(e),
+                }),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const TENANT: &str = "11111111-2222-3333-4444-555555555555";
+    const CLIENT: &str = "app-id";
+    const KEY_PKCS8: &str = include_str!("../tests/testdata/azure_cert/key-pkcs8.pem");
+    const KEY_PKCS1: &str = include_str!("../tests/testdata/azure_cert/key-pkcs1.pem");
+    const CERT: &str = include_str!("../tests/testdata/azure_cert/cert.pem");
+    const PUBLIC_KEY: &str = include_str!("../tests/testdata/azure_cert/public-key.pem");
+    const EC_KEY: &str = include_str!("../tests/testdata/azure_cert/ec-key.pem");
+
+    fn bundle() -> String {
+        format!("{KEY_PKCS8}{CERT}")
+    }
+
+    fn credential(server: &MockServer, pem_text: &str) -> ClientCertificate {
+        ClientCertificate::with_endpoint(
+            TENANT,
+            CLIENT,
+            pem_text,
+            &server.uri(),
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn token_route() -> String {
+        format!("/{TENANT}/oauth2/v2.0/token")
+    }
+
+    fn form(request: &Request) -> std::collections::HashMap<String, String> {
+        url::form_urlencoded::parse(&request.body)
+            .into_owned()
+            .collect()
+    }
+
+    /// The certificate's SHA-256 thumbprint, as Entra matches it against the
+    /// app registration: of the certificate's DER, not of the PEM text.
+    fn expected_thumbprint() -> String {
+        let der = pem::parse(CERT).unwrap();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(der.contents()))
+    }
+
+    #[test]
+    fn a_key_with_its_certificate_is_accepted_in_either_order_and_key_form() {
+        for text in [
+            format!("{KEY_PKCS8}{CERT}"),
+            format!("{CERT}{KEY_PKCS8}"),
+            format!("{CERT}{KEY_PKCS1}"),
+        ] {
+            let signer = SigningCertificate::from_pem(&text).unwrap();
+            assert_eq!(signer.thumbprint, expected_thumbprint());
+        }
+    }
+
+    #[test]
+    fn what_cannot_sign_in_is_refused_without_quoting_the_text() {
+        for (text, says) in [
+            ("hunter2".to_string(), "is not PEM"),
+            (KEY_PKCS8.to_string(), "no CERTIFICATE block"),
+            (CERT.to_string(), "no private key"),
+            (format!("{EC_KEY}{CERT}"), "not an RSA key"),
+            (
+                format!(
+                    "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n{CERT}"
+                ),
+                "encrypted",
+            ),
+        ] {
+            let said = SigningCertificate::from_pem(&text).unwrap_err().to_string();
+            assert!(said.contains(says), "{said}");
+            assert!(!said.contains("hunter2") && !said.contains("MII"), "{said}");
+        }
+        assert!(!format!("{:?}", SigningCertificate::from_pem(&bundle()).unwrap()).contains("MII"));
+    }
+
+    /// The assertion is what Entra checks: signed with the certificate's key
+    /// under PS256, naming the certificate by thumbprint, for this tenant's
+    /// token endpoint and no other, and short-lived.
+    #[tokio::test]
+    async fn the_assertion_is_signed_for_this_tenant_and_names_the_certificate() {
+        let server = MockServer::start().await;
+        let assertion = credential(&server, &bundle()).assertion().unwrap();
+
+        let header = jsonwebtoken::decode_header(&assertion).unwrap();
+        assert_eq!(header.alg, jsonwebtoken::Algorithm::PS256);
+        assert_eq!(
+            header.x5t_s256.as_deref(),
+            Some(expected_thumbprint().as_str())
+        );
+
+        let audience = format!("{}{}", server.uri(), token_route());
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::PS256);
+        validation.set_audience(&[&audience]);
+        validation.set_issuer(&[CLIENT]);
+        validation.set_required_spec_claims(&["exp", "nbf", "aud", "iss", "sub"]);
+        let decoded = jsonwebtoken::decode::<serde_json::Value>(
+            &assertion,
+            &jsonwebtoken::DecodingKey::from_rsa_pem(PUBLIC_KEY.as_bytes()).unwrap(),
+            &validation,
+        )
+        .expect("signed by the certificate's key, for this endpoint");
+        let claims = decoded.claims;
+        assert_eq!(claims["sub"], CLIENT);
+        let lifetime = claims["exp"].as_u64().unwrap() - claims["nbf"].as_u64().unwrap();
+        assert!(lifetime <= ASSERTION_LIFETIME_SECS + CLOCK_SKEW_SECS);
+        // A fresh id each time: Entra refuses a replayed assertion.
+        let again = credential(&server, &bundle()).assertion().unwrap();
+        let jti = |a: &str| {
+            let payload = a.split('.').nth(1).unwrap();
+            let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap()["jti"].clone()
+        };
+        assert_ne!(jti(&assertion), jti(&again));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_asks_for_a_storage_token_and_is_reused_until_near_expiry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token_type": "Bearer", "expires_in": 3599, "access_token": "storage-token",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = credential(&server, &bundle());
+        for _ in 0..3 {
+            let credential = provider.get_credential().await.unwrap();
+            assert!(
+                matches!(credential.as_ref(), AzureCredential::BearerToken(t) if t == "storage-token")
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        let sent = form(&requests[0]);
+        assert_eq!(sent["scope"], STORAGE_SCOPE);
+        assert_eq!(sent["client_id"], CLIENT);
+        assert_eq!(sent["client_assertion_type"], ASSERTION_TYPE);
+        assert!(!sent.contains_key("client_secret"));
+    }
+
+    #[tokio::test]
+    async fn a_token_inside_the_refresh_margin_is_renewed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "expires_in": 60, "access_token": "short-lived",
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = credential(&server, &bundle());
+        provider.get_credential().await.unwrap();
+        provider.get_credential().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_entras_reason_and_whose_sign_in_it_was() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+                "error_description": "AADSTS700027: The certificate with identifier used to sign the client assertion is not registered on application.\r\nTrace ID: t\r\nCorrelation ID: c",
+            })))
+            .mount(&server)
+            .await;
+        let error = credential(&server, &bundle())
+            .get_credential()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("AADSTS700027"), "{error}");
+        assert!(
+            error.contains("client 'app-id'") && error.contains(TENANT),
+            "{error}"
+        );
+        assert!(!error.contains("Trace ID"), "{error}");
+        // The store's own wording, which callers already classify.
+        assert!(error.starts_with("Generic MicrosoftAzure error"), "{error}");
+    }
+}

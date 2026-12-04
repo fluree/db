@@ -1177,6 +1177,8 @@ struct FlatDeltaIo {
     azure_client_id: Option<String>,
     azure_client_secret: Option<String>,
     azure_client_secret_env: Option<String>,
+    azure_client_certificate: Option<String>,
+    azure_client_certificate_env: Option<String>,
 }
 
 #[cfg(feature = "delta")]
@@ -1333,30 +1335,45 @@ fn flat_delta_io(
         "azure_client_secret_env",
         flat.azure_client_secret_env,
     )?;
-    if let Some((field, value)) = &client_secret {
+    let certificate = secret_field(
+        "azure_client_certificate",
+        flat.azure_client_certificate,
+        "azure_client_certificate_env",
+        flat.azure_client_certificate_env,
+    )?;
+    for (field, value) in [&client_secret, &certificate].into_iter().flatten() {
         rules.check_value(field, value, ValueClass::Secret)?;
     }
     Ok(fluree_db_delta::DeltaIoConfig {
         s3_region: flat.s3_region,
         s3_endpoint: flat.s3_endpoint,
         s3_path_style: flat.s3_path_style,
-        azure: azure_auth(flat.azure_tenant_id, flat.azure_client_id, client_secret)?,
+        azure: azure_auth(
+            flat.azure_tenant_id,
+            flat.azure_client_id,
+            client_secret,
+            certificate,
+        )?,
     })
 }
 
 /// An Azure service principal from its flat fields; `None` when none is
-/// given (ambient credentials). A partial set is refused: falling back to
-/// ambient credentials would read with an identity the caller did not name.
+/// given (ambient credentials). The principal proves itself with a client
+/// secret or a certificate, never both. A partial set is refused: falling
+/// back to ambient credentials would read with an identity the caller did
+/// not name.
 #[cfg(feature = "delta")]
 pub fn azure_auth(
     tenant_id: Option<String>,
     client_id: Option<String>,
     client_secret: Option<(&'static str, ConfigValue)>,
+    certificate: Option<(&'static str, ConfigValue)>,
 ) -> Result<Option<fluree_db_delta::AzureAuth>, GraphSourceInputError> {
     let first = [
         tenant_id.as_ref().map(|_| "azure_tenant_id"),
         client_id.as_ref().map(|_| "azure_client_id"),
         client_secret.as_ref().map(|(f, _)| *f),
+        certificate.as_ref().map(|(f, _)| *f),
     ]
     .into_iter()
     .flatten()
@@ -1364,25 +1381,43 @@ pub fn azure_auth(
     let Some(first) = first else {
         return Ok(None);
     };
-    match (tenant_id, client_id, client_secret) {
-        (Some(tenant_id), Some(client_id), Some((_, client_secret))) => {
-            Ok(Some(fluree_db_delta::AzureAuth::ClientSecret {
-                tenant_id,
-                client_id,
-                client_secret,
-            }))
+    let (tenant_id, client_id) = match (tenant_id, client_id) {
+        (Some(tenant_id), Some(client_id)) => (tenant_id, client_id),
+        (None, _) => {
+            return Err(GraphSourceInputError::incomplete(
+                first,
+                &["azure_tenant_id"],
+            ))
         }
-        (None, _, _) => Err(GraphSourceInputError::incomplete(
+        (_, None) => {
+            return Err(GraphSourceInputError::incomplete(
+                first,
+                &["azure_client_id"],
+            ))
+        }
+    };
+    match (client_secret, certificate) {
+        (Some((_, client_secret)), None) => Ok(Some(fluree_db_delta::AzureAuth::ClientSecret {
+            tenant_id,
+            client_id,
+            client_secret,
+        })),
+        (None, Some((_, certificate))) => Ok(Some(fluree_db_delta::AzureAuth::ClientCertificate {
+            tenant_id,
+            client_id,
+            certificate,
+        })),
+        (Some((secret, _)), Some((certificate, _))) => {
+            Err(GraphSourceInputError::conflict(secret, certificate))
+        }
+        (None, None) => Err(GraphSourceInputError::incomplete(
             first,
-            &["azure_tenant_id"],
-        )),
-        (_, None, _) => Err(GraphSourceInputError::incomplete(
-            first,
-            &["azure_client_id"],
-        )),
-        (_, _, None) => Err(GraphSourceInputError::incomplete(
-            first,
-            &["azure_client_secret", "azure_client_secret_env"],
+            &[
+                "azure_client_secret",
+                "azure_client_secret_env",
+                "azure_client_certificate",
+                "azure_client_certificate_env",
+            ],
         )),
     }
 }

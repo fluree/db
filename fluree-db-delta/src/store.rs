@@ -84,6 +84,11 @@ pub(crate) fn open(
     if kind == LocationKind::Azure {
         let url =
             Url::parse(&format!("{}/", location.trim_end_matches('/'))).map_err(|e| bad(&e))?;
+        // A table opened outside a graph source never had its config
+        // validated, and a principal's tenant becomes part of a token URL.
+        if let Some(azure) = &io.azure {
+            azure.validate()?;
+        }
         let builder = match (credentials, &io.azure) {
             (Credentials::Unity(unity, table), _) => MicrosoftAzureBuilder::new()
                 .with_credentials(crate::unity::Vending::azure(unity, table)),
@@ -109,6 +114,21 @@ pub(crate) fn open(
                     .map_err(|e| bad(&format!("Azure client secret: {e}")))?,
                 tenant_id,
             ),
+            (
+                Credentials::Ambient,
+                Some(AzureAuth::ClientCertificate {
+                    tenant_id,
+                    client_id,
+                    certificate,
+                }),
+            ) => {
+                let pem_text = certificate
+                    .resolve()
+                    .map_err(|e| bad(&format!("Azure client certificate: {e}")))?;
+                MicrosoftAzureBuilder::new().with_credentials(Arc::new(
+                    crate::azure_cert::ClientCertificate::new(tenant_id, client_id, &pem_text)?,
+                ))
+            }
         };
         let store = ReadOnlyStore {
             inner: Arc::new(

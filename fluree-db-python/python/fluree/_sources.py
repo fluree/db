@@ -276,19 +276,26 @@ class S3Tables:
 @dataclass(frozen=True, slots=True)
 class AzureServicePrincipal:
     """Microsoft Entra service-principal credentials for Delta tables in
-    ADLS Gen2 or OneLake."""
+    ADLS Gen2 or OneLake: a ``client_secret``, or for a principal that signs
+    in with a certificate, ``certificate`` (PEM text holding the unencrypted
+    RSA private key and the certificate). Give exactly one."""
 
     tenant_id: str
     client_id: str
-    client_secret: Secret
+    client_secret: Secret | None = None
+    certificate: Secret | None = None
 
     def _json(self) -> dict[str, Any]:
-        secret = self.client_secret
+        secret, certificate = self.client_secret, self.certificate
         return {
             "tenant_id": self.tenant_id,
             "client_id": self.client_id,
             "client_secret": secret if isinstance(secret, str) else None,
             "client_secret_env": secret.name if isinstance(secret, EnvVar) else None,
+            "client_certificate": certificate if isinstance(certificate, str) else None,
+            "client_certificate_env": (
+                certificate.name if isinstance(certificate, EnvVar) else None
+            ),
         }
 
 
