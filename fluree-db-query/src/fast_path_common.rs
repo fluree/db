@@ -2430,19 +2430,19 @@ pub fn collect_resolved_overlay_ops(
     g_id: GraphId,
     order: RunSortOrder,
     pred_sid: &Sid,
-) -> Result<Option<Vec<fluree_db_binary_index::read::types::OverlayOp>>> {
+) -> Result<Option<SharedOverlayOps>> {
     let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
         Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized())
     });
     if let Some(ops) = predicate_ops_by_segment(ctx, store, g_id, order, pred_sid, &dn) {
         debug_assert_eq!(
-            walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)?.as_ref(),
-            Some(&ops),
+            walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)?.as_deref(),
+            Some(&*ops),
             "per-segment overlay ops differ from the overlay walk"
         );
         return Ok(Some(ops));
     }
-    walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)
+    Ok(walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)?.map(Into::into))
 }
 
 /// [`collect_resolved_overlay_ops`] by walking the overlay and translating
@@ -2533,6 +2533,12 @@ fn walk_predicate_overlay_ops(
 /// ([`fluree_db_binary_index::LeafletCache::segment_ops_key`]), so it holds
 /// for the store instance. A predicate the store has no id for is left out:
 /// its id depends on the runtime dictionaries the context carries.
+///
+/// The assembled ops are kept too, with the segments they cover. A commit
+/// appends segments, so the next read merges in the ops of those alone, and
+/// returns the kept ops as they are when the commit wrote none of the
+/// predicate. Compaction replaces segments, and the read after one assembles
+/// from every segment again.
 fn predicate_ops_by_segment(
     ctx: &ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
@@ -2540,9 +2546,15 @@ fn predicate_ops_by_segment(
     order: RunSortOrder,
     pred_sid: &Sid,
     dict_novelty: &Arc<fluree_db_core::dict_novelty::DictNovelty>,
-) -> Option<Vec<fluree_db_binary_index::read::types::OverlayOp>> {
-    use fluree_db_binary_index::read::types::{resolve_overlay_ops, sort_overlay_ops_stable};
+) -> Option<SharedOverlayOps> {
+    use fluree_db_binary_index::read::types::{
+        merge_resolved_overlay_ops, resolve_overlay_ops, sort_overlay_ops, sort_overlay_ops_stable,
+    };
     use fluree_db_binary_index::{CachedOverlaySegment, LeafletCache};
+
+    /// Keys a graph's assembled ops beside its segments' own. Segment ids
+    /// count up from zero and never reach it.
+    const ASSEMBLED: u64 = 1 << 63;
 
     if !matches!(order, RunSortOrder::Psot | RunSortOrder::Post) {
         return None;
@@ -2561,10 +2573,62 @@ fn predicate_ops_by_segment(
     }
 
     let index = crate::binary_scan::sort_order_to_index_type(order);
+    let twin_index = crate::binary_scan::sort_order_to_index_type(match order {
+        RunSortOrder::Psot => RunSortOrder::Post,
+        _ => RunSortOrder::Psot,
+    });
     let (first, rhs) = predicate_walk_bounds(pred_sid);
-    let mut ops = Vec::new();
+
+    // Ops assembled for a read of every segment hold at any `to_t` that
+    // covers them all.
+    let whole = segments.iter().all(|segment| segment.max_t <= ctx.to_t);
+    let ids: Vec<u64> = segments.iter().map(|segment| segment.seg_id).collect();
+    let assembled_key = LeafletCache::segment_predicate_ops_key(
+        store.store_id(),
+        ASSEMBLED | u64::from(g_id),
+        index,
+        pred_sid,
+    );
+    let base = whole
+        .then(|| cache.get_segment_ops(assembled_key))
+        .flatten()
+        .filter(|kept| {
+            ids.starts_with(&kept.segments)
+                && kept.dictionary.iter().zip(dictionary).all(|(&k, d)| k <= d)
+        });
+    let covered = base.as_ref().map_or(0, |base| base.segments.len());
+    if let Some(base) = base.as_ref().filter(|_| covered == ids.len()) {
+        return Some(Arc::clone(&base.ops));
+    }
+
+    // A segment's flakes of the predicate translate to the same ops in
+    // either order, so the other order's kept translation is re-sorted
+    // rather than translated again.
+    let reordered = std::cell::Cell::new(0usize);
+    let reordered_twin = |seg_id: u64, key| {
+        let twin = cache.get_segment_ops(LeafletCache::segment_predicate_ops_key(
+            store.store_id(),
+            seg_id,
+            twin_index,
+            pred_sid,
+        ))?;
+        let mut segment_ops = twin.ops.to_vec();
+        sort_overlay_ops(&mut segment_ops, order);
+        let kept = Arc::new(CachedOverlaySegment {
+            ops: segment_ops.into(),
+            untranslated: Arc::clone(&twin.untranslated),
+            ephemeral_preds: Default::default(),
+            dictionary: twin.dictionary,
+            segments: Arc::from([]),
+        });
+        cache.insert_segment_ops(key, Arc::clone(&kept));
+        reordered.set(reordered.get() + 1);
+        Some(kept)
+    };
+
+    let mut runs: Vec<Arc<CachedOverlaySegment>> = Vec::new();
     let mut translated = 0usize;
-    for (seg_idx, segment) in segments.iter().enumerate() {
+    for (seg_idx, segment) in segments.iter().enumerate().skip(covered) {
         if segment.min_t > ctx.to_t {
             continue;
         }
@@ -2574,7 +2638,10 @@ fn predicate_ops_by_segment(
             index,
             pred_sid,
         );
-        let kept = match cache.get_segment_ops(key) {
+        let kept = match cache
+            .get_segment_ops(key)
+            .or_else(|| reordered_twin(segment.seg_id, key))
+        {
             // Translated on a later dictionary than this read's.
             Some(kept) if kept.dictionary.iter().zip(dictionary).any(|(&k, d)| k > d) => {
                 return None;
@@ -2623,6 +2690,7 @@ fn predicate_ops_by_segment(
                         untranslated: Arc::from([flake]),
                         ephemeral_preds: Default::default(),
                         dictionary,
+                        segments: Arc::from([]),
                     },
                     // Any other failure may be this context's dictionaries.
                     Some(_) => return None,
@@ -2633,6 +2701,7 @@ fn predicate_ops_by_segment(
                             untranslated: Arc::from([]),
                             ephemeral_preds: Default::default(),
                             dictionary,
+                            segments: Arc::from([]),
                         }
                     }
                 });
@@ -2643,24 +2712,51 @@ fn predicate_ops_by_segment(
         if !kept.untranslated.is_empty() {
             return None;
         }
-        let straddles = segment.max_t > ctx.to_t;
-        ops.extend(
-            kept.ops
-                .iter()
-                .filter(|op| !straddles || op.t <= ctx.to_t)
-                .copied(),
-        );
+        if !kept.ops.is_empty() {
+            runs.push(kept);
+        }
     }
+    let added: usize = runs.iter().map(|kept| kept.ops.len()).sum();
+    let ops: SharedOverlayOps = match &base {
+        // The segments since wrote none of the predicate.
+        Some(base) if added == 0 => Arc::clone(&base.ops),
+        _ => {
+            let mut fresh = Vec::with_capacity(added);
+            for run in &runs {
+                // A segment past `to_t` in part is read up to it.
+                fresh.extend(run.ops.iter().filter(|op| op.t <= ctx.to_t).copied());
+            }
+            // Each segment's ops are a sorted run.
+            sort_overlay_ops_stable(&mut fresh, order);
+            resolve_overlay_ops(&mut fresh);
+            match &base {
+                Some(base) => merge_resolved_overlay_ops(&base.ops, &fresh, order).into(),
+                None => fresh.into(),
+            }
+        }
+    };
     tracing::debug!(
         ?order,
         segments = segments.len(),
+        reused = covered,
         translated,
+        reordered = reordered.get(),
+        merged = added,
         ops = ops.len(),
         "overlay ops: assembled from segments"
     );
-    // Each segment's ops are a sorted run.
-    sort_overlay_ops_stable(&mut ops, order);
-    resolve_overlay_ops(&mut ops);
+    if whole {
+        cache.insert_segment_ops(
+            assembled_key,
+            Arc::new(CachedOverlaySegment {
+                ops: Arc::clone(&ops),
+                untranslated: Arc::from([]),
+                ephemeral_preds: Default::default(),
+                dictionary,
+                segments: ids.into(),
+            }),
+        );
+    }
     Some(ops)
 }
 
@@ -2756,10 +2852,7 @@ pub fn cached_overlay_ops(
         "OPST keys hold the object lane's ops (`cached_object_probe_ops`)"
     );
     cached_ops_entry(ctx, store, g_id, order, pred_sid, || {
-        Ok(
-            collect_resolved_overlay_ops(ctx, store, g_id, order, pred_sid)?
-                .map(SharedOverlayOps::from),
-        )
+        collect_resolved_overlay_ops(ctx, store, g_id, order, pred_sid)
     })
 }
 
@@ -3037,7 +3130,13 @@ pub enum RowFate {
 /// asserts from every flush after the first.
 pub struct ProbeOps {
     ops: SharedOverlayOps,
-    consumed: Vec<bool>,
+    /// The ops a base row stood in for or a drain handed out. Kept sparse: a
+    /// flush touches the ops of the subjects it probes, a small part of a
+    /// predicate's novelty.
+    consumed: FxHashSet<usize>,
+    /// The last subject asked about and where its ops start. Probes ask in
+    /// ascending subject order, so the next search starts from here.
+    hint: (u64, usize),
     /// Base rows suppressed by novelty retracts (diagnostics).
     pub dropped_rows: u64,
     /// Novelty asserts injected as new matches (diagnostics).
@@ -3061,10 +3160,10 @@ impl ProbeOps {
             }),
             "ProbeOps requires subject-major sorted, resolved ops"
         );
-        let consumed = vec![false; ops.len()];
         Some(Self {
             ops,
-            consumed,
+            consumed: FxHashSet::default(),
+            hint: (0, 0),
             dropped_rows: 0,
             injected_rows: 0,
         })
@@ -3072,10 +3171,15 @@ impl ProbeOps {
 
     /// Index range of ops for `s_id` (ops are subject-sorted within the
     /// predicate). Empty for subjects with no novelty — the common case, which
-    /// makes the per-row fate check free for them.
-    pub fn subject_window(&self, s_id: u64) -> std::ops::Range<usize> {
-        let start = self.ops.partition_point(|o| o.s_id < s_id);
-        let end = start + self.ops[start..].partition_point(|o| o.s_id == s_id);
+    /// makes the per-row fate check free for them. A subject at or after the
+    /// last one asked about is searched for from there, so a flush's ascending
+    /// subjects cost the ops between them and not a search of them all.
+    pub fn subject_window(&mut self, s_id: u64) -> std::ops::Range<usize> {
+        let (last, pos) = self.hint;
+        let from = if last <= s_id { pos } else { 0 };
+        let start = from + gallop(&self.ops[from..], |o| o.s_id < s_id);
+        let end = start + gallop(&self.ops[start..], |o| o.s_id == s_id);
+        self.hint = (s_id, start);
         start..end
     }
 
@@ -3099,8 +3203,9 @@ impl ProbeOps {
         if pos < win.len() {
             let op = &win[pos];
             if (op.p_id, op.o_type, op.o_key, op.o_i) == probe {
-                self.consumed[window.start + pos] = true;
-                if op.op {
+                let assert = op.op;
+                self.consumed.insert(window.start + pos);
+                if assert {
                     // Re-asserted fact: the base row stands in for it.
                     return RowFate::Keep;
                 }
@@ -3122,14 +3227,26 @@ impl ProbeOps {
     ) -> Result<()> {
         let window = self.subject_window(s_id);
         for i in window {
-            if !self.consumed[i] && self.ops[i].op {
-                self.consumed[i] = true;
+            if self.ops[i].op && self.consumed.insert(i) {
                 self.injected_rows += 1;
                 f(&self.ops[i])?;
             }
         }
         Ok(())
     }
+}
+
+/// The length of the prefix of `slice` on which `before` holds, found by
+/// doubling steps from the front: O(log of that length), for a caller that
+/// expects it short.
+fn gallop<T>(slice: &[T], before: impl Fn(&T) -> bool) -> usize {
+    let (mut lo, mut step) = (0, 1);
+    while lo + step <= slice.len() && before(&slice[lo + step - 1]) {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(slice.len());
+    lo + slice[lo..hi].partition_point(before)
 }
 
 /// Per-flush reconciler for one object type of the bound-object probe lane.
@@ -3550,6 +3667,43 @@ pub fn object_probe_lane_plan(
     Ok(ProbeLanePlan::Merge(object_ops))
 }
 
+/// Plan a walk of one predicate's POST rows under the active overlay: the
+/// predicate's resolved ops in POST order, for a reader that reconciles every
+/// row it walks.
+pub fn post_walk_lane_plan(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    pred_sid: &Sid,
+    output: LaneOutput,
+) -> Result<ProbeLanePlan> {
+    if let Some(plan) = probe_lane_admission(ctx, &[pred_sid], output) {
+        return Ok(plan);
+    }
+    if eager_declines_unindexed(ctx, store, pred_sid) {
+        return Ok(ProbeLanePlan::Decline);
+    }
+    let Some(ops) = cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Post, pred_sid)?
+    else {
+        tracing::debug!("POST walk: overlay flake translation failed; declining");
+        return Ok(ProbeLanePlan::Decline);
+    };
+    if ops.is_empty() {
+        return Ok(ProbeLanePlan::Clean);
+    }
+    if store.sid_to_p_id(pred_sid).is_none() {
+        tracing::debug!("POST walk: predicate exists only in novelty; declining");
+        return Ok(ProbeLanePlan::Decline);
+    }
+    if store
+        .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
+        .is_none()
+    {
+        tracing::debug!("POST walk: POST branch absent with novelty present; declining");
+        return Ok(ProbeLanePlan::Decline);
+    }
+    Ok(ProbeLanePlan::Merge(ops))
+}
+
 /// Plan a multi-predicate SPOT star probe under the active overlay.
 ///
 /// Fetches each predicate's resolved ops, declines if any predicate is
@@ -3848,7 +4002,7 @@ pub fn build_overlay_cursor_for_subject_range(
 }
 
 /// Include the full fact identity internally whenever a cursor merges overlay rows.
-fn overlay_cursor_projection(
+pub(crate) fn overlay_cursor_projection(
     projection: ColumnProjection,
     overlay_active: bool,
 ) -> ColumnProjection {
@@ -5331,6 +5485,43 @@ pub(crate) fn exact_value_table(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subject_window_is_the_same_in_any_asking_order() {
+        use fluree_db_binary_index::read::types::OverlayOp;
+        // Runs of one to three ops per subject, with gaps between subjects.
+        let ops: Vec<OverlayOp> = (0..200u64)
+            .filter(|s| s % 3 != 1)
+            .flat_map(|s| {
+                (0..=s % 3).map(move |o_key| OverlayOp {
+                    s_id: s * 10,
+                    p_id: 1,
+                    o_type: OType::XSD_INTEGER.as_u16(),
+                    o_key,
+                    o_i: LIST_INDEX_NONE,
+                    t: 2,
+                    op: true,
+                    g_id: 0,
+                })
+            })
+            .collect();
+        let expected = |s_id: u64| {
+            let start = ops.partition_point(|o| o.s_id < s_id);
+            start..start + ops[start..].partition_point(|o| o.s_id == s_id)
+        };
+        let mut probe = super::ProbeOps::new(ops.clone().into()).expect("ops");
+        let ascending = (0..2100u64).step_by(5);
+        let repeated = [40, 40, 41, 40, 1990, 1990, 0, 0];
+        let scattered = (0..400u64).map(|i| i.wrapping_mul(7919) % 2100);
+        for s_id in ascending.chain(repeated).chain(scattered) {
+            assert_eq!(probe.subject_window(s_id), expected(s_id), "subject {s_id}");
+        }
+
+        for len in 0..40usize {
+            let slice: Vec<usize> = (0..40).collect();
+            assert_eq!(super::gallop(&slice, |v| *v < len), len);
+        }
+    }
+
     #[test]
     fn post_overlap_respects_list_position_before_subject() {
         use fluree_db_binary_index::read::types::{sort_overlay_ops, OverlayOp};

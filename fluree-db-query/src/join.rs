@@ -3435,7 +3435,7 @@ impl NestedLoopJoinOperator {
                     // subject); empty (the common case) keeps the row loop free
                     // of per-row overlay work.
                     let probe_window = probe_ops
-                        .as_ref()
+                        .as_mut()
                         .map(|p| p.subject_window(s_id))
                         .filter(|w| !w.is_empty());
                     for row in rows {
@@ -5796,7 +5796,7 @@ fn batched_subject_probe_binary_uncharged(
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 
@@ -6020,7 +6020,7 @@ fn batched_pair_probe_binary(
                     let next = i + pairs[i..hi].partition_point(|pair| pair.0 == s_id);
                     let rows = runs.next_run(s_id);
                     let window = probe_ops
-                        .as_ref()
+                        .as_mut()
                         .map(|p| p.subject_window(s_id))
                         .filter(|w| !w.is_empty());
                     // A subject's rows order by `(o_type, o_key, o_i)`.
@@ -6244,7 +6244,7 @@ fn batched_subject_star_spot_uncharged(
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 
