@@ -757,6 +757,31 @@ fn an_azure_secret_variable_goes_through_the_allowlist() {
     assert!(matches!(e.kind, InputErrorKind::Incomplete { .. }), "{e}");
 }
 
+/// A certificate's private key signs for its holder, so a request to a
+/// server may name it only by a variable of the server; a local caller may
+/// give it literally.
+#[cfg(feature = "delta")]
+#[test]
+fn a_certificate_is_given_literally_only_to_the_callers_own_process() {
+    let flat = json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_certificate": MARKER});
+    let structured = json!({"io": {"azure": {"type": "client_certificate", "tenant_id": "t",
+        "client_id": "c", "certificate": MARKER}}});
+    for body in [flat, structured] {
+        let e = delta(body.clone()).unwrap_err();
+        assert_eq!(e.kind, InputErrorKind::LiteralPrivateKey, "{e}");
+        assert_quiet(&body, &e);
+        delta_connection_from_json(object(body), true, &local()).unwrap();
+    }
+    delta(json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_certificate_env": "SP_SECRET"}))
+    .unwrap();
+    // A client secret travels on every sign-in anyway, and stays literal.
+    delta(json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_secret": "SECRET"}))
+    .unwrap();
+}
+
 #[cfg(feature = "delta")]
 #[test]
 fn a_catalog_only_delta_route_takes_no_storage() {

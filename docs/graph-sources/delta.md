@@ -138,7 +138,11 @@ certificate instead: `azure_client_certificate_env` / `azure_client_certificate`
 PEM text with the certificate registered on the app and its **unencrypted RSA**
 private key (`openssl pkcs12 -in cert.pfx -nodes` turns a Key Vault `.pfx` into
 it). Fluree signs a client assertion with the key (PS256, with the certificate's
-`x5t#S256` thumbprint) and sends Entra only the assertion. The tenant must be
+`x5t#S256` thumbprint) and sends Entra only the assertion. A server never takes
+the certificate literally, since the key would leave its holder and be stored
+there: name a server environment variable (`azure_client_certificate_env`), or,
+embedding Fluree, pass a secret reference resolved by its `SecretResolver` or a
+literal to the Rust API. The tenant must be
 named, by id or domain, not `common` or `organizations`. Give a secret or a
 certificate, never both. An encrypted key, an EC key, or a certificate without
 its key is refused when the source is read.

@@ -198,7 +198,7 @@ impl AzureAuth {
             AzureAuth::ClientCertificate { certificate, .. } => vec![ConfigValueField::new(
                 "certificate",
                 certificate,
-                ValueClass::Secret,
+                ValueClass::PrivateKey,
             )],
         }
     }

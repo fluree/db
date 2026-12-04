@@ -74,6 +74,9 @@ pub enum InputErrorKind {
     SecretRefUnsupported,
     /// A Google service-account key given literally.
     LiteralKey,
+    /// A private key given literally to a server (see
+    /// [`ValueClass::PrivateKey`]).
+    LiteralPrivateKey,
     /// The Google metadata server's URL, which only the operator sets.
     MetadataUrl,
     /// An environment-variable reference with a `default_val` or
@@ -167,6 +170,11 @@ impl GraphSourceInputError {
                 "{field}: a service-account key cannot be given literally, because it would be \
                  stored with the graph source; name an environment variable that holds it"
             ),
+            InputErrorKind::LiteralPrivateKey => format!(
+                "{field}: a certificate's private key is not sent to a server literally, because \
+                 it would leave its holder and be stored with the graph source; name an \
+                 environment variable of the server that holds it"
+            ),
             InputErrorKind::MetadataUrl => format!(
                 "{field}: the Google metadata server's URL is not set per source (an operator \
                  sets {} for tests)",
@@ -212,21 +220,25 @@ pub struct SecretRules {
     env: Option<Vec<String>>,
     /// Whether a `secret_ref` is accepted.
     secret_refs: bool,
+    /// Whether a private key may be given literally: only to the caller's
+    /// own process.
+    literal_private_keys: bool,
 }
 
 impl SecretRules {
     /// A caller naming variables of its own process (the CLI, Python, an
-    /// embedder): any variable. A secret reference only when `secret_refs`,
-    /// i.e. the instance has a resolver.
+    /// embedder): any variable, and a private key literally. A secret
+    /// reference only when `secret_refs`, i.e. the instance has a resolver.
     pub fn local(secret_refs: bool) -> Self {
         Self {
             env: None,
             secret_refs,
+            literal_private_keys: true,
         }
     }
 
     /// A request naming variables of another process: only those in `list`
-    /// (comma-separated).
+    /// (comma-separated). A private key is never literal here.
     pub fn listed(list: &str, secret_refs: bool) -> Self {
         Self {
             env: Some(
@@ -237,6 +249,7 @@ impl SecretRules {
                     .collect(),
             ),
             secret_refs,
+            literal_private_keys: false,
         }
     }
 
@@ -267,6 +280,11 @@ impl SecretRules {
         match value {
             ConfigValue::Literal(_) if class == ValueClass::ServiceAccountKey => {
                 refuse(K::LiteralKey)
+            }
+            ConfigValue::Literal(_)
+                if class == ValueClass::PrivateKey && !self.literal_private_keys =>
+            {
+                refuse(K::LiteralPrivateKey)
             }
             ConfigValue::Literal(_) => Ok(()),
             ConfigValue::SecretRef { .. } if !self.secret_refs => refuse(K::SecretRefUnsupported),
@@ -1341,8 +1359,11 @@ fn flat_delta_io(
         "azure_client_certificate_env",
         flat.azure_client_certificate_env,
     )?;
-    for (field, value) in [&client_secret, &certificate].into_iter().flatten() {
+    if let Some((field, value)) = &client_secret {
         rules.check_value(field, value, ValueClass::Secret)?;
+    }
+    if let Some((field, value)) = &certificate {
+        rules.check_value(field, value, ValueClass::PrivateKey)?;
     }
     Ok(fluree_db_delta::DeltaIoConfig {
         s3_region: flat.s3_region,

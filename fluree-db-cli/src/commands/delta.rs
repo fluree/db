@@ -141,6 +141,15 @@ fn s3_json(s3: &DeltaS3Args, body: &mut Value) {
 /// What `delta/map` and `delta/r2rml/validate` both take.
 fn source_json(source: &DeltaSourceArgs) -> CliResult<Value> {
     require_location(source)?;
+    // Refused here too, so the key is never sent: a server refuses it.
+    if source.azure_client_certificate_file.is_some() {
+        return Err(CliError::Usage(
+            "--azure-client-certificate-file is not sent to a server: its private key would \
+             leave this machine and be stored there. Name an environment variable of the \
+             server that holds the certificate with --azure-client-certificate-env"
+                .to_string(),
+        ));
+    }
     let mut body = json!({ "r2rml": read_mapping(source)? });
     insert_set(
         &mut body,
@@ -151,7 +160,6 @@ fn source_json(source: &DeltaSourceArgs) -> CliResult<Value> {
             ("azure_client_id", &source.azure_client_id),
             ("azure_client_secret", &source.azure_client_secret),
             ("azure_client_secret_env", &source.azure_client_secret_env),
-            ("azure_client_certificate", &certificate_text(source)?),
             (
                 "azure_client_certificate_env",
                 &source.azure_client_certificate_env,
