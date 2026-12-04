@@ -334,6 +334,34 @@ mod tests {
         }
     }
 
+    /// A table opened outside a graph source never had its config validated,
+    /// and a principal's tenant becomes part of the token URL.
+    #[test]
+    fn a_table_opened_directly_refuses_a_principal_that_names_no_tenant() {
+        let bundle = concat!(
+            include_str!("../tests/testdata/azure_cert/key-pkcs8.pem"),
+            include_str!("../tests/testdata/azure_cert/cert.pem"),
+        );
+        let io = DeltaIoConfig {
+            azure: Some(AzureAuth::ClientCertificate {
+                tenant_id: "common".to_string(),
+                client_id: "app".to_string(),
+                certificate: fluree_db_iceberg::ConfigValue::literal(bundle),
+            }),
+            ..DeltaIoConfig::default()
+        };
+        let Err(refused) = crate::DeltaTable::open(
+            "t",
+            "abfss://lake@acct.dfs.core.windows.net/Tables/t",
+            &io,
+            &IdentityContext::default(),
+        ) else {
+            panic!("refused before any request");
+        };
+        let said = refused.to_string();
+        assert!(said.contains("is not a tenant"), "{said}");
+    }
+
     #[test]
     fn an_s3_endpoint_in_the_metadata_range_is_refused() {
         let err = match open(

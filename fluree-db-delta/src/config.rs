@@ -617,6 +617,28 @@ mod tests {
         ));
     }
 
+    /// A certificate sign-in posts to `<authority>/<tenant>/oauth2/…`, built
+    /// here: the tenant is one tenant's id or domain, not a path or a
+    /// multi-tenant alias, which Entra serves no client assertion under.
+    #[test]
+    fn a_certificate_principal_names_one_tenant() {
+        let with = |tenant: &str| {
+            let mut config = rooted("abfss://lake@acct.dfs.core.windows.net/Tables");
+            config.io.azure = Some(AzureAuth::ClientCertificate {
+                tenant_id: tenant.to_string(),
+                client_id: "app".to_string(),
+                certificate: ConfigValue::from_env("SP_CERT"),
+            });
+            config.validate()
+        };
+        for refused in ["common", "organizations", "consumers", "../t", "t/oauth2"] {
+            let said = with(refused).unwrap_err().to_string();
+            assert!(said.contains("is not a tenant"), "{refused}: {said}");
+        }
+        with("contoso.onmicrosoft.com").unwrap();
+        with("11111111-2222-3333-4444-555555555555").unwrap();
+    }
+
     #[test]
     fn config_round_trips_without_empty_fields() {
         let json = rooted("s3://bucket/lake").to_json().unwrap();

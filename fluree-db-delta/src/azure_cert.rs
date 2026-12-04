@@ -554,6 +554,32 @@ mod tests {
         provider.get_credential().await.unwrap();
     }
 
+    /// Renewal starts inside the margin, while the held token still works:
+    /// a renewal Entra refuses reads on with it.
+    #[tokio::test]
+    async fn a_failed_renewal_reads_on_with_the_token_still_held() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "expires_in": 120, "access_token": "held",
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(token_route()))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = credential(&server, &bundle());
+        provider.get_credential().await.unwrap();
+        let again = provider.get_credential().await.unwrap();
+        assert!(matches!(again.as_ref(), AzureCredential::BearerToken(t) if t == "held"));
+    }
+
     /// A proxy named by an internal host is reached through the same
     /// resolver as a token endpoint so named: the system's.
     #[tokio::test]

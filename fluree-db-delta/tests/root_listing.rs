@@ -104,6 +104,21 @@ async fn a_root_lists_the_tables_its_names_reach() {
         .all(|t| t.format.as_deref() == Some("DELTA")));
 }
 
+/// A root that is really a bucket of everything stops at the folder limit
+/// and says the listing may be short.
+#[tokio::test]
+async fn a_root_past_the_folder_limit_says_it_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..2001 {
+        let folder = dir.path().join(format!("f{n:04}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("x"), "").unwrap();
+    }
+    let listing = list(dir.path(), None).await;
+    assert!(listing.tables.is_empty());
+    assert!(listing.truncated);
+}
+
 #[tokio::test]
 async fn a_schema_lists_only_its_own_tables() {
     let lake = lake();

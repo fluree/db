@@ -3518,6 +3518,18 @@ mod tests {
         assert!(rendered.contains("\"client_id\":\"app\""));
     }
 
+    /// A certificate under a name of no list, such as a flat
+    /// `client_certificate`, is masked by its suffix alone.
+    #[test]
+    fn a_certificate_key_is_secret_by_its_suffix() {
+        assert!(crate::is_secret_config_key("client_certificate"));
+        assert!(crate::is_secret_config_key("Signing_Certificate"));
+        assert!(!crate::is_secret_config_key("certificate_url"));
+        let mut config = serde_json::json!({"client_certificate": "pem-with-private-key"});
+        assert!(redact_json_secrets(&mut config));
+        assert!(!config.to_string().contains("pem-with-private-key"));
+    }
+
     /// The credential-family suffix rule: token-ish keys nobody thought to
     /// enumerate must redact by default, while identifying keys that merely
     /// *mention* tokens (endpoints) survive.
