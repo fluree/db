@@ -122,11 +122,12 @@ impl Fluree {
         // - The primary db is used for:
         //   - parsing / namespace resolution
         //   - reasoning defaults
-        //   - query planning / optimization stats (HLL/NDV)
+        //   - query planning / optimization stats (HLL/NDV), and when the
+        //     dataset spans ledgers, the encoding the other members' stats are
+        //     keyed in: each scope is then estimated from the stats of the
+        //     ledgers it reads (`fluree_db_query`'s `dataset_stats`).
         //
-        // Execution still scans *all* default graphs in the dataset (union semantics),
-        // but optimization is driven by the primary graph under the assumption that
-        // default graphs in a dataset represent similarly-shaped data.
+        // Execution still scans *all* default graphs in the dataset (union semantics).
         let primary = dataset
             .primary()
             .ok_or_else(|| ApiError::query("Dataset has no graphs for query execution"))?;

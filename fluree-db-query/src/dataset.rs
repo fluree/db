@@ -445,6 +445,12 @@ impl<'a> DataSet<'a> {
         self.named_graphs.iter()
     }
 
+    /// The further names `GRAPH <name>` reaches a named graph by
+    /// ([`Self::with_named_graph_alias`]).
+    pub fn named_graph_aliases_iter(&self) -> impl Iterator<Item = (&Arc<str>, &GraphRef<'a>)> {
+        self.named_graph_aliases.iter()
+    }
+
     /// True when the dataset's graphs (default + named) span more than one
     /// distinct ledger ID.
     ///

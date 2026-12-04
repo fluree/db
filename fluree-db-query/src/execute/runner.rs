@@ -684,6 +684,15 @@ pub async fn prepare_execution_with_config(
 
             let stats_view =
                 cached_stats_view_for_db(db, binary_store, planning.allow_semantic_elision);
+            // A dataset spanning ledgers plans each scope from its own
+            // ledgers' statistics (`crate::dataset_stats`); every other query
+            // plans from its one ledger's, as before.
+            let stats_view = match config.dataset {
+                Some(dataset) if planning.spans_ledgers => {
+                    crate::dataset_stats::dataset_stats_view(db, stats_view, dataset)
+                }
+                _ => stats_view,
+            };
             build_operator_tree(&rewritten_query, stats_view, &planning)?
         };
 
