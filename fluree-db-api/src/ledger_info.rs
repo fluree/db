@@ -1206,7 +1206,7 @@ pub fn gs_record_to_jsonld(record: &GraphSourceRecord) -> JsonValue {
 /// Object keys whose values are secrets and must never reach a client.
 /// A key is secret when its lowercased name matches this list EXACTLY, or
 /// ends in one of the credential-family suffixes `_token` / `_secret` /
-/// `_password` — so an `id_token`, `access_token`, or `bearer_token` added
+/// `_password` / `_certificate` — so an `id_token`, `access_token`, or `bearer_token` added
 /// to some config later is redacted by default instead of leaking until
 /// someone extends the list. Applies at every depth of a stored config JSON
 /// tree. This mirrors the redacting `Debug` impls added at the config secret
@@ -1232,6 +1232,12 @@ const SECRET_CONFIG_KEYS: &[&str] = &[
     // through this same list). Covered by the `_token` suffix rule too; kept
     // for explicitness.
     "refresh_token",
+    // An Entra principal's certificate as stored for a Delta lake root
+    // (`azure.certificate`, the flat `azure_client_certificate`): the PEM
+    // carries its private key. The `_certificate` suffix rule covers the
+    // flat spelling; listed for explicitness.
+    "certificate",
+    "azure_client_certificate",
 ];
 
 /// A Google service-account credential stores its key file under the generic
@@ -1243,12 +1249,19 @@ fn holds_service_account_key(map: &serde_json::Map<String, JsonValue>) -> bool {
     map.get("source").and_then(JsonValue::as_str) == Some("service_account")
 }
 
-fn is_secret_config_key(key: &str) -> bool {
+/// Whether a graph-source config's read-outs mask the value under `key`
+/// (an exact name of the secret list above, or a credential-family suffix),
+/// at any depth.
+/// For an embedder masking config in its own read-outs, so a key added here
+/// reaches it too. A Google service account's `key` is secret only inside
+/// the object that says it is one, which a key alone cannot tell.
+pub fn is_secret_config_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     SECRET_CONFIG_KEYS.iter().any(|s| *s == lower)
         || lower.ends_with("_token")
         || lower.ends_with("_secret")
         || lower.ends_with("_password")
+        || lower.ends_with("_certificate")
 }
 
 /// True iff `v` is EXACTLY `{"secret_ref": "<string>"}` — the wire shape of
@@ -3480,6 +3493,41 @@ mod tests {
         assert!(rendered.contains("https://stack.example"));
         assert!(rendered.contains("cli-client"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    /// An Entra principal's certificate is stored with its private key, so a
+    /// literal one is masked in either spelling; its reference stays readable.
+    #[test]
+    fn an_azure_client_certificate_is_redacted_and_its_reference_kept() {
+        let mut config = serde_json::json!({
+            "io": {
+                "azure": {
+                    "type": "client_certificate",
+                    "tenant_id": "tenant",
+                    "client_id": "app",
+                    "certificate": "pem-with-private-key"
+                }
+            },
+            "azure_client_certificate": "flat-pem-with-private-key",
+            "other": { "certificate": { "secret_ref": "fsec:v1:sm:u:c:cert" } }
+        });
+        assert!(redact_json_secrets(&mut config));
+        let rendered = config.to_string();
+        assert!(!rendered.contains("pem-with-private-key"));
+        assert!(rendered.contains("fsec:v1:sm:u:c:cert"));
+        assert!(rendered.contains("\"client_id\":\"app\""));
+    }
+
+    /// A certificate under a name of no list, such as a flat
+    /// `client_certificate`, is masked by its suffix alone.
+    #[test]
+    fn a_certificate_key_is_secret_by_its_suffix() {
+        assert!(crate::is_secret_config_key("client_certificate"));
+        assert!(crate::is_secret_config_key("Signing_Certificate"));
+        assert!(!crate::is_secret_config_key("certificate_url"));
+        let mut config = serde_json::json!({"client_certificate": "pem-with-private-key"});
+        assert!(redact_json_secrets(&mut config));
+        assert!(!config.to_string().contains("pem-with-private-key"));
     }
 
     /// The credential-family suffix rule: token-ish keys nobody thought to

@@ -8,7 +8,7 @@ import json
 import os
 import warnings
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Union
 from typing import Literal as _Literal
@@ -43,7 +43,9 @@ def _secret(value: Secret) -> Any:
 class Bearer:
     """Authenticate with a static bearer token."""
 
-    token: Secret
+    # A credential: kept out of repr, which a notebook or a logged
+    # exception prints.
+    token: Secret = field(repr=False)
 
     def _json(self) -> dict[str, Any]:
         return {"type": "bearer", "token": _secret(self.token)}
@@ -57,7 +59,7 @@ class OAuth2:
 
     token_url: str | None
     client_id: str
-    client_secret: Secret
+    client_secret: Secret = field(repr=False)
     scope: str | None = None
     audience: str | None = None
 
@@ -276,19 +278,33 @@ class S3Tables:
 @dataclass(frozen=True, slots=True)
 class AzureServicePrincipal:
     """Microsoft Entra service-principal credentials for Delta tables in
-    ADLS Gen2 or OneLake."""
+    ADLS Gen2 or OneLake: a ``client_secret``, or for a principal that signs
+    in with a certificate, ``certificate`` (PEM text holding the unencrypted
+    RSA private key and the certificate). Give exactly one."""
 
     tenant_id: str
     client_id: str
-    client_secret: Secret
+    client_secret: Secret | None = field(default=None, repr=False)
+    certificate: Secret | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (self.client_secret is None) == (self.certificate is None):
+            raise InvalidRequestError(
+                "an AzureServicePrincipal signs in with a client_secret or a certificate: "
+                "give exactly one"
+            )
 
     def _json(self) -> dict[str, Any]:
-        secret = self.client_secret
+        secret, certificate = self.client_secret, self.certificate
         return {
             "tenant_id": self.tenant_id,
             "client_id": self.client_id,
             "client_secret": secret if isinstance(secret, str) else None,
             "client_secret_env": secret.name if isinstance(secret, EnvVar) else None,
+            "client_certificate": certificate if isinstance(certificate, str) else None,
+            "client_certificate_env": (
+                certificate.name if isinstance(certificate, EnvVar) else None
+            ),
         }
 
 

@@ -73,7 +73,8 @@ Content-Type: application/json
 
 Optional fields: `branch`, `r2rml_type`, `s3_endpoint`, `s3_path_style`,
 `azure_tenant_id`, `azure_client_id`, `azure_client_secret_env` /
-`azure_client_secret`, the [Unity Catalog](#unity-catalog) fields, `model`,
+`azure_client_secret` or `azure_client_certificate_env` /
+`azure_client_certificate`, the [Unity Catalog](#unity-catalog) fields, `model`,
 `default_allow`, and the [latest-by-key](#materialization) fields
 `delete_column`, `delete_values` (a `null` entry matches a NULL value) and
 `order_by`. `fluree delta map` does not set the latest-by-key fields; send them
@@ -99,7 +100,8 @@ CLI running locally.
 
 For creating an identity and granting it access on ADLS Gen2, OneLake or
 Databricks, step by step, see
-[Connecting to lakehouse platforms](lakehouse-platforms.md).
+[Connecting to lakehouse platforms](lakehouse-platforms.md). Azure means the
+public cloud; see [Limitations](#limitations).
 
 **S3.** `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and
 `AWS_SESSION_TOKEN`) from the environment, a web-identity token, or the
@@ -131,6 +133,25 @@ process, so the secret is never stored; a server accepts only names listed in
 supply a secret reference, resolved through its `SecretResolver`. Tokens are
 requested for the storage audience and refreshed automatically.
 
+A principal in a tenant that issues no client secrets signs in with a
+certificate instead: `azure_client_certificate_env` / `azure_client_certificate`
+(`--azure-client-certificate-env` / `--azure-client-certificate-file`) hold one
+PEM text with the certificate registered on the app and its **unencrypted RSA**
+private key (`openssl pkcs12 -in cert.pfx -nodes -clcerts` turns a Key Vault `.pfx` into
+it). Fluree signs a client assertion with the key (PS256, with the certificate's
+`x5t#S256` thumbprint) and sends Entra only the assertion. A server never takes
+the certificate literally, since the key would leave its holder and be stored
+there: name a server environment variable (`azure_client_certificate_env`), or,
+embedding Fluree, pass a secret reference resolved by its `SecretResolver` or a
+literal to the Rust API. The tenant must be
+named, by id or domain, not `common` or `organizations`. Give a secret or a
+certificate, never both. The bundle may carry the issuers' certificates too;
+the one issued for the key is used. An encrypted key, an EC key, an RSA key under
+2048 bits, or a bundle without the key's certificate is refused: when the source
+is mapped for a literal, and at the first read for a variable or a reference. An
+embedding application can run `check_client_certificate_pem` on PEM text it takes
+from a user, without signing in.
+
 What the identity needs:
 
 - **ADLS Gen2**: the *Storage Blob Data Reader* role on the storage account or
@@ -146,6 +167,21 @@ In a schema-enabled lakehouse tables live under `Tables/<schema>/<table>`, so
 with `<item>/Tables` as the root they are mapped as `rr:tableName "dbo.orders"`;
 in a lakehouse without schemas they are `Tables/<table>` and mapped by bare
 name.
+
+### Listing a root
+
+`Fluree::browse_delta_root(root, schema, io)` lists the Delta tables under a
+root as a source under it names them: a folder holding a `_delta_log` is a
+table, `schema.table` one folder down or a bare name directly under the root,
+and the folders holding tables are the schemas. With a `schema`, only that
+folder's tables. Folders whose names begin with `_` or `.` are passed over. A
+table whose folder name contains a `.` is listed with the reason no mapping can
+name it (map it with an explicit `tables` entry; each listed table's `path` gives
+its folders beneath the root), and such a folder is not offered as a schema. It reads with
+the same credentials a table under the root is read with, and stops at a fixed
+number of folders (`truncated` says so). It walks two levels: a table deeper than
+that is still mapped by its dotted name (`a.b.c` is `<root>/a/b/c`) but is not
+listed, and `truncated` does not count it.
 
 Access control on the tables themselves (OneLake security roles, row- or
 column-level rules defined in Fabric) is enforced by Azure against that
@@ -533,7 +569,10 @@ back.
 ## Limitations
 
 - **Storage**: S3 (and S3-compatible endpoints), ADLS Gen2, OneLake and the
-  local filesystem. Azure sovereign clouds are not addressable.
+  local filesystem. Azure sovereign clouds (Azure Government, Azure China) are
+  not addressable: storage hosts are the public cloud's, and a service
+  principal signs in, with a secret or a certificate, at the public cloud's
+  Entra (`login.microsoftonline.com`).
 - **`ORDER BY … LIMIT`** is not pushed down; see [Performance](#performance).
 - **`fluree materialize`**, the bulk twin builder, reads Iceberg sources only.
   Materialization into a native ledger is [available](#materialization).

@@ -6,18 +6,21 @@
 //! Kernel for that version's logical rows, and hands them to the R2RML layer as
 //! [`fluree_db_tabular::ColumnBatch`]es. Tables are never written.
 
+mod azure_cert;
 pub mod bridge;
 pub mod catalog;
 pub mod config;
 mod datafile;
 pub mod error;
 pub mod filter;
+mod lake_root;
 mod listing;
 mod prune;
 mod store;
 pub mod table;
 mod unity;
 
+pub use azure_cert::check_client_certificate_pem;
 pub use catalog::{
     browse_unity, describe_unity_table, describe_unity_tables, BrowseDepth, DeclaredForeignKey,
     DescribedColumn, ListedTable, TableDescription, UnityListing,
@@ -26,6 +29,7 @@ pub use config::{AzureAuth, DeltaGsConfig, DeltaIoConfig, Placement, UnityConfig
 pub use datafile::rows_decoded;
 pub use error::{DeltaError, Result};
 pub use filter::{ColumnFilter, FilterOp, FilterValue};
+pub use lake_root::{list_root, RootListing};
 pub use table::{
     DeltaBatchStream, DeltaChanges, DeltaSnapshot, DeltaTable, VersionSelector, CHANGE_TYPE_COLUMN,
     COMMIT_VERSION_COLUMN,
