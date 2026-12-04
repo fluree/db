@@ -3037,7 +3037,13 @@ pub enum RowFate {
 /// asserts from every flush after the first.
 pub struct ProbeOps {
     ops: SharedOverlayOps,
-    consumed: Vec<bool>,
+    /// The ops a base row stood in for or a drain handed out. Kept sparse: a
+    /// flush touches the ops of the subjects it probes, a small part of a
+    /// predicate's novelty.
+    consumed: FxHashSet<usize>,
+    /// The last subject asked about and where its ops start. Probes ask in
+    /// ascending subject order, so the next search starts from here.
+    hint: (u64, usize),
     /// Base rows suppressed by novelty retracts (diagnostics).
     pub dropped_rows: u64,
     /// Novelty asserts injected as new matches (diagnostics).
@@ -3061,10 +3067,10 @@ impl ProbeOps {
             }),
             "ProbeOps requires subject-major sorted, resolved ops"
         );
-        let consumed = vec![false; ops.len()];
         Some(Self {
             ops,
-            consumed,
+            consumed: FxHashSet::default(),
+            hint: (0, 0),
             dropped_rows: 0,
             injected_rows: 0,
         })
@@ -3072,10 +3078,15 @@ impl ProbeOps {
 
     /// Index range of ops for `s_id` (ops are subject-sorted within the
     /// predicate). Empty for subjects with no novelty — the common case, which
-    /// makes the per-row fate check free for them.
-    pub fn subject_window(&self, s_id: u64) -> std::ops::Range<usize> {
-        let start = self.ops.partition_point(|o| o.s_id < s_id);
-        let end = start + self.ops[start..].partition_point(|o| o.s_id == s_id);
+    /// makes the per-row fate check free for them. A subject at or after the
+    /// last one asked about is searched for from there, so a flush's ascending
+    /// subjects cost the ops between them and not a search of them all.
+    pub fn subject_window(&mut self, s_id: u64) -> std::ops::Range<usize> {
+        let (last, pos) = self.hint;
+        let from = if last <= s_id { pos } else { 0 };
+        let start = from + gallop(&self.ops[from..], |o| o.s_id < s_id);
+        let end = start + gallop(&self.ops[start..], |o| o.s_id == s_id);
+        self.hint = (s_id, start);
         start..end
     }
 
@@ -3099,8 +3110,9 @@ impl ProbeOps {
         if pos < win.len() {
             let op = &win[pos];
             if (op.p_id, op.o_type, op.o_key, op.o_i) == probe {
-                self.consumed[window.start + pos] = true;
-                if op.op {
+                let assert = op.op;
+                self.consumed.insert(window.start + pos);
+                if assert {
                     // Re-asserted fact: the base row stands in for it.
                     return RowFate::Keep;
                 }
@@ -3122,14 +3134,26 @@ impl ProbeOps {
     ) -> Result<()> {
         let window = self.subject_window(s_id);
         for i in window {
-            if !self.consumed[i] && self.ops[i].op {
-                self.consumed[i] = true;
+            if self.ops[i].op && self.consumed.insert(i) {
                 self.injected_rows += 1;
                 f(&self.ops[i])?;
             }
         }
         Ok(())
     }
+}
+
+/// The length of the prefix of `slice` on which `before` holds, found by
+/// doubling steps from the front: O(log of that length), for a caller that
+/// expects it short.
+fn gallop<T>(slice: &[T], before: impl Fn(&T) -> bool) -> usize {
+    let (mut lo, mut step) = (0, 1);
+    while lo + step <= slice.len() && before(&slice[lo + step - 1]) {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(slice.len());
+    lo + slice[lo..hi].partition_point(before)
 }
 
 /// Per-flush reconciler for one object type of the bound-object probe lane.
@@ -5331,6 +5355,43 @@ pub(crate) fn exact_value_table(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subject_window_is_the_same_in_any_asking_order() {
+        use fluree_db_binary_index::read::types::OverlayOp;
+        // Runs of one to three ops per subject, with gaps between subjects.
+        let ops: Vec<OverlayOp> = (0..200u64)
+            .filter(|s| s % 3 != 1)
+            .flat_map(|s| {
+                (0..=s % 3).map(move |o_key| OverlayOp {
+                    s_id: s * 10,
+                    p_id: 1,
+                    o_type: OType::XSD_INTEGER.as_u16(),
+                    o_key,
+                    o_i: LIST_INDEX_NONE,
+                    t: 2,
+                    op: true,
+                    g_id: 0,
+                })
+            })
+            .collect();
+        let expected = |s_id: u64| {
+            let start = ops.partition_point(|o| o.s_id < s_id);
+            start..start + ops[start..].partition_point(|o| o.s_id == s_id)
+        };
+        let mut probe = super::ProbeOps::new(ops.clone().into()).expect("ops");
+        let ascending = (0..2100u64).step_by(5);
+        let repeated = [40, 40, 41, 40, 1990, 1990, 0, 0];
+        let scattered = (0..400u64).map(|i| i.wrapping_mul(7919) % 2100);
+        for s_id in ascending.chain(repeated).chain(scattered) {
+            assert_eq!(probe.subject_window(s_id), expected(s_id), "subject {s_id}");
+        }
+
+        for len in 0..40usize {
+            let slice: Vec<usize> = (0..40).collect();
+            assert_eq!(super::gallop(&slice, |v| *v < len), len);
+        }
+    }
+
     #[test]
     fn post_overlap_respects_list_position_before_subject() {
         use fluree_db_binary_index::read::types::{sort_overlay_ops, OverlayOp};
