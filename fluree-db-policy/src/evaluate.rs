@@ -227,6 +227,16 @@ impl PolicyContext {
         }
     }
 
+    /// This context with its modify rules' terms replaced as `term` gives
+    /// ([`PolicySet::with_terms`]), or `None` when none is. It shares the
+    /// class cache, which keys entries by the state they read.
+    pub fn with_modify_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<Self> {
+        Some(Self {
+            wrapper: self.wrapper.with_modify_terms(term)?,
+            ..self.clone()
+        })
+    }
+
     /// The view policy set this context judges reads by.
     pub fn view_set(&self) -> &PolicySet {
         if self.reasoned {

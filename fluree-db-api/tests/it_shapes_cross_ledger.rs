@@ -1861,3 +1861,86 @@ async fn compiled_shapes_follow_the_data_ledgers_namespace_table() {
         .expect_err("a Person without m:name is still refused");
     assert_shacl_violation(err, "after D uses m:");
 }
+
+/// A subclass edge from the model ledger whose subclass sits in a namespace
+/// the data ledger first registers in the transaction being validated.
+#[tokio::test]
+async fn cross_ledger_schema_subclass_in_a_new_namespace() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-schema/new-ns-model:main";
+    let ontology_graph_iri = "http://example.org/governance/ontology";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, model_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            @prefix ex:   <http://example.org/ns/> .
+
+            GRAPH <{ontology_graph_iri}> {{
+                <http://org.example/Manager> rdfs:subClassOf ex:Employee .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed M ontology");
+
+    let data_id = "test/cross-ledger-schema/new-ns-data:main";
+    let config_iri = config_graph_iri(data_id);
+    let data = fluree
+        .stage_owned(genesis_ledger(&fluree, data_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:    <https://ns.flur.ee/db#> .
+            @prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            @prefix sh:   <http://www.w3.org/ns/shacl#> .
+            @prefix ex:   <http://example.org/ns/> .
+
+            ex:EmployeeShape rdf:type sh:NodeShape ;
+                sh:targetClass ex:Employee ;
+                sh:property ex:EmployeeShape-name .
+            ex:EmployeeShape-name sh:path ex:name ;
+                sh:minCount 1 .
+
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> rdf:type f:LedgerConfig ;
+                               f:shaclDefaults <urn:cfg:shacl> ;
+                               f:reasoningDefaults <urn:cfg:reason> .
+                <urn:cfg:shacl> f:shaclEnabled true .
+                <urn:cfg:reason> f:schemaSource <urn:cfg:schema-ref> .
+                <urn:cfg:schema-ref> rdf:type f:GraphRef ;
+                                     f:graphSource <urn:cfg:schema-src> .
+                <urn:cfg:schema-src> f:ledger <{model_id}> ;
+                                     f:graphSelector <{ontology_graph_iri}> .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed D shape + cross-ledger schema config")
+        .ledger;
+
+    let err = fluree
+        .insert(
+            data,
+            &json!({
+                "@id": "http://example.org/ns/grace",
+                "@type": "http://org.example/Manager"
+            }),
+        )
+        .await
+        .expect_err("a Manager is an Employee, and this one has no name");
+    assert_shacl_violation(err, "first Manager");
+
+    fluree
+        .graph(data_id)
+        .transact()
+        .insert(&json!({
+            "@id": "http://example.org/ns/hana",
+            "@type": "http://org.example/Manager",
+            "http://example.org/ns/name": "Hana"
+        }))
+        .commit()
+        .await
+        .expect("a named Manager commits");
+}
