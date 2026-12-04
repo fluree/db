@@ -42,6 +42,9 @@ mod it_named_local_split;
 #[path = "it_turtle_star_write_paths.rs"]
 mod it_turtle_star_write_paths;
 // it_minmax_fast_path_fired is a standalone `[[test]]` bin; see its header.
+#[path = "it_read_state_caches.rs"]
+mod it_read_state_caches;
+
 // GraphQL is behind a feature flag (async-graphql is a heavy dependency), so
 // this module only compiles when it is on.
 #[cfg(feature = "graphql")]
