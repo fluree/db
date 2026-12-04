@@ -3,9 +3,10 @@
 //! - Uses `BinaryCursor` (leaflet-at-a-time columnar batches)
 //! - Uses `o_type` for value dispatch
 //! - Emits encoded bindings (`EncodedSid`/`EncodedPid`/`EncodedLit`) when the
-//!   persisted index is authoritative; decodes eagerly under a novelty overlay,
-//!   for `eager_materialization` contexts, and when one variable fills two
-//!   positions (`?x ?x ?o`, `?s ?x ?x`).
+//!   persisted index is authoritative. Under a novelty overlay subjects and
+//!   IRI objects stay encoded (`EncodedSid`) and predicates and literals
+//!   decode. Decodes everything for `eager_materialization` contexts, and
+//!   when one variable fills two positions (`?x ?x ?o`, `?s ?x ?x`).
 
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +20,7 @@ use fluree_db_binary_index::{
     BinaryGraphView, BinaryIndexStore, CachedOverlaySegment, ColumnBatch, ColumnProjection,
     LeafletCache, OverlayOp,
 };
-use fluree_db_core::o_type::OType;
+use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::range::range_with_overlay_tracked;
 use fluree_db_core::range::resolve_current_flakes;
 use fluree_db_core::subject_id::SubjectId;
@@ -1672,24 +1673,30 @@ impl BinaryScanOperator {
         // handles watermark routing internally. DictOverlay is still used for
         // overlay translation (translate_overlay_flakes) in BinaryScanOperator::open.
 
-        // Late materialization is safe only when the BinaryIndexStore is authoritative
-        // for decoding (no novelty overlay with ephemeral IDs) — for the graphs this
-        // scan reads: its own, or a quad scan's, which hold no novelty.
+        // Subjects and IRI objects stay encoded unless the caller is owed
+        // decoded bindings (`eager_materialization`, via `GraphDbRef::eager()`:
+        // config and policy reads, rule heads). With novelty pending too: an
+        // overlay row carries the ids the store's dictionaries and this
+        // context's dictionary novelty give its terms, which is what every
+        // reader of an encoded binding decodes through.
+        //
+        // If a repeated variable forces two components into the same output
+        // slot, both must take one form: `?x ?x ?o` would otherwise compare
+        // `EncodedSid` with `EncodedPid`.
+        let encode_iris = ctx.is_some_and(|c| !c.eager_materialization)
+            && !self.check_s_eq_p
+            && !self.check_p_eq_o;
+        // Predicates and literals stay encoded only where the store alone
+        // decodes them: a novelty-only predicate has an id of this scan's own,
+        // and a literal's form under novelty is the decoded one its readers
+        // already take. A quad scan's graphs hold no novelty.
         //
         // An indexed cached ledger retains a nonzero overlay epoch even after
         // all novelty is drained. Test for live overlay rows, not past writes.
-        // When `eager_materialization` is set (via `GraphDbRef::eager()`), always resolve
-        // bindings eagerly — infrastructure queries (config, policy) need concrete
-        // `Binding::Sid`/`Lit`, not `EncodedSid`/`EncodedLit`.
-        let late_materialize = ctx.is_some_and(|c| {
-            (self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(c, self.g_id))
-                && !c.eager_materialization
-        })
-            // If a repeated variable forces two components into the same output slot,
-            // late-materialization must produce comparable binding representations.
-            // In particular, `?x ?x ?o` would otherwise compare EncodedSid vs EncodedPid.
-            && !self.check_s_eq_p
-            && !self.check_p_eq_o;
+        let late_materialize = encode_iris
+            && ctx.is_some_and(|c| {
+                self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(c, self.g_id)
+            });
         // Whether a union's dedup armed fact recording, read once per batch:
         // a scan that is not a union member pays nothing per row.
         let record_facts = self.row_facts.is_some();
@@ -1813,9 +1820,12 @@ impl BinaryScanOperator {
                     || (b.term_predicate.is_some() && self.term_o_key_range.is_none())
                     || (b.has_term_component_bounds() && self.term_key_filter.is_none())
             });
+            // An IRI object binds by its id wherever subjects do.
+            let encode_o = late_materialize
+                || (encode_iris && OType::from_u16(o_type).decode_kind() == DecodeKind::IriRef);
             let needs_o_decode = (self.bound_o.is_some() && self.bound_o_encoded.is_none())
                 || bounds_need_value
-                || (!late_materialize && self.o_var_pos.is_some());
+                || (!encode_o && self.o_var_pos.is_some());
             // BinaryGraphView::decode_value is novelty-aware: dict-backed types
             // (IriRef, StringDict, JsonArena) automatically route through
             // watermark checks when dict_novelty is present.
@@ -1861,7 +1871,7 @@ impl BinaryScanOperator {
 
             // Subject binding.
             if let Some(pos) = self.s_var_pos {
-                let binding = if late_materialize {
+                let binding = if encode_iris {
                     Binding::encoded_sid(s_id)
                 } else {
                     // BinaryGraphView::resolve_subject_sid is novelty-aware:
@@ -1897,7 +1907,7 @@ impl BinaryScanOperator {
             // metadata channel uniform for ref- and literal-valued
             // objects without changing behaviour for current-state scans.
             if let Some(pos) = self.o_var_pos {
-                let binding = if needs_o_decode || !late_materialize {
+                let binding = if needs_o_decode {
                     let val = decoded_o.expect("decoded object required");
                     materialized_object_binding(self.store(), o_type, p_id, val, t_opt, None)
                 } else if let Some(encoded) = late_materialized_object_binding(

@@ -583,8 +583,8 @@ fn novelty_layers(novelty: Option<&DictNovelty>) -> (bool, bool) {
 ///
 /// The scan encodes one IRI as `EncodedPid` where a pattern reaches it as a
 /// predicate and as `EncodedSid` where it is a subject or object, and decoded
-/// producers (VALUES, BIND, scans with novelty pending) carry it as
-/// `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
+/// producers (VALUES, BIND, a scan's predicates with novelty pending) carry
+/// it as `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
 /// this, so the forms of one IRI key alike and no surface carries its own
 /// copy of the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
