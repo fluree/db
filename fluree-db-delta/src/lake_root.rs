@@ -3,23 +3,31 @@
 //!
 //! A root has no catalog to ask, so its tables are found the way the names
 //! reach them: a folder holding `_delta_log` is a table. `<root>/<table>` is
-//! named `table`, and `<root>/<schema>/<table>` is named `schema.table`. The
-//! walk stops at those two levels: a deeper table is still mapped by its name
-//! (`a.b.c` is `<root>/a/b/c`), but is not listed, and the listing does not
-//! say it is short for that. It never descends into a table (its partition
-//! folders are not tables), and skips folders named `_…` or `.…`, which
-//! Spark, Databricks and Fabric keep for their own bookkeeping.
+//! named `table`, and `<root>/<schema>/<table>` is named `schema.table`, a
+//! folder whose name holds a `.` being named in double quotes (a Spark or Hive
+//! warehouse's `<root>/sales.db/orders` is `"sales.db".orders`; see
+//! [`crate::config::table_folders`]). The walk stops at those two levels: a
+//! deeper table is still mapped by its name (`a.b.c` is `<root>/a/b/c`), but
+//! is not listed, and the listing does not say it is short for that. It never
+//! descends into a table (its partition folders are not tables), and skips
+//! folders named `_…` or `.…`, which Spark, Databricks and Fabric keep for
+//! their own bookkeeping.
+//!
+//! Only the root, and the schema a listing asks for, must list. A folder
+//! beneath them that does not (a lake that grants its reader each table but
+//! not the folders around them) is listed with the reason, not let fail the
+//! listing: what it holds is unknown, and the tables beside it are not.
 
 use std::sync::Arc;
 
 use delta_kernel::object_store::{path::Path, ObjectStore};
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use serde::Serialize;
 
 use fluree_db_iceberg::IdentityContext;
 
 use crate::catalog::ListedTable;
-use crate::config::DeltaIoConfig;
+use crate::config::{table_folders, table_name_of, DeltaIoConfig};
 use crate::error::{DeltaError, Result};
 use crate::store::{self, Credentials};
 
@@ -34,32 +42,39 @@ const MAX_FOLDERS: usize = 2000;
 /// The tables a root holds, as [`list_root`] found them.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RootListing {
-    /// Folders directly under the root that hold tables: the `schema` of a
-    /// `schema.table` name. Sorted.
+    /// Folders directly under the root that hold tables, each as a name
+    /// carries it: the `schema` of a `schema.table` name, and what
+    /// [`list_root`] takes to list one. Sorted by folder.
     pub schemas: Vec<String>,
-    /// Every table found, sorted by name. A table whose folder name no dotted
-    /// name can reach is listed with the reason in `unreadable`.
+    /// Every table found, sorted by folders. A table whose folder name no
+    /// name can reach, and a folder that could not be listed, are listed with
+    /// the reason in `unreadable`.
     pub tables: Vec<ListedTable>,
     /// The walk stopped at its folder limit; there may be more tables.
     pub truncated: bool,
 }
 
-/// List the Delta tables under `root`, or only under `root/<schema>` when
-/// `schema` is given. `io` must be hydrated. Credentials are the ones a table
-/// under the root is read with, under `identity`'s host-identity policy.
+/// List the Delta tables under `root`, or only under its folder `schema` names
+/// when given (as [`RootListing::schemas`] names it). `io` must be hydrated.
+/// Credentials are the ones a table under the root is read with, under
+/// `identity`'s host-identity policy.
 pub async fn list_root(
     root: &str,
     schema: Option<&str>,
     io: &DeltaIoConfig,
     identity: &IdentityContext,
 ) -> Result<RootListing> {
-    if let Some(schema) = schema {
-        if !addressable(schema) {
-            return Err(DeltaError::Config(format!(
-                "'{schema}' is not a schema name under a root"
-            )));
-        }
-    }
+    let schema = match schema {
+        Some(schema) => match table_folders(schema).as_deref() {
+            Some([folder]) => Some(folder.clone()),
+            _ => {
+                return Err(DeltaError::Config(format!(
+                    "'{schema}' is not a schema name under a root"
+                )))
+            }
+        },
+        None => None,
+    };
     let (url, store) = store::open(root, io, Credentials::Ambient, identity)?;
     let walk = Walk {
         root: root.to_string(),
@@ -77,68 +92,94 @@ pub async fn list_root(
         )));
     }
 
-    let (first_level, prefix): (Vec<String>, Vec<String>) = match schema {
-        Some(schema) => {
-            let folders = walk.folders(&walk.at(&[schema.to_string()])).await?;
+    let (first_level, prefix): (Vec<String>, Vec<String>) = match &schema {
+        Some(folder) => {
+            let folders = walk.folders(&walk.at(std::slice::from_ref(folder))).await?;
             if folders.has_log {
                 return Err(DeltaError::Config(format!(
-                    "'{schema}' is a table, not a schema"
+                    "'{}' is a table, not a schema",
+                    table_name_of(std::slice::from_ref(folder))
                 )));
             }
-            (folders.children, vec![schema.to_string()])
+            (folders.children, vec![folder.clone()])
         }
         None => (top.children, Vec::new()),
     };
 
     let mut budget = MAX_FOLDERS;
     let mut truncated = false;
-    let mut tables = Vec::new();
+    let mut found: Vec<(Vec<String>, Found)> = Vec::new();
     let mut deeper = Vec::new();
     let level = take(first_level, &mut budget, &mut truncated);
-    for (name, folders) in walk.look_into(&prefix, level).await? {
+    for (name, folders) in walk.look_into(&prefix, level).await {
         let mut path = prefix.clone();
         path.push(name);
-        if folders.has_log {
-            tables.push(path);
-        } else if schema.is_none() {
+        match folders {
+            Ok(folders) if folders.has_log => found.push((path, Found::Table)),
             // Only a top-level folder can be a schema.
-            for child in take(folders.children, &mut budget, &mut truncated) {
-                deeper.push((path.clone(), child));
+            Ok(folders) if schema.is_none() => {
+                for child in take(folders.children, &mut budget, &mut truncated) {
+                    deeper.push((path.clone(), child));
+                }
             }
+            Ok(_) => {}
+            Err(e) => found.push((path, Found::unlisted(e))),
         }
     }
-    let looked = futures::stream::iter(deeper)
+    let looked: Vec<(Vec<String>, Result<Folders>)> = futures::stream::iter(deeper)
         .map(|(mut path, child)| {
             let walk = &walk;
             async move {
                 path.push(child);
                 let folder = walk.at(&path);
-                walk.folders(&folder).await.map(|f| (path, f.has_log))
+                (path, walk.folders(&folder).await)
             }
         })
         .buffer_unordered(LISTING_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    tables.extend(
+        .collect()
+        .await;
+    found.extend(
         looked
             .into_iter()
-            .filter_map(|(path, has_log)| has_log.then_some(path)),
+            .filter_map(|(path, folders)| match folders {
+                Ok(folders) => folders.has_log.then_some((path, Found::Table)),
+                Err(e) => Some((path, Found::unlisted(e))),
+            }),
     );
 
-    tables.sort();
-    // Only those `list_root` takes back: a dotted folder's tables are
-    // listed, with why no name reaches them, but it is not a schema.
-    let mut schemas: Vec<String> = tables
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    // Only those `list_root` takes back.
+    let mut schemas: Vec<String> = found
         .iter()
-        .filter(|path| path.len() == 2 && addressable(&path[0]))
-        .map(|path| path[0].clone())
+        .filter(|(path, found)| matches!(found, Found::Table) && path.len() == 2)
+        .map(|(path, _)| &path[..1])
+        .filter(|folder| reachable(folder))
+        .map(table_name_of)
         .collect();
     schemas.dedup();
     Ok(RootListing {
         schemas,
-        tables: tables.into_iter().map(listed).collect(),
+        tables: found.into_iter().map(listed).collect(),
         truncated,
     })
+}
+
+/// What the walk found at a folder it lists.
+enum Found {
+    Table,
+    /// The folder did not list, for this reason: it may be a table, a schema
+    /// of tables, or neither.
+    Unlisted(String),
+}
+
+impl Found {
+    /// The store's own message: the root it was listed under is the caller's.
+    fn unlisted(e: DeltaError) -> Self {
+        Self::Unlisted(match e {
+            DeltaError::RootListing { message, .. } => message,
+            other => other.to_string(),
+        })
+    }
 }
 
 fn take(mut folders: Vec<String>, budget: &mut usize, truncated: &mut bool) -> Vec<String> {
@@ -150,22 +191,33 @@ fn take(mut folders: Vec<String>, budget: &mut usize, truncated: &mut bool) -> V
     folders
 }
 
-/// A name segment a dotted table name can carry.
-fn addressable(segment: &str) -> bool {
-    !segment.is_empty() && !segment.contains(['.', '/', '\\'])
+/// Whether a table name reaches `folders` beneath the root.
+fn reachable(folders: &[String]) -> bool {
+    table_folders(&table_name_of(folders)).as_deref() == Some(folders)
 }
 
-fn listed(path: Vec<String>) -> ListedTable {
-    let unreadable = (!path.iter().all(|s| addressable(s))).then(|| {
-        "its folder name has a '.', which a table name under the root cannot carry; \
-         map it with an explicit `tables` entry"
-            .to_string()
-    });
+fn listed((path, found): (Vec<String>, Found)) -> ListedTable {
+    let (kind, format, unreadable) = match found {
+        Found::Table => (
+            "DELTA",
+            Some("DELTA".to_string()),
+            (!reachable(&path)).then(|| {
+                "its folder name is one no table name under the root can carry; \
+                 map it with an explicit `tables` entry"
+                    .to_string()
+            }),
+        ),
+        Found::Unlisted(reason) => (
+            "UNKNOWN",
+            None,
+            Some(format!("its folder could not be listed: {reason}")),
+        ),
+    };
     ListedTable {
-        full_name: path.join("."),
+        full_name: table_name_of(&path),
         path: Some(path),
-        kind: "DELTA".to_string(),
-        format: Some("DELTA".to_string()),
+        kind: kind.to_string(),
+        format,
         comment: None,
         access_rule: None,
         unreadable,
@@ -227,20 +279,21 @@ impl Walk {
         })
     }
 
-    /// Each of `names` under `prefix`, listed, in order.
+    /// Each of `names` under `prefix`, listed (or why it did not), in order.
     async fn look_into(
         &self,
         prefix: &[String],
         names: Vec<String>,
-    ) -> Result<Vec<(String, Folders)>> {
+    ) -> Vec<(String, Result<Folders>)> {
         futures::stream::iter(names)
             .map(|name| async move {
                 let mut path = prefix.to_vec();
                 path.push(name.clone());
-                self.folders(&self.at(&path)).await.map(|f| (name, f))
+                let folders = self.folders(&self.at(&path)).await;
+                (name, folders)
             })
             .buffered(LISTING_CONCURRENCY)
-            .try_collect()
+            .collect()
             .await
     }
 }

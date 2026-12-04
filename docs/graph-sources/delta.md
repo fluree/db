@@ -34,7 +34,11 @@ mapping resolves to:
 
 1. its explicit `tables` entry, if there is one; otherwise
 2. a directory under `root`, with the name's dots as path separators —
-   `dbo.orders` → `<root>/dbo/orders`.
+   `dbo.orders` → `<root>/dbo/orders`. A segment in double quotes is one
+   directory whose name may hold a dot, written as in SQL (`""` is a quote
+   inside it): a Spark or Hive warehouse keeps each database in a
+   `<name>.db` folder, so `"sales.db".orders` → `<root>/sales.db/orders`. In
+   Turtle the quotes are escaped: `rr:tableName "\"sales.db\".orders"`.
 
 A location is one of:
 
@@ -173,15 +177,22 @@ name.
 `Fluree::browse_delta_root(root, schema, io)` lists the Delta tables under a
 root as a source under it names them: a folder holding a `_delta_log` is a
 table, `schema.table` one folder down or a bare name directly under the root,
-and the folders holding tables are the schemas. With a `schema`, only that
-folder's tables. Folders whose names begin with `_` or `.` are passed over. A
-table whose folder name contains a `.` is listed with the reason no mapping can
-name it (map it with an explicit `tables` entry; each listed table's `path` gives
-its folders beneath the root), and such a folder is not offered as a schema. It reads with
-the same credentials a table under the root is read with, and stops at a fixed
-number of folders (`truncated` says so). It walks two levels: a table deeper than
-that is still mapped by its dotted name (`a.b.c` is `<root>/a/b/c`) but is not
-listed, and `truncated` does not count it.
+and the folders holding tables are the schemas. A folder whose name holds a
+`.` is named in double quotes, so a warehouse's `sales.db` folder is the schema
+`"sales.db"` and its tables are `"sales.db".orders`. With a `schema` (named as
+the listing names it), only that folder's tables. Folders whose names begin
+with `_` or `.` are passed over. Each listed table's `path` gives its folders
+beneath the root. It reads with the same credentials a table under the root is
+read with, and stops at a fixed number of folders (`truncated` says so). It
+walks two levels: a table deeper than that is still mapped by its dotted name
+(`a.b.c` is `<root>/a/b/c`) but is not listed, and `truncated` does not count
+it.
+
+Only the root, and the schema asked for, must list. A folder beneath them that
+does not, as when a lake grants its reader each table but not the folders
+around them, is listed with the store's reason in `unreadable` rather than
+failing the listing; what it holds is unknown, so it is not offered as a
+schema. A table in such a folder is still read by its name.
 
 Access control on the tables themselves (OneLake security roles, row- or
 column-level rules defined in Fabric) is enforced by Azure against that

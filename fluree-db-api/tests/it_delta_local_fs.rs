@@ -1464,3 +1464,63 @@ async fn delta_source_info_describes_its_tables_and_classes() {
     assert_eq!(info["source"]["snapshot"], 2, "{info}");
     assert_eq!(info["ledger"]["t"], 2, "{info}");
 }
+
+/// A Spark or Hive warehouse keeps each database in a `<name>.db` folder. A
+/// table there is named with that folder in double quotes, and is mapped,
+/// queried and described by that name.
+#[tokio::test]
+async fn a_table_in_a_dotted_folder_is_named_in_double_quotes() {
+    allow_fixture_roots();
+    let warehouse = tempfile::TempDir::new().expect("warehouse");
+    copy_dir(
+        &fixtures().join("dim_store"),
+        &warehouse.path().join("sales.db/dim_store"),
+    );
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        <http://example.org/mapping#Store>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "\"sales.db\".dim_store" ] ;
+            rr:subjectMap [ rr:template "http://example.org/store/{store_id}" ; rr:class ex:Store ] ;
+            rr:predicateObjectMap [ rr:predicate ex:storeName ; rr:objectMap [ rr:column "name" ] ] .
+    "#;
+    let root = warehouse.path().canonicalize().expect("warehouse");
+    let mut config = DeltaCreateConfig::new("delta-warehouse", root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    let created = fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+    assert_eq!(created.table_warnings, Vec::<String>::new());
+
+    let names = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?name"],
+        "where": {"@id": "?s", "@type": "ex:Store", "ex:storeName": "?name"},
+    });
+    let rows = fluree
+        .graph("delta-warehouse:main")
+        .query()
+        .jsonld(&names)
+        .execute_formatted()
+        .await
+        .expect("query");
+    assert_eq!(rows.as_array().map(Vec::len), Some(3), "{rows}");
+
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source("delta-warehouse:main")
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+    assert_eq!(
+        info["source"]["table-row-counts"],
+        json!({ "\"sales.db\".dim_store": 3 }),
+        "{info}"
+    );
+}

@@ -25,7 +25,9 @@ pub use catalog::{
     browse_unity, describe_unity_table, describe_unity_tables, BrowseDepth, DeclaredForeignKey,
     DescribedColumn, ListedTable, TableDescription, UnityListing,
 };
-pub use config::{AzureAuth, DeltaGsConfig, DeltaIoConfig, Placement, UnityConfig};
+pub use config::{
+    table_folders, table_name_of, AzureAuth, DeltaGsConfig, DeltaIoConfig, Placement, UnityConfig,
+};
 pub use datafile::rows_decoded;
 pub use error::{DeltaError, Result};
 pub use filter::{ColumnFilter, FilterOp, FilterValue};
