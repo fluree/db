@@ -88,6 +88,8 @@ mod it_trig_insert;
 mod it_turtle_empty_collection;
 #[path = "it_txn_meta.rs"]
 mod it_txn_meta;
+#[path = "it_update_where_novelty_subject.rs"]
+mod it_update_where_novelty_subject;
 #[path = "it_update_wildcard_delete_indexed.rs"]
 mod it_update_wildcard_delete_indexed;
 #[path = "it_upsert_duplicate_ids_repro.rs"]

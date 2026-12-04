@@ -183,25 +183,17 @@ impl DictOverlay {
     /// prefix_trie decomposition since we already have ns_code + suffix).
     /// Falls back to ephemeral allocation when DictNovelty is uninitialized.
     pub fn assign_subject_id_from_sid(&mut self, sid: &Sid) -> io::Result<u64> {
-        // 1. Persisted tree (canonical encoding guarantees exact-parts match)
-        if let Some(id) = self
-            .graph_view
-            .store()
-            .find_subject_id_by_parts(sid.namespace_code, &sid.name)?
+        // Persisted, else the dictionary novelty (populated during commit, so
+        // a hit for every novelty subject).
+        if let Some(id) = crate::object_binding::TermDicts::for_one_lookup(
+            self.graph_view.store(),
+            Some(&self.dict_novelty),
+        )
+        .subject_id(sid.namespace_code, &sid.name)?
         {
             return Ok(id);
         }
-        // 2. DictNovelty (populated during commit — guaranteed hit for novelty subjects)
-        if self.dict_novelty.is_initialized() {
-            if let Some(id) = self
-                .dict_novelty
-                .subjects
-                .find_subject(sid.namespace_code, &sid.name)
-            {
-                return Ok(id);
-            }
-        }
-        // 3. Ephemeral fallback (for range provider path)
+        // Ephemeral fallback (for range provider path)
         Ok(self
             .ext_subjects
             .assign_or_lookup(sid.namespace_code, sid.name.as_ref()))
