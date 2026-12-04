@@ -16,7 +16,9 @@ use crate::error::{DeltaError, Result};
 /// A source names its tables by path. `rr:tableName` values in the mapping
 /// resolve through [`Self::table_location`]: an explicit `tables` entry wins,
 /// otherwise the name's dot-separated segments become directories under
-/// `root` (`dbo.orders` → `<root>/dbo/orders`, the OneLake `Tables/` layout).
+/// `root` (`dbo.orders` → `<root>/dbo/orders`, the OneLake `Tables/` layout),
+/// a segment in double quotes being one directory whose name may hold a `.`
+/// (`"sales.db".orders` → `<root>/sales.db/orders`; see [`table_folders`]).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DeltaGsConfig {
     /// Directory the mapping's table names resolve beneath.
@@ -329,22 +331,81 @@ impl DeltaGsConfig {
                 "table '{table_name}' has no `tables` entry and the source has no `root`"
             ))
         })?;
-        let segments: Vec<&str> = table_name.split('.').collect();
-        if segments
-            .iter()
-            .any(|s| s.is_empty() || *s == ".." || s.contains(['/', '\\']))
-        {
-            return Err(DeltaError::Config(format!(
+        let folders = table_folders(table_name).ok_or_else(|| {
+            DeltaError::Config(format!(
                 "table name '{table_name}' cannot be resolved beneath `root`; \
                  give it an explicit `tables` entry"
-            )));
-        }
+            ))
+        })?;
         Ok(format!(
             "{}/{}",
             root.trim_end_matches('/'),
-            segments.join("/")
+            folders.join("/")
         ))
     }
+}
+
+/// The folders beneath a root that `table_name` names, one per segment.
+/// Segments are separated by `.`. A segment that begins with `"` is a SQL
+/// delimited identifier: it ends at the next lone `"`, may hold `.`, and
+/// writes a `"` as `""`, so `"sales.db".orders` is `sales.db/orders` (the
+/// folder a Spark or Hive warehouse keeps a database in). Any other segment is
+/// taken as written. `None` for a name no folder path can carry: an empty
+/// segment, a segment that is `.` or `..` or holds `/` or `\`, an unclosed
+/// quote, or text after a closing quote.
+pub fn table_folders(table_name: &str) -> Option<Vec<String>> {
+    let mut folders = Vec::new();
+    let mut rest = table_name;
+    loop {
+        let (folder, after) = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let mut folder = String::new();
+                let mut chars = quoted.char_indices().peekable();
+                let end = loop {
+                    match chars.next()? {
+                        (i, '"') => {
+                            if chars.next_if(|&(_, c)| c == '"').is_none() {
+                                break i + 1;
+                            }
+                            folder.push('"');
+                        }
+                        (_, c) => folder.push(c),
+                    }
+                };
+                (folder, &quoted[end..])
+            }
+            None => match rest.find('.') {
+                Some(i) => (rest[..i].to_string(), &rest[i..]),
+                None => (rest.to_string(), ""),
+            },
+        };
+        if folder.is_empty() || folder == "." || folder == ".." || folder.contains(['/', '\\']) {
+            return None;
+        }
+        folders.push(folder);
+        if after.is_empty() {
+            return Some(folders);
+        }
+        rest = after.strip_prefix('.')?;
+    }
+}
+
+/// The table name [`table_folders`] reads back as `folders`: each folder as
+/// is, or delimited when it holds a `.` or begins with `"`. A folder that no
+/// name can carry (see [`table_folders`]) does not read back.
+pub fn table_name_of<S: AsRef<str>>(folders: &[S]) -> String {
+    folders
+        .iter()
+        .map(|folder| {
+            let folder = folder.as_ref();
+            if folder.contains('.') || folder.starts_with('"') {
+                format!("\"{}\"", folder.replace('"', "\"\""))
+            } else {
+                folder.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Which store serves a location.
@@ -554,8 +615,63 @@ mod tests {
     #[test]
     fn names_that_would_escape_root_are_refused() {
         let config = rooted("s3://bucket/lake");
-        for name in ["..", "a..b", "a/b", "../x", "", "a.", r"a\b"] {
+        for name in [
+            "..",
+            "a..b",
+            "a/b",
+            "../x",
+            "",
+            "a.",
+            r"a\b",
+            r#""..".x"#,
+            r#""a/b".c"#,
+        ] {
             assert!(config.table_location(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_delimited_segment_is_one_folder_whose_name_may_hold_a_dot() {
+        let config = rooted("abfss://fs@acct.dfs.core.windows.net/warehouse/");
+        assert_eq!(
+            config
+                .table_location(r#""bronze_rv.db".accountbase"#)
+                .unwrap(),
+            "abfss://fs@acct.dfs.core.windows.net/warehouse/bronze_rv.db/accountbase"
+        );
+        let folders = |name: &str| table_folders(name);
+        let owned = |f: &[&str]| Some(f.iter().map(ToString::to_string).collect::<Vec<_>>());
+        // A plain name reads as it always has: every dot is a folder.
+        assert_eq!(folders("a.b.c"), owned(&["a", "b", "c"]));
+        // `""` is a quote inside a delimited segment; a quote inside a plain
+        // segment is the folder's own.
+        assert_eq!(
+            folders(r#""say ""hi"".db".t"#),
+            owned(&[r#"say "hi".db"#, "t"])
+        );
+        assert_eq!(folders(r#"a"b.c"#), owned(&[r#"a"b"#, "c"]));
+        for bad in [
+            r#""a"#,
+            r#""a"b"#,
+            r#""".b"#,
+            r#"".".b"#,
+            r#""a".b."#,
+            r#""a"."#,
+        ] {
+            assert_eq!(folders(bad), None, "{bad}");
+        }
+        assert_eq!(
+            table_name_of(&["bronze_rv.db", "accountbase"]),
+            r#""bronze_rv.db".accountbase"#
+        );
+        assert_eq!(table_name_of(&["sales", "orders"]), "sales.orders");
+        for path in [
+            &["sales.db", "orders"][..],
+            &["orders"],
+            &[r#""q"#, "a.b"],
+            &[r#"a"b"#, "c"],
+        ] {
+            assert_eq!(folders(&table_name_of(path)), owned(path), "{path:?}");
         }
     }
 

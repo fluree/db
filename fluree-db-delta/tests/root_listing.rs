@@ -28,9 +28,9 @@ fn lake() -> tempfile::TempDir {
         "_checkpoints/stream/_delta_log",
         "sales/_tmp/_delta_log",
         ".trash/old/_delta_log",
-        // No dotted name reaches it, so it is listed and said.
+        // A folder name with a dot is named in double quotes: a table,
         "raw.events/_delta_log",
-        // Nor a table in a dotted folder, which is no schema either.
+        // and a schema, as a Spark or Hive warehouse keeps a database.
         "sales.eu/orders/_delta_log",
         // Mapped by its name, `deep.a.b`, but deeper than the listing walks.
         "deep/a/b/_delta_log",
@@ -72,13 +72,13 @@ async fn a_root_lists_the_tables_its_names_reach() {
         names(&listing),
         [
             "orders",
-            "raw.events",
+            r#""raw.events""#,
             "sales.customers",
             "sales.items",
-            "sales.eu.orders"
+            r#""sales.eu".orders"#
         ]
     );
-    assert_eq!(listing.schemas, ["sales"]);
+    assert_eq!(listing.schemas, ["sales", r#""sales.eu""#]);
     assert!(!listing.truncated);
     let folders = |name: &str| {
         listing
@@ -88,16 +88,19 @@ async fn a_root_lists_the_tables_its_names_reach() {
             .and_then(|t| t.path.clone())
             .unwrap()
     };
-    assert_eq!(folders("sales.eu.orders"), ["sales.eu", "orders"]);
+    assert_eq!(folders(r#""sales.eu".orders"#), ["sales.eu", "orders"]);
     assert_eq!(folders("sales.items"), ["sales", "items"]);
+    // Every listed name places its table where the listing found it.
+    for table in &listing.tables {
+        assert_eq!(
+            fluree_db_delta::table_folders(&table.full_name),
+            table.path,
+            "{}",
+            table.full_name
+        );
+    }
 
-    let unreachable: Vec<_> = listing
-        .tables
-        .iter()
-        .filter(|t| t.unreadable.is_some())
-        .map(|t| t.full_name.as_str())
-        .collect();
-    assert_eq!(unreachable, ["raw.events", "sales.eu.orders"]);
+    assert!(listing.tables.iter().all(|t| t.unreadable.is_none()));
     assert!(listing
         .tables
         .iter()
@@ -126,7 +129,75 @@ async fn a_schema_lists_only_its_own_tables() {
     assert_eq!(names(&listing), ["sales.customers", "sales.items"]);
     assert_eq!(listing.schemas, ["sales"]);
 
+    // A schema is asked for as the listing names it.
+    let listing = list(lake.path(), Some(r#""sales.eu""#)).await;
+    assert_eq!(names(&listing), [r#""sales.eu".orders"#]);
+    assert_eq!(listing.schemas, [r#""sales.eu""#]);
+
     assert!(list(lake.path(), Some("empty")).await.tables.is_empty());
+}
+
+/// A lake can grant its reader each table but not the folders around them.
+/// A folder beneath the root that does not list is listed with the reason,
+/// and the tables beside it still are.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_does_not_list_is_said_and_does_not_fail_the_listing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lake = lake();
+    for folder in ["locked.db/t/_delta_log", "sales/hidden/_delta_log"] {
+        let path = lake.path().join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("00000000000000000000.json"), "{}").unwrap();
+    }
+    let lock = |folder: &str, mode: u32| {
+        let path = lake.path().join(folder);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let locked = [lock("locked.db", 0o000), lock("sales/hidden", 0o000)];
+    // A reader the mode does not bind (root) proves nothing here.
+    if std::fs::read_dir(&locked[0]).is_ok() {
+        for path in &locked {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        return;
+    }
+
+    let listing = list(lake.path(), None).await;
+    let sales = list(lake.path(), Some("sales")).await;
+    for path in &locked {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let unlisted = |listing: &RootListing| -> Vec<(String, String)> {
+        listing
+            .tables
+            .iter()
+            .filter_map(|t| Some((t.full_name.clone(), t.unreadable.clone()?)))
+            .collect()
+    };
+    let said = unlisted(&listing);
+    assert_eq!(
+        said.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [r#""locked.db""#, "sales.hidden"]
+    );
+    assert!(
+        said.iter()
+            .all(|(_, why)| why.starts_with("its folder could not be listed: ")),
+        "{said:?}"
+    );
+    // Not a schema, since what it holds is unknown; its neighbours list.
+    assert_eq!(listing.schemas, ["sales", r#""sales.eu""#]);
+    assert!(names(&listing).contains(&"sales.items"));
+    assert_eq!(
+        names(&sales),
+        ["sales.customers", "sales.hidden", "sales.items"]
+    );
+    assert_eq!(unlisted(&sales).len(), 1);
 }
 
 #[tokio::test]
@@ -150,7 +221,8 @@ async fn a_root_or_schema_that_is_a_table_is_refused() {
         .to_string();
     assert!(said.contains("is a table, not a schema"), "{said}");
 
-    for escape in ["..", "a/b", "a.b", ""] {
+    // A schema is one folder: not a path, and not two segments.
+    for escape in ["..", "a/b", "a.b", "", r#""..""#, r#""a/b""#] {
         assert!(
             list_root(root, Some(escape), &io, &identity).await.is_err(),
             "{escape:?}"

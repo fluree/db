@@ -2203,8 +2203,9 @@ pub fn build_generic_graph_source_info(record: &GraphSourceRecord) -> JsonValue 
 /// entirely from the compiled R2RML mapping and Iceberg table **metadata**
 /// (row counts from the `loadTable` snapshot summary, else the snapshot's
 /// manifest list: metadata-only, NEVER a manifest or Parquet/data scan) — and
-/// NEVER includes auth/credentials. Other graph-source types get the
-/// thin (redacted) record view.
+/// NEVER includes auth/credentials. `Delta` sources get the same shape, their
+/// row counts from each table's log ([`build_delta_virtual_info`]). Other
+/// graph-source types get the thin (redacted) record view.
 ///
 /// This is the single shared builder behind the db-server `/info` route, the
 /// `LedgerInfoBuilder::execute` path (MCP `get_data_model`), and — by extension —
@@ -2220,6 +2221,17 @@ pub async fn build_graph_source_info(
                 build_iceberg_virtual_info(fluree, record).await
             }
             #[cfg(not(feature = "iceberg"))]
+            {
+                let _ = fluree;
+                Ok(build_generic_graph_source_info(record))
+            }
+        }
+        GraphSourceType::Delta => {
+            #[cfg(feature = "delta")]
+            {
+                build_delta_virtual_info(fluree, record).await
+            }
+            #[cfg(not(feature = "delta"))]
             {
                 let _ = fluree;
                 Ok(build_generic_graph_source_info(record))
@@ -2782,6 +2794,163 @@ async fn build_iceberg_virtual_info(
     meta.table_columns = fetched.table_columns;
 
     Ok(build_virtual_ledger_info(record, mapping.as_deref(), &meta, &counts).into_json())
+}
+
+/// [`build_graph_source_info`] for a Delta source: the structure from its
+/// mapping, as for Iceberg, and each table's row count from the log of its
+/// latest version (the live files' recorded counts; no data file is read). A
+/// table whose files carry deletion vectors reports that count as an upper
+/// bound (`mor-approximate-tables`). Each table's fetch is boxed by the same
+/// deadline as Iceberg's ([`info_count_budget_ms`]); one that fails or overruns
+/// loses only its own count. `snapshot` is the table's version when the source
+/// reads one table, and unset otherwise: its tables version independently.
+#[cfg(feature = "delta")]
+async fn build_delta_virtual_info(
+    fluree: &crate::Fluree,
+    record: &GraphSourceRecord,
+) -> crate::Result<JsonValue> {
+    use fluree_db_query::r2rml::R2rmlProvider;
+    use futures::StreamExt;
+
+    let cfg = fluree_db_delta::DeltaGsConfig::from_json(&record.config).ok();
+    let provider = crate::graph_source::FlureeR2rmlProvider::new(fluree);
+    let mapping = provider
+        .compiled_mapping(&record.graph_source_id, None)
+        .await
+        .ok();
+
+    let mut meta = VirtualSourceMeta {
+        source_type: graph_source_type_label(&record.source_type),
+        ..Default::default()
+    };
+    if let Some(cfg) = &cfg {
+        meta.model = cfg.model.clone();
+        meta.default_allow = cfg.default_allow;
+        meta.table_location = cfg.root.clone();
+    }
+    let mut tables: Vec<String> = mapping
+        .as_deref()
+        .map(mapping_source_tables)
+        .unwrap_or_default();
+    tables.sort();
+    tables.dedup();
+    meta.tables = tables.clone();
+
+    let mut counts = HashMap::new();
+    let budget_ms = info_count_budget_ms();
+    let source = match crate::graph_source::delta::DeltaSource::open(record) {
+        Ok(source) => Some(source),
+        Err(e) => {
+            tracing::debug!(
+                graph_source_id = %record.graph_source_id,
+                error = %e,
+                "info: Delta source config unreadable; omitting row counts"
+            );
+            None
+        }
+    };
+    if let Some(source) = source.as_ref().filter(|_| budget_ms > 0) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+        // Owned names: a stream over borrowed ones makes this future one the
+        // server's handlers cannot prove `Send`.
+        let facts: Vec<Option<DeltaTableFacts>> = futures::stream::iter(tables.iter().cloned())
+            .map(|table| async move { delta_table_facts(fluree, source, &table, deadline).await })
+            .buffered(INFO_COUNT_FETCH_CONCURRENCY)
+            .collect()
+            .await;
+        for (table, facts) in tables.iter().zip(facts) {
+            let Some(facts) = facts else {
+                continue;
+            };
+            if tables.len() == 1 {
+                meta.snapshot_id = i64::try_from(facts.version).ok();
+            }
+            meta.table_columns.insert(table.clone(), facts.columns);
+            let Some(logged) = facts.rows else {
+                continue;
+            };
+            let Ok(rows) = i64::try_from(logged.rows) else {
+                continue;
+            };
+            counts.insert(table.clone(), rows);
+            if logged.deletion_vectors {
+                meta.mor_approximate_tables.push(table.clone());
+            }
+        }
+    }
+
+    Ok(build_virtual_ledger_info(record, mapping.as_deref(), &meta, &counts).into_json())
+}
+
+/// What `info` reads of one Delta table's latest version.
+#[cfg(feature = "delta")]
+struct DeltaTableFacts {
+    version: u64,
+    /// `None` when the log records no count, or reading it failed or overran.
+    rows: Option<fluree_db_delta::LoggedRows>,
+    columns: VirtualTableColumns,
+}
+
+/// One table's [`DeltaTableFacts`], or `None` when its latest version could
+/// not be read by `deadline`.
+#[cfg(feature = "delta")]
+async fn delta_table_facts(
+    fluree: &crate::Fluree,
+    source: &crate::graph_source::delta::DeltaSource,
+    table: &str,
+    deadline: tokio::time::Instant,
+) -> Option<DeltaTableFacts> {
+    let snapshot = match tokio::time::timeout_at(deadline, source.latest(fluree, table)).await {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(e)) => {
+            tracing::debug!(table, error = %e, "info: Delta table unreadable; no row count");
+            return None;
+        }
+        Err(_) => {
+            tracing::debug!(
+                table,
+                "info: Delta table version overran the budget; no row count"
+            );
+            return None;
+        }
+    };
+    let rows = match tokio::time::timeout_at(deadline, snapshot.logged_rows()).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            tracing::debug!(table, error = %e, "info: Delta row count unreadable");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(table, "info: Delta row count overran the budget");
+            None
+        }
+    };
+    Some(DeltaTableFacts {
+        version: snapshot.version(),
+        rows,
+        columns: delta_table_columns(&snapshot.columns()),
+    })
+}
+
+/// What a Delta table's schema says about its keys and nulls, for the virtual
+/// counts ([`VirtualTableColumns`]). A column the schema declares not nullable
+/// holds no null: Delta writers enforce it, and the scan path's exact count
+/// relies on the same rule ([`fluree_db_delta::DeltaSnapshot::exact_row_count`]).
+/// Delta declares no keys.
+#[cfg(feature = "delta")]
+fn delta_table_columns(
+    columns: &[(String, Option<fluree_db_tabular::FieldType>, bool)],
+) -> VirtualTableColumns {
+    let mut out = VirtualTableColumns::default();
+    for (name, field_type, nullable) in columns {
+        if fluree_db_r2rml::mapping::usable_in_key(field_type.as_ref()) {
+            out.key_usable.insert(name.clone());
+        }
+        if !nullable {
+            out.non_null.insert(name.clone());
+        }
+    }
+    out
 }
 
 // ============================================================================

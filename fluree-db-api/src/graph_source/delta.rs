@@ -587,8 +587,18 @@ impl DeltaSource {
         fluree: &crate::Fluree,
         table_name: &str,
     ) -> QueryResult<i64> {
+        version_id(table_name, self.latest(fluree, table_name).await?.version())
+    }
+
+    /// The latest version of `table_name`, outside any query: what the
+    /// source's `info` describes.
+    pub(crate) async fn latest(
+        &self,
+        fluree: &crate::Fluree,
+        table_name: &str,
+    ) -> QueryResult<DeltaSnapshot> {
         let (_, _, snapshot) = self.replay(fluree, table_name, None).await?;
-        version_id(table_name, snapshot.version())
+        Ok(snapshot)
     }
 
     /// One materialize window of `table_name`, ending at version `to` (`None` =
