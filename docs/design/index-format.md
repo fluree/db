@@ -311,8 +311,10 @@ By grouping N leaflets into one leaf object:
 
 The default build targets (`leaflet_rows = 25_000`, `leaf_rows = 250_000`) yield a leaf that is
 large enough to amortize object-store overhead but still small enough to cache and move efficiently.
-Import, rebuild and incremental builds share both, and neither is user-configurable: readers take
-any geometry, so the defaults can change without a reindex.
+Rebuild and incremental builds share both. A bulk import writes leaflets of 20,000 rows, four
+fifths of the target, so later writes have room before an incremental build splits a leaflet.
+Neither target is user-configurable: readers take any geometry, so the defaults can change without
+a reindex.
 
 ## Leaflet format (compressed block inside a leaf)
 

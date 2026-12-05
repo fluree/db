@@ -234,7 +234,7 @@ pub struct ImportConfig {
     /// the legacy behavior). Default: 64.
     pub coalesce_small_files_threshold: usize,
     /// Number of records per leaflet in the index. Default:
-    /// [`fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS`].
+    /// [`fluree_db_indexer::config::IMPORT_LEAFLET_ROWS`].
     /// Larger values produce fewer, bigger leaflets (less I/O, more memory per read).
     pub leaflet_rows: usize,
     /// Target rows per leaf. Default:
@@ -317,7 +317,7 @@ impl Default for ImportConfig {
             chunk_max_flakes: 20_000_000,
             max_inflight_chunks: 0,
             coalesce_small_files_threshold: 64,
-            leaflet_rows: fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS,
+            leaflet_rows: fluree_db_indexer::config::IMPORT_LEAFLET_ROWS,
             leaf_rows: fluree_db_indexer::config::DEFAULT_LEAF_ROWS,
             stats_compaction: Default::default(),
             progress: None,
@@ -3288,7 +3288,7 @@ impl<'a> ImportBuilder<'a> {
     }
 
     /// Set the number of records per leaflet. Default:
-    /// [`fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS`]. Larger values
+    /// [`fluree_db_indexer::config::IMPORT_LEAFLET_ROWS`]. Larger values
     /// produce fewer, bigger leaflets (less per-leaflet overhead, more decode
     /// per point read).
     pub fn leaflet_rows(mut self, n: usize) -> Self {
