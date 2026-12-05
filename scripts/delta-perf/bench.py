@@ -144,6 +144,8 @@ class ScanLog:
     """The scans a server logged, summed over those since the last look."""
 
     FIELD = re.compile(r"\b(row_groups|rows_decoded|rows_passed_on|bytes_from_source|bytes_from_disk)=(\d+)")
+    # A log written to a file may still carry the terminal's colours.
+    COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
     def __init__(self, path):
         self.log = open(path, errors="replace")
@@ -155,7 +157,7 @@ class ScanLog:
         while True:
             for line in self.log.readlines():
                 if "Delta table scan finished" in line:
-                    for field, count in self.FIELD.findall(line):
+                    for field, count in self.FIELD.findall(self.COLOUR.sub("", line)):
                         read[field] = read.get(field, 0) + int(count)
             if read or waited >= 1.0:
                 return read
