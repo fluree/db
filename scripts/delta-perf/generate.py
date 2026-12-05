@@ -5,7 +5,9 @@
 """Generate synthetic Delta tables shaped to exercise the Delta read path.
 
 Run: uv run --python 3.12 scripts/delta-perf/generate.py /tmp/delta-perf-<run>
-The destination must not exist. Nothing is uploaded by this script.
+The destination must not exist. Nothing is uploaded by this script. With
+`--answers-only` the destination holds the tables already, and only their
+manifest is written again.
 
 Each table is a layout a production lake has, and each is there for a reason:
 
@@ -144,8 +146,9 @@ def answers(spark, path, key, extra=()):
              "key": key,
              "min_key": one(f"SELECT MIN({key}) FROM {table}"),
              "max_key": one(f"SELECT MAX({key}) FROM {table}")}
+    customers = f"delta.`{path.parent / 'customers'}`"
     for name, sql in extra:
-        value = spark.sql(sql.format(table=table)).collect()
+        value = spark.sql(sql.format(table=table, customers=customers)).collect()
         found[name] = [[str(cell) for cell in row] for row in value]
     return found
 
@@ -162,13 +165,17 @@ ORDER_ANSWERS = [
     ("count_running_total_under_1000", "SELECT COUNT(*) FROM {table} WHERE running_total < 1000"),
     ("count_weight_over_99", "SELECT COUNT(*) FROM {table} WHERE weight > 99"),
     ("one_day", "SELECT COUNT(*), SUM(amount) FROM {table} WHERE order_date = DATE'2023-06-15'"),
+    ("one_day_by_country", "SELECT c.country, COUNT(*) FROM {table} o JOIN {customers} c "
+                           "ON o.customer_id = c.customer_id WHERE o.order_date = DATE'2023-06-15' "
+                           "GROUP BY c.country ORDER BY c.country"),
     ("by_status", "SELECT status, COUNT(*), SUM(amount) FROM {table} GROUP BY status ORDER BY status"),
     ("one_order", "SELECT order_id, customer_id, amount FROM {table} WHERE order_id = 1234567"),
 ]
 
 
-def generate(root, scale):
-    root.mkdir(parents=True, exist_ok=False)
+def generate(root, scale, answers_only=False):
+    if not answers_only:
+        root.mkdir(parents=True, exist_ok=False)
     os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
     builder = (SparkSession.builder.master("local[8]").appName("fluree-delta-perf")
                .config("spark.ui.enabled", "false")
@@ -187,14 +194,24 @@ def generate(root, scale):
         tables[name] = {"layout": layout(root / name), "answers": answers(spark, root / name, key, extra)}
         print(json.dumps({name: tables[name]["layout"], "rows": tables[name]["answers"]["rows"]}), flush=True)
 
+    put = (lambda *arguments, **properties: None) if answers_only else write
+
     try:
-        write(orders(spark, rows(30)), root / "orders", 4, "order_id")
+        # The parents first: an order table's answers join them.
+        put(customers(spark), root / "customers", 4, "customer_id")
+        record("customers", "customer_id", [
+            ("one_customer", "SELECT customer_id, name, country FROM {table} WHERE customer_id = 424242"),
+        ])
+        put(stores(spark), root / "stores", 1, "store_id")
+        record("stores", "store_id")
+
+        put(orders(spark, rows(30)), root / "orders", 4, "order_id")
         record("orders", "order_id", ORDER_ANSWERS)
 
-        write(orders(spark, rows(10)), root / "orders_small_files", 400, "order_id")
+        put(orders(spark, rows(10)), root / "orders_small_files", 400, "order_id")
         record("orders_small_files", "order_id", ORDER_ANSWERS)
 
-        write(wide(spark, rows(3)), root / "orders_wide", 4, "order_id")
+        put(wide(spark, rows(3)), root / "orders_wide", 4, "order_id")
         record("orders_wide", "order_id", [
             ("sum_m00", "SELECT SUM(m00) FROM {table}"),
             ("count_m01_under_100", "SELECT COUNT(*) FROM {table} WHERE m01 < 100"),
@@ -203,19 +220,13 @@ def generate(root, scale):
         # Deletes spread through every row group of both files, written as
         # deletion vectors: no data file is rewritten.
         deleted = root / "orders_dv"
-        write(orders(spark, rows(10)), deleted, 2, "order_id", **{"delta.enableDeletionVectors": "true"})
+        put(orders(spark, rows(10)), deleted, 2, "order_id", **{"delta.enableDeletionVectors": "true"})
         before = layout(deleted)
-        spark.sql(f"DELETE FROM delta.`{deleted}` WHERE order_id % 100 = 7")
+        if not answers_only:
+            spark.sql(f"DELETE FROM delta.`{deleted}` WHERE order_id % 100 = 7")
         record("orders_dv", "order_id", ORDER_ANSWERS)
         after = tables["orders_dv"]["layout"]
         assert after["files"] == before["files"] == after["files_with_deletion_vectors"], (before, after)
-
-        write(customers(spark), root / "customers", 4, "customer_id")
-        record("customers", "customer_id", [
-            ("one_customer", "SELECT customer_id, name, country FROM {table} WHERE customer_id = 424242"),
-        ])
-        write(stores(spark), root / "stores", 1, "store_id")
-        record("stores", "store_id")
 
         manifest = {"writer": "delta-spark 4.0.0 / pyspark 4.0.0", "scale": scale, "tables": tables}
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -228,5 +239,7 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("--scale", type=float, default=1.0,
                         help="multiplies every order table's rows (1.0 is about 5 GB)")
+    parser.add_argument("--answers-only", action="store_true",
+                        help="the tables are at the destination already: write their manifest again")
     args = parser.parse_args()
-    generate(args.destination.resolve(), args.scale)
+    generate(args.destination.resolve(), args.scale, args.answers_only)

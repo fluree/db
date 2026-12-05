@@ -102,7 +102,8 @@ def order_queries(cls, segment):
         ("one_day_by_country", "join to a parent table on a key",
          f"SELECT ?c (COUNT(?o) AS ?n) WHERE {{ ?o a ex:{cls} ; ex:orderDate ?d ; ex:customer ?cu . "
          '?cu ex:country ?c FILTER(?d = "2023-06-15"^^xsd:date) } GROUP BY ?c ORDER BY ?c',
-         lambda rows, answers: sum(int(r["n"]) for r in rows) == int(answers["one_day"][0][0])),
+         lambda rows, answers: [(r["c"], int(r["n"])) for r in rows]
+         == [(country, int(count)) for country, count in answers["one_day_by_country"]]),
         ("page", "LIMIT/OFFSET with no ORDER BY",
          f"SELECT ?id WHERE {{ ?o a ex:{cls} ; ex:orderId ?id }} OFFSET 5000 LIMIT 100",
          Page(5000, 100)),

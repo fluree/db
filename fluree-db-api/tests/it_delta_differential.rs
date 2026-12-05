@@ -13,6 +13,9 @@
 
 #![cfg(all(feature = "delta", feature = "native"))]
 
+#[path = "support/span_capture.rs"]
+mod span_capture;
+
 use fluree_db_api::{DeltaCreateConfig, Fluree, FlureeBuilder};
 use serde_json::{json, Value};
 
@@ -775,6 +778,129 @@ async fn a_filter_skips_files_and_a_bare_count_reads_none() {
         .await
         .expect_err("a keyless count reads every row");
     assert!(err.to_string().contains("can no longer be read"), "{err}");
+}
+
+/// An aggregate folded over a join pushes the filter on the table it
+/// aggregates: with the `west` partition's files gone, a query for the east
+/// succeeds only if the scan of the orders never opens them.
+#[tokio::test]
+async fn a_joined_aggregate_pushes_the_filter_on_its_fact_table() {
+    const FOLD: &str = "fused_r2rml_aggregate";
+    let lake = tempfile::tempdir().unwrap();
+    let lake_root = lake.path().canonicalize().unwrap();
+    for table in ["fact_order", "dim_store"] {
+        copy_dir_all(&fixtures().join(table), &lake_root.join(table));
+    }
+    std::fs::remove_dir_all(lake_root.join("fact_order/region=west")).unwrap();
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        <http://example.org/mapping#Store> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "dim_store" ; f:key ( "store_id" ) ] ;
+            rr:subjectMap [ rr:template "http://example.org/store/{store_id}" ; rr:class ex:Store ] ;
+            rr:predicateObjectMap [ rr:predicate ex:storeName ; rr:objectMap [ rr:column "name" ] ] .
+        <http://example.org/mapping#Order> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "fact_order" ; f:key ( "order_id" ) ] ;
+            rr:subjectMap [ rr:template "http://example.org/order/{order_id}" ; rr:class ex:Order ] ;
+            rr:predicateObjectMap [ rr:predicate ex:total ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:integer ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:store ; rr:objectMap [
+                rr:parentTriplesMap <http://example.org/mapping#Store> ;
+                rr:joinCondition [ rr:child "store_id" ; rr:parent "store_id" ] ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("joined", lake_root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("registration reads the log, not the data");
+
+    let (store, _tracing) = span_capture::init_test_tracing();
+    let folded_since = |from: usize| {
+        store.find_events("fast-path outcome")[from..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some(FOLD))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect::<Vec<_>>()
+    };
+    // The one group a query answers with, having been folded.
+    let run = |body: &'static str| {
+        let fluree = fluree.clone();
+        let folded_since = &folded_since;
+        let store = store.clone();
+        async move {
+            let sparql = format!(
+                "PREFIX ex: <http://example.org/>\n{}",
+                body.replace("$FROM", "FROM <joined:main>")
+            );
+            let stamps = store.find_events("fast-path outcome").len();
+            let result = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(folded_since(stamps), ["proceed"], "{body}");
+            let rows = result["results"]["bindings"].as_array().expect("bindings");
+            assert_eq!(rows.len(), 1, "{body}: {result}");
+            Ok::<_, String>((
+                rows[0]["name"]["value"].as_str().unwrap().to_string(),
+                rows[0]["n"]["value"].as_str().unwrap().to_string(),
+            ))
+        }
+    };
+    let east = |n: &str| Ok(("East shop".to_string(), n.to_string()));
+
+    // Orders 3, 6 and 7 are the east's; 3 has no amount.
+    assert_eq!(
+        run(
+            "SELECT ?name (COUNT(?o) AS ?n) $FROM WHERE { ?o ex:region ?r ; ex:store ?s . \
+             ?s ex:storeName ?name FILTER(?r = \"east\") } GROUP BY ?name"
+        )
+        .await,
+        east("3")
+    );
+    assert_eq!(
+        run(
+            "SELECT ?name (SUM(?t) AS ?n) $FROM WHERE { ?o ex:region \"east\" ; ex:total ?t ; \
+             ex:store ?s . ?s ex:storeName ?name } GROUP BY ?name"
+        )
+        .await,
+        east("1300")
+    );
+
+    // The same from JSON-LD.
+    let stamps = store.find_events("fast-path outcome").len();
+    let result = fluree
+        .query_from()
+        .jsonld(&json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": "joined:main",
+            "select": ["?name", "(count ?o)"],
+            "where": [
+                {"@id": "?o", "ex:region": "?r", "ex:store": {"ex:storeName": "?name"}},
+                ["filter", "(= ?r \"east\")"],
+            ],
+            "groupBy": ["?name"],
+        }))
+        .execute_formatted()
+        .await
+        .expect("the east's orders, from JSON-LD");
+    assert_eq!(result, json!([["East shop", 3]]));
+    assert_eq!(folded_since(stamps), ["proceed"]);
+
+    // A filter on the store is none on the orders: every file is read.
+    let err = run(
+        "SELECT ?name (COUNT(?o) AS ?n) $FROM WHERE { ?o ex:store ?s . \
+                   ?s ex:storeName ?name FILTER(?name = \"East shop\") } GROUP BY ?name",
+    )
+    .await
+    .expect_err("a scan of every order reads every file");
+    assert!(err.contains("can no longer be read"), "{err}");
 }
 
 /// Queries share one handle per table, which remembers the last version it

@@ -476,8 +476,9 @@ type was widened, other than from one integer type to another: a file written
 before the change logged its bounds at the type the column had.
 
 An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
-without `GROUP BY`) pushes its filter the same way. An aggregate that joins
-tables filters the table it aggregates over after reading it.
+without `GROUP BY`) pushes its filter the same way. So does an aggregate that
+joins tables, for a filter or a constant on the table it aggregates over; one
+on a table it joins to is applied after that table is read.
 
 **`ORDER BY … LIMIT`.** A query that orders one table's rows by a mapped
 column and keeps the first few does not read the whole table. The scan takes

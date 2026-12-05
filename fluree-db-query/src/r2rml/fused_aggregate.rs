@@ -1921,6 +1921,28 @@ impl FusedR2rmlAggregateOperator {
         })
     }
 
+    /// The filters a scan of `pattern`'s table takes for a fold with `filter`
+    /// on that table. A fold takes its FILTER from the query rather than from
+    /// the rewrite, so the comparisons the rewrite would have attached to the
+    /// pattern are collected here.
+    fn fold_scan_filters(
+        pattern: &R2rmlPattern,
+        tm: &TriplesMap,
+        filter: Option<&Expression>,
+    ) -> Vec<crate::r2rml::ScanFilter> {
+        let mut pushing = pattern.clone();
+        if let Some(expr) = filter {
+            let mut comparisons = Vec::new();
+            super::rewrite::collect_pushdowns(expr, &mut comparisons);
+            pushing.scan_filters.extend(
+                comparisons
+                    .into_iter()
+                    .map(|(var, op, value)| crate::ir::adapters::ScanPushdown { var, op, value }),
+            );
+        }
+        super::operator::pattern_scan_filters(&pushing, tm)
+    }
+
     /// Resolve the single TriplesMap for the rewritten pattern, requiring exactly
     /// one (explicit IRI, or an unambiguous class/predicate match).
     /// The columns identifying a solution of `patterns`, when the fold can
@@ -3113,22 +3135,7 @@ impl FusedR2rmlAggregateOperator {
             None => None,
         };
 
-        // This fold takes its FILTER from the query rather than from the
-        // rewrite, so the comparisons the rewrite would have attached to the
-        // pattern are collected here.
-        let scan_filters = {
-            let mut pushing = pattern.clone();
-            if let Some(expr) = &self.filter {
-                let mut comparisons = Vec::new();
-                super::rewrite::collect_pushdowns(expr, &mut comparisons);
-                pushing.scan_filters.extend(
-                    comparisons.into_iter().map(|(var, op, value)| {
-                        crate::ir::adapters::ScanPushdown { var, op, value }
-                    }),
-                );
-            }
-            super::operator::pattern_scan_filters(&pushing, tm)
-        };
+        let scan_filters = Self::fold_scan_filters(&pattern, tm, self.filter.as_ref());
 
         // The fold reads a solution's identifying columns to fold it once.
         if let Some(dedupe) = &fold_dedupe {
@@ -4416,6 +4423,12 @@ impl FusedR2rmlAggregateOperator {
             map = next_map;
         }
 
+        // A FILTER the terminal dim owns names no column of the fact's.
+        let fact_scan_filters = Self::fold_scan_filters(
+            fact_p,
+            fact_tm,
+            self.filter.as_ref().filter(|_| fact_filter.is_some()),
+        );
         Ok(Some(Resolved {
             pattern: fact_p.clone(),
             table_name: fact_table,
@@ -4430,7 +4443,7 @@ impl FusedR2rmlAggregateOperator {
             validity_cols,
             // The COUNT(*) manifest shortcut is single-table only.
             count_non_null_cols: Vec::new(),
-            scan_filters: Vec::new(),
+            scan_filters: fact_scan_filters,
             // The join path is a single terminal-dim resolver (resolver index 0),
             // matching the `KeySource::Dim { resolver: 0, .. }` plan above.
             group_resolvers: vec![GroupKeyResolver {

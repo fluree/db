@@ -29,7 +29,9 @@ uv run --python 3.12 scripts/delta-perf/generate.py /tmp/delta-perf
 run; file names are not. `manifest.json` in the destination records each
 table's layout and what Spark reads back for the queries below. The copy here
 is from a run at the default scale, so the query set can be checked against
-tables generated elsewhere at that scale.
+tables generated elsewhere at that scale. `--answers-only` writes the manifest
+again for tables already at the destination, for a query added since they
+were written.
 
 ## Place the tables
 
