@@ -3,16 +3,23 @@
 
     python3 scripts/delta-perf/bench.py --manifest <dir>/manifest.json \\
         [--server http://127.0.0.1:8090] [--source perf:main] [--runs 3] [--only NAME...]
+        [--log SERVER_LOG]
 
 Each query runs `--runs` times. The first run is reported as `first` (cold when
 the server has just started and its disk cache is empty) and the fastest of
 the rest as `best`. Every run's answer is checked against what Spark read back
 when the tables were generated (`manifest.json`), and one wrong answer fails
 the query; a query with nothing recorded to compare is marked `-`.
+
+With `--log`, the file a local server writes its log to (at `info`), each run
+also reports what its scans read: row groups decoded, rows left for the query
+engine, and megabytes fetched from the store. Nothing else may be querying the
+server meanwhile.
 """
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -133,6 +140,36 @@ def run(server, source, sparql):
     return rows, elapsed
 
 
+class ScanLog:
+    """The scans a server logged, summed over those since the last look."""
+
+    FIELD = re.compile(r"\b(row_groups|rows_decoded|rows_passed_on|bytes_from_source|bytes_from_disk)=(\d+)")
+
+    def __init__(self, path):
+        self.log = open(path, errors="replace")
+        self.log.seek(0, 2)
+
+    def since_last(self):
+        # A scan logs as its last reader lets go, which may be just after the answer.
+        read, waited = {}, 0.0
+        while True:
+            for line in self.log.readlines():
+                if "Delta table scan finished" in line:
+                    for field, count in self.FIELD.findall(line):
+                        read[field] = read.get(field, 0) + int(count)
+            if read or waited >= 1.0:
+                return read
+            time.sleep(0.05)
+            waited += 0.05
+
+
+def scan_columns(read):
+    if not read:
+        return f"{'':>7} {'':>11} {'':>9}"
+    return (f"{read.get('row_groups', 0):>7} {read.get('rows_passed_on', 0):>11} "
+            f"{read.get('bytes_from_source', 0) / 1e6:>7.1f}MB")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", required=True)
@@ -141,21 +178,26 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--only", nargs="*", help="run only queries whose name contains one of these")
     parser.add_argument("--json", help="also write the results to this file")
+    parser.add_argument("--log", help="the server's log file, to report what each run's scans read")
     args = parser.parse_args()
     with open(args.manifest) as handle:
         tables = json.load(handle)["tables"]
 
+    scan_log = ScanLog(args.log) if args.log else None
     results, failed = [], 0
-    print(f"{'query':<40} {'first':>9} {'best':>9}  ok  exercises")
+    read = f" {'groups':>7} {'to engine':>11} {'fetched':>9}" if scan_log else ""
+    print(f"{'query':<40} {'first':>9}{read} {'best':>9}{read}  ok  exercises")
     for name, table, exercises, sparql, check in queries():
         if args.only and not any(part in name for part in args.only):
             continue
-        times, verdict, pages = [], "-", []
+        times, verdict, pages, reads = [], "-", [], []
         try:
             for _ in range(max(args.runs, 1)):
                 rows, elapsed = run(args.server, args.source, sparql)
                 times.append(elapsed)
                 pages.append(rows)
+                if scan_log:
+                    reads.append(scan_log.since_last())
                 # One wrong answer fails the query, whichever run gave it.
                 if not isinstance(check, Page) and verdict != "NO":
                     verdict = "yes" if check(rows, tables[table]["answers"]) else "NO"
@@ -167,9 +209,15 @@ def main():
             verdict = f"ERROR {error} {detail}".strip()
         failed += verdict not in ("yes", "-")
         first = f"{times[0] * 1000:.0f}ms" if times else ""
-        best = f"{min(times[1:]) * 1000:.0f}ms" if len(times) > 1 else ""
-        print(f"{name:<40} {first:>9} {best:>9}  {verdict:<3} {exercises}", flush=True)
-        results.append({"query": name, "exercises": exercises, "seconds": times, "ok": verdict})
+        fastest = min(range(1, len(times)), key=times.__getitem__) if len(times) > 1 else None
+        best = f"{times[fastest] * 1000:.0f}ms" if fastest else ""
+        first_read = " " + scan_columns(reads[0] if reads else None) if scan_log else ""
+        best_read = " " + scan_columns(reads[fastest] if fastest and len(reads) > fastest else None) if scan_log else ""
+        print(f"{name:<40} {first:>9}{first_read} {best:>9}{best_read}  {verdict:<3} {exercises}", flush=True)
+        result = {"query": name, "exercises": exercises, "seconds": times, "ok": verdict}
+        if scan_log:
+            result["scans"] = reads
+        results.append(result)
     if args.json:
         with open(args.json, "w") as handle:
             json.dump(results, handle, indent=2)

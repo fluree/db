@@ -54,4 +54,8 @@ python3 scripts/delta-perf/bench.py --manifest scripts/delta-perf/manifest.json
 time. The first run after the server starts with an empty disk cache is the
 cold read; restart the server and run again to time a warm disk cache with
 cold memory. `--only orders.` runs the queries of one table, and `--json`
-writes the timings for comparing two builds. Time release builds only.
+writes the timings for comparing two builds. `--log <file>` names the file a
+local server's log goes to, and adds to each time what the scans behind it
+read: row groups decoded, rows left for the query engine, and megabytes
+fetched from the store. A time says a query got faster; these say why, and
+whether it would on a slower link. Time release builds only.

@@ -519,6 +519,14 @@ index) is read once and kept — up to `FLUREE_DELTA_FOOTER_CACHE_MB` across all
 tables (default 128, `0` keeps none). A repeat query fetches only the pages it
 needs.
 
+**What a scan read.** Each scan of a table logs one line at `info` when it
+ends, `Delta table scan finished`, with the data files the log's statistics
+did not rule out (`files`), the row groups and rows it decoded (`row_groups`, `rows_decoded`), the rows left
+for the query engine after the scan's own filter (`rows_passed_on`), and the
+bytes it took from the store and from the on-disk cache (`bytes_from_source`,
+`bytes_from_disk`). The byte counts are the table's, so two scans of one table
+running together each report the other's reads too.
+
 **Data files.** A data file never changes either, so the column data a query
 reads from a table in object storage is kept on the server's local disk and
 read from there afterwards: a repeat query, or another query over the same

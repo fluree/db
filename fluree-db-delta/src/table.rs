@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::num::NonZero;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use delta_kernel::arrow::array::{Array as _, AsArray as _};
@@ -747,6 +747,11 @@ impl DeltaSnapshot {
             } else {
                 0
             };
+            let read = Read {
+                files: files.len(),
+                bytes_before: this.table.data_bytes_read(),
+                ..Read::default()
+            };
             let job = Arc::new(ScanJob {
                 snapshot: this,
                 scan,
@@ -769,6 +774,7 @@ impl DeltaSnapshot {
                 }),
                 most_workers,
                 tx,
+                read,
             });
             if as_read {
                 job.hire(workers);
@@ -1616,6 +1622,41 @@ struct ScanJob {
     backlog: Mutex<Backlog>,
     most_workers: usize,
     tx: tokio::sync::mpsc::Sender<Result<ColumnBatch>>,
+    read: Read,
+}
+
+/// What one scan read, logged when it ends: the measure of what a filter or
+/// an order saved it.
+#[derive(Default)]
+struct Read {
+    /// Data files the log's statistics did not rule out.
+    files: usize,
+    row_groups: AtomicU64,
+    /// Rows decoded, before deleted rows and rows a filter rejects are
+    /// dropped.
+    rows_decoded: AtomicU64,
+    rows_passed_on: AtomicU64,
+    /// The table handle's count of bytes read when the scan began. Other
+    /// scans of the table move it too, so the difference is this scan's own
+    /// only when it ran alone.
+    bytes_before: Option<DataBytesRead>,
+}
+
+impl Drop for ScanJob {
+    fn drop(&mut self) {
+        let table = &self.snapshot.table;
+        let bytes = table.data_bytes_read().zip(self.read.bytes_before);
+        tracing::info!(
+            table = %table.name,
+            files = self.read.files,
+            row_groups = self.read.row_groups.load(Relaxed),
+            rows_decoded = self.read.rows_decoded.load(Relaxed),
+            rows_passed_on = self.read.rows_passed_on.load(Relaxed),
+            bytes_from_source = bytes.map(|(now, before)| now.from_source - before.from_source),
+            bytes_from_disk = bytes.map(|(now, before)| now.from_disk - before.from_disk),
+            "Delta table scan finished"
+        );
+    }
 }
 
 impl ScanJob {
@@ -1707,6 +1748,7 @@ impl ScanJob {
         let kernel = |e| table.kernel(e);
         let live = file.live(table, self.snapshot.snapshot.table_root())?;
         let mut position = group.first_row;
+        self.read.row_groups.fetch_add(1, Relaxed);
         let (decoded, mut batches) = tokio::sync::mpsc::channel(2);
         let data = file.data.clone();
         table.executor.spawn(async move {
@@ -1738,6 +1780,7 @@ impl ScanJob {
             )
             .map_err(kernel)?;
             let rows = logical.len();
+            self.read.rows_decoded.fetch_add(rows as u64, Relaxed);
             let live = match live_rows(&live, position, rows) {
                 Some(selection) => logical.apply_selection_vector(selection).map_err(kernel)?,
                 None => logical,
@@ -1757,6 +1800,9 @@ impl ScanJob {
             if batch.num_rows == 0 {
                 continue;
             }
+            self.read
+                .rows_passed_on
+                .fetch_add(batch.num_rows as u64, Relaxed);
             if !out(batch) {
                 return Ok(false);
             }
