@@ -1335,6 +1335,99 @@ async fn a_mapped_boolean_compares_equal_to_a_boolean_literal() {
     assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
 }
 
+/// A constant object is matched by its term's text, and a float prints as the
+/// shortest numeral that reads back as it: 100000000376832 as
+/// 100000000000000. A scan told to keep the cells equal to the constant would
+/// drop the row the match accepts. A predicate mapped twice is never pushed
+/// to the scan, so it shows what the match alone answers.
+#[tokio::test]
+async fn a_constant_object_matches_a_float_as_the_engine_alone_would() {
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let root = fixtures().canonicalize().expect("fixtures dir");
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        <http://example.org/mapping#Weight>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "float_text" ] ;
+            rr:subjectMap [ rr:template "http://example.org/weight/{id}" ] ;
+            rr:predicateObjectMap [ rr:predicate ex:float ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:double ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("delta-weights", root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+
+    let ids = |predicate: &'static str, constant: i64| {
+        let fluree = fluree.clone();
+        async move {
+            let sparql = format!(
+                "SELECT DISTINCT ?s FROM <delta-weights:main> WHERE {{ \
+                 ?s <http://example.org/{predicate}> {constant} }}"
+            );
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            let mut out: Vec<String> = v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|b| {
+                    let iri = b["s"]["value"].as_str().expect("iri");
+                    iri.rsplit('/').next().unwrap().to_string()
+                })
+                .collect();
+            out.sort();
+            out
+        }
+    };
+    // The weights are 100000000376832, 123456792 and 2.5.
+    assert_eq!(ids("float", 100_000_000_000_000).await, ["1"]);
+    assert_eq!(ids("float", 123_456_790).await, ["2"]);
+    for constant in [
+        100_000_000_000_000,
+        100_000_000_376_832,
+        123_456_790,
+        123_456_792,
+        2,
+        3,
+    ] {
+        for (pushed, alone) in [("float", "floatTwice"), ("double", "doubleTwice")] {
+            assert_eq!(
+                ids(pushed, constant).await,
+                ids(alone, constant).await,
+                "ex:{pushed} {constant}"
+            );
+        }
+    }
+
+    let jsonld = json!({
+        "@context": {"ex": "http://example.org/"},
+        "from": "delta-weights:main",
+        "select": ["?s"],
+        "where": [{"@id": "?s", "ex:float": 100_000_000_000_000_i64}],
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&jsonld)
+        .execute_formatted()
+        .await
+        .expect("jsonld constant object");
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+}
+
 /// A table that needs a reader feature Kernel does not implement is flagged
 /// when it is mapped, not first discovered by a query, and never read.
 #[tokio::test]

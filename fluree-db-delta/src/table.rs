@@ -137,6 +137,8 @@ pub struct DeltaTable {
     scan_workers: usize,
     /// The footer bytes one scan reading best first keeps open at a time.
     footer_room: usize,
+    #[cfg(test)]
+    files_opened: Arc<AtomicUsize>,
     executor: Arc<TokioMultiThreadExecutor>,
     /// See [`scan_threads`].
     scan_threads: tokio::runtime::Handle,
@@ -300,6 +302,8 @@ impl DeltaTable {
             chunks: None,
             scan_workers: scan_workers(),
             footer_room: crate::datafile::footer_budget(),
+            #[cfg(test)]
+            files_opened: Arc::default(),
             executor,
             scan_threads: scan_threads()?,
             known: Arc::default(),
@@ -784,6 +788,7 @@ impl DeltaSnapshot {
                 Some(order) => Source::BestFirst {
                     unread: Unread::new(order.ascending, files, footer_room, most_workers),
                     order,
+                    again: None,
                 },
                 None => Source::Files {
                     files: files.into_iter().map(|(file, _)| file).collect(),
@@ -1328,6 +1333,8 @@ impl DeltaSnapshot {
         };
         let (store, schema) = (self.table.store.clone(), scan.physical_schema().clone());
         let (chunks, table) = (self.table.chunks.clone(), self.table.clone());
+        #[cfg(test)]
+        table.files_opened.fetch_add(1, Relaxed);
         Ok(async move {
             let (data, groups) =
                 crate::datafile::open(store, chunks, meta, schema, &terms, BATCH_ROWS)
@@ -1495,7 +1502,17 @@ enum Source {
     BestFirst {
         unread: Unread<ScanFile, Found>,
         order: OrderBy,
+        again: Option<OpenAgain>,
     },
+}
+
+/// The file a scan reading best first last opened again, with its row groups
+/// not yet read: the next is most often another of the same file, and each
+/// opening plans the whole file.
+struct OpenAgain {
+    listed: Arc<ScanFile>,
+    file: Arc<OpenFile>,
+    groups: Vec<Option<RowGroup>>,
 }
 
 /// A row group a scan reading best first has found: in a file it has kept
@@ -1906,18 +1923,32 @@ impl ScanJob {
                     open.extend(groups.into_iter().map(|group| (file.clone(), group)));
                 }
             },
-            Source::BestFirst { unread, order } => loop {
+            Source::BestFirst {
+                unread,
+                order,
+                again,
+            } => loop {
                 let files = match unread.next(room, |bound| order.contenders.rules_out(bound)) {
                     Next::Done => return Ok(None),
                     Next::Read(Found::Open(unit)) => return Ok(Some(unit)),
                     Next::Read(Found::Shut(file, nth)) => {
-                        let again = vec![ScanFile::clone(&file)];
-                        let opened = self
-                            .snapshot
-                            .open_files(&self.scan, again, &self.terms)?
-                            .await?;
-                        let unit = opened.into_iter().next().and_then(|(file, groups)| {
-                            Some((Arc::new(file), groups.into_iter().nth(nth)?))
+                        if !again
+                            .as_ref()
+                            .is_some_and(|open| Arc::ptr_eq(&open.listed, &file))
+                        {
+                            let listed = vec![ScanFile::clone(&file)];
+                            let opened = self
+                                .snapshot
+                                .open_files(&self.scan, listed, &self.terms)?
+                                .await?;
+                            *again = opened.into_iter().next().map(|(open, groups)| OpenAgain {
+                                listed: file.clone(),
+                                file: Arc::new(open),
+                                groups: groups.into_iter().map(Some).collect(),
+                            });
+                        }
+                        let unit = again.as_mut().and_then(|open| {
+                            Some((open.file.clone(), open.groups.get_mut(nth)?.take()?))
                         });
                         return unit.map(Some).ok_or_else(|| {
                             DeltaError::Internal(format!(
@@ -2083,6 +2114,7 @@ mod tests {
     use delta_kernel::object_store::local::LocalFileSystem;
 
     use super::*;
+    use crate::filter::{FilterOp, FilterValue};
     use crate::test_store::Source;
 
     #[tokio::test]
@@ -2436,6 +2468,254 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A table in a new directory: `files` by name, and one commit for each
+    /// of `commits`, the actions of each. An `add` is given its file's size.
+    fn table_with(
+        files: &[(
+            &str,
+            delta_kernel::arrow::array::RecordBatch,
+            delta_kernel::parquet::file::properties::WriterProperties,
+        )],
+        commits: &[Vec<serde_json::Value>],
+    ) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, batch, properties) in files {
+            let mut bytes = Vec::new();
+            let mut writer = delta_kernel::parquet::arrow::ArrowWriter::try_new(
+                &mut bytes,
+                batch.schema(),
+                Some(properties.clone()),
+            )
+            .unwrap();
+            writer.write(batch).unwrap();
+            writer.close().unwrap();
+            std::fs::write(dir.path().join(name), &bytes).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+        for (version, actions) in commits.iter().enumerate() {
+            let actions: Vec<String> = actions
+                .iter()
+                .cloned()
+                .map(|mut action| {
+                    if let Some(path) = action["add"]["path"].as_str() {
+                        let size = std::fs::metadata(dir.path().join(path)).unwrap().len();
+                        action["add"]["size"] = size.into();
+                    }
+                    action.to_string()
+                })
+                .collect();
+            std::fs::write(
+                dir.path().join(format!("_delta_log/{version:020}.json")),
+                actions.join("\n"),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn metadata(fields: serde_json::Value) -> serde_json::Value {
+        let schema = serde_json::json!({"type": "struct", "fields": fields});
+        serde_json::json!({"metaData": {
+            "id": "5b6d591a-68a7-4052-b93d-f83e289f7fe9",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": [],
+            "configuration": {"delta.enableTypeWidening": "true"},
+        }})
+    }
+
+    fn added(path: &str, stats: Option<serde_json::Value>) -> serde_json::Value {
+        let mut add = serde_json::json!({
+            "path": path,
+            "size": 1,
+            "partitionValues": {},
+            "dataChange": true,
+            "modificationTime": 1_700_000_000_000_i64,
+        });
+        if let Some(stats) = stats {
+            add["stats"] = stats.to_string().into();
+        }
+        serde_json::json!({ "add": add })
+    }
+
+    /// The `id`s of a scan's rows, in order.
+    async fn ids(scan: DeltaBatchStream) -> Vec<i64> {
+        let batches: Vec<ColumnBatch> = scan.map(|batch| batch.unwrap()).collect().await;
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column_by_name("id").expect("id");
+                (0..batch.num_rows).map(move |row| column.get_i64(row).expect("value"))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A file written before its column was widened logged its bounds at the
+    /// type the column had. A float's `0.1` is below the double its row
+    /// widens to, so the file is not skipped by a bound it logged as a float;
+    /// an integer's bounds are the same numbers at any width.
+    #[tokio::test]
+    async fn a_file_is_not_skipped_by_bounds_it_logged_before_its_column_widened() {
+        use delta_kernel::arrow::array::{
+            ArrayRef, Float32Array, Int32Array, Int64Array, RecordBatch,
+        };
+        use delta_kernel::parquet::file::properties::WriterProperties;
+
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("n", Arc::new(Int32Array::from(vec![3])) as ArrayRef),
+            (
+                "weight",
+                Arc::new(Float32Array::from(vec![0.1])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let field = |name: &str, kind: &str, was: Option<&str>| {
+            let changes = was.map(
+                |was| serde_json::json!({"delta.typeChanges": [{"fromType": was, "toType": kind}]}),
+            );
+            serde_json::json!({"name": name, "type": kind, "nullable": true, "metadata": changes.unwrap_or_else(|| serde_json::json!({}))})
+        };
+        let stats = serde_json::json!({
+            "numRecords": 1,
+            "minValues": {"id": 1, "n": 3, "weight": 0.1},
+            "maxValues": {"id": 1, "n": 3, "weight": 0.1},
+            "nullCount": {"id": 0, "n": 0, "weight": 0},
+        });
+        let dir = table_with(
+            &[("a.parquet", batch, WriterProperties::default())],
+            &[
+                vec![
+                    serde_json::json!({"protocol": {
+                        "minReaderVersion": 3, "minWriterVersion": 7,
+                        "readerFeatures": ["typeWidening"], "writerFeatures": ["typeWidening"],
+                    }}),
+                    metadata(serde_json::json!([
+                        field("id", "long", None),
+                        field("n", "integer", None),
+                        field("weight", "float", None),
+                    ])),
+                    added("a.parquet", Some(stats)),
+                ],
+                vec![metadata(serde_json::json!([
+                    field("id", "long", None),
+                    field("n", "long", Some("integer")),
+                    field("weight", "double", Some("float")),
+                ]))],
+            ],
+        );
+        let snapshot = local(&dir).snapshot(VersionSelector::Latest).await.unwrap();
+        let columns = ["id".to_string(), "n".to_string(), "weight".to_string()];
+        let filter = |column: &str, op, value| {
+            vec![ColumnFilter {
+                column: column.to_string(),
+                op,
+                value,
+            }]
+        };
+
+        // The row's weight is the float nearest 0.1, widened: above 0.1.
+        let above = filter("weight", FilterOp::Gt, FilterValue::Double(0.1));
+        assert_eq!(snapshot.file_count(&above).await.unwrap(), 1);
+        assert_eq!(ids(snapshot.scan(&columns, &above).unwrap()).await, [1]);
+        let over = filter("weight", FilterOp::Gt, FilterValue::Double(0.2));
+        assert_eq!(
+            ids(snapshot.scan(&columns, &over).unwrap()).await,
+            [0_i64; 0]
+        );
+
+        let more = filter("n", FilterOp::Gt, FilterValue::Int(5));
+        assert_eq!(snapshot.file_count(&more).await.unwrap(), 0);
+        let same = filter("n", FilterOp::Eq, FilterValue::Int(3));
+        assert_eq!(ids(snapshot.scan(&columns, &same).unwrap()).await, [1]);
+    }
+
+    /// A float is compared by value wherever a filter acts: by a footer's
+    /// bounds, which say nothing of a zero's sign or of a NaN, and row by
+    /// row. The rows a filter keeps are the same with those bounds or without.
+    #[tokio::test]
+    async fn a_float_filter_keeps_the_same_rows_with_footer_statistics_or_without() {
+        use delta_kernel::arrow::array::{ArrayRef, Float32Array, Int64Array, RecordBatch};
+        use delta_kernel::parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let values = [-0.0_f32, -0.0, 0.0, f32::NAN, 1.5, -1.5];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..=6)) as ArrayRef,
+            ),
+            (
+                "value",
+                Arc::new(Float32Array::from(values.to_vec())) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let kept = [
+            (FilterOp::Lt, vec![6]),
+            (FilterOp::LtEq, vec![1, 2, 3, 6]),
+            (FilterOp::Gt, vec![5]),
+            (FilterOp::GtEq, vec![1, 2, 3, 5]),
+            (FilterOp::Eq, vec![1, 2, 3]),
+            (FilterOp::NotEq, vec![4, 5, 6]),
+        ];
+        for statistics in [EnabledStatistics::None, EnabledStatistics::Page] {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_statistics_enabled(statistics)
+                .build();
+            let fields = serde_json::json!([
+                {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "value", "type": "float", "nullable": true, "metadata": {}},
+            ]);
+            let dir = table_with(
+                &[("zeros.parquet", batch.clone(), properties)],
+                &[vec![
+                    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                    metadata(fields),
+                    added("zeros.parquet", None),
+                ]],
+            );
+            let snapshot = local(&dir).snapshot(VersionSelector::Latest).await.unwrap();
+            let columns = ["id".to_string(), "value".to_string()];
+            for zero in [0.0_f32, -0.0] {
+                for (op, kept) in &kept {
+                    let filter = [ColumnFilter {
+                        column: "value".to_string(),
+                        op: *op,
+                        value: FilterValue::Float(zero),
+                    }];
+                    assert_eq!(
+                        &ids(snapshot.scan(&columns, &filter).unwrap()).await,
+                        kept,
+                        "{op:?} {zero:?} with statistics {statistics:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file whose footer the scan had no room to keep is opened again to
+    /// read a row group, and stays open for the row groups read next of it.
+    #[tokio::test]
+    async fn a_file_opened_again_serves_its_row_groups_in_a_row() {
+        // One file, eight row groups, every score the same.
+        let rows: Vec<(i64, i64)> = (1..=16).map(|id| (id, 7)).collect();
+        let dir = table_of(&[(None, rows.clone())]);
+        let table = local(&dir).with_scan_workers(1).with_footer_room(0);
+        let snapshot = table.snapshot(VersionSelector::Latest).await.unwrap();
+        let columns = ["id".to_string(), "score".to_string()];
+        let scan = snapshot
+            .scan_top_k(&columns, &best(rows.len(), false))
+            .unwrap();
+        let mut read = self::rows(scan).await;
+        read.sort_unstable();
+        assert_eq!(read, rows);
+        // Once to place its row groups, once to read them.
+        assert_eq!(table.files_opened.load(Relaxed), 2);
     }
 
     /// A partition column's value is the one the log gives the file. A file

@@ -1153,11 +1153,7 @@ async fn a_float_or_a_decimal_is_not_skipped_by_the_logs_bounds() {
             FilterValue::Decimal(123_000_000_000),
             vec![1997, 1998, 1999],
         ),
-        (
-            "weight",
-            FilterValue::Float(1e7),
-            vec![1990, 1991, 1994, 1995],
-        ),
+        ("weight", FilterValue::Float(1e7), vec![1990, 1991, 1995]),
     ] {
         let found = ids(
             &snapshot,

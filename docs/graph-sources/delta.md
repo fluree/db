@@ -462,10 +462,14 @@ value, since the query compares the mapped terms and the scan compares cells:
 A mapping that rounds what the column holds — a decimal as `xsd:double`, a
 `double` as `xsd:float`, a large integer as either — leaves the comparison to
 the query engine, because cells either side of the value can be one term. So
-does any other expression. A decimal or float comparison skips row groups and
+does any other expression. A constant object (`?s ex:weight 100`) is matched
+by the text of the value, so it is pushed for an integer, string, boolean or
+date column and left to the query engine on a decimal or a float one. A decimal or float comparison skips row groups and
 pages by each file's own footer and never a whole file by the log's
 statistics, so the first such query over a table opens every file's footer,
-which is then kept (see **Footers** below).
+which is then kept (see **Footers** below). The same holds for a column whose
+type was widened, other than from one integer type to another: a file written
+before the change logged its bounds at the type the column had.
 
 An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
 without `GROUP BY`) pushes its filter the same way. An aggregate that joins
@@ -508,7 +512,7 @@ table's `delta.dataSkippingNumIndexedCols`, or a decimal), every file's
 footer is read to order its row groups. The footers a scan holds open while
 it orders row groups stay within `FLUREE_DELTA_FOOTER_CACHE_MB`, whatever the
 log records: past it a file's row groups are remembered by their bounds
-alone, and its footer is read again when one of them is. A timestamp stored
+alone, and its footer is read again when the scan comes to them. A timestamp stored
 in the legacy
 96-bit form has no footer statistics, so the scan skips whole files by the
 log's but not row groups within one.

@@ -275,12 +275,12 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
             vec![0],
             166,
         ),
-        // A NaN is above every number in the reader's order.
+        // Row 1994 is a NaN, which passes no comparison.
         (
             "weight",
             FilterOp::GtEq,
             FilterValue::Float(99.85),
-            vec![999, 1990, 1991, 1994, 1995],
+            vec![999, 1990, 1991, 1995],
             170,
         ),
         (

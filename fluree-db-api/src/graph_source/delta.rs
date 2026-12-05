@@ -1014,8 +1014,6 @@ trait FloatCell: Copy + PartialEq {
     fn nearest(text: &str) -> Option<Self>;
     fn next_above(self) -> Self;
     fn next_below(self) -> Self;
-    /// The zero Arrow orders first (`-0.0`) or last.
-    fn zero(first: bool) -> Self;
     fn in_filter(self) -> FilterValue;
     /// The value of the term a mapping with `datatype` makes of this cell, or
     /// `None` under a datatype whose terms are not the cells in their order.
@@ -1031,13 +1029,6 @@ impl FloatCell for f32 {
     }
     fn next_below(self) -> Self {
         self.next_down()
-    }
-    fn zero(first: bool) -> Self {
-        if first {
-            -0.0
-        } else {
-            0.0
-        }
     }
     fn in_filter(self) -> FilterValue {
         FilterValue::Float(self)
@@ -1066,13 +1057,6 @@ impl FloatCell for f64 {
     fn next_below(self) -> Self {
         self.next_down()
     }
-    fn zero(first: bool) -> Self {
-        if first {
-            -0.0
-        } else {
-            0.0
-        }
-    }
     fn in_filter(self) -> FilterValue {
         FilterValue::Double(self)
     }
@@ -1089,8 +1073,6 @@ impl FloatCell for f64 {
 /// A term's value rises with its cell's, so the cells that pass a comparison
 /// are those from one cell up, or down, and that cell is within a step or two
 /// of the value. Each candidate is tried with the engine's own comparison.
-/// The reader orders -0.0 below 0.0, which are one number to the engine: a
-/// bound that falls on zero takes the zero that keeps both.
 fn float_bounds<F: FloatCell>(
     op: FilterOp,
     value: &ScanValue,
@@ -1106,9 +1088,7 @@ fn float_bounds<F: FloatCell>(
                 .iter()
                 .map(
                     |member| match float_range::<F>(FilterOp::Eq, member, datatype)? {
-                        (Some(from), Some(up_to)) if from == up_to && from != F::zero(false) => {
-                            Some(from.in_filter())
-                        }
+                        (Some(from), Some(up_to)) if from == up_to => Some(from.in_filter()),
                         _ => None,
                     },
                 )
@@ -1148,21 +1128,8 @@ fn float_range<F: FloatCell>(
                 .is_some_and(|order| wanted.contains(&order))
         }
     };
-    let on_zero = |cell: F, first: bool| {
-        if cell == F::zero(first) {
-            F::zero(first)
-        } else {
-            cell
-        }
-    };
-    let from = |wanted| {
-        first_passing(near, F::next_above, F::next_below, passes(wanted))
-            .map(|cell| on_zero(cell, true))
-    };
-    let up_to = |wanted| {
-        first_passing(near, F::next_below, F::next_above, passes(wanted))
-            .map(|cell| on_zero(cell, false))
-    };
+    let from = |wanted| first_passing(near, F::next_above, F::next_below, passes(wanted));
+    let up_to = |wanted| first_passing(near, F::next_below, F::next_above, passes(wanted));
     Some(match op {
         FilterOp::Gt => (Some(from(&[Greater])?), None),
         FilterOp::GtEq => (Some(from(&[Greater, Equal])?), None),
@@ -1425,10 +1392,9 @@ mod tests {
         );
     }
 
-    /// The cells near a bound, and the ones a bound on zero or past the
-    /// column's range has to place.
+    /// The cells near a bound, and both zeros.
     fn cells_near<F: FloatCell>(value: &ScanValue) -> Vec<F> {
-        let mut cells = vec![F::zero(true), F::zero(false)];
+        let mut cells = vec![F::nearest("-0").unwrap(), F::nearest("0").unwrap()];
         if let Some(near) = numeric_literal(value).and_then(|(_, numeral)| F::nearest(&numeral)) {
             let (mut below, mut above) = (near, near);
             cells.push(near);
@@ -1441,16 +1407,16 @@ mod tests {
         cells
     }
 
-    /// Whether the reader keeps `cell` under `bounds`, in its total order.
+    /// Whether the reader keeps `cell` under `bounds`, comparing by value.
     fn kept<F: FloatCell>(
         cell: F,
         bounds: &[(FilterOp, FilterValue)],
-        order: fn(&F, &FilterValue) -> std::cmp::Ordering,
+        order: fn(&F, &FilterValue) -> Option<std::cmp::Ordering>,
     ) -> bool {
-        use std::cmp::Ordering::{Greater, Less};
+        use std::cmp::Ordering::{Equal, Greater, Less};
         bounds.iter().all(|(op, bound)| match op {
-            FilterOp::GtEq => order(&cell, bound) != Less,
-            FilterOp::LtEq => order(&cell, bound) != Greater,
+            FilterOp::GtEq => matches!(order(&cell, bound), Some(Greater | Equal)),
+            FilterOp::LtEq => matches!(order(&cell, bound), Some(Less | Equal)),
             other => panic!("a float bound is a range, not {other:?}"),
         })
     }
@@ -1503,7 +1469,7 @@ mod tests {
                 let as_float = pushed(FieldType::Float32, xsd::FLOAT, op, value.clone());
                 let as_double = pushed(FieldType::Float32, xsd::DOUBLE, op, value.clone());
                 let float_order = |cell: &f32, bound: &FilterValue| match bound {
-                    FilterValue::Float(bound) => cell.total_cmp(bound),
+                    FilterValue::Float(bound) => cell.partial_cmp(bound),
                     other => panic!("a float column's bound is a float, not {other:?}"),
                 };
                 for cell in cells_near::<f32>(value) {
@@ -1524,7 +1490,7 @@ mod tests {
                 }
                 let of_double = pushed(FieldType::Float64, xsd::DOUBLE, op, value.clone());
                 let double_order = |cell: &f64, bound: &FilterValue| match bound {
-                    FilterValue::Double(bound) => cell.total_cmp(bound),
+                    FilterValue::Double(bound) => cell.partial_cmp(bound),
                     other => panic!("a double column's bound is a double, not {other:?}"),
                 };
                 for cell in cells_near::<f64>(value) {
@@ -1567,8 +1533,8 @@ mod tests {
             ),
             vec![]
         );
-        // A set, when each member is one cell: 0.5 is, 0.1 as a decimal is
-        // no float, and zero is two cells.
+        // A set, when each member is one cell's value: 0.5 and zero are, 0.1
+        // as a decimal is no float.
         let set = |members: Vec<ScanValue>| {
             pushed(
                 FieldType::Float32,
@@ -1585,7 +1551,39 @@ mod tests {
             )]
         );
         assert_eq!(set(vec![decimal(5, 1), decimal(1, 1)]), vec![]);
-        assert_eq!(set(vec![decimal(5, 1), ScanValue::Int(0)]), vec![]);
+        assert_eq!(
+            set(vec![decimal(5, 1), ScanValue::Int(0)]),
+            vec![(
+                FilterOp::In,
+                FilterValue::Set(vec![FilterValue::Float(0.5), FilterValue::Float(0.0)])
+            )]
+        );
+    }
+
+    /// A filter that names no datatype is a constant object or a template
+    /// key, matched by a cell's text: stated for a cell whose text is its
+    /// value, never for a decimal or a float.
+    #[test]
+    fn a_filter_without_a_datatype_is_stated_only_for_cells_matched_by_their_text() {
+        let stated = |field_type| {
+            let filter = ScanFilter {
+                column: "c".to_string(),
+                op: ScanCmpOp::Eq,
+                value: ScanValue::Int(100_000_000_000_000),
+                datatype: None,
+            };
+            column_filters(&filter, Some(field_type)).len()
+        };
+        assert_eq!(stated(FieldType::Int64), 1);
+        assert_eq!(stated(FieldType::Float32), 0);
+        assert_eq!(stated(FieldType::Float64), 0);
+        assert_eq!(
+            stated(FieldType::Decimal {
+                precision: 18,
+                scale: 2
+            }),
+            0
+        );
     }
 
     #[test]

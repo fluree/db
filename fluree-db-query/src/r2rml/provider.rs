@@ -132,12 +132,18 @@ pub struct ScanFilter {
     pub column: String,
     pub op: ScanCmpOp,
     pub value: ScanValue,
-    /// The `rr:datatype` the mapping gives the column's terms, if it names
-    /// one; `None` too for a key read out of a subject template. The engine
-    /// compares terms and a provider cells, and the two differ where the
-    /// datatype does not hold a cell's value: 16777217 is 16777216 as
-    /// `xsd:float`, so it is below a bound it equals as a cell. A provider
-    /// that leaves rows out by comparing cells must know the two agree.
+    /// The `rr:datatype` whose values the filter's consumer compares, for a
+    /// FILTER comparison under a mapping that names one. `None` otherwise: a
+    /// key read out of a subject template, and a constant object, which is
+    /// matched by its term's text (a float cell of 100000000376832 prints as
+    /// 100000000000000 and matches that constant).
+    ///
+    /// The engine compares terms and a provider cells, and the two differ
+    /// where the datatype does not hold a cell's value: 16777217 is 16777216
+    /// as `xsd:float`, so it is below a bound it equals as a cell. A provider
+    /// that leaves rows out by comparing cells must know the two agree, and
+    /// without a datatype may compare only cells whose text is their value:
+    /// integers, strings, booleans and dates.
     pub datatype: Option<String>,
 }
 

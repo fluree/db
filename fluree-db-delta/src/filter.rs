@@ -9,23 +9,25 @@
 //! column's own physical type, so the comparison made here is the one the
 //! caller would make.
 //!
-//! Floating-point values compare in IEEE total order, as Arrow's kernels do:
-//! -0.0 is below 0.0 and a NaN above every number. A caller that means a
-//! numeric zero bound picks the zero that keeps the rows it wants.
+//! Floating-point values compare by value at all three: -0.0 equals 0.0, and
+//! a NaN passes no comparison but `!=`.
 
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, Scalar as ArrowScalar,
-    StringArray, StringViewArray, TimestampMicrosecondArray,
+    ArrayRef, ArrowPrimitiveType, AsArray as _, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray,
+    PrimitiveArray, RecordBatch, Scalar as ArrowScalar, StringArray, StringViewArray,
+    TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::kernels::cmp;
 use delta_kernel::arrow::compute::{filter_record_batch, or};
-use delta_kernel::arrow::datatypes::{DataType as ArrowType, Schema as ArrowSchema, TimeUnit};
+use delta_kernel::arrow::datatypes::{
+    DataType as ArrowType, Float32Type, Float64Type, Schema as ArrowSchema, TimeUnit,
+};
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::expressions::{DecimalData, Expression, Predicate, PredicateRef, Scalar};
-use delta_kernel::schema::{DataType, PrimitiveType, StructField, StructType};
+use delta_kernel::schema::{DataType, MetadataValue, PrimitiveType, StructField, StructType};
 use delta_kernel::table_features::ColumnMappingMode;
 
 use crate::error::{DeltaError, Result};
@@ -81,7 +83,10 @@ pub struct ColumnFilter {
 ///
 /// So is one on a `float` or a `decimal` column: the log gives their bounds as
 /// JSON numbers, which are the column's values only if the table's writer
-/// printed every digit. The footers of the files hold the values themselves.
+/// printed every digit. So is one on a column whose type was widened, unless
+/// from one integer type to another: a file written before logged its bounds
+/// at the type the column had, and a `float`'s `0.1` is below the `double`
+/// its rows widen to. The footers of the files hold the values themselves.
 pub(crate) fn to_predicate(schema: &StructType, filters: &[ColumnFilter]) -> Option<PredicateRef> {
     let parts: Vec<Predicate> = filters.iter().filter_map(|f| one(schema, f)).collect();
     match parts.len() {
@@ -127,6 +132,9 @@ fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
     ) {
         return None;
     }
+    if !logged_at_its_type(field) {
+        return None;
+    }
     let column = || Expression::column([field.name().as_str()]);
     let mut literals = values.into_iter().map(Expression::literal);
     Some(match op {
@@ -138,6 +146,24 @@ fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
         FilterOp::Gt => Predicate::gt(column(), literals.next()?),
         FilterOp::GtEq => Predicate::ge(column(), literals.next()?),
     })
+}
+
+/// Whether every file logged `field`'s bounds as values of the type it has
+/// now: it was never widened, or only between integer types.
+fn logged_at_its_type(field: &StructField) -> bool {
+    let integer = |change: &serde_json::Value, end: &str| {
+        matches!(
+            change.get(end).and_then(serde_json::Value::as_str),
+            Some("byte" | "short" | "integer" | "long")
+        )
+    };
+    match field.metadata.get("delta.typeChanges") {
+        None => true,
+        Some(MetadataValue::Other(serde_json::Value::Array(changes))) => changes
+            .iter()
+            .all(|change| integer(change, "fromType") && integer(change, "toType")),
+        Some(_) => false,
+    }
 }
 
 /// The filters against columns as data files name them, for pruning inside a
@@ -215,6 +241,11 @@ fn term_mask(
     literals: &[ArrayRef],
 ) -> std::result::Result<BooleanArray, ArrowError> {
     let test = |literal: &ArrayRef| {
+        if let Some(mask) = float_mask::<Float32Type>(column, op, literal)
+            .or_else(|| float_mask::<Float64Type>(column, op, literal))
+        {
+            return Ok(mask);
+        }
         let literal = ArrowScalar::new(literal.clone());
         match op {
             FilterOp::Eq | FilterOp::In => cmp::eq(column, &literal),
@@ -230,6 +261,30 @@ fn term_mask(
         .next()
         .ok_or_else(|| ArrowError::ComputeError("filter without a value".into()))??;
     masks.try_fold(first, |any, next| or(&any, &next?))
+}
+
+/// A floating-point column against `literal` by value, as a footer's bounds
+/// are compared. Arrow's kernels order floats totally, -0.0 below 0.0 and a
+/// NaN above every number, so a row group its bounds ruled out would have held
+/// rows they pass.
+fn float_mask<T>(column: &ArrayRef, op: FilterOp, literal: &ArrayRef) -> Option<BooleanArray>
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialOrd,
+{
+    let column: &PrimitiveArray<T> = column.as_primitive_opt()?;
+    let literal = literal.as_primitive_opt::<T>()?.value(0);
+    let passes: fn(&T::Native, &T::Native) -> bool = match op {
+        FilterOp::Eq | FilterOp::In => |cell, literal| cell == literal,
+        FilterOp::NotEq => |cell, literal| cell != literal,
+        FilterOp::Lt => |cell, literal| cell < literal,
+        FilterOp::LtEq => |cell, literal| cell <= literal,
+        FilterOp::Gt => |cell, literal| cell > literal,
+        FilterOp::GtEq => |cell, literal| cell >= literal,
+    };
+    Some(BooleanArray::from_unary(column, |cell| {
+        passes(&cell, &literal)
+    }))
 }
 
 /// `value` as a one-element array of exactly `data_type`, or `None` where the

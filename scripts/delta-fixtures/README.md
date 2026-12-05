@@ -16,7 +16,8 @@ uv run --locked --python 3.12 scripts/delta-fixtures/fixture.py /tmp/delta-basic
 uv run --locked --python 3.12 scripts/delta-fixtures/spark_fixture.py /tmp/delta-spark-001
 ```
 
-- `fixture.py` (delta-rs): `dim_store`; `flags` (a nullable boolean); and
+- `fixture.py` (delta-rs): `dim_store`; `flags` (a nullable boolean);
+  `float_text` (floats whose printed form is not their value); and
   `fact_order` — five versions covering initial rows, an append, an update, a
   delete and an added nullable column, with nullable amounts, a null partition
   value, and a checkpoint on the latest version.

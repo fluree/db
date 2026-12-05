@@ -3630,7 +3630,10 @@ fn push_scalar_eq_filter(
             column: col.to_string(),
             op: crate::r2rml::ScanCmpOp::Eq,
             value: v,
-            datatype: object_map_datatype(&pom.object_map).map(str::to_string),
+            // A constant object is matched by its term's text
+            // (`rdf_term_eq_object_constant_cached`), not as a value of the
+            // datatype.
+            datatype: None,
         });
     }
 }
