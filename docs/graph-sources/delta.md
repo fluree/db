@@ -453,6 +453,20 @@ index) is read once and kept — up to `FLUREE_DELTA_FOOTER_CACHE_MB` across all
 tables (default 128, `0` keeps none). A repeat query fetches only the pages it
 needs.
 
+**Data files.** A data file never changes either, so the column data a query
+reads from a table in object storage is kept on the server's local disk and
+read from there afterwards: a repeat query, or another query over the same
+columns, fetches no data. What is kept is the column chunk (one column of one
+row group), so a query over five columns of a wide table keeps those five and
+no more. A chunk is kept when a query reads at least half of it; a query whose
+filter narrows a chunk to a few pages fetches those pages and keeps nothing. Entries
+share the server's on-disk cache and its one size limit
+([`--disk-cache-max-mb`](../operations/configuration.md), `0` turns it off)
+with index data and Iceberg data files, and are evicted oldest first when it
+fills. An entry is read only by the graph source that fetched it, under the
+credentials it was fetched with. Tables on the local filesystem are read in
+place.
+
 **The transaction log.** Every query that does not pin a version checks the
 table's log for new commits, so it always reads the table's current version.
 It does not read the log again from the start: the server remembers the last

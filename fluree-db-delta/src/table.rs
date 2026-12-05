@@ -28,11 +28,13 @@ use delta_kernel::{Engine as _, EngineData, FileMeta, Predicate, PredicateRef, S
 use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use delta_kernel_default_engine::executor::TaskExecutor as _;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use fluree_db_core::disk_cache::DiskArtifactCache;
 use fluree_db_tabular::{BatchSchema, ColumnBatch};
 use futures::{Stream, StreamExt as _};
 use url::Url;
 
 use crate::bridge::BatchBridge;
+use crate::chunk_cache::{ChunkCache, DataBytesRead};
 use crate::config::{DeltaIoConfig, UnityConfig};
 use crate::error::{DeltaError, Result};
 use crate::filter::{ColumnFilter, RowFilter};
@@ -105,6 +107,8 @@ pub struct DeltaTable {
     url: Url,
     engine: Arc<Engine>,
     store: Arc<dyn ObjectStore>,
+    /// Where data-file column chunks are kept on local disk, if anywhere.
+    chunks: Option<Arc<ChunkCache>>,
     executor: Arc<TokioMultiThreadExecutor>,
     known: Arc<Mutex<Known>>,
     /// Held across a first resolution, so concurrent first queries replay the
@@ -263,10 +267,41 @@ impl DeltaTable {
                     .build(),
             ),
             store,
+            chunks: None,
             executor,
             known: Arc::default(),
             cold: Arc::default(),
         })
+    }
+
+    /// Keep the column chunks this table's scans read in `cache`, the
+    /// instance's shared on-disk cache, and read them from there afterwards.
+    /// A table on the local filesystem is left as it is: its files are
+    /// already local.
+    ///
+    /// `identity` describes the identity the table is read with, and anything
+    /// else that decides which object a path names (an endpoint override):
+    /// the stored `io` and catalog config and the instance's identity
+    /// context. Entries are named for it, so two handles share them only when
+    /// their descriptions are equal. It is hashed, never stored.
+    #[must_use]
+    pub fn with_disk_cache(mut self, cache: Arc<DiskArtifactCache>, identity: &str) -> Self {
+        if self.url.scheme() != "file" && cache.budget_bytes() > 0 {
+            self.chunks = Some(Arc::new(ChunkCache::new(cache, identity, &self.url)));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_chunks(mut self, chunks: Arc<ChunkCache>) -> Self {
+        self.chunks = Some(chunks);
+        self
+    }
+
+    /// The data-file bytes this handle has read, when it reads through a disk
+    /// cache ([`Self::with_disk_cache`]).
+    pub fn data_bytes_read(&self) -> Option<DataBytesRead> {
+        self.chunks.as_deref().map(ChunkCache::bytes_read)
     }
 
     pub fn name(&self) -> &str {
@@ -1011,16 +1046,18 @@ impl DeltaSnapshot {
             terms.to_vec()
         };
         let (store, schema) = (self.table.store.clone(), scan.physical_schema().clone());
+        let chunks = self.table.chunks.clone();
         let (decoded, mut batches) = tokio::sync::mpsc::channel(2);
         self.table.executor.spawn(async move {
-            let mut stream =
-                match crate::datafile::open(store, meta, schema, &terms, BATCH_ROWS).await {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        let _ = decoded.send(Err(e)).await;
-                        return;
-                    }
-                };
+            let opened =
+                crate::datafile::open(store, chunks, meta, schema, &terms, BATCH_ROWS).await;
+            let mut stream = match opened {
+                Ok(stream) => stream,
+                Err(e) => {
+                    let _ = decoded.send(Err(e)).await;
+                    return;
+                }
+            };
             while let Some(batch) = stream.next().await {
                 if decoded.send(batch).await.is_err() {
                     return;

@@ -27,6 +27,7 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use lru::LruCache;
 
+use crate::chunk_cache::{ChunkCache, DataFileReader};
 use crate::prune::Term;
 
 /// Fetched with the footer in one request; usually covers the page index too.
@@ -107,9 +108,11 @@ async fn footer(
 
 /// Stream `file`'s rows in `physical_schema`'s shape. `terms` may leave out
 /// rows no filter can pass; pass none for a file whose rows are addressed by
-/// position (a deletion vector).
+/// position (a deletion vector). With a `cache`, column chunks are read from
+/// and kept on local disk.
 pub(crate) async fn open(
     store: Arc<DynObjectStore>,
+    cache: Option<Arc<ChunkCache>>,
     file: FileMeta,
     physical_schema: SchemaRef,
     terms: &[Term],
@@ -123,10 +126,17 @@ pub(crate) async fn open(
         0 => store.head(&path).await?.size,
         size => size,
     };
-    let mut reader = ParquetObjectReader::new(store, path)
+    let mut reader = ParquetObjectReader::new(store, path.clone())
         .with_file_size(size)
         .with_footer_size_hint(FOOTER_HINT_BYTES);
     let metadata = footer(&mut reader, &location, size).await?;
+    let reader = DataFileReader::new(
+        reader,
+        cache.as_ref(),
+        path.as_ref(),
+        size,
+        metadata.metadata(),
+    );
     let (ordering, mask) = parquet_read_plan(&physical_schema, &metadata)?;
     let plan = crate::prune::plan(metadata.metadata(), terms);
 

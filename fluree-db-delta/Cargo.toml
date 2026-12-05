@@ -8,6 +8,8 @@ description = "Delta Lake table reader for Fluree DB graph sources (Delta Kernel
 
 [dependencies]
 fluree-db-tabular = { path = "../fluree-db-tabular" }
+# The instance's shared on-disk cache, where data-file column chunks are kept.
+fluree-db-core = { path = "../fluree-db-core", features = ["native"] }
 # `MappingSource` / `ConfigValue` are shared with the Iceberg and SQL graph
 # sources. The base crate (no `aws` feature) is HTTP + serde only.
 fluree-db-iceberg = { path = "../fluree-db-iceberg", default-features = false }

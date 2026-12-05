@@ -603,6 +603,8 @@ impl R2rmlCache {
     /// The config's secrets are resolved before the lookup, on every call: a
     /// caller whose resolver cannot resolve them does not reach a handle
     /// another caller opened with them.
+    ///
+    /// The handle keeps the column chunks its scans read in `disk_cache`.
     #[cfg(feature = "delta")]
     pub(crate) async fn delta_table(
         &self,
@@ -611,6 +613,7 @@ impl R2rmlCache {
         placement: &fluree_db_delta::Placement,
         config: &fluree_db_delta::DeltaGsConfig,
         identity: &fluree_db_iceberg::IdentityContext,
+        disk_cache: &Arc<fluree_db_iceberg::DiskArtifactCache>,
     ) -> fluree_db_delta::Result<fluree_db_delta::DeltaTable> {
         use fluree_db_delta::{DeltaTable, Placement};
         let resolver = identity.secret_resolver.as_ref();
@@ -636,6 +639,9 @@ impl R2rmlCache {
                 )))
             }
         };
+        // Entries are named for the handle's own key: a handle is the unit
+        // sources do not share, so neither are the bytes it read.
+        let table = table.with_disk_cache(disk_cache.clone(), &key);
         self.delta_tables.insert(key, table.clone());
         Ok(table)
     }
@@ -1203,6 +1209,27 @@ mod delta_key_tests {
         assert_ne!(a, key(&resolving(None, false)));
     }
 
+    /// A table in object storage reads its data files through the disk cache
+    /// it was opened with.
+    #[tokio::test]
+    async fn a_remote_tables_handle_reads_through_the_disk_cache() {
+        let (orders, config) = azure_source();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = fluree_db_iceberg::DiskArtifactCache::for_dir(dir.path());
+        let table = super::R2rmlCache::new(4, 4)
+            .delta_table(
+                "gs:a",
+                "orders",
+                &orders,
+                &config,
+                &resolving(None, false),
+                &disk,
+            )
+            .await
+            .expect("an Azure store is built without a request");
+        assert!(table.data_bytes_read().is_some());
+    }
+
     /// A cached handle is never a way around the resolver: a caller whose
     /// resolver refuses the source's secret gets that refusal, not the handle
     /// a caller that could resolve it opened, even under one key.
@@ -1210,6 +1237,8 @@ mod delta_key_tests {
     async fn a_caller_that_cannot_resolve_the_secrets_is_not_served_the_handle() {
         let (orders, config) = azure_source();
         let cache = super::R2rmlCache::new(4, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = fluree_db_iceberg::DiskArtifactCache::for_dir(dir.path());
         let (allowed, refused) = (resolving(None, false), resolving(None, true));
         assert_eq!(
             delta_table_key("gs:a", &orders, &config, &allowed),
@@ -1217,18 +1246,18 @@ mod delta_key_tests {
             "the two callers share a key, so only the resolver can tell them apart"
         );
         cache
-            .delta_table("gs:a", "orders", &orders, &config, &allowed)
+            .delta_table("gs:a", "orders", &orders, &config, &allowed, &disk)
             .await
             .expect("an Azure store is built without a request");
         match cache
-            .delta_table("gs:a", "orders", &orders, &config, &refused)
+            .delta_table("gs:a", "orders", &orders, &config, &refused, &disk)
             .await
         {
             Ok(_) => panic!("served a handle opened with a secret this caller cannot resolve"),
             Err(error) => assert!(error.to_string().contains("denied"), "{error}"),
         }
         assert!(cache
-            .delta_table("gs:a", "orders", &orders, &config, &allowed)
+            .delta_table("gs:a", "orders", &orders, &config, &allowed, &disk)
             .await
             .is_ok());
     }

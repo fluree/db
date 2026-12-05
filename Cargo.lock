@@ -3806,6 +3806,7 @@ dependencies = [
  "bytes",
  "delta_kernel",
  "delta_kernel_default_engine",
+ "fluree-db-core",
  "fluree-db-iceberg",
  "fluree-db-tabular",
  "futures",

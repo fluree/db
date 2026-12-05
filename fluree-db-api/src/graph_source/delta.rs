@@ -571,6 +571,7 @@ impl DeltaSource {
                 &placement,
                 &self.config,
                 fluree.identity_context(),
+                &fluree_db_iceberg::DiskArtifactCache::for_dir(&fluree.binary_store_cache_dir()),
             )
             .await
             .map_err(|e| self.query_error(table_name, e))?;
@@ -969,6 +970,7 @@ mod tests {
                 &Placement::Unity("main.sales.orders".to_string()),
                 &config,
                 fluree.identity_context(),
+                &fluree_db_iceberg::DiskArtifactCache::for_dir(&fluree.binary_store_cache_dir()),
             )
             .await;
         let error = match opened {
@@ -1031,6 +1033,9 @@ mod tests {
                     &Placement::Path(location.to_string()),
                     &config,
                     fluree.identity_context(),
+                    &fluree_db_iceberg::DiskArtifactCache::for_dir(
+                        &fluree.binary_store_cache_dir(),
+                    ),
                 )
                 .await
             {

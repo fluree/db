@@ -41,6 +41,15 @@ fn open(table: &str) -> DeltaTable {
     .expect("open table")
 }
 
+/// A local table's files are already on local disk.
+#[test]
+fn a_local_table_keeps_nothing_in_the_disk_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = fluree_db_core::disk_cache::DiskArtifactCache::for_dir(dir.path());
+    let table = open("types").with_disk_cache(cache, "the host");
+    assert!(table.data_bytes_read().is_none());
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Cell {
     Null,

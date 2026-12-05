@@ -9,6 +9,7 @@
 mod azure_cert;
 pub mod bridge;
 pub mod catalog;
+mod chunk_cache;
 pub mod config;
 mod datafile;
 pub mod error;
@@ -25,6 +26,7 @@ pub use catalog::{
     browse_unity, describe_unity_table, describe_unity_tables, BrowseDepth, DeclaredForeignKey,
     DescribedColumn, ListedTable, TableDescription, UnityListing,
 };
+pub use chunk_cache::DataBytesRead;
 pub use config::{
     table_folders, table_name_of, AzureAuth, DeltaGsConfig, DeltaIoConfig, Placement, UnityConfig,
 };
