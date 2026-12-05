@@ -186,6 +186,22 @@ pub(crate) fn open(
     Ok((url, Arc::new(store)))
 }
 
+/// Where the host's environment says the store `url` names is: the settings
+/// the S3 client takes from it that point a bucket's name at another service.
+/// Empty for any other store, whose client reads none.
+pub(crate) fn ambient_endpoint(url: &Url) -> String {
+    if !matches!(url.scheme(), "s3" | "s3a") {
+        return String::new();
+    }
+    let mut settings: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| name.starts_with("AWS_ENDPOINT"))
+        .map(|(name, value)| format!("{name}={}", value.to_string_lossy()))
+        .collect();
+    settings.sort();
+    settings.join("\n")
+}
+
 /// The host's ambient AWS identity may read the bucket `url` names: the `aws`
 /// kind is allowed and, under a bucket allowlist, the bucket is on it and no
 /// endpoint override can redirect the read to another bucket.

@@ -289,7 +289,12 @@ impl DeltaTable {
     #[must_use]
     pub fn with_disk_cache(mut self, cache: Arc<DiskArtifactCache>, identity: &str) -> Self {
         if self.url.scheme() != "file" && cache.budget_bytes() > 0 {
-            self.chunks = Some(Arc::new(ChunkCache::new(cache, identity, &self.url)));
+            self.chunks = Some(Arc::new(ChunkCache::new(
+                cache,
+                identity,
+                &self.url,
+                &crate::store::ambient_endpoint(&self.url),
+            )));
         }
         self
     }

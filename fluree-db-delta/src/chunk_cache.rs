@@ -63,10 +63,16 @@ impl ChunkCache {
     /// `identity` describes who reads the table (see
     /// [`crate::DeltaTable::with_disk_cache`]); `table` is the table's
     /// directory, whose scheme and authority name the store every data file is
-    /// read from.
-    pub(crate) fn new(disk: Arc<DiskArtifactCache>, identity: &str, table: &Url) -> Self {
+    /// read from, at `endpoint` when the host's environment says where that
+    /// store is.
+    pub(crate) fn new(
+        disk: Arc<DiskArtifactCache>,
+        identity: &str,
+        table: &Url,
+        endpoint: &str,
+    ) -> Self {
         let mut named = Sha256::new();
-        for part in [identity, &table[..url::Position::BeforePath]] {
+        for part in [identity, &table[..url::Position::BeforePath], endpoint] {
             named.update((part.len() as u64).to_le_bytes());
             named.update(part.as_bytes());
         }
@@ -200,12 +206,14 @@ struct Fetch {
 }
 
 /// Decide the fetch for the ranges of a request no entry served (`missing`,
-/// indexes into `ranges`). `homes` is each range's enclosing chunk.
+/// indexes into `ranges`). `homes` is each range's enclosing chunk, and
+/// `largest` the most bytes one entry may hold.
 fn plan_fetch(
     chunks: &[Range<u64>],
     ranges: &[Range<u64>],
     homes: &[Option<usize>],
     missing: &[usize],
+    largest: u64,
 ) -> Fetch {
     let mut asked = std::collections::BTreeMap::<usize, u64>::new();
     for &index in missing {
@@ -217,7 +225,7 @@ fn plan_fetch(
         .into_iter()
         .filter(|(chunk, asked)| {
             let len = chunks[*chunk].end - chunks[*chunk].start;
-            asked.saturating_mul(100) >= len.saturating_mul(KEPT_SHARE_PERCENT)
+            len <= largest && asked.saturating_mul(100) >= len.saturating_mul(KEPT_SHARE_PERCENT)
         })
         .map(|(chunk, _)| chunk)
         .collect();
@@ -262,7 +270,13 @@ impl DataFileReader {
         if missing.is_empty() {
             return Ok(read.into_iter().flatten().collect());
         }
-        let plan = plan_fetch(&file.chunks, &ranges, &homes, &missing);
+        let plan = plan_fetch(
+            &file.chunks,
+            &ranges,
+            &homes,
+            &missing,
+            file.cache.disk.budget_bytes(),
+        );
         let wanted: Vec<Range<u64>> = plan
             .kept
             .iter()
@@ -368,16 +382,24 @@ mod tests {
         let ranges = [0..100, 100..180, 300..310, 2000..2010];
         let homes = [Some(0), Some(1), Some(2), None];
         assert_eq!(
-            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3]),
+            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], u64::MAX),
             Fetch {
                 kept: vec![0],
                 direct: vec![1, 2, 3],
             }
         );
+        // A chunk larger than an entry may be is fetched as asked.
+        assert_eq!(
+            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], 99),
+            Fetch {
+                kept: vec![],
+                direct: vec![0, 1, 2, 3],
+            }
+        );
         // Several pages of one chunk count together.
         let ranges = [100..150, 200..260];
         assert_eq!(
-            plan_fetch(&chunks, &ranges, &[Some(1), Some(1)], &[0, 1]),
+            plan_fetch(&chunks, &ranges, &[Some(1), Some(1)], &[0, 1], 200),
             Fetch {
                 kept: vec![1],
                 direct: vec![],
@@ -448,7 +470,12 @@ mod tests {
     async fn a_chunk_read_broadly_is_kept_and_a_page_of_one_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let source = source_with_file().await;
-        let cache = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &table_url("lake")));
+        let cache = Arc::new(ChunkCache::new(
+            disk(&dir),
+            "reader-a",
+            &table_url("lake"),
+            "",
+        ));
         let mut reader = reader(&source, &cache);
 
         // All of the first chunk, two pages making 60% of the second, one
@@ -483,19 +510,38 @@ mod tests {
     async fn an_entry_serves_only_the_identity_and_store_that_read_it() {
         let dir = tempfile::tempdir().unwrap();
         let source = source_with_file().await;
-        let cache = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &table_url("lake")));
+        let cache = Arc::new(ChunkCache::new(
+            disk(&dir),
+            "reader-a",
+            &table_url("lake"),
+            "",
+        ));
         read(&mut reader(&source, &cache), &one(0..100)).await;
         assert_eq!(entries(&dir).len(), 1);
 
         source.shut();
-        let same = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &table_url("lake")));
+        let same = Arc::new(ChunkCache::new(
+            disk(&dir),
+            "reader-a",
+            &table_url("lake"),
+            "",
+        ));
         read(&mut reader(&source, &same), &one(0..100)).await;
-        for (identity, bucket) in [("reader-b", "lake"), ("reader-a", "other-lake")] {
-            let other = Arc::new(ChunkCache::new(disk(&dir), identity, &table_url(bucket)));
+        for (identity, bucket, endpoint) in [
+            ("reader-b", "lake", ""),
+            ("reader-a", "other-lake", ""),
+            ("reader-a", "lake", "AWS_ENDPOINT_URL=http://elsewhere:9000"),
+        ] {
+            let other = Arc::new(ChunkCache::new(
+                disk(&dir),
+                identity,
+                &table_url(bucket),
+                endpoint,
+            ));
             let refused = reader(&source, &other).get_byte_ranges(one(0..100)).await;
             assert!(
                 refused.is_err(),
-                "{identity} read {bucket} from another's entry"
+                "{identity} read {bucket} at '{endpoint}' from another's entry"
             );
         }
     }
@@ -504,7 +550,12 @@ mod tests {
     async fn an_entry_of_the_wrong_length_is_not_served() {
         let dir = tempfile::tempdir().unwrap();
         let source = source_with_file().await;
-        let cache = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &table_url("lake")));
+        let cache = Arc::new(ChunkCache::new(
+            disk(&dir),
+            "reader-a",
+            &table_url("lake"),
+            "",
+        ));
         let mut reader = reader(&source, &cache);
         read(&mut reader, &one(0..100)).await;
 
@@ -533,7 +584,7 @@ mod tests {
         let url = Url::from_directory_path(fixture.canonicalize().unwrap()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let source = Source::over(LocalFileSystem::new());
-        let cache = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &url));
+        let cache = Arc::new(ChunkCache::new(disk(&dir), "reader-a", &url, ""));
         let store: Arc<dyn ObjectStore> = source.clone();
         let table = DeltaTable::over("deletion_vectors", (url, store))
             .unwrap()

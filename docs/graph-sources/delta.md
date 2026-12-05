@@ -535,7 +535,13 @@ read the old values, new versions do not resurrect them.
 - A version whose log still replays but whose **data files were removed** (by
   `VACUUM`) resolves, and then fails when the scan reaches the missing file.
   Log retention and data-file retention are separate settings on a Delta
-  table; history is readable only as far back as both reach.
+  table; history is readable only as far back as both reach. A scan reaches
+  storage only for what the server's on-disk cache does not hold, so for a
+  while after a `VACUUM` a query over columns read before it can still answer
+  for the removed version, correctly, while one over other columns of the
+  same files fails. The cache is not a retention guarantee in either
+  direction: entries are evicted by size, and a removed file's entries are
+  not purged when the table drops it.
 
 `@t:` and `@commit:` name Fluree ledger states and are rejected. Naming one
 source at two different states in one query is rejected, as for
