@@ -2403,7 +2403,9 @@ mod tests {
             (Some(80), vec![(4, 500), (5, 600)]),
             (Some(90), vec![(6, 95)]),
         ]);
-        let table = local(&dir).with_scan_workers(2);
+        // One worker: a second may open a file before the first has read
+        // the rows that rule it out, and pass its rows on.
+        let table = local(&dir).with_scan_workers(1);
         let snapshot = table.snapshot(VersionSelector::Latest).await.unwrap();
         let columns = ["id".to_string(), "score".to_string()];
         let read = |k, ascending| {
