@@ -21,6 +21,7 @@ mod store;
 pub mod table;
 #[cfg(test)]
 mod test_store;
+mod top;
 mod unity;
 
 pub use azure_cert::check_client_certificate_pem;
@@ -40,3 +41,4 @@ pub use table::{
     DeltaBatchStream, DeltaChanges, DeltaSnapshot, DeltaTable, LoggedRows, VersionSelector,
     CHANGE_TYPE_COLUMN, COMMIT_VERSION_COLUMN,
 };
+pub use top::TopK;

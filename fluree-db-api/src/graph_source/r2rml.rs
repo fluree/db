@@ -5202,8 +5202,9 @@ impl FlureeR2rmlProvider<'_> {
                 .scan(&self.session, &mapping, table_name, projection, filters)
                 .await;
         }
-        // `filters` are applied where the reader can state them exactly and
-        // `topk` is ignored; the operator above enforces both.
+        // `filters` are applied where the reader can state them exactly, and
+        // `topk` narrows the read where the table's statistics order the
+        // column; the operator above enforces both. `order` is kept.
         #[cfg(feature = "delta")]
         if let Some(delta) = self.delta_source(graph_source_id).await? {
             return delta
@@ -5213,6 +5214,8 @@ impl FlureeR2rmlProvider<'_> {
                     table_name,
                     projection,
                     filters,
+                    topk,
+                    order,
                     self.source_time(graph_source_id),
                 )
                 .await;

@@ -172,6 +172,13 @@ pub struct ScanTopK {
     /// does, and an `xsd:integer` over a string column's `"9"` bound sits above
     /// its `"100"`.
     pub order: TermOrder,
+    /// The `rr:datatype` the mapping gives the column's terms, if it names
+    /// one. Two cells can be one term under it (integers past 2^24 as
+    /// `xsd:float`), and they then tie in the engine's sort where they do not
+    /// in the column: a provider that leaves out rows by comparing cells must
+    /// do so only where the datatype keeps the column's distinct values
+    /// distinct.
+    pub datatype: Option<String>,
     /// The columns a row must hold non-null to yield a solution (the
     /// subject's, and each same-subject star member's). A row with a NULL in
     /// one is dropped after the scan, so the bound counts only rows non-null

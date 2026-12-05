@@ -380,11 +380,30 @@ so a commit landing mid-query cannot split the result across two versions. Two
 tables of one source are each consistent, but are not a cross-table snapshot —
 Delta has no such thing.
 
-A query with no `ORDER BY` has no defined row order, and over a Delta source its
-rows arrive as the data files are read, so the order can differ from one run to
-the next even under a `LIMIT` or `OFFSET`. To page a Delta source, order by a
-unique key (`ORDER BY ?id`). (Iceberg sources keep a fixed order under a slice;
-see [Row order and paging](iceberg.md#row-order-and-paging).)
+### Row order and paging
+
+A query with no `ORDER BY` has no defined row order; SPARQL leaves it open. Over
+a Delta source:
+
+- A query with a `LIMIT` or `OFFSET` anywhere in it, sub-queries included, reads
+  the table in a fixed order: data files smallest first (by path among files of
+  one size), and each file's row groups and rows as the file holds them. Run
+  again over the same version, it returns the same rows in the same order, so
+  pages fetched with `LIMIT n OFFSET k×n` partition the answer: no row is
+  skipped or repeated. It starts with one row group and reads further ahead as
+  the rows are taken, so a small `LIMIT` is answered from the first row group
+  or two.
+- A query with no `LIMIT` or `OFFSET` streams rows as the reads finish, so its
+  row order can differ from one run to the next. The rows are the same.
+- The fixed order has a cost where the whole table is read before the `LIMIT`
+  applies, as in a grouped query: reads still run side by side, but a row
+  group read ahead of its turn is held until the rows before it have been
+  taken, and at most 256 MiB of decoded rows are held so. Past that, the reads
+  behind wait.
+- Pages hold together only while the version does: a commit between two page
+  requests changes the files, and with them the order. For paging that must
+  survive table changes, order by a unique key (`ORDER BY ?id`), or pin the
+  version ([Time travel](#time-travel)).
 
 ## Performance
 
@@ -431,6 +450,43 @@ other expression are evaluated by the query engine over the decoded rows.
 An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
 without `GROUP BY`) pushes its filter the same way. An aggregate that joins
 tables filters the table it aggregates over after reading it.
+
+**`ORDER BY … LIMIT`.** A query that orders one table's rows by a mapped
+column and keeps the first few does not read the whole table. The scan takes
+the data files in the order of the minimum and maximum each file's log entry
+records for the column, and the row groups of a file in the order of their
+footer statistics; it reads the most promising first and stops when nothing
+left unread can hold a row better than those it has. The engine still sorts
+what the scan returns, so a second sort key and ties are exact. Rows that tie
+on every sort key stay in the order the scan returns them, which is the same
+on every run over one version, so they page the same way each time. How much is
+skipped depends on the layout: a table written in the column's order (events
+by time, say) is answered from a row group or two, and one whose values are
+spread across every file is read whole.
+
+It applies when the map has an `f:key`, the query places no filter or
+constant on the table and joins it to no other, and the first sort key is a
+column mapped with a datatype that keeps its values apart and in their order:
+a 64-bit integer column as `xsd:integer`, `xsd:long` or `xsd:decimal` (a
+32-bit one also as `xsd:int`), a decimal column as `xsd:decimal`, a date as
+`xsd:date`, a timestamp as `xsd:dateTime`, a string as a string. Anything else
+is sorted by the engine after a full read: a `float` or `double` column, an
+integer or decimal column mapped as `xsd:double` or `xsd:float` (two values
+can then round to one number, and the next sort key decides between them), an
+integer column mapped as a narrower or sign-restricted type such as
+`xsd:short` or `xsd:nonNegativeInteger` (a value outside the type's range is
+not a number to the engine), and an integer column mapped with no datatype
+(its values sort as text). Ascending order also needs the column to hold no
+null, since an unbound value sorts first: either the schema declares it `NOT
+NULL` or every file's logged null count for it is zero. Where the log records
+no statistics for the column (collection turned off, a column past the
+table's `delta.dataSkippingNumIndexedCols`, or a decimal), every file's
+footer is read to order its row groups. The footers a scan holds open while
+it orders row groups stay within `FLUREE_DELTA_FOOTER_CACHE_MB`, whatever the
+log records: past it the files already open are read or ruled out before more
+are opened. A timestamp stored in the legacy
+96-bit form has no footer statistics, so the scan skips whole files by the
+log's but not row groups within one.
 
 **Info.** A Delta source's `info` has the shape an Iceberg source's has: its
 classes and properties come from the mapping, and `source.table-row-counts`
@@ -617,7 +673,8 @@ back.
   not addressable: storage hosts are the public cloud's, and a service
   principal signs in, with a secret or a certificate, at the public cloud's
   Entra (`login.microsoftonline.com`).
-- **`ORDER BY … LIMIT`** is not pushed down; see [Performance](#performance).
+- **`ORDER BY … LIMIT`** on a `float` or `double` column reads the whole
+  table; see [Performance](#performance).
 - **`fluree materialize`**, the bulk twin builder, reads Iceberg sources only.
   Materialization into a native ledger is [available](#materialization).
 - **Nested types** cannot be mapped.

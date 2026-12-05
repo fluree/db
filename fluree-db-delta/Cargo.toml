@@ -31,6 +31,7 @@ futures.workspace = true
 lru.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+chrono = { workspace = true }
 thiserror.workspace = true
 # The Unity Catalog client. `object_store`'s own reqwest is its private business.
 reqwest = { workspace = true, features = ["json"] }

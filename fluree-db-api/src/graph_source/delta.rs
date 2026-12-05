@@ -11,14 +11,16 @@ use std::sync::Arc;
 
 use fluree_db_delta::{
     ColumnFilter, DeltaError, DeltaGsConfig, DeltaIoConfig, DeltaSnapshot, DeltaTable, FilterOp,
-    FilterValue, Placement, UnityConfig,
+    FilterValue, Placement, TopK, UnityConfig,
 };
 use fluree_db_iceberg::config::MappingSource;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::error::{QueryError, Result as QueryResult};
 use fluree_db_query::r2rml::{
-    ColumnBatchStream, ScanCmpOp, ScanFilter, ScanValue, SourceTime, TableWatermark,
+    ColumnBatchStream, ScanCmpOp, ScanFilter, ScanOrder, ScanTopK, ScanValue, SourceTime,
+    TableWatermark, TermOrder,
 };
+use fluree_db_tabular::FieldType;
 use futures::StreamExt;
 use tracing::{info, warn};
 
@@ -644,7 +646,7 @@ impl DeltaSource {
                 to_sequence: None,
                 change_feed: false,
                 stopped_at: None,
-                stream: self.stream(&snapshot, table_name, projection, &[])?,
+                stream: self.stream(&snapshot, table_name, projection, &[], ScanOrder::Any)?,
             })
         };
         let Some(from) = from else {
@@ -712,7 +714,7 @@ impl DeltaSource {
     ) -> QueryResult<ColumnBatchStream> {
         let pin = Some(SourceTime::SnapshotId(version));
         let (_, _, snapshot) = self.replay(fluree, table_name, pin).await?;
-        self.stream(&snapshot, table_name, &[], filters)
+        self.stream(&snapshot, table_name, &[], filters, ScanOrder::Any)
     }
 
     /// The pinned version's row count from the log, when it provably equals a
@@ -732,6 +734,7 @@ impl DeltaSource {
             .map_err(|e| self.query_error(table_name, e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn scan(
         &self,
         fluree: &crate::Fluree,
@@ -739,10 +742,30 @@ impl DeltaSource {
         table_name: &str,
         projection: &[String],
         filters: &[ScanFilter],
+        topk: Option<&ScanTopK>,
+        order: ScanOrder,
         pin: Option<SourceTime>,
     ) -> QueryResult<ColumnBatchStream> {
         let snapshot = self.snapshot(fluree, session, table_name, pin).await?;
-        self.stream(&snapshot, table_name, projection, filters)
+        match topk.and_then(|topk| best_rows(&snapshot, filters, topk)) {
+            Some(top) => {
+                info!(
+                    graph_source_id = %self.graph_source_id,
+                    table_name = %table_name,
+                    version = snapshot.version(),
+                    projection = ?projection,
+                    order_by = %top.column,
+                    ascending = top.ascending,
+                    k = top.k,
+                    "Starting Delta table scan for the best rows"
+                );
+                let stream = snapshot
+                    .scan_top_k(projection, &top)
+                    .map_err(|e| self.query_error(table_name, e))?;
+                Ok(self.query_stream(stream, table_name, snapshot.version()))
+            }
+            None => self.stream(&snapshot, table_name, projection, filters, order),
+        }
     }
 
     fn stream(
@@ -751,6 +774,7 @@ impl DeltaSource {
         table_name: &str,
         projection: &[String],
         filters: &[ScanFilter],
+        order: ScanOrder,
     ) -> QueryResult<ColumnBatchStream> {
         let filters: Vec<ColumnFilter> = filters.iter().filter_map(column_filter).collect();
         info!(
@@ -759,11 +783,14 @@ impl DeltaSource {
             version = snapshot.version(),
             projection = ?projection,
             filters = filters.len(),
+            ?order,
             "Starting Delta table scan"
         );
-        let stream = snapshot
-            .scan(projection, &filters)
-            .map_err(|e| self.query_error(table_name, e))?;
+        let stream = match order {
+            ScanOrder::Deterministic => snapshot.scan_in_order(projection, &filters),
+            ScanOrder::Any => snapshot.scan(projection, &filters),
+        }
+        .map_err(|e| self.query_error(table_name, e))?;
         Ok(self.query_stream(stream, table_name, snapshot.version()))
     }
 
@@ -794,6 +821,54 @@ impl DeltaSource {
 
     fn query_error(&self, table_name: &str, error: DeltaError) -> QueryError {
         delta_query_error(&self.graph_source_id, table_name, error)
+    }
+}
+
+/// What to ask the reader for when the engine keeps only the best `topk.k`
+/// rows, or `None` when a plain scan must serve it: a filter could drop a row
+/// the reader counted, or the column's values do not sort as its terms do.
+fn best_rows(snapshot: &DeltaSnapshot, filters: &[ScanFilter], topk: &ScanTopK) -> Option<TopK> {
+    if !filters.is_empty() {
+        return None;
+    }
+    let (_, field_type, _) = snapshot
+        .columns()
+        .into_iter()
+        .find(|(name, ..)| *name == topk.sort_column)?;
+    sorts_as_its_terms(field_type?, topk.order, topk.datatype.as_deref()).then(|| TopK {
+        column: topk.sort_column.clone(),
+        k: topk.k,
+        ascending: topk.ascending,
+        required: topk.required_columns.clone(),
+    })
+}
+
+/// Whether two values of a `field_type` column compare as the terms the
+/// mapping makes of them do, under the engine's `order` and the mapping's
+/// `datatype`: the same way, and equal only when the values are. The reader
+/// leaves out a row whose value is behind the k-th, which is wrong for a row
+/// whose term ties with it: two integers past 2^24 are one `xsd:float`, and
+/// the query's next sort key then decides between them.
+///
+/// An integer column sorts as its terms only under a datatype that holds its
+/// every value: one past the datatype's range (300 as `xsd:byte`) is not a
+/// number to the engine, and sorts apart from those that are.
+///
+/// A float's statistics do not place a NaN, and the reader keeps none for a
+/// boolean or a binary column.
+fn sorts_as_its_terms(field_type: FieldType, order: TermOrder, datatype: Option<&str>) -> bool {
+    use fluree_vocab::xsd;
+    match field_type {
+        FieldType::String => order == TermOrder::Lexical,
+        FieldType::Int32 => matches!(
+            datatype,
+            Some(xsd::INT | xsd::LONG | xsd::INTEGER | xsd::DECIMAL)
+        ),
+        FieldType::Int64 => matches!(datatype, Some(xsd::LONG | xsd::INTEGER | xsd::DECIMAL)),
+        FieldType::Decimal { .. } => datatype == Some(xsd::DECIMAL),
+        FieldType::Date => order == TermOrder::Date,
+        FieldType::Timestamp | FieldType::TimestampTz => order == TermOrder::Instant,
+        _ => false,
     }
 }
 

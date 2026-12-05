@@ -25,6 +25,8 @@ use delta_kernel::parquet::arrow::ProjectionMask;
 use delta_kernel::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use delta_kernel::schema::SchemaRef;
 use delta_kernel::{DeltaResult, FileMeta};
+use fluree_db_iceberg::TypedValue;
+use fluree_db_tabular::FieldType;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use lru::LruCache;
@@ -60,7 +62,7 @@ fn footers() -> &'static Mutex<Footers> {
 }
 
 /// `FLUREE_DELTA_FOOTER_CACHE_MB`; `0` keeps no footer.
-fn footer_budget() -> usize {
+pub(crate) fn footer_budget() -> usize {
     std::env::var("FLUREE_DELTA_FOOTER_CACHE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -212,6 +214,29 @@ fn row_groups(file: &ParquetMetaData, plan: Option<Plan>) -> Vec<RowGroup> {
 }
 
 impl DataFile {
+    /// The memory this file's footer takes.
+    pub(crate) fn footer_bytes(&self) -> usize {
+        self.metadata.metadata().memory_size()
+    }
+
+    /// The least (`least`) or greatest value `column` holds in `group`, by
+    /// the footer's statistics; see [`crate::prune::extreme`].
+    pub(crate) fn extreme(
+        &self,
+        group: &RowGroup,
+        column: &str,
+        as_type: FieldType,
+        least: bool,
+    ) -> Option<TypedValue> {
+        crate::prune::extreme(
+            self.metadata.metadata(),
+            group.ordinal,
+            column,
+            as_type,
+            least,
+        )
+    }
+
     /// Stream the rows of one of this file's row groups.
     pub(crate) fn read(
         self: Arc<Self>,

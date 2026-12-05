@@ -324,6 +324,13 @@ name = "it_delta_local_fs"
 path = "tests/it_delta_local_fs.rs"
 required-features = ["delta", "native"]
 
+# `ORDER BY … LIMIT` over a Delta source. Own binary: it reads the
+# process-wide count of decoded rows.
+[[test]]
+name = "it_delta_top_k"
+path = "tests/it_delta_top_k.rs"
+required-features = ["delta", "native"]
+
 # A Delta source against a native ledger holding the same triples.
 [[test]]
 name = "it_delta_differential"

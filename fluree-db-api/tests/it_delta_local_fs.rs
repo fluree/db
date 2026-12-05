@@ -1216,6 +1216,50 @@ async fn aggregates_apply_constraints_the_scan_does_not() {
     }
 }
 
+/// A query with no ORDER BY that takes a page returns the same page on every
+/// run, so pages neither repeat nor skip a row. `deletion_vectors` holds 4087
+/// live rows in two files of five row groups each, read several at a time.
+#[tokio::test]
+async fn an_unordered_page_is_the_same_on_every_run() {
+    let (fluree, alias) = source("delta-page").await;
+    let page = |slice: String| {
+        let fluree = fluree.clone();
+        let sparql = format!(
+            "SELECT ?v FROM <{alias}> WHERE {{ ?r <http://example.org/value> ?v }} {slice}"
+        );
+        async move {
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|row| row["v"]["value"].as_str().unwrap().parse::<i64>().unwrap())
+                .collect::<Vec<i64>>()
+        }
+    };
+    let first = page("LIMIT 50 OFFSET 1000".to_string()).await;
+    assert_eq!(first.len(), 50);
+    for _ in 0..20 {
+        assert_eq!(page("LIMIT 50 OFFSET 1000".to_string()).await, first);
+    }
+    let mut paged = Vec::new();
+    for offset in (0..4087).step_by(500) {
+        paged.extend(page(format!("LIMIT 500 OFFSET {offset}")).await);
+    }
+    paged.sort_unstable();
+    let deleted = [0, 1, 1023, 1024, 2047, 2048, 3071, 4094, 4095];
+    let live: Vec<i64> = (0..4096)
+        .filter(|id| !deleted.contains(id))
+        .map(|id| id * 10)
+        .collect();
+    assert_eq!(paged, live);
+}
+
 /// A mapped boolean column compares equal to a boolean literal. The `flags`
 /// fixture (delta-rs) holds ids 1..6 with shipped = T, T, F, T, null, F.
 #[tokio::test]

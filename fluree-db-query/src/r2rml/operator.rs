@@ -1400,6 +1400,10 @@ impl R2rmlScanOperator {
             k,
             ascending,
             order: term_order(&pom.object_map)?,
+            datatype: match &pom.object_map {
+                ObjectMap::Column { datatype, .. } => datatype.clone(),
+                _ => None,
+            },
             required_columns,
         })
     }

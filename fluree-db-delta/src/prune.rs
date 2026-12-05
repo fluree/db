@@ -16,6 +16,9 @@ use delta_kernel::parquet::file::page_index::column_index::ColumnIndexMetaData;
 use delta_kernel::parquet::file::statistics::Statistics;
 use delta_kernel::parquet::schema::types::ColumnDescriptor;
 
+use fluree_db_iceberg::TypedValue;
+use fluree_db_tabular::FieldType;
+
 use crate::filter::FilterOp;
 
 /// One pushed filter, against a column by the name it has inside data files.
@@ -69,6 +72,100 @@ pub(crate) fn plan(file: &ParquetMetaData, terms: &[Term]) -> Option<Plan> {
         return None;
     }
     Some(Plan { row_groups, rows })
+}
+
+/// The least (`least`) or greatest value of `column` in one row group, from
+/// its footer statistics, as the value a batch of `as_type` holds for the
+/// column. `None` when the statistics record none or the column is stored in
+/// a form not read here; a value given is a bound, and may be looser than the
+/// true extreme (writers truncate long strings).
+pub(crate) fn extreme(
+    file: &ParquetMetaData,
+    row_group: usize,
+    column: &str,
+    as_type: FieldType,
+    least: bool,
+) -> Option<TypedValue> {
+    let chunk = file.row_group(row_group).column(leaf(file, column)?);
+    let stats = chunk.statistics().filter(|s| !s.is_min_max_deprecated())?;
+    let logical = chunk.column_descr().logical_type_ref();
+    macro_rules! pick {
+        ($stats:expr) => {
+            if least {
+                $stats.min_opt()?
+            } else {
+                $stats.max_opt()?
+            }
+        };
+    }
+    let whole_number = matches!(logical, None | Some(LogicalType::Integer { .. }));
+    let micros = matches!(
+        logical,
+        Some(LogicalType::Timestamp {
+            unit: TimeUnit::MICROS,
+            ..
+        })
+    );
+    let decimal_of = |unscaled: i128, scale: i8| {
+        matches!(logical, Some(LogicalType::Decimal { scale: stored, .. }) if *stored == i32::from(scale))
+            .then_some(TypedValue::Decimal { unscaled, scale })
+    };
+    match (as_type, stats) {
+        (FieldType::Int32, Statistics::Int32(s)) if whole_number => {
+            Some(TypedValue::Int32(*pick!(s)))
+        }
+        // A column widened from `int` keeps its older files as they were.
+        (FieldType::Int64, Statistics::Int32(s)) if whole_number => {
+            Some(TypedValue::Int64((*pick!(s)).into()))
+        }
+        (FieldType::Int64, Statistics::Int64(s)) if whole_number => {
+            Some(TypedValue::Int64(*pick!(s)))
+        }
+        (FieldType::Date, Statistics::Int32(s)) if matches!(logical, Some(LogicalType::Date)) => {
+            Some(TypedValue::Date(*pick!(s)))
+        }
+        (FieldType::Timestamp, Statistics::Int64(s)) if micros => {
+            Some(TypedValue::Timestamp(*pick!(s)))
+        }
+        (FieldType::TimestampTz, Statistics::Int64(s)) if micros => {
+            Some(TypedValue::TimestampTz(*pick!(s)))
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::Int32(s)) => {
+            decimal_of((*pick!(s)).into(), scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::Int64(s)) => {
+            decimal_of((*pick!(s)).into(), scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::FixedLenByteArray(s)) => {
+            decimal_of(unscaled(pick!(s).data())?, scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::ByteArray(s)) => {
+            decimal_of(unscaled(pick!(s).data())?, scale)
+        }
+        (FieldType::String, Statistics::ByteArray(s))
+            if matches!(logical, Some(LogicalType::String)) =>
+        {
+            String::from_utf8(pick!(s).data().to_vec())
+                .ok()
+                .map(TypedValue::String)
+        }
+        _ => None,
+    }
+}
+
+/// A decimal's unscaled value from its big-endian two's-complement bytes.
+fn unscaled(bytes: &[u8]) -> Option<i128> {
+    let first = *bytes.first()?;
+    if bytes.len() > 16 {
+        return None;
+    }
+    let mut wide = if first & 0x80 == 0 {
+        [0u8; 16]
+    } else {
+        [0xff; 16]
+    };
+    wide[16 - bytes.len()..].copy_from_slice(bytes);
+    Some(i128::from_be_bytes(wide))
 }
 
 /// The top-level primitive column called `name`.
