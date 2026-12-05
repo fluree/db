@@ -434,8 +434,10 @@ the scan, where it acts at three grains. Each data file's partition values and
 min/max statistics are checked first, and a file that cannot hold a matching
 row is never opened. Inside a file that is opened, the Parquet footer's
 row-group statistics and page index are checked the same way, and only the row
-groups and pages that may hold a match are fetched and decoded. The rows that
-are decoded are then filtered before any RDF term is built for them. File skipping depends on
+groups and pages that may hold a match are fetched and decoded. Within those,
+the filtered columns are decoded first and the remaining columns only for the
+rows that pass, so a selective filter on a wide read decodes little more than
+its own column; no RDF term is built for a row the filter rejects. File skipping depends on
 how the table is laid out: a filter on a partition column, or on a column the
 writer clusters or sorts by, skips most of the table, while a filter on a
 column whose values are spread across every file skips nothing and is left to

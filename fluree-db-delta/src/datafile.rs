@@ -15,9 +15,12 @@ use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::arrow_utils::{fixup_parquet_read, parquet_read_plan, ReorderIndex};
 use delta_kernel::engine::reader_options;
+use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
-use delta_kernel::parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection, RowSelector};
+use delta_kernel::parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowPredicateFn, ArrowReaderMetadata, RowFilter, RowSelection, RowSelector,
+};
 use delta_kernel::parquet::arrow::async_reader::{
     ParquetObjectReader, ParquetRecordBatchStreamBuilder,
 };
@@ -32,6 +35,7 @@ use futures::StreamExt;
 use lru::LruCache;
 
 use crate::chunk_cache::{ChunkCache, DataFileReader, FileChunks};
+use crate::filter::FilterOp;
 use crate::prune::{Plan, Term};
 
 /// Fetched with the footer in one request; usually covers the page index too.
@@ -40,8 +44,9 @@ const DEFAULT_FOOTER_BUDGET_MB: usize = 128;
 
 static ROWS_DECODED: AtomicU64 = AtomicU64::new(0);
 
-/// Rows decoded from data files by this process, before row filtering. A
-/// diagnostic: it moves only by what scans actually read.
+/// Rows decoded from data files by this process, before row filtering: of a
+/// row a filter then rejects, the filter's own column at least. A diagnostic:
+/// it moves only by what scans actually read.
 pub fn rows_decoded() -> u64 {
     ROWS_DECODED.load(Ordering::Relaxed)
 }
@@ -123,6 +128,8 @@ pub(crate) struct DataFile {
     mask: Option<ProjectionMask>,
     physical_schema: SchemaRef,
     batch_rows: usize,
+    /// The filters on columns this file holds, each by its column's leaf.
+    filters: Vec<(usize, FilterOp, Vec<Scalar>)>,
 }
 
 /// One row group of a [`DataFile`], and the rows to read of it.
@@ -174,7 +181,8 @@ impl RowGroup {
 
 /// Read `file`'s footer and plan its read: the row groups to decode for rows
 /// in `physical_schema`'s shape. `terms` may leave out rows no filter can
-/// pass. With a `cache`, column
+/// pass, and are tested on each row that is read before the rest of the row
+/// is decoded. With a `cache`, column
 /// chunks are read from and kept on local disk.
 pub(crate) async fn open(
     store: Arc<DynObjectStore>,
@@ -202,6 +210,13 @@ pub(crate) async fn open(
         metadata.metadata(),
         crate::prune::plan(metadata.metadata(), terms),
     );
+    let filters = terms
+        .iter()
+        .filter_map(|term| {
+            let leaf = crate::prune::leaf(metadata.metadata(), &term.column)?;
+            Some((leaf, term.op, term.values.clone()))
+        })
+        .collect();
     let file = DataFile {
         store,
         path,
@@ -213,6 +228,7 @@ pub(crate) async fn open(
         mask,
         physical_schema,
         batch_rows: batch_rows.get(),
+        filters,
     };
     Ok((file, groups))
 }
@@ -278,10 +294,12 @@ impl DataFile {
         )
     }
 
-    /// Stream the rows of one of this file's row groups.
+    /// Stream the rows of one of this file's row groups that pass its
+    /// filters, adding to `decoded` the rows it decoded to tell.
     pub(crate) fn read(
         self: Arc<Self>,
         group: RowGroup,
+        decoded: Arc<AtomicU64>,
     ) -> DeltaResult<BoxStream<'static, DeltaResult<Box<ArrowEngineData>>>> {
         let source = ParquetObjectReader::new(self.store.clone(), self.path.clone())
             .with_file_size(self.size);
@@ -296,11 +314,37 @@ impl DataFile {
         if let Some(rows) = group.rows {
             builder = builder.with_row_selection(rows);
         }
+        let count = move |rows: usize| {
+            ROWS_DECODED.fetch_add(rows as u64, Ordering::Relaxed);
+            decoded.fetch_add(rows as u64, Ordering::Relaxed);
+        };
+        // The first filter is given every row read, and the rest of a row is
+        // decoded once every filter has passed it. Where the filters' own
+        // columns are all that is read, there is no rest to save.
+        let leaves = self
+            .metadata
+            .metadata()
+            .file_metadata()
+            .schema_descr()
+            .num_columns();
+        let tested = |leaf: &usize| self.filters.iter().any(|(tested, ..)| tested == leaf);
+        let filtered = !self.filters.is_empty()
+            && (0..leaves).any(|leaf| {
+                self.mask
+                    .as_ref()
+                    .is_none_or(|mask| mask.leaf_included(leaf))
+                    && !tested(&leaf)
+            });
+        if filtered {
+            builder = builder.with_row_filter(RowFilter::new(self.predicates(count.clone())));
+        }
         let stream = builder.build()?;
         Ok(stream
             .map(move |batch| {
                 let batch: RecordBatch = batch?;
-                ROWS_DECODED.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+                if !filtered {
+                    count(batch.num_rows());
+                }
                 fixup_parquet_read(
                     batch,
                     &self.ordering,
@@ -311,6 +355,30 @@ impl DataFile {
                 .map(Box::new)
             })
             .boxed())
+    }
+
+    /// This file's filters as tests the decoder makes, each on its own column
+    /// as the file holds it. The first calls `count` with the rows it is
+    /// given.
+    fn predicates(&self, count: impl Fn(usize) + Send + 'static) -> Vec<Box<dyn ArrowPredicate>> {
+        let schema = self.metadata.metadata().file_metadata().schema_descr();
+        let mut count = Some(count);
+        self.filters
+            .iter()
+            .map(|(leaf, op, values)| {
+                let (op, values, count) = (*op, values.clone(), count.take());
+                let test = move |batch: RecordBatch| {
+                    if let Some(count) = &count {
+                        count(batch.num_rows());
+                    }
+                    let column = batch.column(0);
+                    crate::filter::cell_mask(column, op, &values)
+                        .unwrap_or_else(|| Ok(vec![true; column.len()].into()))
+                };
+                let column = ProjectionMask::leaves(schema, [*leaf]);
+                Box::new(ArrowPredicateFn::new(column, test)) as Box<dyn ArrowPredicate>
+            })
+            .collect()
     }
 }
 

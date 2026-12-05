@@ -126,16 +126,15 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
     assert_eq!(ids, (1300..=1500).collect::<Vec<_>>());
     assert_eq!(decoded, 800);
 
-    // A filter on a column the scan does not project still prunes; with no
-    // row filter to finish the job, the rows sharing its pages come back too.
+    // A filter on a column the scan does not project prunes and filters all
+    // the same: the column is decoded for the test alone.
     let (ids, decoded) = scan(
         &plain,
         &["id"],
         vec![filter("amount", FilterOp::Eq, int(15_000))],
     )
     .await;
-    assert!(ids.contains(&1500));
-    assert_eq!(ids.len(), 400);
+    assert_eq!(ids, [1500]);
     assert_eq!(decoded, 400);
 
     // `!=` rules nothing out.

@@ -983,7 +983,7 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
         .len(),
         8
     );
-    // The filtered column is not projected: files are skipped, rows are not.
+    // The filtered column is not projected, and is read for the filter.
     assert_eq!(
         ids(
             &sales,
@@ -991,7 +991,7 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
             vec![filter("amount", FilterOp::Eq, FilterValue::Int(2030))]
         )
         .await,
-        [200, 201, 202, 203]
+        [203]
     );
     // A value of another type than the column filters nothing.
     assert_eq!(

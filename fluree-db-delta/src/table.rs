@@ -1704,9 +1704,8 @@ struct Read {
     /// Data files the log's statistics did not rule out.
     files: usize,
     row_groups: AtomicU64,
-    /// Rows decoded, before deleted rows and rows a filter rejects are
-    /// dropped.
-    rows_decoded: AtomicU64,
+    /// Rows decoded, before the rows a filter rejects are dropped.
+    rows_decoded: Arc<AtomicU64>,
     rows_passed_on: AtomicU64,
     /// The table handle's count of bytes read when the scan began. Other
     /// scans of the table move it too, so the difference is this scan's own
@@ -1828,9 +1827,9 @@ impl ScanJob {
         };
         self.read.row_groups.fetch_add(1, Relaxed);
         let (decoded, mut batches) = tokio::sync::mpsc::channel(2);
-        let data = file.data.clone();
+        let (data, rows_decoded) = (file.data.clone(), self.read.rows_decoded.clone());
         table.executor.spawn(async move {
-            let mut stream = match data.read(group) {
+            let mut stream = match data.read(group, rows_decoded) {
                 Ok(stream) => stream,
                 Err(e) => {
                     let _ = decoded.send(Err(e)).await;
@@ -1857,8 +1856,6 @@ impl ScanJob {
                 file.transform.clone(),
             )
             .map_err(kernel)?;
-            let rows = logical.len();
-            self.read.rows_decoded.fetch_add(rows as u64, Relaxed);
             let batch = self
                 .rows
                 .apply(logical.try_into_record_batch().map_err(kernel)?)?;

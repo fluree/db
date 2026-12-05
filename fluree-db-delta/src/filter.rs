@@ -4,7 +4,9 @@
 //! min/max statistics prove no row can match (`to_predicate`), the footer of a
 //! file that is read rules out row groups and pages the same way
 //! (`file_terms`), and the rows that are decoded are filtered before they
-//! leave the reader (`RowFilter`). All only ever remove rows the predicate
+//! leave the reader: on the filter's own column as the file holds it, ahead
+//! of the columns a row is returned with (`cell_mask`), and on the rows as the
+//! table presents them (`RowFilter`). All only ever remove rows the predicate
 //! rejects, under one rule: a filter is used only when its value has the
 //! column's own physical type, so the comparison made here is the one the
 //! caller would make.
@@ -193,7 +195,8 @@ pub(crate) fn file_terms(
 }
 
 /// The filters as a row-level test over a scan's logical batches. A filter on
-/// a column the scan does not project is left to file skipping alone.
+/// a column the scan does not project is not among them: it is applied where
+/// the file's own column is decoded for it ([`cell_mask`]).
 pub(crate) struct RowFilter {
     terms: Vec<(usize, FilterOp, Vec<Scalar>)>,
 }
@@ -217,22 +220,37 @@ impl RowFilter {
             if batch.num_rows() == 0 {
                 break;
             }
-            let column = batch.column(*index);
-            // Typed against the decoded column, which may be a wider or view
-            // form of the declared type; an unexpected one is left unfiltered.
-            let Some(literals) = values
-                .iter()
-                .map(|v| literal(v, column.data_type()))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(mask) = cell_mask(batch.column(*index), *op, values) else {
                 continue;
             };
-            batch = term_mask(column, *op, &literals)
-                .and_then(|mask| filter_record_batch(&batch, &mask))
+            let mask = mask.map_err(|e| DeltaError::Internal(format!("row filter: {e}")))?;
+            // Most often every row passes: the file's decoder has applied the
+            // term already.
+            if mask.true_count() == batch.num_rows() {
+                continue;
+            }
+            batch = filter_record_batch(&batch, &mask)
                 .map_err(|e| DeltaError::Internal(format!("row filter: {e}")))?;
         }
         Ok(batch)
     }
+}
+
+/// The rows of `column` that pass `op` against `values`; a null passes none.
+/// The values are typed against the decoded column, which may be a wider or
+/// view form of the type they were resolved for, or the type a data file
+/// written before the column was widened holds: `None` for a column decoded
+/// as anything else, which is left unfiltered.
+pub(crate) fn cell_mask(
+    column: &ArrayRef,
+    op: FilterOp,
+    values: &[Scalar],
+) -> Option<std::result::Result<BooleanArray, ArrowError>> {
+    let literals = values
+        .iter()
+        .map(|v| literal(v, column.data_type()))
+        .collect::<Option<Vec<_>>>()?;
+    Some(term_mask(column, op, &literals))
 }
 
 fn term_mask(

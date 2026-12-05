@@ -190,7 +190,7 @@ fn unscaled(bytes: &[u8]) -> Option<i128> {
 }
 
 /// The top-level primitive column called `name`.
-fn leaf(file: &ParquetMetaData, name: &str) -> Option<usize> {
+pub(crate) fn leaf(file: &ParquetMetaData, name: &str) -> Option<usize> {
     file.file_metadata()
         .schema_descr()
         .columns()
