@@ -456,10 +456,14 @@ column and keeps the first few does not read the whole table. The scan takes
 the data files in the order of the minimum and maximum each file's log entry
 records for the column, and the row groups of a file in the order of their
 footer statistics; it reads the most promising first and stops when nothing
-left unread can hold a row better than those it has. The engine still sorts
+left unread can hold a row better than those it has. A partition column is
+ordered by the value the log gives each file, so the files of the first
+partitions are read and the rest are not opened. The engine still sorts
 what the scan returns, so a second sort key and ties are exact. Rows that tie
-on every sort key stay in the order the scan returns them, which is the same
-on every run over one version, so they page the same way each time. How much is
+on every sort key stay in the order the scan returns them. That order is fixed
+by the table version and the column and direction ordered by, and does not
+change with how many rows are asked for, so pages fetched with one `ORDER BY`
+and `LIMIT n OFFSET k×n` neither repeat a row nor skip one. How much is
 skipped depends on the layout: a table written in the column's order (events
 by time, say) is answered from a row group or two, and one whose values are
 spread across every file is read whole.
@@ -483,8 +487,9 @@ no statistics for the column (collection turned off, a column past the
 table's `delta.dataSkippingNumIndexedCols`, or a decimal), every file's
 footer is read to order its row groups. The footers a scan holds open while
 it orders row groups stay within `FLUREE_DELTA_FOOTER_CACHE_MB`, whatever the
-log records: past it the files already open are read or ruled out before more
-are opened. A timestamp stored in the legacy
+log records: past it a file's row groups are remembered by their bounds
+alone, and its footer is read again when one of them is. A timestamp stored
+in the legacy
 96-bit form has no footer statistics, so the scan skips whole files by the
 log's but not row groups within one.
 

@@ -19,12 +19,13 @@ use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
+use delta_kernel::expressions::Scalar;
 use delta_kernel::history_manager::error::{LogHistoryError, NearestTimestamp};
 use delta_kernel::history_manager::{latest_version_as_of, HistoryCommitType};
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::scan::state::{transform_to_logical, DvInfo, ScanFile};
 use delta_kernel::scan::Scan;
-use delta_kernel::schema::{StructField, StructType};
+use delta_kernel::schema::{PrimitiveType, StructField, StructType};
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::{
     Engine as _, EngineData, ExpressionRef, FileMeta, Predicate, PredicateRef, Snapshot,
@@ -134,6 +135,8 @@ pub struct DeltaTable {
     /// Where data-file column chunks are kept on local disk, if anywhere.
     chunks: Option<Arc<ChunkCache>>,
     scan_workers: usize,
+    /// The footer bytes one scan reading best first keeps open at a time.
+    footer_room: usize,
     executor: Arc<TokioMultiThreadExecutor>,
     /// See [`scan_threads`].
     scan_threads: tokio::runtime::Handle,
@@ -296,6 +299,7 @@ impl DeltaTable {
             store,
             chunks: None,
             scan_workers: scan_workers(),
+            footer_room: crate::datafile::footer_budget(),
             executor,
             scan_threads: scan_threads()?,
             known: Arc::default(),
@@ -360,6 +364,12 @@ impl DeltaTable {
     #[cfg(test)]
     fn with_scan_workers(mut self, workers: usize) -> Self {
         self.scan_workers = workers;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_footer_room(mut self, bytes: usize) -> Self {
+        self.footer_room = bytes;
         self
     }
 
@@ -700,9 +710,11 @@ impl DeltaSnapshot {
         let (schema, bridge) = self.plan(projection)?;
         let predicate = crate::filter::to_predicate(&self.snapshot.schema(), filters);
         let rows = RowFilter::new(&self.snapshot.schema(), bridge.arrow_schema(), filters);
+        let table = self.snapshot.table_configuration();
         let terms = crate::filter::file_terms(
             &self.snapshot.schema(),
-            self.snapshot.table_configuration().column_mapping_mode(),
+            table.column_mapping_mode(),
+            table.logical_partition_columns(),
             filters,
         );
         let this = self.clone();
@@ -728,7 +740,7 @@ impl DeltaSnapshot {
                     files.sort_by(|(a, _), (b, _)| (a.size, &a.path).cmp(&(b.size, &b.path)));
                 }
             }
-            let most_workers = this.table.scan_workers;
+            let (most_workers, footer_room) = (this.table.scan_workers, this.table.footer_room);
             let as_read = matches!(emit, Emit::AsRead);
             let workers = if as_read {
                 most_workers.min(files.len().max(1))
@@ -764,12 +776,7 @@ impl DeltaSnapshot {
             }
             let source = match order {
                 Some(order) => Source::BestFirst {
-                    unread: Unread::new(
-                        order.ascending,
-                        files,
-                        crate::datafile::footer_budget(),
-                        most_workers,
-                    ),
+                    unread: Unread::new(order.ascending, files, footer_room, most_workers),
                     order,
                 },
                 None => Source::Files {
@@ -1155,7 +1162,8 @@ impl DeltaSnapshot {
     }
 
     /// The files `scan` reads, each with the best value `order`'s column can
-    /// hold in it according to the statistics its log entry records.
+    /// hold in it according to its log entry: the statistics it records, or
+    /// for a partition column the file's one value.
     fn files_bounded(
         &self,
         scan: &Scan,
@@ -1176,13 +1184,17 @@ impl DeltaSnapshot {
         for metadata in planned {
             let metadata = metadata.map_err(kernel)?;
             let mut bounds = order
+                .filter(|order| order.partition.is_none())
                 .map(|order| order.logged_bounds(metadata.scan_files.data()))
                 .unwrap_or_default();
             let listed = metadata
                 .visit_scan_files(Vec::new(), push)
                 .map_err(kernel)?;
             files.extend(listed.into_iter().map(|file| {
-                let bound = bounds.remove(&file.path);
+                let bound = match order.and_then(|order| order.partition.as_ref()) {
+                    Some(partition) => partition.value_in(&file),
+                    None => bounds.remove(&file.path),
+                };
                 (file, bound)
             }));
         }
@@ -1213,7 +1225,7 @@ impl DeltaSnapshot {
         let in_batch = |name: &String| {
             resolve_field(&schema, name).and_then(|f| batch.index_by_name(f.name()))
         };
-        let (Some(column), Some(required)) = (
+        let (Some(in_batch_column), Some(required)) = (
             in_batch(&top.column),
             top.required
                 .iter()
@@ -1226,17 +1238,27 @@ impl DeltaSnapshot {
         // consumer drops is no matter; any other must be shown not to exist.
         if top.ascending
             && field.is_nullable()
-            && !required.contains(&column)
+            && !required.contains(&in_batch_column)
             && self.may_hold_null(field)?
         {
             return Ok(None);
         }
-        let mapping = self.snapshot.table_configuration().column_mapping_mode();
+        let table = self.snapshot.table_configuration();
+        let column = field.physical_name(table.column_mapping_mode()).to_string();
+        let partition = (table.logical_partition_columns().contains(field.name()))
+            .then(|| field.data_type().as_primitive_opt().cloned())
+            .flatten()
+            .map(|as_logged| Partition {
+                column: column.clone(),
+                as_logged,
+                as_type,
+            });
         Ok(Some(OrderBy {
-            column: field.physical_name(mapping).to_string(),
+            column,
+            partition,
             as_type,
             ascending: top.ascending,
-            contenders: Arc::new(Contenders::new(top, column, required)),
+            contenders: Arc::new(Contenders::new(top, in_batch_column, required)),
         }))
     }
 
@@ -1320,6 +1342,10 @@ impl DeltaSnapshot {
 struct OrderBy {
     /// The column's name inside data files.
     column: String,
+    /// Set for a partition column, whose value in a file is the one the log
+    /// gives the file: no statistics bound it, and a column of its name
+    /// inside a data file is not what a scan returns.
+    partition: Option<Partition>,
     as_type: FieldType,
     ascending: bool,
     contenders: Arc<Contenders>,
@@ -1358,6 +1384,43 @@ impl OrderBy {
                 Some((paths.value(row).to_string(), bound))
             })
             .collect()
+    }
+}
+
+/// A partition column a scan reads best first by.
+struct Partition {
+    /// The column's name in a file's partition values.
+    column: String,
+    as_logged: PrimitiveType,
+    as_type: FieldType,
+}
+
+impl Partition {
+    /// The value every row of `file` holds, as a batch holds it. `None` for
+    /// no value, or one the batch model holds in another form.
+    fn value_in(&self, file: &ScanFile) -> Option<TypedValue> {
+        let logged = file.partition_values.get(&self.column)?;
+        Some(
+            match (self.as_type, self.as_logged.parse_scalar(logged).ok()?) {
+                (FieldType::Int32, Scalar::Integer(v)) => TypedValue::Int32(v),
+                (FieldType::Int32, Scalar::Short(v)) => TypedValue::Int32(v.into()),
+                (FieldType::Int32, Scalar::Byte(v)) => TypedValue::Int32(v.into()),
+                (FieldType::Int64, Scalar::Long(v)) => TypedValue::Int64(v),
+                (FieldType::Date, Scalar::Date(v)) => TypedValue::Date(v),
+                (FieldType::TimestampTz, Scalar::Timestamp(v)) => TypedValue::TimestampTz(v),
+                (FieldType::Timestamp, Scalar::TimestampNtz(v)) => TypedValue::Timestamp(v),
+                (FieldType::String, Scalar::String(v)) => TypedValue::String(v),
+                (FieldType::Decimal { scale, .. }, Scalar::Decimal(v))
+                    if i8::try_from(v.scale()) == Ok(scale) =>
+                {
+                    TypedValue::Decimal {
+                        unscaled: v.bits(),
+                        scale,
+                    }
+                }
+                _ => return None,
+            },
+        )
     }
 }
 
@@ -1424,9 +1487,16 @@ enum Source {
     /// hold a better one than the k-th found. A table laid out in the order
     /// asked for costs one read, and any other soon uses every worker.
     BestFirst {
-        unread: Unread<ScanFile, Unit>,
+        unread: Unread<ScanFile, Found>,
         order: OrderBy,
     },
+}
+
+/// A row group a scan reading best first has found: in a file it has kept
+/// open, or the `nth` of one it opens again to read it.
+enum Found {
+    Open(Unit),
+    Shut(Arc<ScanFile>, usize),
 }
 
 /// Decoded rows one scan may hold for the consumer to reach, across the row
@@ -1793,38 +1863,64 @@ impl ScanJob {
             Source::BestFirst { unread, order } => loop {
                 let files = match unread.next(room, |bound| order.contenders.rules_out(bound)) {
                     Next::Done => return Ok(None),
-                    Next::Read(unit) => return Ok(Some(unit)),
+                    Next::Read(Found::Open(unit)) => return Ok(Some(unit)),
+                    Next::Read(Found::Shut(file, nth)) => {
+                        let again = vec![ScanFile::clone(&file)];
+                        let opened = self
+                            .snapshot
+                            .open_files(&self.scan, again, &self.terms)?
+                            .await?;
+                        let unit = opened.into_iter().next().and_then(|(file, groups)| {
+                            Some((Arc::new(file), groups.into_iter().nth(nth)?))
+                        });
+                        return unit.map(Some).ok_or_else(|| {
+                            DeltaError::Internal(format!(
+                                "data file '{}' no longer holds a row group it held",
+                                file.path
+                            ))
+                        });
+                    }
                     Next::Open(files) => files,
                 };
                 let (mut placed, mut listed) = (Vec::new(), Vec::new());
                 for (place, file, bound) in files {
-                    placed.push((place, bound));
+                    placed.push((place, bound, Arc::new(file.clone())));
                     listed.push(file);
                 }
                 let opened = self
                     .snapshot
                     .open_files(&self.scan, listed, &self.terms)?
                     .await?;
-                for ((file, groups), (place, bound)) in opened.into_iter().zip(placed) {
+                for ((file, groups), (place, bound, listed)) in opened.into_iter().zip(placed) {
                     let footer = file.data.footer_bytes();
+                    let kept = unread.keeps(footer);
                     let file = Arc::new(file);
                     // A row group is placed by its own statistics where the
-                    // footer has them, else by its file's.
+                    // footer has them, else by its file's. A partition
+                    // column's are the file's alone.
                     let groups: Vec<_> = groups
                         .into_iter()
                         .enumerate()
                         .map(|(nth, group)| {
-                            let own = file.data.extreme(
-                                &group,
-                                &order.column,
-                                order.as_type,
-                                order.ascending,
-                            );
+                            let own = match order.partition {
+                                Some(_) => None,
+                                None => file.data.extreme(
+                                    &group,
+                                    &order.column,
+                                    order.as_type,
+                                    order.ascending,
+                                ),
+                            };
                             let bound = own.or_else(|| bound.clone());
-                            (bound, (place, nth + 1), (file.clone(), group))
+                            let found = if kept {
+                                Found::Open((file.clone(), group))
+                            } else {
+                                Found::Shut(listed.clone(), nth)
+                            };
+                            (bound, (place, nth + 1), found)
                         })
                         .collect();
-                    unread.opened(footer, groups);
+                    unread.opened(if kept { footer } else { 0 }, groups);
                 }
             },
         }
@@ -2115,5 +2211,223 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(ids().await, first);
         }
+    }
+
+    /// The (`id`, `score`) rows of one data file, and the `score` it is
+    /// logged with when the table is partitioned by it.
+    type FileRows = (Option<i64>, Vec<(i64, i64)>);
+
+    /// A new table of `id` and `score`: a data file for each of `files`, in
+    /// row groups of two rows. A file given a partition is logged with that
+    /// `score` and no statistics for the column, whatever its rows hold.
+    fn table_of(files: &[FileRows]) -> tempfile::TempDir {
+        use delta_kernel::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use delta_kernel::parquet::arrow::ArrowWriter;
+        use delta_kernel::parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().unwrap();
+        let partitioned = files.iter().any(|(partition, _)| partition.is_some());
+        let field = |name: &str| serde_json::json!({"name": name, "type": "long", "nullable": false, "metadata": {}});
+        let schema = serde_json::json!({"type": "struct", "fields": [field("id"), field("score")]});
+        let mut log = vec![
+            serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+            serde_json::json!({"metaData": {
+                "id": "5b6d591a-68a7-4052-b93d-f83e289f7fe9",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema.to_string(),
+                "partitionColumns": if partitioned { vec!["score"] } else { vec![] },
+                "configuration": {},
+            }}),
+        ];
+        for (nth, (partition, rows)) in files.iter().enumerate() {
+            let column = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+            let (ids, scores): (Vec<i64>, Vec<i64>) = rows.iter().copied().unzip();
+            let range =
+                |values: &[i64]| (*values.iter().min().unwrap(), *values.iter().max().unwrap());
+            let mut least = serde_json::json!({"id": range(&ids).0});
+            let mut greatest = serde_json::json!({"id": range(&ids).1});
+            if partition.is_none() {
+                least["score"] = range(&scores).0.into();
+                greatest["score"] = range(&scores).1.into();
+            }
+            let batch =
+                RecordBatch::try_from_iter([("id", column(ids)), ("score", column(scores))])
+                    .unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let path = format!("f-{nth:02}.parquet");
+            std::fs::write(dir.path().join(&path), &bytes).unwrap();
+            let stats = serde_json::json!({
+                "numRecords": rows.len(),
+                "minValues": least,
+                "maxValues": greatest,
+                "nullCount": {"id": 0},
+            });
+            let partition: serde_json::Map<String, serde_json::Value> = partition
+                .iter()
+                .map(|score| ("score".to_string(), score.to_string().into()))
+                .collect();
+            log.push(serde_json::json!({"add": {
+                "path": path,
+                "size": bytes.len(),
+                "partitionValues": partition,
+                "dataChange": true,
+                "modificationTime": 1_700_000_000_000_i64,
+                "stats": stats.to_string(),
+            }}));
+        }
+        let log: Vec<String> = log.iter().map(ToString::to_string).collect();
+        std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            log.join("\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn local(dir: &tempfile::TempDir) -> DeltaTable {
+        let url = Url::from_directory_path(dir.path().canonicalize().unwrap()).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        DeltaTable::over("scores", (url, store)).unwrap()
+    }
+
+    /// The (`id`, `score`) rows of a scan, as it returns them.
+    async fn rows(scan: DeltaBatchStream) -> Vec<(i64, i64)> {
+        let batches: Vec<ColumnBatch> = scan.map(|batch| batch.unwrap()).collect().await;
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let value = move |name: &str, row| {
+                    let column = batch.column_by_name(name).expect("column");
+                    column.get_i64(row).expect("value")
+                };
+                (0..batch.num_rows).map(move |row| (value("id", row), value("score", row)))
+            })
+            .collect()
+    }
+
+    fn best(k: usize, ascending: bool) -> TopK {
+        TopK {
+            column: "score".to_string(),
+            k,
+            ascending,
+            required: vec!["id".to_string(), "score".to_string()],
+        }
+    }
+
+    /// A consumer breaks a tie in the order asked for by the order the rows
+    /// reach it in. A page is the rows past another's, so the rows that tie
+    /// must come in one order however many are asked for, and whatever the
+    /// scan's workers and its room for footers make it read side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_that_tie_come_in_one_order_however_many_are_asked_for() {
+        // Twelve files of 2 to 13 rows, scores 0 to 10 in no order.
+        let mut next = 7_u64;
+        let mut id = 0;
+        let files: Vec<FileRows> = (0..12)
+            .map(|file| {
+                let rows = (0..2 + file)
+                    .map(|_| {
+                        next = next.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        id += 1;
+                        (id, i64::try_from((next >> 33) % 11).unwrap())
+                    })
+                    .collect();
+                (None, rows)
+            })
+            .collect();
+        let dir = table_of(&files);
+        let columns = ["id".to_string(), "score".to_string()];
+        let mut scores: Vec<i64> = files
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|row| row.1))
+            .collect();
+        scores.sort_unstable();
+
+        for ascending in [false, true] {
+            if ascending {
+                scores.reverse();
+            }
+            let mut whole = None;
+            for (workers, footers) in [(1, usize::MAX), (4, usize::MAX), (1, 0), (4, 0), (4, 600)] {
+                let table = local(&dir)
+                    .with_scan_workers(workers)
+                    .with_footer_room(footers);
+                let snapshot = table.snapshot(VersionSelector::Latest).await.unwrap();
+                let read = |k| {
+                    let scan = snapshot.scan_top_k(&columns, &best(k, ascending)).unwrap();
+                    rows(scan)
+                };
+                let whole = match &whole {
+                    Some(whole) => whole,
+                    None => whole.insert(read(scores.len()).await),
+                };
+                assert_eq!(whole.len(), scores.len());
+                for k in 1..=scores.len() {
+                    let last = scores[scores.len() - k];
+                    let may_be_kept = |rows: &[(i64, i64)]| -> Vec<(i64, i64)> {
+                        let ahead = |score| {
+                            if ascending {
+                                score <= last
+                            } else {
+                                score >= last
+                            }
+                        };
+                        rows.iter().copied().filter(|row| ahead(row.1)).collect()
+                    };
+                    assert_eq!(
+                        may_be_kept(&read(k).await),
+                        may_be_kept(whole),
+                        "the best {k}, ascending {ascending}, {workers} workers, {footers} footer bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A partition column's value is the one the log gives the file. A file
+    /// may hold a column of that name too, and what it holds there, or its
+    /// footer says of it, is not what a scan returns.
+    #[tokio::test]
+    async fn a_partition_column_is_ordered_and_filtered_by_the_logs_value() {
+        // Files logged with scores 100, 80 and 90; inside them, anything.
+        let dir = table_of(&[
+            (Some(100), vec![(1, 2), (2, 3), (3, 2)]),
+            (Some(80), vec![(4, 500), (5, 600)]),
+            (Some(90), vec![(6, 95)]),
+        ]);
+        let table = local(&dir).with_scan_workers(2);
+        let snapshot = table.snapshot(VersionSelector::Latest).await.unwrap();
+        let columns = ["id".to_string(), "score".to_string()];
+        let read = |k, ascending| {
+            let scan = snapshot.scan_top_k(&columns, &best(k, ascending)).unwrap();
+            rows(scan)
+        };
+
+        // The greatest are the file logged with 100, and reading it rules
+        // the others out; the least, the one logged with 80. Greatest first
+        // takes a file's row groups last to first.
+        assert_eq!(read(1, false).await, [(3, 100), (1, 100), (2, 100)]);
+        assert_eq!(read(2, true).await, [(4, 80), (5, 80)]);
+        assert_eq!(
+            read(4, false).await,
+            [(3, 100), (1, 100), (2, 100), (6, 90)]
+        );
+
+        let over_85 = [ColumnFilter {
+            column: "score".to_string(),
+            op: crate::filter::FilterOp::Gt,
+            value: crate::filter::FilterValue::Int(85),
+        }];
+        let mut passed = rows(snapshot.scan(&columns, &over_85).unwrap()).await;
+        passed.sort_unstable();
+        assert_eq!(passed, [(1, 100), (2, 100), (3, 100), (6, 90)]);
     }
 }

@@ -121,16 +121,22 @@ fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
 }
 
 /// The filters against columns as data files name them, for pruning inside a
-/// file (see [`crate::prune`]).
+/// file (see [`crate::prune`]). None against a partition column: its value
+/// in a file is the log's, by which Kernel has already skipped files, and a
+/// column of its name inside a data file is not what a scan returns.
 pub(crate) fn file_terms(
     schema: &StructType,
     mapping: ColumnMappingMode,
+    partition_columns: &[String],
     filters: &[ColumnFilter],
 ) -> Vec<crate::prune::Term> {
     filters
         .iter()
         .filter_map(|filter| {
             let (field, op, values) = resolve(schema, filter)?;
+            if partition_columns.contains(field.name()) {
+                return None;
+            }
             Some(crate::prune::Term {
                 column: field.physical_name(mapping).to_string(),
                 op,

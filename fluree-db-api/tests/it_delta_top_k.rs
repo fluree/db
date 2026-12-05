@@ -78,13 +78,14 @@ async fn order_by_limit_reads_only_the_row_groups_that_can_hold_the_answer() {
     assert_eq!(values, [30, 40, 50]);
     assert!(decoded < 4096 / 4, "decoded {decoded} rows");
 
-    // A filter drops rows after the reader has counted them, and a string
-    // column's statistics are not kept for a partition column: both read
-    // the table.
+    // A filter drops rows after the reader has counted them, so the table
+    // is read.
     let (values, decoded) = run("FILTER(?v != 40930) } ORDER BY DESC(?v) LIMIT 2").await;
     assert_eq!((values, decoded), (vec![40920, 40910], 4096));
+    // The region is a partition column: the file of the greater one is
+    // read, whole, since its rows tie.
     let (values, decoded) = run("; ex:region ?g } ORDER BY DESC(?g) DESC(?v) LIMIT 2").await;
-    assert_eq!((values, decoded), (vec![40930, 40910], 4096));
+    assert_eq!((values, decoded), (vec![40930, 40910], 2048));
     // With no datatype the amounts are ordered as text, which the column's
     // statistics are not.
     let (values, decoded) = run("; ex:raw ?w } ORDER BY DESC(?w) LIMIT 2").await;

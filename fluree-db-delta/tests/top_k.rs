@@ -91,14 +91,11 @@ async fn the_best_rows_are_found_without_reading_the_table() {
     let (ids, decoded) = best(&plain, &top("id", 5000, false, &["id"])).await;
     assert_eq!((ids.len(), decoded), (4096, 4096));
 
-    // A partition column has no statistics, so every file is read. Every
-    // row of the greater region is returned; rows of the other are too if
-    // they were read before three of the greater had been.
+    // A partition column's value in a file is the one the log gives it, so
+    // the file of the greater region is read and the other ruled out.
     let (ids, decoded) = best(&plain, &top("region", 3, false, &["id"])).await;
-    assert!((1..4096)
-        .step_by(2)
-        .all(|odd| ids.binary_search(&odd).is_ok()));
-    assert_eq!(decoded, 4096);
+    assert_eq!(ids, (1..4096).step_by(2).collect::<Vec<_>>());
+    assert_eq!(decoded, 2048);
 
     // The statistics still count rows a deletion vector has since removed
     // (0, 1, 1023, 1024, 2047, 2048, 3071, 4094 and 4095): they are bounds,

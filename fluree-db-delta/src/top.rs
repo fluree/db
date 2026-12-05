@@ -290,20 +290,23 @@ impl<T> Eq for Candidate<T> {}
 /// opened, and the row groups of those it has.
 ///
 /// The best of them is next, whichever it is, so the row groups come in one
-/// order however many files are open at a time. A file the log does not
-/// bound may hold the best row of all, and is opened ahead of the rest for
-/// its footer's bounds.
+/// order: by bound, then by place. Nothing else decides it — not how many
+/// files are opened at a time, nor how many rows are asked for, which only
+/// leave out row groups that hold none of them. A consumer that breaks ties
+/// by the order rows reach it in relies on that.
 ///
-/// A file is opened only while the footers of the open ones are within
-/// `footers` bytes: past that the open row groups are read, or ruled out,
-/// first. A table that is not laid out by the column has a best row in most
-/// of its files, and would otherwise have every footer held at once.
+/// A file the log does not bound may hold the best row of all, and is opened
+/// ahead of the rest for its footer's bounds.
+///
+/// An opened file's footer is kept while those kept are within `footers`
+/// bytes ([`Self::keeps`]). Past that a file's row groups are remembered by
+/// their bounds alone, and the file is opened again to read one.
 pub(crate) struct Unread<F, G> {
     files: Candidates<F>,
     /// Files with no bound, each with its place in the scan's listing.
     unbounded: VecDeque<(usize, F)>,
     groups: Candidates<G>,
-    /// Footer bytes opened since no row group was open.
+    /// Footer bytes kept since no row group was unread.
     held: usize,
     footers: usize,
     /// How many unbounded files are opened together.
@@ -362,8 +365,7 @@ impl<F, G> Unread<F, G> {
             if self.groups.len() == 0 {
                 self.held = 0;
             }
-            let may_open = self.groups.len() == 0 || self.held < self.footers;
-            if may_open && !self.unbounded.is_empty() {
+            if !self.unbounded.is_empty() {
                 let together = self.together.min(self.unbounded.len());
                 return Next::Open(
                     self.unbounded
@@ -381,7 +383,7 @@ impl<F, G> Unread<F, G> {
                 self.left_unread += self.files.len();
                 self.files.clear();
             }
-            if !(may_open && self.a_file_is_next()) {
+            if !self.a_file_is_next() {
                 return match self.groups.take_best() {
                     Some(best) => {
                         self.row_groups_read += 1;
@@ -408,14 +410,21 @@ impl<F, G> Unread<F, G> {
         }
     }
 
+    /// Whether a file just opened, whose footer takes `footer_bytes`, is to
+    /// be kept open for its row groups' reads.
+    pub(crate) fn keeps(&self, footer_bytes: usize) -> bool {
+        self.held.saturating_add(footer_bytes) <= self.footers
+    }
+
     /// A file [`Self::next`] said to open holds `groups`, each with its
-    /// bound and its place, and its footer takes `footer_bytes`.
+    /// bound and its place. `kept_bytes` is its footer's size if it is kept
+    /// open, and nothing otherwise.
     pub(crate) fn opened(
         &mut self,
-        footer_bytes: usize,
+        kept_bytes: usize,
         groups: impl IntoIterator<Item = (Option<TypedValue>, (usize, usize), G)>,
     ) {
-        self.held += footer_bytes;
+        self.held += kept_bytes;
         for (bound, place, group) in groups {
             self.groups.add(bound, place, group);
         }
@@ -531,8 +540,9 @@ mod tests {
     }
 
     /// What a scan of `files` (name, the log's bound; each holding the row
-    /// groups `inside` gives it, by bound) does until done, ruling out
-    /// whatever is bounded below `least_wanted`.
+    /// groups `inside` gives it, by bound, behind a footer of 100 bytes) does
+    /// until done, ruling out whatever is bounded below `least_wanted`. A row
+    /// group read from a file that was not kept open is marked `*`.
     fn steps(
         files: &[(&'static str, Option<i64>)],
         inside: fn(&str) -> Vec<i64>,
@@ -559,11 +569,13 @@ mod tests {
                     let names: Vec<&str> = opened.iter().map(|(_, name, _)| *name).collect();
                     steps.push(format!("open {}", names.join(" ")));
                     for (place, name, _) in opened {
+                        let kept = unread.keeps(100);
+                        let shut = if kept { "" } else { "*" };
                         let groups = inside(name).into_iter().enumerate().map(|(nth, bound)| {
-                            let group = format!("{name}{bound}");
+                            let group = format!("{name}{bound}{shut}");
                             (Some(TypedValue::Int64(bound)), (place, nth + 1), group)
                         });
-                        unread.opened(100, groups);
+                        unread.opened(if kept { 100 } else { 0 }, groups);
                     }
                 }
             }
@@ -582,15 +594,25 @@ mod tests {
         // The file with no bound first, then whatever is best: a file is
         // opened when it may hold better than any open row group. What is
         // bounded below 5 is never read, nor a file opened for it.
+        let all_kept = [
+            "open u", "open a b", "a10", "b9", "u8", "open c", "c7", "a6",
+        ];
+        assert_eq!(steps(&files, inside, usize::MAX, 5), all_kept);
+        // The same row groups in the same order whatever room there is for
+        // footers. With room for two, the third and fourth files opened are
+        // opened again for each row group read of them.
         assert_eq!(
-            steps(&files, inside, usize::MAX, 5),
-            ["open u", "open a b", "a10", "b9", "u8", "open c", "c7", "a6"]
+            steps(&files, inside, 200, 5),
+            ["open u", "open a b", "a10", "b9*", "u8", "open c", "c7*", "a6"]
         );
-        // With no room for footers a file is opened only once the row groups
-        // of the open ones are read or ruled out, the unbounded ones first.
         assert_eq!(
             steps(&files, inside, 0, 5),
-            ["open u", "u8", "open a b", "a10", "b9", "a6", "open c", "c7"]
+            ["open u", "open a b", "a10*", "b9*", "u8*", "open c", "c7*", "a6*"]
+        );
+        // Wanting more rows reads more row groups, the others where they were.
+        assert_eq!(
+            steps(&files, inside, 0, 2),
+            ["open u", "open a b", "a10*", "b9*", "u8*", "open c", "c7*", "a6*", "b2*"]
         );
     }
 
