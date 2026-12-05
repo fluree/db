@@ -1773,3 +1773,157 @@ async fn shapes_compiled_before_a_namespace_is_registered_are_not_reused() {
         .expect_err("a Thing without skos:prefLabel must still be rejected");
     assert_shacl_violation(err, "after skos: is registered");
 }
+
+/// A compile made inside a transaction is not reused after a rollback to a
+/// savepoint lets a later operation register a different namespace under the
+/// same code.
+#[tokio::test]
+async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
+    use fluree_db_api::{TransactionOptions, TxnOperation};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-shapes/savepoint-model:main";
+    let data_id = "test/cross-ledger-shapes/savepoint-data:main";
+    let shapes_graph_iri = "http://example.org/governance/shapes";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, model_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix sh:   <http://www.w3.org/ns/shacl#> .
+            @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+            @prefix ex:   <http://example.org/ns/> .
+
+            GRAPH <{shapes_graph_iri}> {{
+                ex:ThingShape a sh:NodeShape ;
+                    sh:targetClass ex:Thing ;
+                    sh:property [ sh:path skos:prefLabel ; sh:minCount 1 ] .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed M shapes");
+    let data = seed_shapes_source_config(&fluree, data_id, model_id, "").await;
+    fluree
+        .insert(
+            data,
+            &json!({"@id": "http://example.org/ns/seed", "http://example.org/ns/tag": "seed"}),
+        )
+        .await
+        .expect("seed ex: namespace");
+
+    let mut tx = fluree
+        .begin_transaction(data_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+    let savepoint = tx.savepoint();
+    // Registers a namespace, then compiles M's shapes with `skos:` unknown.
+    for (id, key) in [
+        ("first", "https://colors.example/ns#color"),
+        ("second", "http://example.org/ns/tag"),
+    ] {
+        tx.stage(TxnOperation::Insert(
+            json!({"@id": format!("http://example.org/ns/{id}"), key: "tag"}),
+        ))
+        .await
+        .expect("stage");
+    }
+    tx.rollback_to(savepoint).await.expect("rollback");
+    // `skos:` takes the code the rolled-back namespace had.
+    tx.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/seedLabel",
+        "http://www.w3.org/2004/02/skos/core#prefLabel": "seed"
+    })))
+    .await
+    .expect("registers skos:");
+    tx.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/valid",
+        "@type": "http://example.org/ns/Thing",
+        "http://www.w3.org/2004/02/skos/core#prefLabel": "Valid"
+    })))
+    .await
+    .expect("a Thing with its required label conforms after the rollback");
+}
+
+/// The recommended way to restrict values to a vocabulary kept only in the
+/// model ledger: `sh:class` plus an `sh:in` list of the scheme's concepts,
+/// under namespaces data ledger D has never registered. A concept of the
+/// scheme is accepted; a concept of another scheme, a concept of none, and an
+/// IRI that is no concept are rejected.
+#[tokio::test]
+async fn model_only_vocabulary_enumerated_with_sh_in_is_enforced() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-shapes/sh-in-model:main";
+    let data_id = "test/cross-ledger-shapes/sh-in-data:main";
+    let shapes_graph_iri = "http://example.org/governance/shapes";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, model_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix sh:     <http://www.w3.org/ns/shacl#> .
+            @prefix skos:   <http://www.w3.org/2004/02/skos/core#> .
+            @prefix ex:     <http://example.org/ns/> .
+            @prefix status: <https://status.example/values/> .
+            @prefix other:  <https://other.example/values/> .
+
+            GRAPH <{shapes_graph_iri}> {{
+                ex:WidgetShape a sh:NodeShape ;
+                    sh:targetClass ex:Widget ;
+                    sh:property [
+                        sh:path ex:status ;
+                        sh:minCount 1 ;
+                        sh:class skos:Concept ;
+                        sh:in ( status:active )
+                    ] .
+
+                status:active a skos:Concept ; skos:inScheme ex:Status .
+                other:x       a skos:Concept ; skos:inScheme ex:Other .
+                other:orphan  a skos:Concept .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed M shapes + vocabulary");
+    let data = seed_shapes_source_config(&fluree, data_id, model_id, "").await;
+
+    let widget = |id: &str, status: &str| {
+        json!({
+            "@context": {"ex": "http://example.org/ns/"},
+            "@id": id,
+            "@type": "ex:Widget",
+            "ex:status": {"@id": status}
+        })
+    };
+    let data = fluree
+        .insert(
+            data,
+            &widget("ex:w1", "https://status.example/values/active"),
+        )
+        .await
+        .expect("a concept of the scheme conforms")
+        .ledger;
+    for (id, status, context) in [
+        (
+            "ex:w2",
+            "https://other.example/values/x",
+            "concept of ex:Other",
+        ),
+        (
+            "ex:w3",
+            "https://other.example/values/orphan",
+            "concept of no scheme",
+        ),
+        (
+            "ex:w4",
+            "https://other.example/values/nowhere",
+            "not a concept",
+        ),
+    ] {
+        let err = fluree
+            .insert(data.clone(), &widget(id, status))
+            .await
+            .expect_err(context);
+        assert_shacl_violation(err, context);
+    }
+}

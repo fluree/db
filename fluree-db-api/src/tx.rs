@@ -1273,11 +1273,10 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
 ///
-/// `ns_codes` is the size of D's namespace table the wire was translated
-/// against. An IRI under a namespace D had not registered translates to a
-/// Sid that matches no stored data; once a commit registers that namespace,
-/// D stores the IRI under its new code and the old translation is stale.
-/// The table only grows, so its size identifies it.
+/// `namespaces` is D's namespace table the wire was translated against. An
+/// IRI under a namespace D had not registered translates to a Sid that
+/// matches no stored data; once that namespace is registered, D stores the
+/// IRI under its new code and the old translation is stale.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
@@ -1288,9 +1287,27 @@ enum CachedShapeSource {
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
-        ns_codes: usize,
+        namespaces: NamespaceTable,
     },
 }
+
+/// A namespace table compared by identity. Its size does not identify it: a
+/// rollback to a savepoint frees codes for a later operation to reuse. The
+/// table is copy-on-write and this handle keeps it shared, so registering a
+/// namespace always makes a new table rather than changing this one.
+#[cfg(feature = "shacl")]
+#[derive(Clone)]
+struct NamespaceTable(Arc<HashMap<u16, String>>);
+
+#[cfg(feature = "shacl")]
+impl PartialEq for NamespaceTable {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "shacl")]
+impl Eq for NamespaceTable {}
 
 /// Cross-transaction compiled-SHACL cache entry, stored type-erased on
 /// `LedgerState::shacl_compile_cache`. Valid while nothing shape-affecting
@@ -1689,7 +1706,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
                             graph_iri: wire.origin.graph_iri.clone(),
                             resolved_t: wire.origin.resolved_t,
                             commit_id: wire.origin.commit_id.clone(),
-                            ns_codes: staged_ns.code_count(),
+                            namespaces: NamespaceTable(view.base().snapshot.shared_namespaces()),
                         };
                         precompiled = probe_shacl_compile_cache(base, &source);
                         cache_source = Some(source);

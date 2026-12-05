@@ -468,10 +468,12 @@ Specifics:
   ns_registry sees the IRIs the transaction is introducing
   (e.g., `ex:Person` declared by the same tx the shape is
   validating), which the pre-stage snapshot doesn't.
-- IRIs the staged registry has never seen are dropped silently —
-  M-only IRIs can't apply to data D doesn't have, and
-  allocating a fresh namespace code for an M-only term would
-  introduce namespace churn into D for no benefit.
+- An IRI whose namespace D has never registered stays in the
+  shape, encoded as a term that matches no stored data. A
+  constraint naming it is enforced: `sh:path` finds no values,
+  `sh:hasValue` and `sh:in` members match nothing in D, and
+  `sh:class` still checks membership in M. No namespace code is
+  allocated in D.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per
@@ -499,8 +501,8 @@ Specifics:
 - **Steady-state cost is one nameservice lookup.** The wire is
   cached per `(model, graph, head)` and the *compiled*
   shapes (including parsed `sh:sparql` queries) are reused
-  across transactions while M's head and D's shape-affecting
-  epochs are unchanged. A commit on M invalidates both on the
+  across transactions while M's head, D's shape-affecting
+  epochs and D's namespace table are unchanged. A commit on M invalidates both on the
   next transaction — governance updates propagate immediately.
 
 ### Installing a shape is equivalent to root read
