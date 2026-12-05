@@ -204,6 +204,9 @@ def main():
             if isinstance(check, Page):
                 after, _ = run(args.server, args.source, check.after(sparql))
                 verdict = "yes" if check.holds(pages, after) else "NO"
+                if scan_log:
+                    # Not a timed run: its scans are not the next query's.
+                    scan_log.since_last()
         except (urllib.error.HTTPError, urllib.error.URLError, KeyError, IndexError, ValueError) as error:
             detail = error.read().decode(errors="replace")[:300] if isinstance(error, urllib.error.HTTPError) else ""
             verdict = f"ERROR {error} {detail}".strip()
