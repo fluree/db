@@ -6,9 +6,9 @@
 
 Each query runs `--runs` times. The first run is reported as `first` (cold when
 the server has just started and its disk cache is empty) and the fastest of
-the rest as `best`. An answer is checked against what Spark read back when the
-tables were generated (`manifest.json`); a query with nothing recorded to
-compare is marked `-`.
+the rest as `best`. Every run's answer is checked against what Spark read back
+when the tables were generated (`manifest.json`), and one wrong answer fails
+the query; a query with nothing recorded to compare is marked `-`.
 """
 
 import argparse
@@ -137,7 +137,8 @@ def main():
                 rows, elapsed = run(args.server, args.source, sparql)
                 times.append(elapsed)
                 pages.append(rows)
-                if check is not None:
+                # One wrong answer fails the query, whichever run gave it.
+                if check is not None and verdict != "NO":
                     verdict = "yes" if check(rows, tables[table]["answers"]) else "NO"
             if check is None:
                 # A page of an unordered query: the same rows on every run.
