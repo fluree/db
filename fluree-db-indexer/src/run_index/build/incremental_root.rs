@@ -37,7 +37,10 @@ impl IncrementalRootBuilder {
         // This flag is only valid for roots produced by the bulk import pipeline.
         // Incremental dictionary updates append new string IDs above the watermark,
         // which breaks lex-order preservation. Clear on first post-import write.
+        // The ids the import assigned stay in order among themselves, so the
+        // root keeps how many there are.
         let mut root = root;
+        root.import_ordered_string_ids = root.ordered_string_ids();
         root.lex_sorted_string_ids = false;
         if root.ledger_id != ledger_id {
             root.ledger_id = ledger_id.to_string();
@@ -440,6 +443,7 @@ mod tests {
             subject_watermarks: Vec::new(),
             string_watermark: 0,
             lex_sorted_string_ids: false,
+            import_ordered_string_ids: 0,
             total_commit_size: 0,
             total_asserts: 0,
             total_retracts: 0,

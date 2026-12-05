@@ -466,6 +466,7 @@ pub struct BinaryIndexStore {
     base_t: i64,
     language_tags: Vec<String>,
     lex_sorted_string_ids: bool,
+    ordered_string_ids: u32,
     /// Decimal-encoding policy of the loaded root. Governs how query constants
     /// encode so they match stored rows (inline vs NumBig arena).
     decimal_encoding: fluree_db_core::DecimalEncoding,
@@ -592,6 +593,7 @@ impl BinaryIndexStore {
             base_t: 0,
             language_tags: Vec::new(),
             lex_sorted_string_ids: false,
+            ordered_string_ids: 0,
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
             ns_split_mode: NsSplitMode::default(),
@@ -887,6 +889,7 @@ impl BinaryIndexStore {
             base_t: root.base_t,
             language_tags: normalize_root_lang_tags(&root.language_tags),
             lex_sorted_string_ids: root.lex_sorted_string_ids,
+            ordered_string_ids: root.ordered_string_ids(),
             decimal_encoding: root.decimal_encoding(),
             num_big_typing: root.num_big_typing,
             ns_split_mode: root.ns_split_mode,
@@ -1079,6 +1082,14 @@ impl BinaryIndexStore {
         self.lex_sorted_string_ids
     }
 
+    /// String ids below this are in the UTF-8 byte order of their strings.
+    /// A string written since those were assigned has an id at or past it,
+    /// in the index or in novelty, and orders by its text alone.
+    #[inline]
+    pub fn ordered_string_ids(&self) -> u32 {
+        self.ordered_string_ids
+    }
+
     /// This store less what it holds of `g_ids`: their branches, leaves,
     /// arenas and pooled-tree membership. Everything else — the
     /// dictionaries, the other graphs, the pooled tree itself, the leaf
@@ -1157,6 +1168,7 @@ impl BinaryIndexStore {
             base_t: self.base_t,
             language_tags: self.language_tags.clone(),
             lex_sorted_string_ids: self.lex_sorted_string_ids,
+            ordered_string_ids: self.ordered_string_ids,
             decimal_encoding: self.decimal_encoding,
             num_big_typing: self.num_big_typing,
             ns_split_mode: self.ns_split_mode,

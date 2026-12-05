@@ -441,9 +441,15 @@ pub const DEFAULT_INCREMENTAL_RETYPE_MAX_SUBJECTS: usize = 100_000;
 /// retrying.
 pub const DEFAULT_CATCHUP_INTERVAL_SECS: u64 = 300;
 
-/// Rows per leaflet, the unit of decode and caching. Shared by bulk import,
-/// rebuild, and incremental builds.
+/// Rows per leaflet, the unit of decode and caching: what a rebuild fills a
+/// leaflet to, and what an incremental build lets one grow to before it
+/// splits it.
 pub const DEFAULT_LEAFLET_ROWS: usize = 25_000;
+
+/// Rows per leaflet a bulk import writes: four fifths of
+/// [`DEFAULT_LEAFLET_ROWS`], so a leaflet takes a quarter more rows from
+/// later writes before an incremental build has to split it.
+pub const IMPORT_LEAFLET_ROWS: usize = DEFAULT_LEAFLET_ROWS / 5 * 4;
 
 /// Rows per leaf, the unit of storage and remote fetch. Shared by bulk
 /// import, rebuild, and incremental builds.
