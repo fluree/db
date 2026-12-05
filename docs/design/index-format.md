@@ -107,10 +107,12 @@ Key properties:
 - **Named graph routing uses branch CID pointers**: larger multi-graph setups reference branch manifests by CID.
 - Optional binary sections for **stats**, **schema**, **prev_index** (GC chain), **garbage** manifest, and **sketch** (HLL).
 - Import-only performance hint: `IndexRoot.lex_sorted_string_ids` indicates whether `StringId` assignment preserves
-  lexicographic UTF-8 byte order of strings (true for bulk imports). Query execution can use this to avoid
-  materializing simple string values during `ORDER BY` comparisons. This flag must be cleared on the first
-  post-import write because incremental dictionary appends break the invariant.
-  When the flag is absent (older roots) or false, query execution must assume no lexical ordering.
+  lexicographic UTF-8 byte order of strings (true for bulk imports). Every id up to `string_watermark` is then in
+  that order, and `ORDER BY` compares such plain strings by id without reading them. A string written since has
+  a higher id and is ordered by its text.
+  The first incremental build clears the flag, because it adds strings to the dictionary out of order, and
+  records how many ids the import ordered (`import_ordered_string_ids`, an optional last section of the root)
+  so the ids below that count keep comparing by id. A root with neither orders every string by its text.
 - **Header flag bytes.** Byte 5 carries section/feature flags (`HAS_STATS`, `HAS_ANNOTATIONS`, …).
   Bit 7 is reserved: roots from earlier releases set it for an annotation-arena section (`u32` length +
   CBOR, before the term dictionary) that readers skip, keeping only its two branch CIDs so the next

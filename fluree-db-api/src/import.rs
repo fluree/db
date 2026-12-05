@@ -7623,6 +7623,7 @@ where
             // Bulk import assigns global string IDs via k-way merge over per-chunk
             // sorted vocab files, so StringId order is lexicographic by UTF-8 bytes.
             lex_sorted_string_ids: true,
+            import_ordered_string_ids: 0,
             total_commit_size,
             total_asserts,
             total_retracts,
