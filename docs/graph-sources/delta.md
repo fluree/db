@@ -439,8 +439,8 @@ are decoded are then filtered before any RDF term is built for them. File skippi
 how the table is laid out: a filter on a partition column, or on a column the
 writer clusters or sorts by, skips most of the table, while a filter on a
 column whose values are spread across every file skips nothing and is left to
-the row filter. Pruning inside a file compares integers, dates, doubles,
-strings and timestamps stored as 64-bit microseconds; a timestamp a writer
+the row filter. Pruning inside a file compares integers, decimals, floats,
+doubles, dates, strings and timestamps stored as 64-bit microseconds; a timestamp a writer
 stored in the legacy 96-bit form carries no usable bounds. A file with a
 deletion vector is decoded whole, because the vector addresses rows by their
 position in the file.
@@ -448,8 +448,25 @@ position in the file.
 A comparison is pushed only when its value has the column's own type — an
 integer against an integer column, a string against a string column, a zoned
 `xsd:dateTime` against `timestamp` and an unzoned one against `timestamp_ntz`.
-Decimal and `float` columns, comparisons against a zero `double`, and any
-other expression are evaluated by the query engine over the decoded rows.
+A number is pushed only where the mapping's `rr:datatype` holds every cell's
+value, since the query compares the mapped terms and the scan compares cells:
+
+| Column | Pushed when mapped as | Against |
+|---|---|---|
+| `decimal(p,s)` | `xsd:decimal` | an integer or a decimal |
+| `float` | `xsd:float` or `xsd:double` | any number |
+| `double` | `xsd:double` | any number |
+| an integer | `xsd:float`, `xsd:double` | an integer below 2^24 (`xsd:float`) or 2^53 (`xsd:double`) |
+| an integer | anything else | an integer |
+
+A mapping that rounds what the column holds — a decimal as `xsd:double`, a
+`double` as `xsd:float`, a large integer as either — leaves the comparison to
+the query engine, because cells either side of the value can be one term. So
+does any other expression. A decimal or float comparison skips row groups and
+pages by each file's own footer and never a whole file by the log's
+statistics, so the first such query over a table opens every file's footer,
+which is then kept (see **Footers** below).
+
 An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
 without `GROUP BY`) pushes its filter the same way. An aggregate that joins
 tables filters the table it aggregates over after reading it.
@@ -521,10 +538,10 @@ needs.
 
 **What a scan read.** Each scan of a table logs one line at `info` when it
 ends, `Delta table scan finished`, with the data files the log's statistics
-did not rule out (`files`), the row groups and rows it decoded (`row_groups`, `rows_decoded`), the rows left
-for the query engine after the scan's own filter (`rows_passed_on`), and the
-bytes it took from the store and from the on-disk cache (`bytes_from_source`,
-`bytes_from_disk`). The byte counts are the table's, so two scans of one table
+did not rule out (`files`), the row groups and rows it decoded (`row_groups`,
+`rows_decoded`), the rows left for the query engine after the scan's own
+filter (`rows_passed_on`), and the bytes it took from the store and from the
+on-disk cache (`bytes_from_source`, `bytes_from_disk`). The byte counts are the table's, so two scans of one table
 running together each report the other's reads too.
 
 **Data files.** A data file never changes either, so the column data a query

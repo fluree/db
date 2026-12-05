@@ -1048,14 +1048,45 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
         [2]
     );
 
-    // Left to the caller: a frame mismatch, a narrowed float, a zero double
-    // (Arrow orders -0.0 below 0.0), a decimal, a key not in canonical form.
+    // A float and a decimal compare with a value of their own kind, the
+    // decimal at its column's scale.
+    assert_eq!(
+        pick(filter("approx", FilterOp::Lt, FilterValue::Float(2.5))).await,
+        [2]
+    );
+    assert_eq!(
+        pick(filter("price", FilterOp::GtEq, FilterValue::Decimal(1999))).await,
+        [1]
+    );
+    assert_eq!(
+        pick(filter(
+            "big",
+            FilterOp::Eq,
+            FilterValue::Decimal(-10_000_000_001)
+        ))
+        .await,
+        [2]
+    );
+    // Zero is two values in the reader's order, -0.0 the lesser.
+    assert_eq!(
+        pick(filter("ratio", FilterOp::Gt, FilterValue::Double(0.0))).await,
+        [1]
+    );
+    assert_eq!(
+        pick(filter("ratio", FilterOp::GtEq, FilterValue::Double(-0.25))).await,
+        [1, 2]
+    );
+
+    // Left to the caller: a frame mismatch, a double against a float, an
+    // integer against a decimal, a decimal past its column's precision, a
+    // NaN, a key not in canonical form.
     for unusable in [
         filter("at", FilterOp::Gt, wall(0)),
         filter("wall", FilterOp::Gt, zoned(0)),
         filter("approx", FilterOp::Gt, FilterValue::Double(0.5)),
-        filter("ratio", FilterOp::Gt, FilterValue::Double(0.0)),
+        filter("approx", FilterOp::Gt, FilterValue::Float(f32::NAN)),
         filter("price", FilterOp::Gt, FilterValue::Int(1)),
+        filter("price", FilterOp::Gt, FilterValue::Decimal(100_000_000_000)),
         filter("id", FilterOp::Eq, FilterValue::Raw("02".into())),
     ] {
         let kept = pick(unusable.clone()).await;
@@ -1082,6 +1113,59 @@ fn rewrite_stats(table: &Path, edit: impl Fn(&mut serde_json::Value)) {
             })
             .collect();
         std::fs::write(&path, rewritten.join("\n") + "\n").unwrap();
+    }
+}
+
+/// The log gives a float's or a decimal's bounds as JSON numbers, which are
+/// the column's values only if the writer printed every digit. With bounds
+/// that are off, a row is still found: the files' own footers are what rule
+/// row groups out.
+#[tokio::test]
+async fn a_float_or_a_decimal_is_not_skipped_by_the_logs_bounds() {
+    allow_roots();
+    let lake = tempfile::tempdir().unwrap();
+    let copy = lake.path().canonicalize().unwrap().join("numbers");
+    copy_dir_all(&fixtures().join("numbers"), &copy);
+    rewrite_stats(&copy, |add| {
+        let mut stats: serde_json::Value =
+            serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+        for bound in ["minValues", "maxValues"] {
+            for column in ["amount", "wide", "weight"] {
+                stats[bound][column] = serde_json::json!(0);
+            }
+        }
+        add["stats"] = stats.to_string().into();
+    });
+    let snapshot = DeltaTable::open(
+        "numbers",
+        copy.to_str().unwrap(),
+        &DeltaIoConfig::default(),
+        &IdentityContext::default(),
+    )
+    .unwrap()
+    .snapshot(VersionSelector::Latest)
+    .await
+    .unwrap();
+    for (column, value, expected) in [
+        ("amount", FilterValue::Decimal(73_900), vec![1998, 1999]),
+        (
+            "wide",
+            FilterValue::Decimal(123_000_000_000),
+            vec![1997, 1998, 1999],
+        ),
+        (
+            "weight",
+            FilterValue::Float(1e7),
+            vec![1990, 1991, 1994, 1995],
+        ),
+    ] {
+        let found = ids(
+            &snapshot,
+            &["id", column],
+            vec![filter(column, FilterOp::Gt, value)],
+        )
+        .await;
+        assert_eq!(found, expected, "{column}");
     }
 }
 

@@ -3061,6 +3061,7 @@ fn key_filters(template: Option<&str>, keys: &BTreeSet<AccumKey>) -> Vec<ScanFil
             column,
             op: ScanCmpOp::In,
             value: ScanValue::Set(raws.into_iter().map(ScanValue::TemplateKey).collect()),
+            datatype: None,
         })
         .collect()
 }

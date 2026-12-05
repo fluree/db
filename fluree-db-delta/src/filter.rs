@@ -1,24 +1,30 @@
 //! Column predicates pushed into a scan.
 //!
-//! They act twice. Kernel skips a file whose partition values or min/max
-//! statistics prove no row can match (`to_predicate`), and the rows of the
-//! files that are read are filtered before they leave the reader
-//! (`RowFilter`). Both only ever remove rows the predicate rejects, under one
-//! rule: a filter is used only when its value has the column's own physical
-//! type, so the comparison made here is the one the caller would make.
+//! They act three times. Kernel skips a file whose partition values or
+//! min/max statistics prove no row can match (`to_predicate`), the footer of a
+//! file that is read rules out row groups and pages the same way
+//! (`file_terms`), and the rows that are decoded are filtered before they
+//! leave the reader (`RowFilter`). All only ever remove rows the predicate
+//! rejects, under one rule: a filter is used only when its value has the
+//! column's own physical type, so the comparison made here is the one the
+//! caller would make.
+//!
+//! Floating-point values compare in IEEE total order, as Arrow's kernels do:
+//! -0.0 is below 0.0 and a NaN above every number. A caller that means a
+//! numeric zero bound picks the zero that keeps the rows it wants.
 
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, LargeStringArray, RecordBatch, Scalar as ArrowScalar, StringArray, StringViewArray,
-    TimestampMicrosecondArray,
+    ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, Scalar as ArrowScalar,
+    StringArray, StringViewArray, TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::kernels::cmp;
 use delta_kernel::arrow::compute::{filter_record_batch, or};
 use delta_kernel::arrow::datatypes::{DataType as ArrowType, Schema as ArrowSchema, TimeUnit};
 use delta_kernel::arrow::error::ArrowError;
-use delta_kernel::expressions::{Expression, Predicate, PredicateRef, Scalar};
+use delta_kernel::expressions::{DecimalData, Expression, Predicate, PredicateRef, Scalar};
 use delta_kernel::schema::{DataType, PrimitiveType, StructField, StructType};
 use delta_kernel::table_features::ColumnMappingMode;
 
@@ -43,7 +49,11 @@ pub enum FilterOp {
 pub enum FilterValue {
     Bool(bool),
     Int(i64),
+    /// A `float` column's value.
+    Float(f32),
     Double(f64),
+    /// A `decimal` column's value, unscaled, at the column's own scale.
+    Decimal(i128),
     Str(String),
     /// Days since 1970-01-01.
     Date(i32),
@@ -68,6 +78,10 @@ pub struct ColumnFilter {
 /// The conjunction of every filter that can be stated exactly against
 /// `schema`. A filter on an unknown column, or whose value does not fit the
 /// column's type, is left out rather than approximated.
+///
+/// So is one on a `float` or a `decimal` column: the log gives their bounds as
+/// JSON numbers, which are the column's values only if the table's writer
+/// printed every digit. The footers of the files hold the values themselves.
 pub(crate) fn to_predicate(schema: &StructType, filters: &[ColumnFilter]) -> Option<PredicateRef> {
     let parts: Vec<Predicate> = filters.iter().filter_map(|f| one(schema, f)).collect();
     match parts.len() {
@@ -107,6 +121,12 @@ fn resolve<'a>(
 
 fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
     let (field, op, values) = resolve(schema, filter)?;
+    if matches!(
+        field.data_type(),
+        DataType::Primitive(PrimitiveType::Float | PrimitiveType::Decimal(_))
+    ) {
+        return None;
+    }
     let column = || Expression::column([field.name().as_str()]);
     let mut literals = values.into_iter().map(Expression::literal);
     Some(match op {
@@ -220,7 +240,17 @@ fn literal(value: &Scalar, data_type: &ArrowType) -> Option<ArrayRef> {
         (Scalar::Integer(v), ArrowType::Int32) => Arc::new(Int32Array::from(vec![*v])),
         (Scalar::Short(v), ArrowType::Int16) => Arc::new(Int16Array::from(vec![*v])),
         (Scalar::Byte(v), ArrowType::Int8) => Arc::new(Int8Array::from(vec![*v])),
+        (Scalar::Float(v), ArrowType::Float32) => Arc::new(Float32Array::from(vec![*v])),
         (Scalar::Double(v), ArrowType::Float64) => Arc::new(Float64Array::from(vec![*v])),
+        (Scalar::Decimal(v), ArrowType::Decimal128(precision, scale))
+            if i8::try_from(v.scale()) == Ok(*scale) =>
+        {
+            Arc::new(
+                Decimal128Array::from(vec![v.bits()])
+                    .with_precision_and_scale(*precision, *scale)
+                    .ok()?,
+            )
+        }
         (Scalar::String(v), ArrowType::Utf8) => Arc::new(StringArray::from(vec![v.as_str()])),
         (Scalar::String(v), ArrowType::LargeUtf8) => {
             Arc::new(LargeStringArray::from(vec![v.as_str()]))
@@ -247,10 +277,12 @@ fn scalar(kind: &PrimitiveType, value: &FilterValue) -> Option<Scalar> {
         (P::Integer, FilterValue::Int(n)) => Scalar::Integer(i32::try_from(*n).ok()?),
         (P::Short, FilterValue::Int(n)) => Scalar::Short(i16::try_from(*n).ok()?),
         (P::Byte, FilterValue::Int(n)) => Scalar::Byte(i8::try_from(*n).ok()?),
-        // `float` statistics would need the literal narrowed, which can round
-        // it across a file's bound. Zero is left out because -0.0 equals 0.0
-        // numerically but sorts below it in Arrow's total order.
-        (P::Double, FilterValue::Double(d)) if !d.is_nan() && *d != 0.0 => Scalar::Double(*d),
+        (P::Float, FilterValue::Float(f)) if !f.is_nan() => Scalar::Float(*f),
+        (P::Double, FilterValue::Double(d)) if !d.is_nan() => Scalar::Double(*d),
+        // One past the column's precision equals no value of the column.
+        (P::Decimal(decimal), FilterValue::Decimal(unscaled)) => {
+            Scalar::Decimal(DecimalData::try_new(*unscaled, *decimal).ok()?)
+        }
         (P::String, FilterValue::Str(s)) => Scalar::String(s.clone()),
         (P::Boolean, FilterValue::Bool(b)) => Scalar::Boolean(*b),
         (P::Date, FilterValue::Date(days)) => Scalar::Date(*days),

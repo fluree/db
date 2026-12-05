@@ -776,7 +776,17 @@ impl DeltaSource {
         filters: &[ScanFilter],
         order: ScanOrder,
     ) -> QueryResult<ColumnBatchStream> {
-        let filters: Vec<ColumnFilter> = filters.iter().filter_map(column_filter).collect();
+        let columns = snapshot.columns();
+        let filters: Vec<ColumnFilter> = filters
+            .iter()
+            .flat_map(|filter| {
+                let field_type = columns
+                    .iter()
+                    .find(|(name, ..)| *name == filter.column)
+                    .and_then(|(_, field_type, _)| *field_type);
+                column_filters(filter, field_type)
+            })
+            .collect();
         info!(
             graph_source_id = %self.graph_source_id,
             table_name = %table_name,
@@ -872,41 +882,360 @@ fn sorts_as_its_terms(field_type: FieldType, order: TermOrder, datatype: Option<
     }
 }
 
-/// A pushed filter in the reader's terms, or `None` for a value it has no
-/// exact form for (decimals). The reader drops any it cannot state against the
-/// column's physical type.
-fn column_filter(filter: &ScanFilter) -> Option<ColumnFilter> {
-    fn value(v: &ScanValue) -> Option<FilterValue> {
-        Some(match v {
-            ScanValue::Bool(b) => FilterValue::Bool(*b),
-            ScanValue::Int(n) => FilterValue::Int(*n),
-            ScanValue::Date(days) => FilterValue::Date(*days),
-            ScanValue::Str(s) => FilterValue::Str(s.clone()),
-            ScanValue::Double(d) => FilterValue::Double(*d),
-            ScanValue::TemplateKey(raw) => FilterValue::Raw(raw.clone()),
-            ScanValue::Timestamp { micros, tz } => FilterValue::Timestamp {
-                micros: *micros,
-                tz: *tz,
-            },
-            ScanValue::Set(members) => {
-                FilterValue::Set(members.iter().map(value).collect::<Option<_>>()?)
-            }
-            ScanValue::Decimal { .. } => return None,
-        })
-    }
-    Some(ColumnFilter {
+/// A pushed filter in the reader's terms: none, one, or the two bounds of a
+/// range.
+///
+/// The engine compares the terms the mapping makes of a column's cells, and
+/// the reader the cells. A filter is given to the reader only where the two
+/// agree, or where the cells it keeps are the ones whose terms pass: a float
+/// read as `xsd:double` is the double nearest its shortest decimal form,
+/// another value, so its bound is moved to the float whose term is the first
+/// to pass. What is not stated here the engine applies on its own, as it does
+/// every filter.
+fn column_filters(filter: &ScanFilter, field_type: Option<FieldType>) -> Vec<ColumnFilter> {
+    use fluree_vocab::xsd;
+    let op = match filter.op {
+        ScanCmpOp::Eq => FilterOp::Eq,
+        ScanCmpOp::NotEq => FilterOp::NotEq,
+        ScanCmpOp::Lt => FilterOp::Lt,
+        ScanCmpOp::LtEq => FilterOp::LtEq,
+        ScanCmpOp::Gt => FilterOp::Gt,
+        ScanCmpOp::GtEq => FilterOp::GtEq,
+        ScanCmpOp::In => FilterOp::In,
+    };
+    let datatype = filter.datatype.as_deref();
+    let of = |(op, value)| ColumnFilter {
         column: filter.column.clone(),
-        op: match filter.op {
-            ScanCmpOp::Eq => FilterOp::Eq,
-            ScanCmpOp::NotEq => FilterOp::NotEq,
-            ScanCmpOp::Lt => FilterOp::Lt,
-            ScanCmpOp::LtEq => FilterOp::LtEq,
-            ScanCmpOp::Gt => FilterOp::Gt,
-            ScanCmpOp::GtEq => FilterOp::GtEq,
-            ScanCmpOp::In => FilterOp::In,
+        op,
+        value,
+    };
+    match field_type {
+        Some(FieldType::Decimal { scale, .. }) if datatype == Some(xsd::DECIMAL) => {
+            decimal_bound(op, &filter.value, scale)
+                .map(of)
+                .into_iter()
+                .collect()
+        }
+        Some(FieldType::Decimal { .. }) => Vec::new(),
+        Some(FieldType::Float32) => float_bounds::<f32>(op, &filter.value, datatype)
+            .into_iter()
+            .map(of)
+            .collect(),
+        Some(FieldType::Float64) => float_bounds::<f64>(op, &filter.value, datatype)
+            .into_iter()
+            .map(of)
+            .collect(),
+        Some(FieldType::Int32 | FieldType::Int64)
+            if !integers_are_their_terms(&filter.value, datatype) =>
+        {
+            Vec::new()
+        }
+        _ => cell_value(&filter.value)
+            .map(|value| of((op, value)))
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// A value the reader compares with a cell of its own kind.
+fn cell_value(value: &ScanValue) -> Option<FilterValue> {
+    Some(match value {
+        ScanValue::Bool(b) => FilterValue::Bool(*b),
+        ScanValue::Int(n) => FilterValue::Int(*n),
+        ScanValue::Date(days) => FilterValue::Date(*days),
+        ScanValue::Str(s) => FilterValue::Str(s.clone()),
+        ScanValue::TemplateKey(raw) => FilterValue::Raw(raw.clone()),
+        ScanValue::Timestamp { micros, tz } => FilterValue::Timestamp {
+            micros: *micros,
+            tz: *tz,
         },
-        value: value(&filter.value)?,
+        ScanValue::Set(members) => {
+            FilterValue::Set(members.iter().map(cell_value).collect::<Option<_>>()?)
+        }
+        ScanValue::Double(_) | ScanValue::Decimal { .. } => return None,
     })
+}
+
+/// Whether an integer column's cells compare with `value` as their terms
+/// under `datatype` do. As `xsd:float` or `xsd:double` a cell past 2^24 or
+/// 2^53 is the nearest value the type holds, which can sit on the other side
+/// of a bound that far out; one nearer zero has every cell on its own side.
+fn integers_are_their_terms(value: &ScanValue, datatype: Option<&str>) -> bool {
+    use fluree_vocab::xsd;
+    let exact_below: u64 = match datatype {
+        Some(xsd::FLOAT) => 1 << 24,
+        Some(xsd::DOUBLE) => 1 << 53,
+        _ => return true,
+    };
+    match value {
+        ScanValue::Int(n) => n.unsigned_abs() < exact_below,
+        ScanValue::Set(members) => members
+            .iter()
+            .all(|member| integers_are_their_terms(member, datatype)),
+        _ => true,
+    }
+}
+
+/// `value` against a decimal column of `scale`, as the column's unscaled
+/// values: the same comparison, or for a value with digits past the scale,
+/// the one that keeps the same cells (`> 1.005` is `> 1.00` at scale 2).
+/// `None` for a value that is no decimal or integer, or that equals no cell.
+fn decimal_bound(op: FilterOp, value: &ScanValue, scale: i8) -> Option<(FilterOp, FilterValue)> {
+    if let (FilterOp::In, ScanValue::Set(members)) = (op, value) {
+        let members = members
+            .iter()
+            .map(|member| Some(decimal_bound(FilterOp::Eq, member, scale)?.1))
+            .collect::<Option<_>>()?;
+        return Some((op, FilterValue::Set(members)));
+    }
+    let (unscaled, at) = match value {
+        ScanValue::Int(n) => (i128::from(*n), 0),
+        ScanValue::Decimal { unscaled, scale } => (*unscaled, *scale),
+        _ => return None,
+    };
+    let finer = i32::from(scale) - i32::from(at);
+    let step = 10i128.checked_pow(finer.unsigned_abs())?;
+    if finer >= 0 {
+        return Some((op, FilterValue::Decimal(unscaled.checked_mul(step)?)));
+    }
+    let below = unscaled.div_euclid(step);
+    let op = match op {
+        _ if unscaled.rem_euclid(step) == 0 => op,
+        FilterOp::Gt | FilterOp::GtEq => FilterOp::Gt,
+        FilterOp::Lt | FilterOp::LtEq => FilterOp::LtEq,
+        FilterOp::Eq | FilterOp::NotEq | FilterOp::In => return None,
+    };
+    Some((op, FilterValue::Decimal(below)))
+}
+
+/// A floating-point cell, which the engine reads as a term of another value.
+trait FloatCell: Copy + PartialEq {
+    /// The cell nearest `text`, a decimal numeral.
+    fn nearest(text: &str) -> Option<Self>;
+    fn next_above(self) -> Self;
+    fn next_below(self) -> Self;
+    /// The zero Arrow orders first (`-0.0`) or last.
+    fn zero(first: bool) -> Self;
+    fn in_filter(self) -> FilterValue;
+    /// The value of the term a mapping with `datatype` makes of this cell, or
+    /// `None` under a datatype whose terms are not the cells in their order.
+    fn term(self, datatype: &str) -> Option<f64>;
+}
+
+impl FloatCell for f32 {
+    fn nearest(text: &str) -> Option<Self> {
+        text.parse().ok()
+    }
+    fn next_above(self) -> Self {
+        self.next_up()
+    }
+    fn next_below(self) -> Self {
+        self.next_down()
+    }
+    fn zero(first: bool) -> Self {
+        if first {
+            -0.0
+        } else {
+            0.0
+        }
+    }
+    fn in_filter(self) -> FilterValue {
+        FilterValue::Float(self)
+    }
+    fn term(self, datatype: &str) -> Option<f64> {
+        use fluree_vocab::xsd;
+        match datatype {
+            // A float term compares as the float it is.
+            xsd::FLOAT => Some(self.into()),
+            // The cell's shortest decimal form, read as a double: 0.1 where
+            // the float is 0.100000001490116.
+            xsd::DOUBLE if self.is_finite() => self.to_string().parse().ok(),
+            xsd::DOUBLE => Some(self.into()),
+            _ => None,
+        }
+    }
+}
+
+impl FloatCell for f64 {
+    fn nearest(text: &str) -> Option<Self> {
+        text.parse().ok()
+    }
+    fn next_above(self) -> Self {
+        self.next_up()
+    }
+    fn next_below(self) -> Self {
+        self.next_down()
+    }
+    fn zero(first: bool) -> Self {
+        if first {
+            -0.0
+        } else {
+            0.0
+        }
+    }
+    fn in_filter(self) -> FilterValue {
+        FilterValue::Double(self)
+    }
+    fn term(self, datatype: &str) -> Option<f64> {
+        // As `xsd:float` a double is rounded, and many cells are one term.
+        (datatype == fluree_vocab::xsd::DOUBLE).then_some(self)
+    }
+}
+
+/// The cells of a floating-point column whose terms pass `op value`, as
+/// bounds on the cells: empty when they are not stated (a NaN, a set with a
+/// member no single cell equals, a datatype the cells are not read under).
+///
+/// A term's value rises with its cell's, so the cells that pass a comparison
+/// are those from one cell up, or down, and that cell is within a step or two
+/// of the value. Each candidate is tried with the engine's own comparison.
+/// The reader orders -0.0 below 0.0, which are one number to the engine: a
+/// bound that falls on zero takes the zero that keeps both.
+fn float_bounds<F: FloatCell>(
+    op: FilterOp,
+    value: &ScanValue,
+    datatype: Option<&str>,
+) -> Vec<(FilterOp, FilterValue)> {
+    let Some(datatype) = datatype else {
+        return Vec::new();
+    };
+    match (op, value) {
+        (FilterOp::In, ScanValue::Set(members)) => {
+            // Each member as the one cell that equals it.
+            let cells: Option<Vec<FilterValue>> = members
+                .iter()
+                .map(
+                    |member| match float_range::<F>(FilterOp::Eq, member, datatype)? {
+                        (Some(from), Some(up_to)) if from == up_to && from != F::zero(false) => {
+                            Some(from.in_filter())
+                        }
+                        _ => None,
+                    },
+                )
+                .collect();
+            cells
+                .map(|cells| vec![(FilterOp::In, FilterValue::Set(cells))])
+                .unwrap_or_default()
+        }
+        (FilterOp::In, _) | (_, ScanValue::Set(_)) => Vec::new(),
+        _ => {
+            let Some((from, up_to)) = float_range::<F>(op, value, datatype) else {
+                return Vec::new();
+            };
+            from.map(|cell| (FilterOp::GtEq, cell.in_filter()))
+                .into_iter()
+                .chain(up_to.map(|cell| (FilterOp::LtEq, cell.in_filter())))
+                .collect()
+        }
+    }
+}
+
+/// The first and the last cell whose term passes `op value`, either absent
+/// when the cells that pass have no end on that side.
+fn float_range<F: FloatCell>(
+    op: FilterOp,
+    value: &ScanValue,
+    datatype: &str,
+) -> Option<(Option<F>, Option<F>)> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (literal, numeral) = numeric_literal(value)?;
+    let near = F::nearest(&numeral)?;
+    let passes = |wanted: &'static [std::cmp::Ordering]| {
+        let literal = &literal;
+        move |cell: F| {
+            cell.term(datatype)
+                .and_then(|term| fluree_db_core::FlakeValue::Double(term).numeric_cmp(literal))
+                .is_some_and(|order| wanted.contains(&order))
+        }
+    };
+    let on_zero = |cell: F, first: bool| {
+        if cell == F::zero(first) {
+            F::zero(first)
+        } else {
+            cell
+        }
+    };
+    let from = |wanted| {
+        first_passing(near, F::next_above, F::next_below, passes(wanted))
+            .map(|cell| on_zero(cell, true))
+    };
+    let up_to = |wanted| {
+        first_passing(near, F::next_below, F::next_above, passes(wanted))
+            .map(|cell| on_zero(cell, false))
+    };
+    Some(match op {
+        FilterOp::Gt => (Some(from(&[Greater])?), None),
+        FilterOp::GtEq => (Some(from(&[Greater, Equal])?), None),
+        FilterOp::Lt => (None, Some(up_to(&[Less])?)),
+        FilterOp::LtEq => (None, Some(up_to(&[Less, Equal])?)),
+        FilterOp::Eq => (Some(from(&[Greater, Equal])?), Some(up_to(&[Less, Equal])?)),
+        FilterOp::NotEq | FilterOp::In => return None,
+    })
+}
+
+/// A number a FILTER compares with, as the engine holds it and as a numeral.
+fn numeric_literal(value: &ScanValue) -> Option<(fluree_db_core::FlakeValue, String)> {
+    use fluree_db_core::FlakeValue;
+    match value {
+        ScanValue::Int(n) => Some((FlakeValue::Long(*n), n.to_string())),
+        ScanValue::Double(d) if !d.is_nan() => Some((FlakeValue::Double(*d), format!("{d:e}"))),
+        ScanValue::Decimal { unscaled, scale } => {
+            let digits = unscaled.unsigned_abs().to_string();
+            let sign = if *unscaled < 0 { "-" } else { "" };
+            let numeral = match usize::try_from(*scale) {
+                Ok(places) => {
+                    let digits = format!("{digits:0>width$}", width = places + 1);
+                    let (whole, fraction) = digits.split_at(digits.len() - places);
+                    format!("{sign}{whole}.{fraction}")
+                }
+                Err(_) => format!(
+                    "{sign}{digits}{}",
+                    "0".repeat(usize::from(scale.unsigned_abs()))
+                ),
+            };
+            let decimal = fluree_db_core::coerce_value(
+                FlakeValue::String(numeral.clone()),
+                fluree_vocab::xsd::DECIMAL,
+            )
+            .ok()?;
+            matches!(decimal, FlakeValue::Decimal(_)).then_some((decimal, numeral))
+        }
+        _ => None,
+    }
+}
+
+/// Cells this far from the one nearest a value are not looked at: the first
+/// cell to pass is the nearest or one beside it.
+const STEPS_FROM_NEAREST: usize = 4;
+
+/// The cell furthest `outward` that passes, where the cells that pass are
+/// those from one cell `inward`. `None` when none near `near` is that cell.
+fn first_passing<F: FloatCell>(
+    near: F,
+    inward: fn(F) -> F,
+    outward: fn(F) -> F,
+    passes: impl Fn(F) -> bool,
+) -> Option<F> {
+    let mut cell = near;
+    let mut steps = 0;
+    while !passes(cell) {
+        cell = inward(cell);
+        steps += 1;
+        if steps > STEPS_FROM_NEAREST {
+            return None;
+        }
+    }
+    loop {
+        let next = outward(cell);
+        if next == cell || !passes(next) {
+            return Some(cell);
+        }
+        cell = next;
+        steps += 1;
+        if steps > 2 * STEPS_FROM_NEAREST {
+            return None;
+        }
+    }
 }
 
 /// A Delta version is the format's own state identifier, so `@snapshot:<n>`
@@ -1008,6 +1337,279 @@ pub(crate) fn policy_config(record: &GraphSourceRecord) -> super::r2rml::SourceP
 mod tests {
     use super::*;
     use fluree_db_delta::AzureAuth;
+
+    fn pushed(
+        field_type: FieldType,
+        datatype: &str,
+        op: ScanCmpOp,
+        value: ScanValue,
+    ) -> Vec<(FilterOp, FilterValue)> {
+        let filter = ScanFilter {
+            column: "c".to_string(),
+            op,
+            value,
+            datatype: Some(datatype.to_string()),
+        };
+        column_filters(&filter, Some(field_type))
+            .into_iter()
+            .map(|f| (f.op, f.value))
+            .collect()
+    }
+
+    #[test]
+    fn a_decimal_bound_is_stated_at_its_columns_scale() {
+        use fluree_vocab::xsd;
+        let column = FieldType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let decimal = |unscaled, scale| ScanValue::Decimal { unscaled, scale };
+        let one = |op, value| pushed(column, xsd::DECIMAL, op, value);
+        let at = |op, unscaled| vec![(op, FilterValue::Decimal(unscaled))];
+
+        assert_eq!(
+            one(ScanCmpOp::Gt, ScanValue::Int(15_000)),
+            at(FilterOp::Gt, 1_500_000)
+        );
+        // 15000 as the engine gives it: 15 at scale -3.
+        assert_eq!(
+            one(ScanCmpOp::LtEq, decimal(15, -3)),
+            at(FilterOp::LtEq, 1_500_000)
+        );
+        assert_eq!(one(ScanCmpOp::Eq, decimal(5, 1)), at(FilterOp::Eq, 50));
+        // Between two values of the column: 1.005 is past 1.00 and short of
+        // 1.01, and -1.005 past -1.01 and short of -1.00.
+        assert_eq!(one(ScanCmpOp::Gt, decimal(1005, 3)), at(FilterOp::Gt, 100));
+        assert_eq!(
+            one(ScanCmpOp::GtEq, decimal(1005, 3)),
+            at(FilterOp::Gt, 100)
+        );
+        assert_eq!(
+            one(ScanCmpOp::Lt, decimal(1005, 3)),
+            at(FilterOp::LtEq, 100)
+        );
+        assert_eq!(
+            one(ScanCmpOp::LtEq, decimal(-1005, 3)),
+            at(FilterOp::LtEq, -101)
+        );
+        assert_eq!(
+            one(ScanCmpOp::Gt, decimal(-1005, 3)),
+            at(FilterOp::Gt, -101)
+        );
+        assert_eq!(one(ScanCmpOp::Eq, decimal(1005, 3)), vec![]);
+        assert_eq!(
+            one(
+                ScanCmpOp::In,
+                ScanValue::Set(vec![ScanValue::Int(1), decimal(25, 1)])
+            ),
+            vec![(
+                FilterOp::In,
+                FilterValue::Set(vec![FilterValue::Decimal(100), FilterValue::Decimal(250)])
+            )]
+        );
+        assert_eq!(
+            one(
+                ScanCmpOp::In,
+                ScanValue::Set(vec![ScanValue::Int(1), decimal(1005, 3)])
+            ),
+            vec![]
+        );
+
+        // Not a double, whose value a decimal bound would round; not past
+        // what 128 bits hold; and not under a datatype that rounds the cells.
+        assert_eq!(one(ScanCmpOp::Gt, ScanValue::Double(1.5)), vec![]);
+        assert_eq!(one(ScanCmpOp::Gt, decimal(i128::MAX, 0)), vec![]);
+        assert_eq!(
+            pushed(column, xsd::DOUBLE, ScanCmpOp::Gt, ScanValue::Int(1)),
+            vec![]
+        );
+    }
+
+    /// The cells near a bound, and the ones a bound on zero or past the
+    /// column's range has to place.
+    fn cells_near<F: FloatCell>(value: &ScanValue) -> Vec<F> {
+        let mut cells = vec![F::zero(true), F::zero(false)];
+        if let Some(near) = numeric_literal(value).and_then(|(_, numeral)| F::nearest(&numeral)) {
+            let (mut below, mut above) = (near, near);
+            cells.push(near);
+            for _ in 0..3 {
+                below = below.next_below();
+                above = above.next_above();
+                cells.extend([below, above]);
+            }
+        }
+        cells
+    }
+
+    /// Whether the reader keeps `cell` under `bounds`, in its total order.
+    fn kept<F: FloatCell>(
+        cell: F,
+        bounds: &[(FilterOp, FilterValue)],
+        order: fn(&F, &FilterValue) -> std::cmp::Ordering,
+    ) -> bool {
+        use std::cmp::Ordering::{Greater, Less};
+        bounds.iter().all(|(op, bound)| match op {
+            FilterOp::GtEq => order(&cell, bound) != Less,
+            FilterOp::LtEq => order(&cell, bound) != Greater,
+            other => panic!("a float bound is a range, not {other:?}"),
+        })
+    }
+
+    #[test]
+    fn a_float_bound_keeps_the_cells_whose_terms_pass() {
+        use fluree_db_core::FlakeValue;
+        use fluree_vocab::xsd;
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        let decimal = |unscaled, scale| ScanValue::Decimal { unscaled, scale };
+        let values = [
+            ScanValue::Int(99),
+            ScanValue::Int(0),
+            ScanValue::Int(16_777_217),
+            ScanValue::Int(i64::MAX),
+            decimal(991, 1),
+            decimal(1, 1),
+            decimal(0, 0),
+            decimal(-5, 1),
+            ScanValue::Double(99.1),
+            ScanValue::Double(0.1),
+            ScanValue::Double(-0.0),
+            ScanValue::Double(7.038_531e-26),
+            ScanValue::Double(f64::from(99.1_f32)),
+            ScanValue::Double(1e39),
+            ScanValue::Double(-1e39),
+            ScanValue::Double(f64::INFINITY),
+            ScanValue::Double(1e-320),
+        ];
+        let ops = [
+            (ScanCmpOp::Lt, &[Less][..]),
+            (ScanCmpOp::LtEq, &[Less, Equal]),
+            (ScanCmpOp::Gt, &[Greater]),
+            (ScanCmpOp::GtEq, &[Greater, Equal]),
+            (ScanCmpOp::Eq, &[Equal]),
+        ];
+        let mut stated = 0;
+        for value in &values {
+            let literal = numeric_literal(value).expect("a number").0;
+            for (op, wanted) in ops {
+                // What the engine does with a cell's term: an `xsd:float`
+                // term is the float, an `xsd:double` one the float's
+                // shortest decimal form read as a double.
+                let passes = |term: f64| {
+                    FlakeValue::Double(term)
+                        .numeric_cmp(&literal)
+                        .is_some_and(|order| wanted.contains(&order))
+                };
+                let as_float = pushed(FieldType::Float32, xsd::FLOAT, op, value.clone());
+                let as_double = pushed(FieldType::Float32, xsd::DOUBLE, op, value.clone());
+                let float_order = |cell: &f32, bound: &FilterValue| match bound {
+                    FilterValue::Float(bound) => cell.total_cmp(bound),
+                    other => panic!("a float column's bound is a float, not {other:?}"),
+                };
+                for cell in cells_near::<f32>(value) {
+                    if !as_float.is_empty() {
+                        assert_eq!(
+                            kept(cell, &as_float, float_order),
+                            passes(f64::from(cell)),
+                            "{cell:e} {op:?} {value:?} as xsd:float, by {as_float:?}"
+                        );
+                    }
+                    if !as_double.is_empty() {
+                        assert_eq!(
+                            kept(cell, &as_double, float_order),
+                            passes(cell.to_string().parse().unwrap()),
+                            "{cell:e} {op:?} {value:?} as xsd:double, by {as_double:?}"
+                        );
+                    }
+                }
+                let of_double = pushed(FieldType::Float64, xsd::DOUBLE, op, value.clone());
+                let double_order = |cell: &f64, bound: &FilterValue| match bound {
+                    FilterValue::Double(bound) => cell.total_cmp(bound),
+                    other => panic!("a double column's bound is a double, not {other:?}"),
+                };
+                for cell in cells_near::<f64>(value) {
+                    if !of_double.is_empty() {
+                        assert_eq!(
+                            kept(cell, &of_double, double_order),
+                            passes(cell),
+                            "{cell:e} {op:?} {value:?}, by {of_double:?}"
+                        );
+                    }
+                }
+                stated += [&as_float, &as_double, &of_double]
+                    .iter()
+                    .filter(|bounds| !bounds.is_empty())
+                    .count();
+            }
+        }
+        // All but the bounds no cell is on the far side of.
+        assert!(
+            stated > 3 * values.len() * ops.len() - 20,
+            "{stated} stated"
+        );
+
+        // A double read as a float is rounded, and many cells are one term.
+        assert_eq!(
+            pushed(
+                FieldType::Float64,
+                xsd::FLOAT,
+                ScanCmpOp::Gt,
+                ScanValue::Int(1)
+            ),
+            vec![]
+        );
+        assert_eq!(
+            pushed(
+                FieldType::Float32,
+                xsd::FLOAT,
+                ScanCmpOp::Gt,
+                ScanValue::Double(f64::NAN)
+            ),
+            vec![]
+        );
+        // A set, when each member is one cell: 0.5 is, 0.1 as a decimal is
+        // no float, and zero is two cells.
+        let set = |members: Vec<ScanValue>| {
+            pushed(
+                FieldType::Float32,
+                xsd::FLOAT,
+                ScanCmpOp::In,
+                ScanValue::Set(members),
+            )
+        };
+        assert_eq!(
+            set(vec![decimal(5, 1), ScanValue::Int(3)]),
+            vec![(
+                FilterOp::In,
+                FilterValue::Set(vec![FilterValue::Float(0.5), FilterValue::Float(3.0)])
+            )]
+        );
+        assert_eq!(set(vec![decimal(5, 1), decimal(1, 1)]), vec![]);
+        assert_eq!(set(vec![decimal(5, 1), ScanValue::Int(0)]), vec![]);
+    }
+
+    #[test]
+    fn an_integer_read_as_a_float_is_compared_only_where_every_cell_keeps_its_side() {
+        use fluree_vocab::xsd;
+        let int =
+            |datatype, n| pushed(FieldType::Int64, datatype, ScanCmpOp::Lt, ScanValue::Int(n));
+        let stated = |n| vec![(FilterOp::Lt, FilterValue::Int(n))];
+        assert_eq!(int(xsd::INTEGER, 1 << 60), stated(1 << 60));
+        assert_eq!(int(xsd::FLOAT, (1 << 24) - 1), stated((1 << 24) - 1));
+        assert_eq!(int(xsd::FLOAT, 1 << 24), vec![]);
+        assert_eq!(int(xsd::FLOAT, -(1 << 24)), vec![]);
+        assert_eq!(int(xsd::DOUBLE, 1 << 24), stated(1 << 24));
+        assert_eq!(int(xsd::DOUBLE, 1 << 53), vec![]);
+        assert_eq!(
+            pushed(
+                FieldType::Int64,
+                xsd::FLOAT,
+                ScanCmpOp::In,
+                ScanValue::Set(vec![ScanValue::Int(1), ScanValue::Int(1 << 24)])
+            ),
+            vec![]
+        );
+    }
 
     fn google_unity() -> UnityConfig {
         UnityConfig {

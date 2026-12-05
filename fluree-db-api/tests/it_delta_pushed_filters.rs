@@ -1,0 +1,107 @@
+//! A FILTER on a decimal or a floating-point column of a Delta source is
+//! applied by the reader, where the mapping's datatype lets the cells stand
+//! for their terms. Agreement with a native ledger (`it_delta_differential`)
+//! cannot show that: a scan of the whole table agrees too. What a query read
+//! is taken from the process-wide count of decoded rows, which is why this is
+//! its own test binary, with one test.
+//!
+//! Run with:
+//!   cargo test -p fluree-db-api --features delta --test it_delta_pushed_filters
+
+#![cfg(all(feature = "delta", feature = "native"))]
+
+use fluree_db_api::{DeltaCreateConfig, FlureeBuilder};
+use fluree_db_delta::rows_decoded;
+
+/// `numbers`: 2000 rows in two files, in row groups of 166. Row `id` holds
+/// `amount` `id * 0.37`, `wide` `(id - 1000) * 12345.6789`, and up to id 1989
+/// `weight` `id % 1000 / 10`, `ratio` `id / 8` and `count` `id`.
+const MAPPING: &str = r#"
+    @prefix rr: <http://www.w3.org/ns/r2rml#> .
+    @prefix f: <https://ns.flur.ee/db#> .
+    @prefix ex: <http://example.org/> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+    <http://example.org/mapping#Number>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "numbers" ; f:key ( "id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/number/{id}" ; rr:class ex:Number ] ;
+        rr:predicateObjectMap [ rr:predicate ex:charge ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:chargeAsDouble ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:double ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:wide ; rr:objectMap [ rr:column "wide" ; rr:datatype xsd:decimal ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:weight ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:weightAsDouble ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ratio ; rr:objectMap [ rr:column "ratio" ; rr:datatype xsd:double ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ratioAsFloat ; rr:objectMap [ rr:column "ratio" ; rr:datatype xsd:float ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:tallyAsFloat ; rr:objectMap [ rr:column "count" ; rr:datatype xsd:float ] ] .
+"#;
+
+#[tokio::test]
+async fn a_decimal_or_float_filter_is_applied_by_the_reader() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fluree-db-delta/tests/fixtures")
+        .canonicalize()
+        .expect("fixtures dir");
+    std::env::set_var("FLUREE_ICEBERG_LOCAL_ROOTS", &root);
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut config = DeltaCreateConfig::new("delta-numbers", root.to_str().unwrap(), MAPPING);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create delta graph source");
+
+    // How many subjects pass a filter, and how many rows were decoded to
+    // find them.
+    let run = |pattern: &'static str| {
+        let fluree = fluree.clone();
+        async move {
+            let sparql = format!(
+                "PREFIX ex: <http://example.org/> SELECT (COUNT(?s) AS ?n) \
+                 FROM <delta-numbers:main> WHERE {{ ?s {pattern} }}"
+            );
+            let before = rows_decoded();
+            let result = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            let count: u64 = result["results"]["bindings"][0]["n"]["value"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{sparql}: {result}"))
+                .parse()
+                .unwrap();
+            (count, rows_decoded() - before)
+        }
+    };
+
+    // One row group of the first file holds every amount under 10.
+    assert_eq!(run("ex:charge ?v FILTER(?v < 10)").await, (28, 166));
+    assert_eq!(run("ex:charge ?v FILTER(?v <= 9.99)").await, (28, 166));
+    assert_eq!(run("ex:charge ?v FILTER(?v = 370)").await, (1, 166));
+    // The last four rows are a row group of their own.
+    assert_eq!(run("ex:wide ?v FILTER(?v > 12300000.00005)").await, (3, 4));
+    // The first row group of each file (rows 0 to 4, 1000 to 1004) and the
+    // last two of the second, which hold 0, -0, -INF, 7e-26 and 0.1.
+    assert_eq!(run("ex:weight ?v FILTER(?v < 0.45)").await, (15, 502));
+    assert_eq!(
+        run("ex:weightAsDouble ?v FILTER(?v < 0.45)").await,
+        (15, 502)
+    );
+    assert_eq!(run("ex:ratio ?v FILTER(?v > 0 && ?v < 1)").await, (10, 336));
+
+    // A datatype that rounds the cells leaves the filter to the engine: a
+    // decimal as a double, a double as a float, an integer past 2^24 as a
+    // float (16777217 is 16777216 there, and under the bound).
+    assert_eq!(
+        run("ex:chargeAsDouble ?v FILTER(?v < 10)").await,
+        (28, 2000)
+    );
+    assert_eq!(run("ex:ratioAsFloat ?v FILTER(?v < 1)").await, (14, 2000));
+    assert_eq!(
+        run("ex:tallyAsFloat ?v FILTER(?v < 16777217)").await,
+        (1995, 2000)
+    );
+    assert_eq!(run("ex:tallyAsFloat ?v FILTER(?v < 28)").await, (31, 170));
+}

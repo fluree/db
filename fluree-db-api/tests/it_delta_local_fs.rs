@@ -825,6 +825,7 @@ async fn a_version_is_read_back_by_key() {
                 .map(|id| ScanValue::TemplateKey(id.to_string()))
                 .to_vec(),
         ),
+        datatype: None,
     };
     for (version, ids) in [(2, vec![1]), (5, vec![4, 6])] {
         let batches: Vec<_> = provider

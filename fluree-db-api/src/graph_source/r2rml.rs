@@ -6602,6 +6602,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Eq,
             value: ScanValue::TemplateKey(raw.to_string()),
+            datatype: None,
         }
     }
 
@@ -6641,6 +6642,7 @@ mod tests {
             column: col.to_string(),
             op,
             value,
+            datatype: None,
         }
     }
 
@@ -6828,6 +6830,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Eq,
             value: ScanValue::Date(19_737), // 2024-01-15, days since epoch
+            datatype: None,
         };
         // Physically-`date` column: the scan filter compares like the operator.
         assert!(matches!(
@@ -6848,6 +6851,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Lt,
             value: ScanValue::Double(9.99),
+            datatype: None,
         };
         // Physically-`double`: pushes as an exact f64 bound.
         assert!(matches!(
@@ -6866,6 +6870,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::In,
             value: ScanValue::Set(values),
+            datatype: None,
         }
     }
 
@@ -6954,6 +6959,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Gt,
             value: ScanValue::Timestamp { micros, tz },
+            datatype: None,
         }
     }
 
@@ -7027,6 +7033,7 @@ mod tests {
             column: "dec_key".to_string(),
             op: ScanCmpOp::Gt,
             value: ScanValue::Int(1_000_000),
+            datatype: None,
         };
         assert!(matches!(
             only_literal(&[f], &s),
@@ -7051,6 +7058,7 @@ mod tests {
                 unscaled: 999,
                 scale: 2,
             },
+            datatype: None,
         };
         assert!(matches!(
             only_literal(&[dec("dec_key")], &s),

@@ -375,6 +375,7 @@ fn key_set_filter(column: &str, mut values: Vec<String>) -> crate::r2rml::ScanFi
             column: column.to_string(),
             op: crate::r2rml::ScanCmpOp::Eq,
             value: crate::r2rml::ScanValue::TemplateKey(values.remove(0)),
+            datatype: None,
         }
     } else {
         crate::r2rml::ScanFilter {
@@ -386,6 +387,7 @@ fn key_set_filter(column: &str, mut values: Vec<String>) -> crate::r2rml::ScanFi
                     .map(crate::r2rml::ScanValue::TemplateKey)
                     .collect(),
             ),
+            datatype: None,
         }
     }
 }
@@ -953,12 +955,14 @@ impl SubjectKeys {
                             column,
                             op: crate::r2rml::ScanCmpOp::Eq,
                             value: raws.remove(0),
+                            datatype: None,
                         }
                     } else {
                         crate::r2rml::ScanFilter {
                             column,
                             op: crate::r2rml::ScanCmpOp::In,
                             value: crate::r2rml::ScanValue::Set(raws),
+                            datatype: None,
                         }
                     }
                 })
@@ -3540,6 +3544,7 @@ pub(crate) fn pattern_scan_filters(
             op: pd.op,
             value: temporal_range_literal(&pd.value, pd.op, &pom.object_map)
                 .unwrap_or_else(|| pd.value.clone()),
+            datatype: object_map_datatype(&pom.object_map).map(str::to_string),
         });
     }
 
@@ -3588,6 +3593,7 @@ pub(crate) fn pattern_scan_filters(
                     column,
                     op: crate::r2rml::ScanCmpOp::Eq,
                     value: crate::r2rml::ScanValue::TemplateKey(raw),
+                    datatype: None,
                 });
             }
         }
@@ -3624,6 +3630,7 @@ fn push_scalar_eq_filter(
             column: col.to_string(),
             op: crate::r2rml::ScanCmpOp::Eq,
             value: v,
+            datatype: object_map_datatype(&pom.object_map).map(str::to_string),
         });
     }
 }

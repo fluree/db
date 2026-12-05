@@ -223,6 +223,79 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
         assert_eq!(decoded, decoded_rows, "{column}");
     }
 
+    // Decimals stored as INT32 (`price`), INT64 (`amount`) and fixed-length
+    // bytes (`big`, `wide`), and a float. The log's bounds for these are not
+    // used, so every file is opened and its footer decides.
+    let decimal = FilterValue::Decimal;
+    for (column, op, value) in [
+        ("price", FilterOp::Gt, decimal(0)),
+        ("big", FilterOp::Gt, decimal(0)),
+        ("approx", FilterOp::GtEq, FilterValue::Float(2.5)),
+    ] {
+        let (ids, decoded) = scan(&types, &[], vec![filter(column, op, value)]).await;
+        assert_eq!((ids, decoded), (vec![1], 1), "{column}");
+    }
+    // `numbers`: 2000 rows in two files of several row groups; `amount` is
+    // `id * 0.37`, `wide` `(id - 1000) * 12345.6789`, `weight` `id % 1000 / 10`
+    // up to id 1989, then 16777216, 16777218, 0, -0, NaN, INF, -INF, 7e-26,
+    // null and 0.1.
+    let numbers = DeltaTable::open(
+        "numbers",
+        fixtures().join("numbers").to_str().unwrap(),
+        &DeltaIoConfig::default(),
+        &IdentityContext::default(),
+    )
+    .unwrap()
+    .snapshot(VersionSelector::Latest)
+    .await
+    .unwrap();
+    let (every, whole) = scan(&numbers, &["id"], vec![]).await;
+    assert_eq!((every.len(), whole), (2000, 2000));
+    // Row groups hold 166 rows, in pages of a few.
+    for (column, op, value, expected, decoded_rows) in [
+        (
+            "amount",
+            FilterOp::Lt,
+            decimal(1000),
+            (0..=27).collect::<Vec<i64>>(),
+            166,
+        ),
+        ("amount", FilterOp::Eq, decimal(37_000), vec![1000], 166),
+        (
+            "wide",
+            FilterOp::Gt,
+            decimal(123_000_000_000),
+            vec![1997, 1998, 1999],
+            4,
+        ),
+        (
+            "wide",
+            FilterOp::LtEq,
+            decimal(-123_456_789_000),
+            vec![0],
+            166,
+        ),
+        // A NaN is above every number in the reader's order.
+        (
+            "weight",
+            FilterOp::GtEq,
+            FilterValue::Float(99.85),
+            vec![999, 1990, 1991, 1994, 1995],
+            170,
+        ),
+        (
+            "weight",
+            FilterOp::LtEq,
+            FilterValue::Float(0.0),
+            vec![0, 1000, 1992, 1993, 1996],
+            502,
+        ),
+    ] {
+        let (ids, decoded) = scan(&numbers, &["id", column], vec![filter(column, op, value)]).await;
+        assert_eq!(ids, expected, "{column} {op:?}");
+        assert_eq!(decoded, decoded_rows, "{column} {op:?}");
+    }
+
     // A data file never changes, so its footer is read once per process. With
     // the file's closing magic overwritten a footer cannot be parsed again, so
     // a second read that succeeds used the one it kept.

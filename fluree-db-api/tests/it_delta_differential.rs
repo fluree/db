@@ -57,7 +57,107 @@ const MAPPING: &str = r#"
         rr:logicalTable [ rr:tableName "flags" ] ;
         rr:subjectMap [ rr:template "http://example.org/flag/{id}" ; rr:class ex:Flag ] ;
         rr:predicateObjectMap [ rr:predicate ex:shipped ; rr:objectMap [ rr:column "shipped" ; rr:datatype xsd:boolean ] ] .
+
+    <http://example.org/mapping#Number>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "numbers" ] ;
+        rr:subjectMap [ rr:template "http://example.org/number/{id}" ; rr:class ex:Number ] ;
+        rr:predicateObjectMap [ rr:predicate ex:numId ; rr:objectMap [ rr:column "id" ; rr:datatype xsd:integer ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:cents ; rr:objectMap [ rr:column "cents" ; rr:datatype xsd:decimal ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:charge ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:wide ; rr:objectMap [ rr:column "wide" ; rr:datatype xsd:decimal ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:weight ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:weightAsDouble ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ratio ; rr:objectMap [ rr:column "ratio" ; rr:datatype xsd:double ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ratioAsFloat ; rr:objectMap [ rr:column "ratio" ; rr:datatype xsd:float ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:tally ; rr:objectMap [ rr:column "count" ; rr:datatype xsd:integer ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:tallyAsFloat ; rr:objectMap [ rr:column "count" ; rr:datatype xsd:float ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:tallyAsDouble ; rr:objectMap [ rr:column "count" ; rr:datatype xsd:double ] ] .
 "#;
+
+/// The last ten rows of `numbers`: its `weight` (a float), `ratio` (a
+/// double) and `count`, on the edges of what a float and a double hold.
+const NUMBER_EDGES: [(Option<f32>, Option<f64>, Option<i64>); 10] = [
+    (Some(16_777_216.0), Some(0.1), Some(16_777_216)),
+    (
+        Some(16_777_218.0),
+        Some(0.300_000_000_000_000_04),
+        Some(16_777_217),
+    ),
+    (Some(0.0), Some(0.0), Some(16_777_218)),
+    (Some(-0.0), Some(-0.0), Some(9_007_199_254_740_992)),
+    (Some(f32::NAN), Some(f64::NAN), Some(9_007_199_254_740_993)),
+    (
+        Some(f32::INFINITY),
+        Some(f64::INFINITY),
+        Some(9_007_199_254_740_994),
+    ),
+    (
+        Some(f32::NEG_INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(-16_777_217),
+    ),
+    // The float nearest the double nearest 7.038531e-26, which is not the
+    // float nearest 7.038531e-26.
+    (
+        Some(7.038_531e-26_f64 as f32),
+        Some(9_007_199_254_740_992.0),
+        Some(-9_007_199_254_740_993),
+    ),
+    (None, None, None),
+    (Some(0.1), Some(1e-300), Some(0)),
+];
+
+/// The triples the `Number` map yields: a cell's text, as the datatype its
+/// object map names. `numbers` is 2000 rows in two files; row `i` holds
+/// `cents` -5.00 to 4.99 in no order, and `amount`, `wide`, `weight` and
+/// `ratio` rising with `i`, until the last ten.
+fn number_rows(graph: &mut Vec<Value>) {
+    fn decimal(unscaled: i64, places: usize) -> String {
+        let digits = format!("{:0>width$}", unscaled.unsigned_abs(), width = places + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        format!("{}{whole}.{fraction}", if unscaled < 0 { "-" } else { "" })
+    }
+    fn float<F: std::fmt::Display + Into<f64> + Copy>(cell: F) -> String {
+        match cell.into() {
+            v if v.is_nan() => "NaN".into(),
+            f64::INFINITY => "INF".into(),
+            f64::NEG_INFINITY => "-INF".into(),
+            _ => cell.to_string(),
+        }
+    }
+    let typed = |text: String, datatype: &str| json!({"@value": text, "@type": datatype});
+    for i in 0..2000i64 {
+        let (weight, ratio, count) = match usize::try_from(i - 1990) {
+            Ok(edge) => NUMBER_EDGES[edge],
+            Err(_) => (
+                Some(((i % 1000) as f64 / 10.0) as f32),
+                Some(i as f64 / 8.0),
+                Some(i),
+            ),
+        };
+        let mut row = json!({
+            "@id": format!("ex:number/{i}"), "@type": "ex:Number", "ex:numId": i,
+            "ex:cents": typed(decimal(i * 7 % 1000 - 500, 2), "xsd:decimal"),
+            "ex:charge": typed(decimal(i * 37, 2), "xsd:decimal"),
+            "ex:wide": typed(decimal((i - 1000) * 123_456_789, 4), "xsd:decimal"),
+        });
+        if let Some(weight) = weight {
+            row["ex:weight"] = typed(float(weight), "xsd:float");
+            row["ex:weightAsDouble"] = typed(float(weight), "xsd:double");
+        }
+        if let Some(ratio) = ratio {
+            row["ex:ratio"] = typed(float(ratio), "xsd:double");
+            row["ex:ratioAsFloat"] = typed(float(ratio), "xsd:float");
+        }
+        if let Some(count) = count {
+            row["ex:tally"] = json!(count);
+            row["ex:tallyAsFloat"] = typed(count.to_string(), "xsd:float");
+            row["ex:tallyAsDouble"] = typed(count.to_string(), "xsd:double");
+        }
+        graph.push(row);
+    }
+}
 
 /// The triples `MAPPING` yields, from the generators' inputs: `partitioned` is
 /// six files of four rows; `fact_order` at its latest version is orders 2–7
@@ -115,7 +215,11 @@ fn native_rows() -> Value {
         }
         graph.push(flag);
     }
-    json!({"@context": {"ex": "http://example.org/"}, "@graph": graph})
+    number_rows(&mut graph);
+    json!({
+        "@context": {"ex": "http://example.org/", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+        "@graph": graph,
+    })
 }
 
 /// The fixtures directory. Every test must install the same allowlist: the
@@ -284,6 +388,214 @@ async fn a_delta_source_answers_as_its_native_twin_does() {
     assert!(
         non_empty >= CORPUS.len() - 8,
         "only {non_empty} queries returned rows"
+    );
+}
+
+/// What each numeric predicate of the `Number` map is compared with: values
+/// its column holds, values between two cells, values a float or a double
+/// rounds, and values past every cell, each as an integer, a decimal and a
+/// double where the three differ.
+const NUMBER_FILTERS: &[(&str, &[&str])] = &[
+    (
+        "ex:cents",
+        &["0", "4.99", "4.995", "-5", "-5.001", "5", "1.5e0", "0.07"],
+    ),
+    (
+        "ex:charge",
+        &[
+            "100", "99.9", "0.37", "0.375", "369.63", "370", "739.63", "1000", "-1", "3.7e2",
+        ],
+    ),
+    (
+        "ex:wide",
+        &[
+            "0",
+            "0.00005",
+            "-12345.6789",
+            "12345.67891",
+            "-12345678.9",
+            "12333333.2211",
+            "99999999999999999999",
+            "1.0e3",
+        ],
+    ),
+    (
+        "ex:weight",
+        &[
+            "99",
+            "99.1",
+            "99.1e0",
+            "\"99.1\"^^xsd:float",
+            "99.0999984741211",
+            "99.9",
+            "0",
+            "0.0",
+            "-0.0e0",
+            "0.1",
+            "0.1e0",
+            "0.10000000149011612",
+            "16777216",
+            "16777217",
+            "16777216.5",
+            "7.038531e-26",
+            "1e39",
+            "-1e39",
+            "\"INF\"^^xsd:double",
+            "50.05",
+        ],
+    ),
+    (
+        "ex:weightAsDouble",
+        &[
+            "99",
+            "99.1",
+            "99.1e0",
+            "99.0999984741211",
+            "0",
+            "0.1",
+            "0.1e0",
+            "16777217",
+            "7.038531e-26",
+            "7.038530999999999e-26",
+            "1e39",
+        ],
+    ),
+    (
+        "ex:ratio",
+        &[
+            "0",
+            "0.0e0",
+            "0.1",
+            "0.1e0",
+            "0.3",
+            "0.30000000000000004e0",
+            "0.3e0",
+            "124.875",
+            "125",
+            "9007199254740992",
+            "9007199254740993",
+            "1e-300",
+            "1e-301",
+            "\"-INF\"^^xsd:double",
+            "62.4375e0",
+        ],
+    ),
+    (
+        "ex:ratioAsFloat",
+        &[
+            "0.1",
+            "0.1e0",
+            "0.3",
+            "0.3e0",
+            "124.875",
+            "9007199254740992",
+        ],
+    ),
+    (
+        "ex:tally",
+        &["0", "999", "16777217", "9007199254740993", "999.5", "1.0e3"],
+    ),
+    (
+        "ex:tallyAsFloat",
+        &[
+            "5",
+            "999",
+            "16777216",
+            "16777217",
+            "16777218",
+            "-16777217",
+            "9007199254740993",
+            "1.6777217e7",
+        ],
+    ),
+    (
+        "ex:tallyAsDouble",
+        &[
+            "999",
+            "16777217",
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740994",
+            "-9007199254740993",
+        ],
+    ),
+];
+
+/// A filter the reader applies must keep every row the engine would: the
+/// engine compares the terms a mapping makes of the cells, and a float or a
+/// decimal cell is not always the value its term is.
+#[tokio::test]
+async fn a_numeric_filter_keeps_the_rows_whose_terms_pass() {
+    let fluree = twins().await;
+    let mut bodies = Vec::new();
+    for (predicate, values) in NUMBER_FILTERS {
+        for value in *values {
+            for op in ["=", "!=", "<", "<=", ">", ">="] {
+                bodies.push(format!(
+                    "SELECT ?id $FROM WHERE {{ ?s ex:numId ?id ; {predicate} ?v FILTER(?v {op} {value}) }}"
+                ));
+                bodies.push(format!(
+                    "SELECT (COUNT(?s) AS ?n) $FROM WHERE {{ ?s {predicate} ?v FILTER(?v {op} {value}) }}"
+                ));
+            }
+            // A constant object is matched by a cell's text, which is not
+            // how a float's or a double's term compares, nor a rounded
+            // integer's: asked only where the two are one comparison.
+            let by_text = predicate.contains("As")
+                || (matches!(*predicate, "ex:weight" | "ex:ratio")
+                    && value.parse::<i64>().is_err());
+            if !by_text {
+                bodies.push(format!(
+                    "SELECT ?id $FROM WHERE {{ ?s ex:numId ?id ; {predicate} {value} }}"
+                ));
+            }
+        }
+        for pair in values.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            bodies.push(format!(
+                "SELECT ?id $FROM WHERE {{ ?s ex:numId ?id ; {predicate} ?v FILTER(?v IN ({a}, {b})) }}"
+            ));
+            bodies.push(format!(
+                "SELECT ?id $FROM WHERE {{ ?s ex:numId ?id ; {predicate} ?v FILTER(?v >= {a} && ?v <= {b}) }}"
+            ));
+        }
+    }
+    let mut differences = Vec::new();
+    let (mut listings, mut some_rows) = (0, 0);
+    for body in &bodies {
+        let body = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n{body}");
+        let native = solutions(&fluree, NATIVE, &body).await;
+        let delta = solutions(&fluree, DELTA, &body).await;
+        if body.contains("?id $FROM") {
+            listings += 1;
+            some_rows += usize::from(!native.is_empty() && native.len() < 1990);
+        }
+        if native != delta {
+            let only = |these: &[String], those: &[String]| -> Vec<String> {
+                let missing = these.iter().filter(|row| !those.contains(row));
+                missing.take(6).cloned().collect()
+            };
+            differences.push(format!(
+                "{body}\n  only native, of {}: {:?}\n  only delta, of {}: {:?}",
+                native.len(),
+                only(&native, &delta),
+                delta.len(),
+                only(&delta, &native)
+            ));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} of {} queries differ:\n{}",
+        differences.len(),
+        bodies.len(),
+        differences.join("\n")
+    );
+    // Most filters keep some rows and drop others, so agreement is not two
+    // empty answers or two whole tables.
+    assert!(
+        some_rows * 2 > listings,
+        "only {some_rows} of {listings} filters split the table"
     );
 }
 

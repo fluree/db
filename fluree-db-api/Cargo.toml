@@ -337,6 +337,13 @@ name = "it_delta_differential"
 path = "tests/it_delta_differential.rs"
 required-features = ["delta", "native"]
 
+# A numeric FILTER applied by the Delta reader. Own binary: it reads the
+# process-wide count of decoded rows.
+[[test]]
+name = "it_delta_pushed_filters"
+path = "tests/it_delta_pushed_filters.rs"
+required-features = ["delta", "native"]
+
 [[test]]
 name = "it_sql_graph_source"
 path = "tests/it_sql_graph_source.rs"
