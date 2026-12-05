@@ -69,6 +69,14 @@ enum NumKind {
     Decimal,
     Integer,
     Double,
+    /// `xsd:float`: summed as doubles, each the double a float is held as.
+    Float,
+}
+
+impl NumKind {
+    fn is_floating(self) -> bool {
+        matches!(self, NumKind::Double | NumKind::Float)
+    }
 }
 
 /// Classify an object map's declared datatype IRI into a fold kind, or `None`
@@ -80,8 +88,10 @@ fn numeric_kind(datatype: Option<&str>) -> Option<NumKind> {
         Some(NumKind::Decimal)
     } else if dt == xsd::INTEGER || dt == xsd::LONG || dt == xsd::INT {
         Some(NumKind::Integer)
-    } else if dt == xsd::DOUBLE || dt == xsd::FLOAT {
+    } else if dt == xsd::DOUBLE {
         Some(NumKind::Double)
+    } else if dt == xsd::FLOAT {
+        Some(NumKind::Float)
     } else {
         None
     }
@@ -536,7 +546,7 @@ impl Fold {
     fn ignores_row_order(&self) -> bool {
         match self {
             Fold::CountRows | Fold::CountColumn(_) | Fold::NumericExpr { .. } => true,
-            Fold::Numeric { kind, .. } => *kind != NumKind::Double,
+            Fold::Numeric { kind, .. } => !kind.is_floating(),
             Fold::MinMax { .. } => false,
         }
     }
@@ -591,7 +601,7 @@ impl Acc {
                 is_avg: *is_avg,
             },
             Fold::Numeric {
-                kind: NumKind::Double,
+                kind: NumKind::Double | NumKind::Float,
                 is_avg,
                 ..
             } => Acc::Double {
@@ -635,8 +645,8 @@ impl Acc {
                 Some(c) => accumulate_exact_row(c, row, sum, scale, count),
                 None => true,
             },
-            (Acc::Double { sum, count, .. }, Fold::Numeric { .. }) => match col {
-                Some(c) => accumulate_double_row(c, row, sum, count),
+            (Acc::Double { sum, count, .. }, Fold::Numeric { kind, .. }) => match col {
+                Some(c) => accumulate_double_row(c, *kind == NumKind::Float, row, sum, count),
                 None => true,
             },
             _ => true,
@@ -820,43 +830,92 @@ fn add_exact(d: BigDecimal, sum: &mut i128, scale: &mut i64, count: &mut u64) ->
 /// Add one row's floating value to the accumulator. NaN and the infinities are
 /// summed and counted like any other double, as the standard aggregate pipeline
 /// does: SUM is `op:numeric-add` (SPARQL 1.1 §18.5.1.3), so a NaN member makes
-/// the sum NaN. A physical exact column under a double datatype converts, as
-/// the generic path does; a text cell is read as the generic path reads an
-/// `xsd:double` string, with the XSD lexical parser (and the `inf`/`-inf`
-/// text of earlier imports). Returns `false` for a text cell that is not such
-/// a form, and the caller re-runs on the generic pipeline, which decides it.
-fn accumulate_double_row(col: &Column, row: usize, sum: &mut f64, count: &mut u64) -> bool {
-    if let Column::String(values) = col {
-        let Some(text) = values.get(row).and_then(|o| o.as_deref()) else {
-            return true;
-        };
-        let Some(v) = fluree_graph_ir::parse_xsd_double(text)
-            .or_else(|| crate::eval::legacy_import_infinity(text))
-        else {
-            return false;
-        };
-        *sum += v;
-        *count += 1;
-        return true;
+/// the sum NaN. The value is that of the cell's term ([`floating_term`]).
+/// Returns `false` for a cell whose term is not worked out here, and the
+/// caller re-runs on the generic pipeline, which decides it.
+fn accumulate_double_row(
+    col: &Column,
+    as_float: bool,
+    row: usize,
+    sum: &mut f64,
+    count: &mut u64,
+) -> bool {
+    match floating_term(col, as_float, row) {
+        Some(Some(v)) => {
+            *sum += v;
+            *count += 1;
+            true
+        }
+        Some(None) => true,
+        None => false,
     }
-    let v: Option<f64> = match col {
-        Column::Float64(values) => values.get(row).copied().flatten(),
-        Column::Float32(values) => values.get(row).copied().flatten().map(f64::from),
-        Column::Int64(values) => values.get(row).copied().flatten().map(|i| i as f64),
-        Column::Int32(values) => values.get(row).copied().flatten().map(f64::from),
-        Column::Decimal { values, scale, .. } => values
+}
+
+/// The value of the term a floating datatype makes of a cell, `xsd:float`
+/// when `as_float` and `xsd:double` otherwise: `Some(None)` for a null, and
+/// `None` where the value is not worked out here.
+///
+/// The term is read from the cell's text. A double reads the double nearest
+/// it, which for a single-precision cell is not the cell widened: `0.1`, where
+/// the cell is `0.100000001490116`. A float reads the float nearest it, and is
+/// held as the double nearest that float's own text. A text cell is read with
+/// the XSD lexical parser (and, as a double, the `inf`/`-inf` text of earlier
+/// imports).
+fn floating_term(col: &Column, as_float: bool, row: usize) -> Option<Option<f64>> {
+    use fluree_graph_ir::{double_from_float_text, float_as_stored_double, float_from_double};
+    // A float reads its float from the text a double prints as.
+    let of_double = |v: f64| match as_float {
+        true => float_as_stored_double(float_from_double(v)),
+        false => v,
+    };
+    // An integer converts to the float, or the double, nearest it.
+    let of_integer = |i: i64| match as_float {
+        true => float_as_stored_double(i as f32),
+        false => i as f64,
+    };
+    let cell = match col {
+        Column::String(values) => {
+            let Some(text) = values.get(row).and_then(|o| o.as_deref()) else {
+                return Some(None);
+            };
+            return match as_float {
+                true => fluree_graph_ir::parse_xsd_float(text).map(float_as_stored_double),
+                false => fluree_graph_ir::parse_xsd_double(text)
+                    .or_else(|| crate::eval::legacy_import_infinity(text)),
+            }
+            .map(Some);
+        }
+        Column::Float64(values) => values.get(row).copied().flatten().map(of_double),
+        Column::Float32(values) => values.get(row).copied().flatten().map(|f| match as_float {
+            true => float_as_stored_double(f),
+            false => double_from_float_text(f),
+        }),
+        Column::Int64(values) => values.get(row).copied().flatten().map(of_integer),
+        Column::Int32(values) => values
             .get(row)
             .copied()
             .flatten()
-            .map(|u| u as f64 / 10f64.powi(i32::from(*scale))),
+            .map(|i| of_integer(i.into())),
+        Column::Decimal { values, scale, .. } => match values.get(row).copied().flatten() {
+            None => None,
+            // A quotient of two doubles that are exact is the double nearest
+            // the decimal, and prints as the decimal when that has no more
+            // digits than a double keeps.
+            Some(unscaled)
+                if unscaled.unsigned_abs() <= FIFTEEN_DIGITS && (0..=22).contains(scale) =>
+            {
+                Some(of_double(unscaled as f64 / 10f64.powi(i32::from(*scale))))
+            }
+            Some(_) => return None,
+        },
         _ => None,
     };
-    if let Some(v) = v {
-        *sum += v;
-        *count += 1;
-    }
-    true
+    Some(cell)
 }
+
+/// The largest unscaled value of fifteen digits: a double keeps that many of
+/// any decimal.
+const FIFTEEN_DIGITS: u128 = 999_999_999_999_999;
 
 /// A GROUP BY key column: which table column, how to read it, and the encoded
 /// datatype Sid for the output key binding.
@@ -5876,6 +5935,154 @@ mod tests {
         )
     }
 
+    /// The SUM of each row of `column` alone, read under `datatype`: as the
+    /// fold accumulates the cell (`None` where it leaves the row to the
+    /// generic pipeline), and as the generic pipeline sums the cell's term.
+    fn cell_and_term_sums(column: Column, datatype: &str) -> Vec<(Option<Binding>, Binding)> {
+        use crate::aggregate::binding_to_numeric;
+        use crate::context::ExecutionContext;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+        use fluree_db_tabular::{BatchSchema, FieldInfo};
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let value = VarId(1);
+        let tm = TriplesMap::new("#T", "T").with_predicate_object(PredicateObjectMap {
+            predicate_map: PredicateMap::constant("http://ex/v"),
+            object_map: ObjectMap::column_typed("V", datatype),
+        });
+        let mut pattern = R2rmlPattern::new("gs", VarId(0), None);
+        pattern.star_bindings = vec![("http://ex/v".to_string(), value)];
+        let bound = Expression::Call {
+            func: Function::Bound,
+            args: vec![Expression::Var(value)],
+        };
+        let plan = FusedR2rmlAggregateOperator::build_filter_plan(
+            &pattern,
+            &tm,
+            &bound,
+            &ctx,
+            &mut Vec::new(),
+        )
+        .expect("the fold takes the filter");
+        let rows = column.len();
+        let schema = Arc::new(BatchSchema::new(vec![FieldInfo {
+            name: "V".to_string(),
+            field_type: column.field_type(),
+            nullable: true,
+            field_id: 1,
+        }]));
+        let batch = ColumnBatch::new(schema, vec![column]).unwrap();
+        (0..rows)
+            .map(|row| {
+                let term = materialize_object_from_batch(&plan.eval_objmaps[0], &batch, row)
+                    .unwrap()
+                    .expect("a cell");
+                let mut generic = NumericAcc::new();
+                generic.add(binding_to_numeric(&plan.encoder.encode(&term)).expect("a number"));
+                let (mut sum, mut count) = (0.0, 0);
+                let folded = accumulate_double_row(
+                    &batch.columns[0],
+                    datatype == fluree_vocab::xsd::FLOAT,
+                    row,
+                    &mut sum,
+                    &mut count,
+                )
+                .then(|| NumericAcc::from_double_total(sum, count).finalize_sum());
+                (folded, generic.finalize_sum())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_floating_sum_adds_the_values_its_terms_have() {
+        use fluree_db_tabular::FieldType;
+        use fluree_vocab::xsd;
+        let columns = || {
+            vec![
+                Column::Float32(
+                    [
+                        0.1,
+                        19.99,
+                        1e-7,
+                        16_777_216.0,
+                        -0.0,
+                        3.4e38,
+                        1.17e-38,
+                        7.038_531e-26,
+                    ]
+                    .map(Some)
+                    .to_vec(),
+                ),
+                Column::Float64(
+                    [
+                        0.1,
+                        19.99,
+                        1e300,
+                        0.1 + 0.2,
+                        -0.0,
+                        16_777_217.0,
+                        1e-320,
+                        0.3,
+                    ]
+                    .map(Some)
+                    .to_vec(),
+                ),
+                Column::Int64(
+                    [1, -7, 16_777_217, (1 << 53) + 1, i64::MAX]
+                        .map(Some)
+                        .to_vec(),
+                ),
+                Column::Int32([1, -7, 16_777_217, i32::MAX].map(Some).to_vec()),
+                Column::Decimal {
+                    values: [1, -5, 16_777_217, 999_999_999_999_999, BEYOND_A_DOUBLE]
+                        .map(Some)
+                        .to_vec(),
+                    precision: 38,
+                    scale: 2,
+                },
+                Column::String(
+                    [
+                        "0.1",
+                        "0.30000000000000004",
+                        "1e300",
+                        "-INF",
+                        "16777217",
+                        "NaN",
+                    ]
+                    .map(|text| Some(text.to_string()))
+                    .to_vec(),
+                ),
+            ]
+        };
+        // More digits than a double keeps: left to the generic pipeline.
+        const BEYOND_A_DOUBLE: i128 = 123_456_789_012_345_678_901_234_567_890;
+        let decimal = FieldType::Decimal {
+            precision: 38,
+            scale: 2,
+        };
+        for datatype in [xsd::DOUBLE, xsd::FLOAT] {
+            for column in columns() {
+                let kind = column.field_type();
+                for (row, (folded, generic)) in
+                    cell_and_term_sums(column, datatype).into_iter().enumerate()
+                {
+                    let case = format!("{kind:?} as {datatype}, row {row}");
+                    match folded {
+                        // As text, so that a NaN is itself.
+                        Some(folded) => {
+                            assert_eq!(format!("{folded:?}"), format!("{generic:?}"), "{case}");
+                        }
+                        None => assert_eq!((kind, row), (decimal, 4), "{case}"),
+                    }
+                }
+            }
+        }
+    }
+
     fn decimal_constant(numeral: &str) -> FlakeValue {
         FlakeValue::Decimal(Box::new(numeral.parse().unwrap()))
     }
@@ -8470,15 +8677,21 @@ mod tests {
         let col = Column::Float64(vec![Some(1.0), Some(f64::NAN), Some(3.0)]);
         let (mut sum, mut count) = (0.0f64, 0u64);
         for row in 0..3 {
-            assert!(accumulate_double_row(&col, row, &mut sum, &mut count));
+            assert!(accumulate_double_row(
+                &col, false, row, &mut sum, &mut count
+            ));
         }
         assert_eq!(count, 3, "the NaN row is counted");
         assert!(sum.is_nan(), "NaN propagates through the sum");
 
         let col32 = Column::Float32(vec![Some(2.0f32), Some(f32::NAN)]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&col32, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col32, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(
+            &col32, false, 0, &mut sum, &mut count
+        ));
+        assert!(accumulate_double_row(
+            &col32, false, 1, &mut sum, &mut count
+        ));
         assert_eq!(count, 2);
         assert!(sum.is_nan());
 
@@ -8489,10 +8702,10 @@ mod tests {
             Some(f64::NEG_INFINITY),
         ]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&inf, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&inf, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 0, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 1, &mut sum, &mut count));
         assert_eq!(sum, f64::INFINITY);
-        assert!(accumulate_double_row(&inf, 2, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 2, &mut sum, &mut count));
         assert!(sum.is_nan());
         assert_eq!(count, 3);
     }
@@ -8535,7 +8748,13 @@ mod tests {
 
         let (mut dsum, mut dcount) = (0.0f64, 0u64);
         for row in 0..4 {
-            assert!(accumulate_double_row(&col, row, &mut dsum, &mut dcount));
+            assert!(accumulate_double_row(
+                &col,
+                false,
+                row,
+                &mut dsum,
+                &mut dcount
+            ));
         }
         assert_eq!(dcount, 3);
         assert_eq!(dsum, 106.625);
@@ -8557,16 +8776,19 @@ mod tests {
             Some("abc".into()),
         ]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&col, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(&col, false, 0, &mut sum, &mut count));
+        assert!(accumulate_double_row(&col, false, 1, &mut sum, &mut count));
         assert_eq!((sum, count), (f64::INFINITY, 2));
         // The text earlier imports stored for INF.
-        assert!(accumulate_double_row(&col, 2, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col, 3, &mut sum, &mut count), "null");
+        assert!(accumulate_double_row(&col, false, 2, &mut sum, &mut count));
+        assert!(
+            accumulate_double_row(&col, false, 3, &mut sum, &mut count),
+            "null"
+        );
         assert_eq!((sum, count), (f64::INFINITY, 3));
         for row in 4..8 {
             assert!(
-                !accumulate_double_row(&col, row, &mut sum, &mut count),
+                !accumulate_double_row(&col, false, row, &mut sum, &mut count),
                 "row {row} escalates"
             );
         }

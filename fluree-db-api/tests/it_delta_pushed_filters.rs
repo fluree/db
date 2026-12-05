@@ -36,6 +36,7 @@ const MAPPING: &str = r#"
         a rr:TriplesMap ;
         rr:logicalTable [ rr:tableName "numbers" ; f:key ( "id" ) ] ;
         rr:subjectMap [ rr:template "http://example.org/number/{id}" ; rr:class ex:Number ] ;
+        rr:predicateObjectMap [ rr:predicate ex:id ; rr:objectMap [ rr:column "id" ; rr:datatype xsd:long ] ] ;
         rr:predicateObjectMap [ rr:predicate ex:charge ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
         rr:predicateObjectMap [ rr:predicate ex:chargeAsDouble ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:double ] ] ;
         rr:predicateObjectMap [ rr:predicate ex:wide ; rr:objectMap [ rr:column "wide" ; rr:datatype xsd:decimal ] ] ;
@@ -159,13 +160,65 @@ async fn a_decimal_or_float_filter_is_applied_by_the_reader() {
     assert_eq!(result, serde_json::json!([[28]]));
     assert_eq!(rows_decoded() - decoded, 166);
     assert_eq!(cell_filter_stamps(&store, stamps), [CELLS]);
+
+    // A sum adds the values the terms have. Row 1's weight is a float, 0.1;
+    // as a double its term is the double 0.1 (`1.0E-1`), which the float
+    // widened is not.
+    for (weight, sum) in [("ex:weightAsDouble", "1.0E-1"), ("ex:weight", "1.0E-1")] {
+        let stamps = store.find_events("fast-path outcome").len();
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> SELECT (SUM(?w) AS ?sum) (AVG(?w) AS ?avg) \
+             FROM <delta-numbers:main> WHERE {{ ?s ex:id ?id ; {weight} ?w FILTER(?id = 1) }}"
+        );
+        let result = fluree
+            .query_from()
+            .sparql(&sparql)
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+        let row = &result["results"]["bindings"][0];
+        assert_eq!(
+            (row["sum"]["value"].as_str(), row["avg"]["value"].as_str()),
+            (Some(sum), Some(sum)),
+            "{sparql}: {result}"
+        );
+        assert_eq!(
+            stamps_of(&store, stamps, "fused_r2rml_aggregate"),
+            ["proceed"]
+        );
+    }
+    let stamps = store.find_events("fast-path outcome").len();
+    let result = fluree
+        .query_from()
+        .jsonld(&serde_json::json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": "delta-numbers:main",
+            "select": ["(sum ?w)", "(avg ?w)"],
+            "where": [
+                {"@id": "?s", "ex:id": "?id", "ex:weightAsDouble": "?w"},
+                ["filter", "(= ?id 1)"],
+            ],
+        }))
+        .execute_formatted()
+        .await
+        .expect("JSON-LD sum");
+    assert_eq!(result, serde_json::json!([[0.1, 0.1]]));
+    assert_eq!(
+        stamps_of(&store, stamps, "fused_r2rml_aggregate"),
+        ["proceed"]
+    );
 }
 
 /// What an aggregate's FILTER stamped since event `from`.
 fn cell_filter_stamps(store: &span_capture::SpanStore, from: usize) -> Vec<String> {
+    stamps_of(store, from, FUSED_CELL_FILTER_SITE)
+}
+
+/// What `site` stamped since event `from`.
+fn stamps_of(store: &span_capture::SpanStore, from: usize, site: &str) -> Vec<String> {
     store.find_events("fast-path outcome")[from..]
         .iter()
-        .filter(|e| e.fields.get("site").map(String::as_str) == Some(FUSED_CELL_FILTER_SITE))
+        .filter(|e| e.fields.get("site").map(String::as_str) == Some(site))
         .filter_map(|e| e.fields.get("outcome").cloned())
         .collect()
 }
