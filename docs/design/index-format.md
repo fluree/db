@@ -316,6 +316,13 @@ fifths of the target, so later writes have room before an incremental build spli
 Neither target is user-configurable: readers take any geometry, so the defaults can change without
 a reindex.
 
+An incremental build that takes a leaflet past the target cuts it into equal pieces, so each has
+room for the writes that follow. Rows that all sort after the leaflet's own are an append: the
+leaflet is left full and the rest start a new one, which later appends extend. When a build
+rewrites a leaf it also folds a leaflet under a quarter of the target into its neighbour, if the
+two hold one predicate (one object type in OPST) and together stay within four fifths of the
+target.
+
 ## Leaflet format (compressed block inside a leaf)
 
 A V3 leaflet is a set of **independently zstd-compressed per-column blocks**. There is no
