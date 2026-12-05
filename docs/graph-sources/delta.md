@@ -399,7 +399,10 @@ a Delta source:
   applies, as in a grouped query: reads still run side by side, but a row
   group read ahead of its turn is held until the rows before it have been
   taken, and at most 256 MiB of decoded rows are held so. Past that, the reads
-  behind wait.
+  behind wait. An aggregate with no `GROUP BY` that is the same in any row
+  order (a `COUNT`, or a `SUM` or `AVG` of an integer or decimal column) is
+  the exception: it answers with one row, which no `LIMIT` changes, so its
+  table is read as the reads finish.
 - Pages hold together only while the version does: a commit between two page
   requests changes the files, and with them the order. For paging that must
   survive table changes, order by a unique key (`ORDER BY ?id`), or pin the

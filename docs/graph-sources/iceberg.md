@@ -668,7 +668,10 @@ an Iceberg graph source:
   `LIMIT` applies, such as a grouped one: over a table with uneven files, a
   grouped query with a `LIMIT` measured about 13% slower than reading in
   completion order. Any `LIMIT` or `OFFSET` takes the fixed order, with or
-  without an `ORDER BY`.
+  without an `ORDER BY`, except over an aggregate with no `GROUP BY` that is
+  the same in any row order (a `COUNT`, or a `SUM` or `AVG` of an integer or
+  decimal column): it answers with one row, which no `LIMIT` changes, so its
+  table is read in completion order.
 - Pages hold together only while the table does: an append or compaction between
   two page requests changes the snapshot, and with it the order. For paging that
   must survive table changes, order by a unique key (`ORDER BY ?id`).

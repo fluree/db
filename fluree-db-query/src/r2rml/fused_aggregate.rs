@@ -546,6 +546,20 @@ enum Fold {
     MinMax { index: usize },
 }
 
+impl Fold {
+    /// Whether the fold's result is the same whatever order its rows come
+    /// in: a count, or a sum or average kept exactly. A floating sum rounds
+    /// as it goes, and which of two terms that compare equal a MIN or MAX
+    /// keeps is the first it met.
+    fn ignores_row_order(&self) -> bool {
+        match self {
+            Fold::CountRows | Fold::CountColumn(_) | Fold::NumericExpr { .. } => true,
+            Fold::Numeric { kind, .. } => *kind != NumKind::Double,
+            Fold::MinMax { .. } => false,
+        }
+    }
+}
+
 /// Running accumulator for one [`Fold`], mutated per batch in `next_batch`.
 enum Acc {
     Count(u64),
@@ -1244,6 +1258,15 @@ struct Resolved {
     /// columns identifying a solution, so the fold folds each solution once.
     /// `None` when every row is a distinct solution.
     dedupe: Option<FoldDedupe>,
+}
+
+impl Resolved {
+    /// Whether the one row an ungrouped fold answers with is the same
+    /// whatever order the table's rows are read in. No slice over it can
+    /// then tell the orders apart, so the scan need keep none.
+    fn answer_ignores_row_order(&self) -> bool {
+        self.group_cols.is_empty() && self.folds.iter().all(Fold::ignores_row_order)
+    }
 }
 
 /// The columns that identify one solution of a fused fold's pattern, read raw
@@ -2101,7 +2124,9 @@ impl Operator for FusedR2rmlAggregateOperator {
             }
         }
 
-        let scan_order = if ctx.deterministic_scans {
+        let scan_order = if resolved.answer_ignores_row_order() {
+            crate::r2rml::ScanOrder::Any
+        } else if ctx.deterministic_scans {
             crate::r2rml::ScanOrder::Deterministic
         } else {
             self.scan_order
