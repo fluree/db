@@ -400,8 +400,10 @@ their HTTP routes) name each such map with a `keylessMap` advisory. See
 [R2RML → A map with no key](r2rml.md#a-map-with-no-key-most-likely-after-an-upgrade).
 
 Only the columns a query's mapped predicates use are decoded, and a table's
-data files are read in parallel — by default one per core, at most 32; set
-`FLUREE_DELTA_SCAN_CONCURRENCY` to change it.
+data is read in parallel: by default one data file or row group per core, at
+most 32 (`FLUREE_DELTA_SCAN_CONCURRENCY` changes it). The row groups of one
+file are read side by side, so a table of a few large files uses the same
+cores as one of many small files.
 
 **Filter pushdown.** A comparison the query places on a mapped column — a
 `FILTER` with `=`, `<`, `<=`, `>`, `>=` or `IN`, a `VALUES` block, a constant

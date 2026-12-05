@@ -27,10 +27,16 @@ use fluree_db_core::disk_cache::DiskArtifactCache;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use url::Url;
 
 /// A read keeps a chunk when it asks for at least this share of it.
 const KEPT_SHARE_PERCENT: u64 = 50;
+
+/// Requests whose chunks may be waiting to be written at once. A disk that
+/// falls further behind holds the next request back, so it never holds more
+/// than this many requests' chunks in memory.
+const WRITES_WAITING: u32 = 8;
 
 /// Data-file bytes a table handle has read since it was opened, by where they
 /// came from.
@@ -48,6 +54,7 @@ pub(crate) struct ChunkCache {
     /// The identity the table is read with and the store it is read from,
     /// hashed; each file's path completes it.
     named: Sha256,
+    writes: Arc<Semaphore>,
     from_disk: AtomicU64,
     from_source: AtomicU64,
 }
@@ -66,9 +73,16 @@ impl ChunkCache {
         Self {
             disk,
             named,
+            writes: Arc::new(Semaphore::new(WRITES_WAITING as usize)),
             from_disk: AtomicU64::new(0),
             from_source: AtomicU64::new(0),
         }
+    }
+
+    /// Wait for every entry fetched so far to be written.
+    #[cfg(test)]
+    async fn settle(&self) {
+        let _all = self.writes.acquire_many(WRITES_WAITING).await;
     }
 
     pub(crate) fn bytes_read(&self) -> DataBytesRead {
@@ -80,7 +94,12 @@ impl ChunkCache {
 
     /// The column chunks of the `size`-byte data file at `path` (its path
     /// within the table's store), as `metadata` lays them out.
-    fn file(self: &Arc<Self>, path: &str, size: u64, metadata: &ParquetMetaData) -> FileChunks {
+    pub(crate) fn file(
+        self: &Arc<Self>,
+        path: &str,
+        size: u64,
+        metadata: &ParquetMetaData,
+    ) -> FileChunks {
         let chunks = metadata
             .row_groups()
             .iter()
@@ -114,7 +133,7 @@ impl ChunkCache {
 }
 
 /// One data file's column chunks and where their entries live.
-struct FileChunks {
+pub(crate) struct FileChunks {
     cache: Arc<ChunkCache>,
     prefix: String,
     /// Sorted by start.
@@ -215,38 +234,15 @@ fn plan_fetch(
 pub(crate) struct DataFileReader {
     source: ParquetObjectReader,
     chunks: Option<Arc<FileChunks>>,
-    /// The entries the last request fetched, being written. Awaited before the
-    /// next request so a slow disk holds at most one request's chunks.
-    writing: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DataFileReader {
-    /// Read through `cache` when there is one; `path` is the file's path
-    /// within the table's store.
-    pub(crate) fn new(
-        source: ParquetObjectReader,
-        cache: Option<&Arc<ChunkCache>>,
-        path: &str,
-        size: u64,
-        metadata: &ParquetMetaData,
-    ) -> Self {
-        Self {
-            source,
-            chunks: cache.map(|cache| Arc::new(cache.file(path, size, metadata))),
-            writing: None,
-        }
-    }
-
-    /// Wait for the entries the last request fetched to be written.
-    async fn settle(&mut self) {
-        if let Some(writing) = self.writing.take() {
-            // A write that failed kept nothing; the read is unaffected.
-            let _ = writing.await;
-        }
+    /// Read through `chunks` when the file has a place in the cache.
+    pub(crate) fn new(source: ParquetObjectReader, chunks: Option<Arc<FileChunks>>) -> Self {
+        Self { source, chunks }
     }
 
     async fn read(&mut self, file: Arc<FileChunks>, ranges: Vec<Range<u64>>) -> Result<Vec<Bytes>> {
-        self.settle().await;
         let homes: Vec<Option<usize>> = ranges.iter().map(|range| file.enclosing(range)).collect();
         let (ranges, homes, mut read) = {
             let file = file.clone();
@@ -311,11 +307,14 @@ impl DataFileReader {
                 .zip(kept.iter().cloned())
                 .collect();
             let disk = file.cache.disk.clone();
-            self.writing = Some(tokio::task::spawn_blocking(move || {
+            let turn = file.cache.writes.clone().acquire_owned().await;
+            tokio::task::spawn_blocking(move || {
+                // A write that fails keeps nothing; the read is unaffected.
                 for (entry, bytes) in entries {
                     disk.best_effort_write(&entry, &bytes);
                 }
-            }));
+                drop(turn);
+            });
         }
         read.into_iter()
             .collect::<Option<Vec<Bytes>>>()
@@ -351,20 +350,14 @@ impl AsyncFileReader for DataFileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
-    use async_trait::async_trait;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
-    use delta_kernel::object_store::{
-        self as object_store, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
-        ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload,
-        PutResult,
-    };
-    use futures::stream::BoxStream;
+    use delta_kernel::object_store::{ObjectStore, ObjectStoreExt as _};
     use futures::StreamExt as _;
 
+    use crate::test_store::Source;
     use crate::{DeltaTable, VersionSelector};
 
     #[test]
@@ -390,112 +383,6 @@ mod tests {
                 direct: vec![],
             }
         );
-    }
-
-    /// A store that counts the data-file bytes read from it, and refuses to
-    /// serve any once shut.
-    #[derive(Debug)]
-    struct Source {
-        inner: Arc<dyn ObjectStore>,
-        shut: AtomicBool,
-    }
-
-    impl Source {
-        fn over(inner: impl ObjectStore) -> Arc<Self> {
-            Arc::new(Self {
-                inner: Arc::new(inner),
-                shut: AtomicBool::new(false),
-            })
-        }
-
-        fn shut(&self) {
-            self.shut.store(true, Ordering::Relaxed);
-        }
-
-        fn check(&self, location: &Path) -> object_store::Result<()> {
-            let data_file = !location.as_ref().contains("_delta_log");
-            if data_file && self.shut.load(Ordering::Relaxed) {
-                return Err(object_store::Error::NotFound {
-                    path: location.to_string(),
-                    source: "the source is shut".into(),
-                });
-            }
-            Ok(())
-        }
-    }
-
-    impl std::fmt::Display for Source {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "Source({})", self.inner)
-        }
-    }
-
-    #[async_trait]
-    impl ObjectStore for Source {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            self.inner.put_opts(location, payload, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
-            self.check(location)?;
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(
-            &self,
-            location: &Path,
-            ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
-            self.check(location)?;
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
     }
 
     fn disk(dir: &tempfile::TempDir) -> Arc<DiskArtifactCache> {
@@ -537,7 +424,6 @@ mod tests {
         DataFileReader {
             source: ParquetObjectReader::new(store, Path::from(FILE)).with_file_size(1000),
             chunks: Some(Arc::new(cache.file_of(FILE, 1000, CHUNKS.to_vec()))),
-            writing: None,
         }
     }
 
@@ -548,7 +434,9 @@ mod tests {
     /// The ranges read, checked against the file's bytes.
     async fn read(reader: &mut DataFileReader, ranges: &[Range<u64>]) {
         let read = reader.get_byte_ranges(ranges.to_vec()).await.unwrap();
-        reader.settle().await;
+        if let Some(file) = &reader.chunks {
+            file.cache.settle().await;
+        }
         let file = file_bytes();
         assert_eq!(read.len(), ranges.len());
         for (range, bytes) in ranges.iter().zip(read) {
@@ -666,16 +554,9 @@ mod tests {
         let read = cache.bytes_read();
         assert!(read.from_source > 0);
         assert_eq!(read.from_disk, 0);
-        // The last entries are still being written when the stream ends.
-        let kept = || entries(&dir).len();
-        for _ in 0..200 {
-            if kept() == 20 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        cache.settle().await;
         // Two files of five row groups, two columns each.
-        assert_eq!(kept(), 20);
+        assert_eq!(entries(&dir).len(), 20);
 
         source.shut();
         assert_eq!(scan().await, cold);

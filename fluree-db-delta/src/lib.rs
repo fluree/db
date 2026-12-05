@@ -19,6 +19,8 @@ mod listing;
 mod prune;
 mod store;
 pub mod table;
+#[cfg(test)]
+mod test_store;
 mod unity;
 
 pub use azure_cert::check_client_certificate_pem;

@@ -13,7 +13,6 @@ use std::num::NonZero;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use delta_kernel::actions::deletion_vector::split_vector;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
@@ -24,7 +23,9 @@ use delta_kernel::scan::state::{transform_to_logical, ScanFile};
 use delta_kernel::scan::Scan;
 use delta_kernel::schema::{StructField, StructType};
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{Engine as _, EngineData, FileMeta, Predicate, PredicateRef, Snapshot};
+use delta_kernel::{
+    Engine as _, EngineData, ExpressionRef, FileMeta, Predicate, PredicateRef, Snapshot,
+};
 use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use delta_kernel_default_engine::executor::TaskExecutor as _;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
@@ -36,6 +37,7 @@ use url::Url;
 use crate::bridge::BatchBridge;
 use crate::chunk_cache::{ChunkCache, DataBytesRead};
 use crate::config::{DeltaIoConfig, UnityConfig};
+use crate::datafile::{DataFile, RowGroup};
 use crate::error::{DeltaError, Result};
 use crate::filter::{ColumnFilter, RowFilter};
 use crate::listing::Listing;
@@ -60,16 +62,15 @@ fn executor() -> Result<Arc<TokioMultiThreadExecutor>> {
     if let Some(executor) = slot.as_ref() {
         return Ok(executor.clone());
     }
-    let built =
-        TokioMultiThreadExecutor::new_owned_runtime(Some(scan_concurrency(usize::MAX)), None)
-            .map_err(|e| DeltaError::Internal(format!("Delta reader runtime: {e}")))?;
+    let built = TokioMultiThreadExecutor::new_owned_runtime(Some(scan_workers()), None)
+        .map_err(|e| DeltaError::Internal(format!("Delta reader runtime: {e}")))?;
     Ok(slot.insert(Arc::new(built)).clone())
 }
 
-/// Files of one scan read at a time: `FLUREE_DELTA_SCAN_CONCURRENCY`, else the
-/// core count, capped at 32.
-fn scan_concurrency(files: usize) -> usize {
-    let wanted = std::env::var("FLUREE_DELTA_SCAN_CONCURRENCY")
+/// The most data files and row groups one scan reads at a time:
+/// `FLUREE_DELTA_SCAN_CONCURRENCY`, else the core count, capped at 32.
+fn scan_workers() -> usize {
+    std::env::var("FLUREE_DELTA_SCAN_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
@@ -78,11 +79,10 @@ fn scan_concurrency(files: usize) -> usize {
                 .map(NonZero::get)
                 .unwrap_or(4)
                 .min(32)
-        });
-    wanted.min(files.max(1))
+        })
 }
 
-/// Logical rows of one scan, a file's worth of batches at a time.
+/// Logical rows of one scan, a batch at a time.
 pub type DeltaBatchStream = Pin<Box<dyn Stream<Item = Result<ColumnBatch>> + Send + Sync>>;
 
 /// Which state of the table to read.
@@ -109,6 +109,7 @@ pub struct DeltaTable {
     store: Arc<dyn ObjectStore>,
     /// Where data-file column chunks are kept on local disk, if anywhere.
     chunks: Option<Arc<ChunkCache>>,
+    scan_workers: usize,
     executor: Arc<TokioMultiThreadExecutor>,
     known: Arc<Mutex<Known>>,
     /// Held across a first resolution, so concurrent first queries replay the
@@ -268,6 +269,7 @@ impl DeltaTable {
             ),
             store,
             chunks: None,
+            scan_workers: scan_workers(),
             executor,
             known: Arc::default(),
             cold: Arc::default(),
@@ -295,6 +297,12 @@ impl DeltaTable {
     #[cfg(test)]
     pub(crate) fn with_chunks(mut self, chunks: Arc<ChunkCache>) -> Self {
         self.chunks = Some(chunks);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_scan_workers(mut self, workers: usize) -> Self {
+        self.scan_workers = workers;
         self
     }
 
@@ -616,39 +624,23 @@ impl DeltaSnapshot {
                     return;
                 }
             };
-            let workers = scan_concurrency(files.len());
-            let queue = Arc::new(Mutex::new(VecDeque::from(files)));
-            let scan = Arc::new(scan);
-            let shape = Arc::new((bridge, rows, terms));
-            for _ in 0..workers {
-                let (this, scan, shape, queue, tx) = (
-                    this.clone(),
-                    scan.clone(),
-                    shape.clone(),
-                    queue.clone(),
-                    tx.clone(),
-                );
-                tokio::task::spawn_blocking(move || loop {
-                    let next = queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop_front();
-                    let Some(file) = next else { break };
-                    match this.read_file(&scan, file, &shape.0, &shape.1, &shape.2, &tx) {
-                        Ok(true) => {}
-                        Ok(false) => break, // consumer stopped early
-                        Err(e) => {
-                            // Stop the other workers: one error ends the scan.
-                            queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clear();
-                            let _ = tx.blocking_send(Err(e));
-                            break;
-                        }
-                    }
-                });
-            }
+            let most_workers = this.table.scan_workers;
+            let workers = most_workers.min(files.len().max(1));
+            let job = Arc::new(ScanJob {
+                snapshot: this,
+                scan,
+                bridge,
+                rows,
+                terms,
+                backlog: Mutex::new(Backlog {
+                    waiting: files.into_iter().map(Work::File).collect(),
+                    workers,
+                    stopped: false,
+                }),
+                most_workers,
+                tx,
+            });
+            job.hire(workers);
         });
         Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
@@ -1013,22 +1005,19 @@ impl DeltaSnapshot {
         Ok(files)
     }
 
-    /// Read one data file into `tx`; `false` once the consumer has gone.
-    fn read_file(
+    /// Read `file`'s footer and deletion vector, and plan the row groups to
+    /// read of it.
+    fn open_file(
         &self,
         scan: &Scan,
         file: ScanFile,
-        bridge: &BatchBridge,
-        rows: &RowFilter,
         terms: &[crate::prune::Term],
-        tx: &tokio::sync::mpsc::Sender<Result<ColumnBatch>>,
-    ) -> Result<bool> {
+    ) -> Result<(OpenFile, Vec<RowGroup>)> {
         let kernel = |e| self.table.kernel(e);
-        let engine = self.table.engine.as_ref();
         let root = self.snapshot.table_root();
-        let mut deleted = file
+        let live = file
             .dv_info
-            .get_selection_vector(engine, root)
+            .get_selection_vector(self.table.engine.as_ref(), root)
             .map_err(kernel)?;
         let meta = FileMeta {
             location: root.join(&file.path).map_err(|e| {
@@ -1039,19 +1028,158 @@ impl DeltaSnapshot {
                 .map_err(|_| DeltaError::Internal(format!("data file size {}", file.size)))?,
         };
         // A deletion vector addresses rows by position in the whole file, so
-        // such a file is decoded whole.
-        let terms = if deleted.is_some() {
+        // every row of such a file is decoded.
+        let terms = if live.is_some() {
             Vec::new()
         } else {
             terms.to_vec()
         };
         let (store, schema) = (self.table.store.clone(), scan.physical_schema().clone());
         let chunks = self.table.chunks.clone();
+        let (data, groups) = self
+            .table
+            .executor
+            .block_on(async move {
+                crate::datafile::open(store, chunks, meta, schema, &terms, BATCH_ROWS).await
+            })
+            .map_err(kernel)?;
+        let file = OpenFile {
+            data: Arc::new(data),
+            live,
+            transform: file.transform,
+        };
+        Ok((file, groups))
+    }
+}
+
+/// A data file past its footer: what each of its row groups is read with.
+struct OpenFile {
+    data: Arc<DataFile>,
+    /// Which rows are live, by position in the file; those past its end are.
+    live: Option<Vec<bool>>,
+    transform: Option<ExpressionRef>,
+}
+
+impl OpenFile {
+    /// Which of the `count` rows from position `first` are live; `None` when
+    /// all of them are.
+    fn live_rows(&self, first: usize, count: usize) -> Option<Vec<bool>> {
+        let rest = self.live.as_ref()?.get(first..)?;
+        let rows = &rest[..count.min(rest.len())];
+        rows.contains(&false).then(|| rows.to_vec())
+    }
+}
+
+enum Work {
+    File(ScanFile),
+    RowGroup(Arc<OpenFile>, RowGroup),
+}
+
+/// What is left of a scan to read, and how many workers are reading it.
+struct Backlog {
+    waiting: VecDeque<Work>,
+    workers: usize,
+    /// The consumer has gone or a read has failed: nothing more is read.
+    stopped: bool,
+}
+
+/// One scan's read. Workers take data files off the backlog; a worker that
+/// opens a file of several row groups puts all but one back, and takes on
+/// workers to read them, so the row groups of one file decode side by side
+/// whenever fewer files than cores are being read.
+struct ScanJob {
+    snapshot: DeltaSnapshot,
+    scan: Scan,
+    bridge: BatchBridge,
+    rows: RowFilter,
+    terms: Vec<crate::prune::Term>,
+    backlog: Mutex<Backlog>,
+    most_workers: usize,
+    tx: tokio::sync::mpsc::Sender<Result<ColumnBatch>>,
+}
+
+impl ScanJob {
+    /// Start `workers` workers the backlog already counts. Must be called on
+    /// the Delta runtime.
+    fn hire(self: &Arc<Self>, workers: usize) {
+        for _ in 0..workers {
+            let job = self.clone();
+            tokio::task::spawn_blocking(move || job.work());
+        }
+    }
+
+    fn work(self: Arc<Self>) {
+        while let Some(work) = self.next() {
+            let consumed = match work {
+                Work::File(file) => self.read_file(file),
+                Work::RowGroup(file, group) => self.read_row_group(&file, group),
+            };
+            match consumed {
+                Ok(true) => {}
+                Ok(false) => self.stop(),
+                Err(e) => {
+                    self.stop();
+                    let _ = self.tx.blocking_send(Err(e));
+                }
+            }
+        }
+    }
+
+    /// The next piece of the scan to read; `None` retires the worker.
+    fn next(&self) -> Option<Work> {
+        let mut backlog = lock(&self.backlog);
+        let next = backlog.waiting.pop_front();
+        if next.is_none() {
+            backlog.workers -= 1;
+        }
+        next
+    }
+
+    fn stop(&self) {
+        let mut backlog = lock(&self.backlog);
+        backlog.stopped = true;
+        backlog.waiting.clear();
+    }
+
+    /// Read one data file into `tx`: its first row group here, the others by
+    /// whichever workers are free. `false` once the consumer has gone.
+    fn read_file(self: &Arc<Self>, file: ScanFile) -> Result<bool> {
+        let (file, groups) = self.snapshot.open_file(&self.scan, file, &self.terms)?;
+        let file = Arc::new(file);
+        let mut groups = groups.into_iter();
+        let Some(mine) = groups.next() else {
+            return Ok(true);
+        };
+        let hired = {
+            let mut backlog = lock(&self.backlog);
+            if backlog.stopped {
+                return Ok(false);
+            }
+            // Ahead of the files still waiting: a file that is open is finished
+            // before another is opened.
+            let others = groups.len();
+            for group in groups.rev() {
+                backlog
+                    .waiting
+                    .push_front(Work::RowGroup(file.clone(), group));
+            }
+            let hired = others.min(self.most_workers.saturating_sub(backlog.workers));
+            backlog.workers += hired;
+            hired
+        };
+        self.hire(hired);
+        self.read_row_group(&file, mine)
+    }
+
+    /// Read one row group into `tx`; `false` once the consumer has gone.
+    fn read_row_group(&self, file: &OpenFile, group: RowGroup) -> Result<bool> {
+        let table = &self.snapshot.table;
+        let kernel = |e| table.kernel(e);
+        let mut position = group.first_row;
         let (decoded, mut batches) = tokio::sync::mpsc::channel(2);
-        self.table.executor.spawn(async move {
-            let opened =
-                crate::datafile::open(store, chunks, meta, schema, &terms, BATCH_ROWS).await;
-            let mut stream = match opened {
+        let data = file.data.clone();
+        table.executor.spawn(async move {
+            let mut stream = match data.read(group) {
                 Ok(stream) => stream,
                 Err(e) => {
                     let _ = decoded.send(Err(e)).await;
@@ -1065,33 +1193,40 @@ impl DeltaSnapshot {
             }
         });
         while let Some(physical) = batches.blocking_recv() {
+            // A batch with no row for the consumer never finds out it has gone.
+            if self.tx.is_closed() {
+                return Ok(false);
+            }
             let physical: Box<dyn EngineData> = physical.map_err(kernel)?;
             let logical = transform_to_logical(
-                engine,
+                table.engine.as_ref(),
                 physical,
-                scan.physical_schema(),
-                scan.logical_schema(),
+                self.scan.physical_schema(),
+                self.scan.logical_schema(),
                 file.transform.clone(),
             )
             .map_err(kernel)?;
-            // The vector covers the whole file; each batch takes its prefix.
-            let mut mine = deleted.take();
-            deleted = split_vector(mine.as_mut(), logical.len(), None);
-            let live = match mine {
+            let rows = logical.len();
+            let live = match file.live_rows(position, rows) {
                 Some(selection) => logical.apply_selection_vector(selection).map_err(kernel)?,
                 None => logical,
             };
-            let batch = rows.apply(live.try_into_record_batch().map_err(kernel)?)?;
+            position += rows;
+            let batch = self
+                .rows
+                .apply(live.try_into_record_batch().map_err(kernel)?)?;
             if batch.num_rows() == 0 {
                 continue;
             }
-            if tx.blocking_send(bridge.convert(&batch)).is_err() {
+            if self.tx.blocking_send(self.bridge.convert(&batch)).is_err() {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+}
 
+impl DeltaSnapshot {
     /// Resolve `projection` against this version's schema and build the bridge
     /// that types its batches.
     fn plan(&self, projection: &[String]) -> Result<(Arc<StructType>, BatchBridge)> {
@@ -1192,4 +1327,57 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| DeltaError::Internal(format!("Delta reader task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use delta_kernel::object_store::local::LocalFileSystem;
+
+    use super::*;
+    use crate::test_store::Source;
+
+    #[tokio::test]
+    async fn the_row_groups_of_one_file_are_read_side_by_side() {
+        // Two data files of five row groups each, one per `region`.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deletion_vectors");
+        let url = Url::from_directory_path(fixture.canonicalize().unwrap()).unwrap();
+        let source = Source::awaiting_company(LocalFileSystem::new(), Duration::from_secs(30));
+        let store: Arc<dyn ObjectStore> = source.clone();
+        let table = DeltaTable::over("deletion_vectors", (url, store))
+            .unwrap()
+            .with_scan_workers(4);
+        let snapshot = table.snapshot(VersionSelector::Version(0)).await.unwrap();
+
+        // One file is all there is to read, so one worker starts.
+        let one_region = [ColumnFilter {
+            column: "region".to_string(),
+            op: crate::filter::FilterOp::Eq,
+            value: crate::filter::FilterValue::Str("0".to_string()),
+        }];
+        assert_eq!(snapshot.file_count(&one_region).await.unwrap(), 1);
+        let columns = ["id".to_string(), "amount".to_string()];
+        let batches: Vec<ColumnBatch> = snapshot
+            .scan(&columns, &one_region)
+            .unwrap()
+            .map(|batch| batch.unwrap())
+            .collect()
+            .await;
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column_by_name("id").expect("id");
+                (0..batch.num_rows).map(move |row| column.get_i64(row).expect("id"))
+            })
+            .collect();
+        ids.sort_unstable();
+
+        assert_eq!(ids, (0..4096).step_by(2).collect::<Vec<_>>());
+        assert!(
+            source.most_reads_of_one_file_at_once() >= 2,
+            "the file's row groups were read one after another"
+        );
+    }
 }
