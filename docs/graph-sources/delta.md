@@ -558,8 +558,9 @@ reads from a table in object storage is kept on the server's local disk and
 read from there afterwards: a repeat query, or another query over the same
 columns, fetches no data. What is kept is the column chunk (one column of one
 row group), so a query over five columns of a wide table keeps those five and
-no more. A chunk is kept when a query reads at least half of it; a query whose
-filter narrows a chunk to a few pages fetches those pages and keeps nothing. Entries
+no more. A chunk is kept whole when a query reads at least half of it; a query
+whose filter narrows a chunk to a few pages fetches those pages and keeps each
+of them, so the same pages are not fetched again. Entries
 share the server's on-disk cache and its one size limit
 ([`--disk-cache-max-mb`](../operations/configuration.md), `0` turns it off)
 with index data and Iceberg data files, and are evicted oldest first when it

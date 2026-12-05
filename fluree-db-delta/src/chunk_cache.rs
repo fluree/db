@@ -4,9 +4,9 @@
 //! again. What is kept is the column chunk: a compacted Delta table holds few
 //! files of hundreds of megabytes, and a query reads a handful of their
 //! columns, so a whole file is rarely worth its place on disk while the chunks
-//! queries actually read are. A chunk is kept when a read asks for at least
-//! half of it; a read of a few of its pages (a filter the page index narrowed)
-//! fetches only those and keeps nothing.
+//! queries actually read are. A chunk is kept whole when a read asks for at
+//! least half of it; a read of a few of its pages (a filter the page index
+//! narrowed) fetches only those, and keeps each as asked for.
 //!
 //! Entries live in the instance's shared [`DiskArtifactCache`], under its one
 //! byte budget, and are named for the identity that read them as well as the
@@ -157,20 +157,34 @@ impl FileChunks {
     }
 
     fn entry(&self, chunk: usize) -> PathBuf {
-        let chunk = &self.chunks[chunk];
+        self.named(&self.chunks[chunk], "chunk")
+    }
+
+    /// Where the bytes of `range`, part of a chunk, are kept on their own.
+    fn part(&self, range: &Range<u64>) -> PathBuf {
+        self.named(range, "part")
+    }
+
+    fn named(&self, range: &Range<u64>, kind: &str) -> PathBuf {
         self.cache.disk.root().join(format!(
-            "{}-{}-{}.chunk",
+            "{}-{}-{}.{kind}",
             self.prefix,
-            chunk.start,
-            chunk.end - chunk.start
+            range.start,
+            range.end - range.start
         ))
     }
 
     /// Each of `ranges` read from its chunk's entry, where that entry is on
-    /// disk whole. Anything else (no entry, one of another length, a failed
-    /// read) is `None`, for the caller to fetch.
+    /// disk whole, else from an entry of the range itself. Anything else (no
+    /// entry, one of another length, a failed read) is `None`, for the caller
+    /// to fetch.
     fn read_entries(&self, ranges: &[Range<u64>], homes: &[Option<usize>]) -> Vec<Option<Bytes>> {
         use std::io::{Read, Seek, SeekFrom};
+        let whole = |entry: PathBuf, len: u64| {
+            std::fs::File::open(entry)
+                .ok()
+                .filter(|file| file.metadata().is_ok_and(|meta| meta.len() == len))
+        };
         let mut open: Option<(usize, Option<std::fs::File>)> = None;
         ranges
             .iter()
@@ -179,16 +193,18 @@ impl FileChunks {
                 let home = (*home)?;
                 let chunk = &self.chunks[home];
                 if open.as_ref().map(|(held, _)| *held) != Some(home) {
-                    let file = std::fs::File::open(self.entry(home)).ok().filter(|file| {
-                        file.metadata()
-                            .is_ok_and(|meta| meta.len() == chunk.end - chunk.start)
-                    });
+                    let file = whole(self.entry(home), chunk.end - chunk.start);
                     open = Some((home, file));
                 }
-                let file = open.as_mut()?.1.as_mut()?;
-                let mut bytes = vec![0u8; usize::try_from(range.end - range.start).ok()?];
-                file.seek(SeekFrom::Start(range.start - chunk.start)).ok()?;
-                file.read_exact(&mut bytes).ok()?;
+                let len = range.end - range.start;
+                let mut bytes = vec![0u8; usize::try_from(len).ok()?];
+                match open.as_mut()?.1.as_mut() {
+                    Some(file) => {
+                        file.seek(SeekFrom::Start(range.start - chunk.start)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                    }
+                    None => whole(self.part(range), len)?.read_exact(&mut bytes).ok()?,
+                }
                 Some(Bytes::from(bytes))
             })
             .collect()
@@ -196,7 +212,8 @@ impl FileChunks {
 }
 
 /// What one request for byte ranges asks of the table's store: the chunks to
-/// fetch whole and keep, then the ranges to fetch as asked.
+/// fetch whole and keep, then the ranges to fetch as asked, of which those
+/// inside a chunk are kept too.
 #[derive(Debug, Default, PartialEq)]
 struct Fetch {
     /// Chunk indexes, ascending.
@@ -313,13 +330,20 @@ impl DataFileReader {
             read[index] = Some(kept[at].slice(within));
         }
 
-        if !kept.is_empty() {
-            let entries: Vec<(PathBuf, Bytes)> = plan
-                .kept
-                .iter()
-                .map(|&chunk| file.entry(chunk))
-                .zip(kept.iter().cloned())
-                .collect();
+        let parts = plan
+            .direct
+            .iter()
+            .zip(direct)
+            .filter(|(&index, _)| homes[index].is_some())
+            .map(|(&index, bytes)| (file.part(&ranges[index]), bytes.clone()));
+        let entries: Vec<(PathBuf, Bytes)> = plan
+            .kept
+            .iter()
+            .map(|&chunk| file.entry(chunk))
+            .zip(kept.iter().cloned())
+            .chain(parts)
+            .collect();
+        if !entries.is_empty() {
             let disk = file.cache.disk.clone();
             let turn = file.cache.writes.clone().acquire_owned().await;
             tokio::task::spawn_blocking(move || {
@@ -415,7 +439,7 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.ends_with(".chunk"))
+            .filter(|name| name.ends_with(".chunk") || name.ends_with(".part"))
             .collect();
         names.sort();
         names
@@ -467,7 +491,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chunk_read_broadly_is_kept_and_a_page_of_one_is_not() {
+    async fn a_chunk_read_broadly_is_kept_whole_and_a_page_of_one_as_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         let source = source_with_file().await;
         let cache = Arc::new(ChunkCache::new(
@@ -490,20 +514,23 @@ mod tests {
                 from_source: 310,
             }
         );
-        assert_eq!(entries(&dir).len(), 2);
+        assert_eq!(entries(&dir).len(), 3);
 
-        // Any part of a kept chunk is now local; the third chunk is not.
-        read(&mut reader, &[10..20, 150..290, 300..310]).await;
+        // Any part of a kept chunk is now local; of the third chunk, the page
+        // that was read and no other.
+        read(&mut reader, &[10..20, 150..290, 300..310, 310..320]).await;
         assert_eq!(
             cache.bytes_read(),
             DataBytesRead {
-                from_disk: 150,
+                from_disk: 160,
                 from_source: 320,
             }
         );
+        assert_eq!(entries(&dir).len(), 4);
         source.shut();
-        read(&mut reader, &[0..100, 100..300]).await;
-        assert!(reader.get_byte_ranges(one(300..310)).await.is_err());
+        read(&mut reader, &[0..100, 100..300, 300..310, 310..320]).await;
+        assert!(reader.get_byte_ranges(one(300..320)).await.is_err());
+        assert!(reader.get_byte_ranges(one(320..330)).await.is_err());
     }
 
     #[tokio::test]
