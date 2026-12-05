@@ -34,6 +34,25 @@ def number(text):
     return Decimal(text)
 
 
+class Page:
+    """What a page of an unordered query must be: `size` different rows, the same
+    on every run, and none of them in the page after it."""
+
+    def __init__(self, offset, size):
+        self.offset, self.size = offset, size
+
+    def after(self, sparql):
+        """The query for the page after `sparql`'s."""
+        return sparql.replace(f"OFFSET {self.offset} ", f"OFFSET {self.offset + self.size} ")
+
+    def holds(self, runs, after):
+        keys = lambda rows: {tuple(sorted(row.items())) for row in rows}
+        return (all(run == runs[0] for run in runs)
+                and len(runs[0]) == len(keys(runs[0])) == self.size
+                and len(after) == len(keys(after)) == self.size
+                and not keys(runs[0]) & keys(after))
+
+
 def order_queries(cls, segment):
     """The queries one order table answers: name, what it exercises, SPARQL, check."""
     key = f"http://example.org/perf/{segment}"
@@ -79,7 +98,7 @@ def order_queries(cls, segment):
          lambda rows, answers: sum(int(r["n"]) for r in rows) == int(answers["one_day"][0][0])),
         ("page", "LIMIT/OFFSET with no ORDER BY",
          f"SELECT ?id WHERE {{ ?o a ex:{cls} ; ex:orderId ?id }} OFFSET 5000 LIMIT 100",
-         None),
+         Page(5000, 100)),
     ]
 
 
@@ -138,11 +157,11 @@ def main():
                 times.append(elapsed)
                 pages.append(rows)
                 # One wrong answer fails the query, whichever run gave it.
-                if check is not None and verdict != "NO":
+                if not isinstance(check, Page) and verdict != "NO":
                     verdict = "yes" if check(rows, tables[table]["answers"]) else "NO"
-            if check is None:
-                # A page of an unordered query: the same rows on every run.
-                verdict = "yes" if all(page == pages[0] for page in pages) else "NO"
+            if isinstance(check, Page):
+                after, _ = run(args.server, args.source, check.after(sparql))
+                verdict = "yes" if check.holds(pages, after) else "NO"
         except (urllib.error.HTTPError, urllib.error.URLError, KeyError, IndexError, ValueError) as error:
             detail = error.read().decode(errors="replace")[:300] if isinstance(error, urllib.error.HTTPError) else ""
             verdict = f"ERROR {error} {detail}".strip()
