@@ -1110,6 +1110,13 @@ Iceberg optimizations:
   - Column pruning (only read order_id, order_date)
 ```
 
+A filter compares the values a mapping gives a column, and Iceberg the values
+the column holds. A comparison with a number is pushed where the two agree: a
+`decimal` column mapped as `xsd:decimal`, a `double` column as `xsd:double`,
+an integer column as an integer type. Under a datatype that rounds what the
+column holds (a `decimal` or `double` column mapped as `xsd:float`, say) the
+filter is applied by the query engine alone, as it is on a `float` column.
+
 Files are skipped by the column bounds and null counts each manifest records
 per file. Partition values and manifest-list partition summaries are not used
 yet, so every manifest of the snapshot is read; a partitioned table still
