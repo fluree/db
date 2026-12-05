@@ -1272,6 +1272,12 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
 /// already-translated, already-parsed shapes (including pre-parsed sh:sparql
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
+///
+/// `ns_codes` is the size of D's namespace table the wire was translated
+/// against. An IRI under a namespace D had not registered translates to a
+/// Sid that matches no stored data; once a commit registers that namespace,
+/// D stores the IRI under its new code and the old translation is stale.
+/// The table only grows, so its size identifies it.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
@@ -1282,6 +1288,7 @@ enum CachedShapeSource {
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
+        ns_codes: usize,
     },
 }
 
@@ -1294,8 +1301,8 @@ enum CachedShapeSource {
 /// origin including M's resolved `t`). Inline `opts.shapes` and cross-ledger
 /// `f:schemaSource` bypass the cache (per-txn), and a cross-ledger entry is
 /// only written/read when the transaction introduced no namespaces (the wire
-/// compiles against the staged registry, so a namespace delta can change
-/// which of M's shapes translate).
+/// compiles against the staged registry, so a namespace delta changes how
+/// M's IRIs translate).
 #[cfg(feature = "shacl")]
 struct CachedShaclCompile {
     snapshot_t: i64,
@@ -1666,16 +1673,13 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
                     // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
                     // the in-flight transaction registered), so IRIs the
                     // transaction introduces (e.g. the very `ex:Person` instance
-                    // being validated) are encodable. M-only IRIs that D has
-                    // never seen drop their triples — the shape can't apply to
-                    // data D doesn't have. The wire is the authoritative shape
-                    // source; the same-ledger `f:shapesSource` resolution is
-                    // skipped.
+                    // being validated) are encodable. The wire is the
+                    // authoritative shape source; the same-ledger
+                    // `f:shapesSource` resolution is skipped.
                     membership_g_ids = vec![0];
                     // Reuse is only sound when this transaction introduced no
                     // namespaces: the wire compiles against the staged registry,
-                    // and a namespace delta can change which of M's shapes
-                    // translate.
+                    // and a namespace delta changes how M's IRIs translate.
                     let no_new_namespaces =
                         ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty);
                     if no_new_namespaces && cross_ledger_schema.is_none() {
@@ -1685,6 +1689,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
                             graph_iri: wire.origin.graph_iri.clone(),
                             resolved_t: wire.origin.resolved_t,
                             commit_id: wire.origin.commit_id.clone(),
+                            ns_codes: staged_ns.code_count(),
                         };
                         precompiled = probe_shacl_compile_cache(base, &source);
                         cache_source = Some(source);
