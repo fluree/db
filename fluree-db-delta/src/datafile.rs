@@ -17,7 +17,7 @@ use delta_kernel::engine::arrow_utils::{fixup_parquet_read, parquet_read_plan, R
 use delta_kernel::engine::reader_options;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
-use delta_kernel::parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
+use delta_kernel::parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection, RowSelector};
 use delta_kernel::parquet::arrow::async_reader::{
     ParquetObjectReader, ParquetRecordBatchStreamBuilder,
 };
@@ -129,14 +129,53 @@ pub(crate) struct DataFile {
 pub(crate) struct RowGroup {
     ordinal: usize,
     /// Position in the file of the group's first row.
-    pub(crate) first_row: usize,
+    first_row: usize,
+    /// How many rows the group holds.
+    held: usize,
     rows: Option<RowSelection>,
+}
+
+impl RowGroup {
+    /// This group without the rows `live` marks deleted, by position in the
+    /// file; a position past the end of `live` is live. `None` when that
+    /// leaves no row to read.
+    pub(crate) fn keeping(mut self, live: &[bool]) -> Option<Self> {
+        let known = |from: usize, to: usize| &live[from.min(live.len())..to.min(live.len())];
+        if !known(self.first_row, self.first_row + self.held).contains(&false) {
+            return Some(self);
+        }
+        let planned: Vec<RowSelector> = match self.rows.take() {
+            Some(rows) => rows.into(),
+            None => vec![RowSelector::select(self.held)],
+        };
+        let mut next = self.first_row;
+        let mut kept = Vec::new();
+        for run in planned {
+            let from = next;
+            next += run.row_count;
+            if run.skip {
+                kept.push(run);
+                continue;
+            }
+            let known = known(from, next);
+            kept.extend(known.chunk_by(|a, b| a == b).map(|rows| RowSelector {
+                row_count: rows.len(),
+                skip: !rows[0],
+            }));
+            kept.push(RowSelector::select(run.row_count - known.len()));
+        }
+        let rows = RowSelection::from(kept);
+        rows.selects_any().then_some(Self {
+            rows: Some(rows),
+            ..self
+        })
+    }
 }
 
 /// Read `file`'s footer and plan its read: the row groups to decode for rows
 /// in `physical_schema`'s shape. `terms` may leave out rows no filter can
-/// pass; pass none for a file whose rows are addressed by position (a deletion
-/// vector). With a `cache`, column chunks are read from and kept on local disk.
+/// pass. With a `cache`, column
+/// chunks are read from and kept on local disk.
 pub(crate) async fn open(
     store: Arc<DynObjectStore>,
     cache: Option<Arc<ChunkCache>>,
@@ -196,6 +235,7 @@ fn row_groups(file: &ParquetMetaData, plan: Option<Plan>) -> Vec<RowGroup> {
             .map(|(ordinal, first_row)| RowGroup {
                 ordinal,
                 first_row,
+                held: rows_in(ordinal),
                 rows: None,
             })
             .collect();
@@ -207,6 +247,7 @@ fn row_groups(file: &ParquetMetaData, plan: Option<Plan>) -> Vec<RowGroup> {
         .map(|ordinal| RowGroup {
             ordinal,
             first_row: first_rows[ordinal],
+            held: rows_in(ordinal),
             rows: rest.as_mut().map(|rest| rest.split_off(rows_in(ordinal))),
         })
         .filter(|group| group.rows.as_ref().is_none_or(RowSelection::selects_any))
@@ -270,5 +311,79 @@ impl DataFile {
                 .map(Box::new)
             })
             .boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row group of ten rows from position 100, and the positions read of
+    /// it once `live` has been taken into account.
+    fn kept(rows: Option<Vec<RowSelector>>, live: &[bool]) -> Vec<usize> {
+        let group = RowGroup {
+            ordinal: 1,
+            first_row: 100,
+            held: 10,
+            rows: rows.map(RowSelection::from),
+        };
+        let Some(group) = group.keeping(live) else {
+            return Vec::new();
+        };
+        let Some(rows) = group.rows else {
+            return (100..110).collect();
+        };
+        let mut next = 100;
+        rows.iter()
+            .flat_map(|run| {
+                let from = next;
+                next += run.row_count;
+                if run.skip {
+                    from..from
+                } else {
+                    from..next
+                }
+            })
+            .collect()
+    }
+
+    fn live(rows: usize, deleted: &[usize]) -> Vec<bool> {
+        (0..rows).map(|row| !deleted.contains(&row)).collect()
+    }
+
+    #[test]
+    fn deleted_rows_are_left_out_of_a_row_group_by_position() {
+        let pages = || {
+            Some(vec![
+                RowSelector::select(4),
+                RowSelector::skip(3),
+                RowSelector::select(3),
+            ])
+        };
+        assert_eq!(
+            kept(None, &live(200, &[3, 99, 110])),
+            (100..110).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            kept(None, &live(200, &[100, 104, 109])),
+            [101, 102, 103, 105, 106, 107, 108]
+        );
+        assert_eq!(
+            kept(pages(), &live(200, &[101, 105, 107])),
+            [100, 102, 103, 108, 109]
+        );
+        // A vector ends at the last row it deletes: the rows after are live.
+        assert_eq!(kept(None, &live(50, &[49])), (100..110).collect::<Vec<_>>());
+        assert_eq!(
+            kept(None, &live(104, &[101, 103])),
+            [100, 102, 104, 105, 106, 107, 108, 109]
+        );
+        assert_eq!(
+            kept(pages(), &live(102, &[100, 101])),
+            [102, 103, 107, 108, 109]
+        );
+        // Nothing left to read.
+        assert!(kept(None, &live(110, &(100..110).collect::<Vec<_>>())).is_empty());
+        assert!(kept(pages(), &live(110, &[100, 101, 102, 103, 107, 108, 109])).is_empty());
     }
 }

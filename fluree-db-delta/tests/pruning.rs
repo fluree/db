@@ -142,8 +142,9 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
     let (ids, decoded) = scan(&plain, &all, vec![filter("id", FilterOp::NotEq, int(7))]).await;
     assert_eq!((ids.len(), decoded), (4095, 4096));
 
-    // A deletion vector addresses rows by position in the file, so a file that
-    // carries one is decoded whole: 1023 is deleted, 1025 is not.
+    // A deletion vector addresses rows by position in the file, and still
+    // finds them among the pages a filter leaves: 1023 is deleted, 1025 is
+    // not. A deleted row is not decoded: of the 400 in those pages, two.
     let vectored = table.snapshot(VersionSelector::Latest).await.unwrap();
     let (ids, decoded) = scan(
         &vectored,
@@ -156,7 +157,41 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
     )
     .await;
     assert_eq!(ids, [1025]);
-    assert_eq!(decoded, 4096);
+    assert_eq!(decoded, 398);
+    // Whatever pages a filter leaves, the rows are those the whole table
+    // holds within it. Each file's row groups hold 505 rows in pages of 200:
+    // ids 1415 to 1430 sit in the second page of a group whose first page
+    // holds a deleted row (1023, 1024) at the place they have in theirs.
+    let (live, _) = scan(&vectored, &all, vec![]).await;
+    assert_eq!(live.len(), 4096 - 9);
+    for (from, to) in [
+        (1, 300),
+        (1000, 1100),
+        (1415, 1430),
+        (2040, 2060),
+        (4000, 4096),
+        (1, 4096),
+    ] {
+        let (ids, decoded) = scan(
+            &vectored,
+            &all,
+            vec![
+                filter("id", FilterOp::GtEq, int(from)),
+                filter("id", FilterOp::LtEq, int(to)),
+            ],
+        )
+        .await;
+        let within: Vec<i64> = live
+            .iter()
+            .copied()
+            .filter(|id| (from..=to).contains(id))
+            .collect();
+        assert_eq!(ids, within, "ids {from} to {to}");
+        assert!(
+            decoded < 4096 || (from, to) == (1, 4096),
+            "ids {from} to {to} decoded {decoded} rows"
+        );
+    }
 
     // Each comparable type, on Spark's own encodings. With the log's statistics
     // removed every file is opened; row 1 sits alone in one file, rows 2 and 3

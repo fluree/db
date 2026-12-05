@@ -442,8 +442,8 @@ column whose values are spread across every file skips nothing and is left to
 the row filter. Pruning inside a file compares integers, decimals, floats,
 doubles, dates, strings and timestamps stored as 64-bit microseconds; a timestamp a writer
 stored in the legacy 96-bit form carries no usable bounds. A file with a
-deletion vector is decoded whole, because the vector addresses rows by their
-position in the file.
+deletion vector is pruned the same way, and the rows its vector removes are
+left out of what is decoded.
 
 A comparison is pushed only when its value has the column's own type — an
 integer against an integer column, a string against a string column, a zoned
@@ -524,10 +524,9 @@ log's but not row groups within one.
 
 **Info.** A Delta source's `info` has the shape an Iceberg source's has: its
 classes and properties come from the mapping, and `source.table-row-counts`
-from each table's latest log, without opening a data file. A table whose files
-carry deletion vectors has its count listed in `mor-approximate-tables`: the
-log records each file's rows, not how many a vector removes, so it is an upper
-bound. Tables are read concurrently within `FLUREE_ICEBERG_INFO_COUNT_BUDGET_MS`
+from each table's latest log, without opening a data file: each file's rows,
+less the rows the log records its deletion vector as removing. Tables are read
+concurrently within `FLUREE_ICEBERG_INFO_COUNT_BUDGET_MS`
 (default 10 s; `0` skips reading the tables: no counts and no `source.snapshot`);
 one that fails or overruns has no count, and the rest of `info` is unchanged.
 `source.snapshot` is the table's version when the source reads one table, and
@@ -536,8 +535,9 @@ one that fails or overruns has no count, and the rest of `info` is unchanged.
 **Counts.** `COUNT` of a whole mapped table, with no filter or grouping, is
 answered from the row counts recorded in the transaction log without opening a
 data file — provided a key proves each row mints its own solution, every file
-records a count, no file carries a deletion vector, and statistics show no
-null in the columns the count depends on.
+records a count, and statistics show no null in the columns the count depends
+on. The rows a deletion vector removes are taken off by the count the log
+records for it, so the vector is not read either.
 Otherwise the table is scanned.
 
 **Footers.** A data file never changes, so its Parquet footer (with its page

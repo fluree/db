@@ -24,7 +24,7 @@ use delta_kernel::history_manager::error::{LogHistoryError, NearestTimestamp};
 use delta_kernel::history_manager::{latest_version_as_of, HistoryCommitType};
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::scan::state::{transform_to_logical, DvInfo, ScanFile};
-use delta_kernel::scan::Scan;
+use delta_kernel::scan::{Scan, ScanMetadata};
 use delta_kernel::schema::{PrimitiveType, StructField, StructType};
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::{
@@ -588,12 +588,19 @@ impl DeltaTable {
 /// The rows one version's log records ([`DeltaSnapshot::logged_rows`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoggedRows {
-    /// Every live file's recorded row count, summed.
+    /// Every live file's recorded row count, summed: the rows the files
+    /// hold, deleted or not.
     pub rows: u64,
-    /// Some file carries a deletion vector, so `rows` also counts the rows it
-    /// removes and is only an upper bound. Kernel does not expose how many
-    /// rows a vector removes.
-    pub deletion_vectors: bool,
+    /// How many of them deletion vectors remove, by the count the log
+    /// records for each vector.
+    pub deleted: u64,
+}
+
+impl LoggedRows {
+    /// The rows a scan returns.
+    pub fn live(&self) -> u64 {
+        self.rows.saturating_sub(self.deleted)
+    }
 }
 
 /// One version of a table.
@@ -1062,9 +1069,9 @@ impl DeltaSnapshot {
     }
 
     /// The number of live rows, from the log alone — `None` unless it provably
-    /// equals what a scan would count: every file records its row count, none
-    /// carries a deletion vector, and statistics show no null in any of
-    /// `non_null_columns`.
+    /// equals what a scan would count: every file records its row count and
+    /// every deletion vector how many rows it removes, and statistics show no
+    /// null in any of `non_null_columns`.
     pub async fn exact_row_count(&self, non_null_columns: &[String]) -> Result<Option<u64>> {
         let this = self.clone();
         let schema = self.snapshot.schema();
@@ -1089,39 +1096,70 @@ impl DeltaSnapshot {
                     return Ok(None);
                 }
             }
-            Ok(this
-                .logged()?
-                .filter(|logged| !logged.deletion_vectors)
-                .map(|logged| logged.rows))
+            Ok(this.logged()?.map(|logged| logged.live()))
         })
         .await
     }
 
-    /// The rows this version's log records, without reading a data file:
-    /// `None` when a live file records no row count. Unlike
-    /// [`Self::exact_row_count`] it answers for a table with deletion vectors,
-    /// as an over-count that says so.
+    /// The rows this version's log records, without reading a data file or a
+    /// deletion vector: `None` when a live file records no row count, or a
+    /// vector no count of the rows it removes.
     pub async fn logged_rows(&self) -> Result<Option<LoggedRows>> {
         let this = self.clone();
         blocking(move || this.logged()).await
     }
 
     fn logged(&self) -> Result<Option<LoggedRows>> {
+        fn push(files: &mut Vec<ScanFile>, file: ScanFile) {
+            files.push(file);
+        }
+        let kernel = |e| self.table.kernel(e);
+        let scan = self.build_scan(None, None)?;
         let mut logged = LoggedRows {
             rows: 0,
-            deletion_vectors: false,
+            deleted: 0,
         };
-        for file in self.files(&self.build_scan(None, None)?)? {
-            let Some(stats) = file.stats else {
+        for metadata in self.planned(&scan)? {
+            let metadata = metadata.map_err(kernel)?;
+            let vectors = logged_vectors(&metadata.scan_files);
+            let files = metadata
+                .visit_scan_files(Vec::new(), push)
+                .map_err(kernel)?;
+            // Each file with a vector is one the log gave a count for.
+            let with_vector = files.iter().filter(|f| f.dv_info.has_vector()).count();
+            let Some(deleted) = vectors.filter(|vectors| vectors.files == with_vector) else {
                 return Ok(None);
             };
-            let Some(rows) = logged.rows.checked_add(stats.num_records) else {
+            for file in files {
+                let Some(rows) = file
+                    .stats
+                    .and_then(|stats| logged.rows.checked_add(stats.num_records))
+                else {
+                    return Ok(None);
+                };
+                logged.rows = rows;
+            }
+            let Some(deleted) = logged.deleted.checked_add(deleted.rows) else {
                 return Ok(None);
             };
-            logged.rows = rows;
-            logged.deletion_vectors |= file.dv_info.has_vector();
+            logged.deleted = deleted;
         }
         Ok(Some(logged))
+    }
+
+    /// The log's listing of the files `scan` reads, a batch at a time.
+    fn planned<'a>(
+        &'a self,
+        scan: &'a Scan,
+    ) -> Result<Box<dyn Iterator<Item = delta_kernel::DeltaResult<ScanMetadata>> + 'a>> {
+        let kernel = |e| self.table.kernel(e);
+        let engine = self.table.engine.as_ref();
+        Ok(match self.listing()? {
+            Some(listing) => scan
+                .scan_metadata_from(engine, self.version(), listing.data(), None)
+                .map_err(kernel)?,
+            None => Box::new(scan.scan_metadata(engine).map_err(kernel)?),
+        })
     }
 
     fn build_scan(
@@ -1184,15 +1222,8 @@ impl DeltaSnapshot {
             files.push(file);
         }
         let kernel = |e| self.table.kernel(e);
-        let engine = self.table.engine.as_ref();
-        let planned: Box<dyn Iterator<Item = _>> = match self.listing()? {
-            Some(listing) => scan
-                .scan_metadata_from(engine, self.version(), listing.data(), None)
-                .map_err(kernel)?,
-            None => Box::new(scan.scan_metadata(engine).map_err(kernel)?),
-        };
         let mut files = Vec::new();
-        for metadata in planned {
+        for metadata in self.planned(scan)? {
             let metadata = metadata.map_err(kernel)?;
             let mut bounds = order
                 .filter(|order| order.partition.is_none())
@@ -1324,13 +1355,7 @@ impl DeltaSnapshot {
             size: u64::try_from(file.size)
                 .map_err(|_| DeltaError::Internal(format!("data file size {}", file.size)))?,
         };
-        // A deletion vector addresses rows by position in the whole file, so
-        // every row of such a file is decoded.
-        let terms = if file.dv_info.has_vector() {
-            Vec::new()
-        } else {
-            terms.to_vec()
-        };
+        let terms = terms.to_vec();
         let (store, schema) = (self.table.store.clone(), scan.physical_schema().clone());
         let (chunks, table) = (self.table.chunks.clone(), self.table.clone());
         #[cfg(test)]
@@ -1349,6 +1374,44 @@ impl DeltaSnapshot {
             Ok((file, groups))
         })
     }
+}
+
+/// The deletion vectors a batch of scan-file rows carries.
+struct LoggedVectors {
+    /// How many of the batch's files carry one.
+    files: usize,
+    /// The rows they remove, by each vector's recorded count.
+    rows: u64,
+}
+
+/// `None` when the batch is in no form read here, or a vector records no
+/// count.
+fn logged_vectors(scan_files: &delta_kernel::FilteredEngineData) -> Option<LoggedVectors> {
+    let rows = scan_files
+        .data()
+        .any_ref()
+        .downcast_ref::<ArrowEngineData>()
+        .map(ArrowEngineData::record_batch)?;
+    let vectors = rows.column_by_name("deletionVector")?.as_struct_opt()?;
+    let counts = vectors
+        .column_by_name("cardinality")?
+        .as_primitive_opt::<delta_kernel::arrow::datatypes::Int64Type>()?;
+    let selected = scan_files.selection_vector();
+    let mut logged = LoggedVectors { files: 0, rows: 0 };
+    for row in 0..rows.num_rows() {
+        // A row past the end of the selection is selected.
+        if !selected.get(row).copied().unwrap_or(true) || !vectors.is_valid(row) {
+            continue;
+        }
+        if !counts.is_valid(row) {
+            return None;
+        }
+        logged.files += 1;
+        logged.rows = logged
+            .rows
+            .checked_add(u64::try_from(counts.value(row)).ok()?)?;
+    }
+    Some(logged)
 }
 
 /// The column a scan reads best first by, and the best rows it has found.
@@ -1465,14 +1528,6 @@ impl OpenFile {
             .map_err(|e| table.kernel(e))?;
         Ok(live.insert(Arc::new(read)).clone())
     }
-}
-
-/// Which of the `count` rows from position `first` are live; `None` when all
-/// of them are.
-fn live_rows(live: &LiveRows, first: usize, count: usize) -> Option<Vec<bool>> {
-    let rest = live.as_ref()?.get(first..)?;
-    let rows = &rest[..count.min(rest.len())];
-    rows.contains(&false).then(|| rows.to_vec())
 }
 
 /// The order a scan's rows reach its consumer in.
@@ -1763,8 +1818,14 @@ impl ScanJob {
     ) -> Result<bool> {
         let table = &self.snapshot.table;
         let kernel = |e| table.kernel(e);
-        let live = file.live(table, self.snapshot.snapshot.table_root())?;
-        let mut position = group.first_row;
+        let vector = file.live(table, self.snapshot.snapshot.table_root())?;
+        let group = match (*vector).as_deref() {
+            Some(live) => match group.keeping(live) {
+                Some(group) => group,
+                None => return Ok(true),
+            },
+            None => group,
+        };
         self.read.row_groups.fetch_add(1, Relaxed);
         let (decoded, mut batches) = tokio::sync::mpsc::channel(2);
         let data = file.data.clone();
@@ -1798,14 +1859,9 @@ impl ScanJob {
             .map_err(kernel)?;
             let rows = logical.len();
             self.read.rows_decoded.fetch_add(rows as u64, Relaxed);
-            let live = match live_rows(&live, position, rows) {
-                Some(selection) => logical.apply_selection_vector(selection).map_err(kernel)?,
-                None => logical,
-            };
-            position += rows;
             let batch = self
                 .rows
-                .apply(live.try_into_record_batch().map_err(kernel)?)?;
+                .apply(logical.try_into_record_batch().map_err(kernel)?)?;
             if batch.num_rows() == 0 {
                 continue;
             }

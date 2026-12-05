@@ -79,22 +79,22 @@ async fn order_by_limit_reads_only_the_row_groups_that_can_hold_the_answer() {
     assert!(decoded < 4096 / 4, "decoded {decoded} rows");
 
     // A filter drops rows after the reader has counted them, so the table
-    // is read.
+    // is read: every row but the nine its deletion vectors remove.
     let (values, decoded) = run("FILTER(?v != 40930) } ORDER BY DESC(?v) LIMIT 2").await;
-    assert_eq!((values, decoded), (vec![40920, 40910], 4096));
+    assert_eq!((values, decoded), (vec![40920, 40910], 4096 - 9));
     // The region is a partition column: the file of the greater one is
-    // read, whole, since its rows tie.
+    // read, whole, since its rows tie. Five of its rows are deleted.
     let (values, decoded) = run("; ex:region ?g } ORDER BY DESC(?g) DESC(?v) LIMIT 2").await;
-    assert_eq!((values, decoded), (vec![40930, 40910], 2048));
+    assert_eq!((values, decoded), (vec![40930, 40910], 2048 - 5));
     // With no datatype the amounts are ordered as text, which the column's
     // statistics are not.
     let (values, decoded) = run("; ex:raw ?w } ORDER BY DESC(?w) LIMIT 2").await;
-    assert_eq!((values, decoded), (vec![9990, 9980], 4096));
+    assert_eq!((values, decoded), (vec![9990, 9980], 4096 - 9));
     // As `xsd:float`, two amounts the column tells apart can be one term,
     // which the query's next sort key then orders: the reader, comparing
     // amounts, would leave out the one that is behind.
     let (values, decoded) = run("; ex:rounded ?w } ORDER BY DESC(?w) ?v LIMIT 2").await;
-    assert_eq!((values, decoded), (vec![40930, 40920], 4096));
+    assert_eq!((values, decoded), (vec![40930, 40920], 4096 - 9));
     // Half the rows tie on the region. Which of the others the reader had
     // passed on before it knew they were behind differs from run to run, and
     // must not change which of the tied rows a page holds.
@@ -109,5 +109,5 @@ async fn order_by_limit_reads_only_the_row_groups_that_can_hold_the_answer() {
     // As `xsd:byte`, an amount past 127 is not a number to the engine, and
     // those sort as text.
     let (values, decoded) = run("; ex:tiny ?w } ORDER BY DESC(?w) ?v LIMIT 1").await;
-    assert_eq!((values, decoded), (vec![9990], 4096));
+    assert_eq!((values, decoded), (vec![9990], 4096 - 9));
 }

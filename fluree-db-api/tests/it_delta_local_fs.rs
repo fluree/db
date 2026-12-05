@@ -1501,10 +1501,9 @@ async fn registration_warns_of_an_unsupported_reader_protocol() {
 }
 
 /// A Delta source's `info` has the shape a native ledger's has: classes and
-/// properties from the mapping, and each table's row count from its log, with
-/// a table whose deletion vectors make that count an over-count said to be
-/// one. Its tables version independently, so only a one-table source has a
-/// version.
+/// properties from the mapping, and each table's row count from its log, less
+/// the rows its deletion vectors remove. Its tables version independently, so
+/// only a one-table source has a version.
 #[tokio::test]
 async fn delta_source_info_describes_its_tables_and_classes() {
     let (fluree, gs) = source("delta-info").await;
@@ -1541,16 +1540,13 @@ async fn delta_source_info_describes_its_tables_and_classes() {
         source["table-row-counts"],
         serde_json::json!({
             "column_mapping": 2,
-            "deletion_vectors": 4096,
+            "deletion_vectors": 4087,
             "dim_store": 3,
             "fact_order": 6,
             "in_commit_time": 1
         })
     );
-    assert_eq!(
-        source["mor-approximate-tables"],
-        serde_json::json!(["deletion_vectors"])
-    );
+    assert!(source["mor-approximate-tables"].is_null(), "{info}");
     assert!(source["snapshot"].is_null(), "{info}");
     assert!(info["ledger"]["t"].is_null(), "{info}");
 
@@ -1568,7 +1564,7 @@ async fn delta_source_info_describes_its_tables_and_classes() {
     // No key proves a row is one subject, so a count is a bound, never a guess.
     let reading = &classes["http://example.org/Reading"];
     assert!(reading["count"].is_null(), "{reading}");
-    assert_eq!(reading["count-upper-bound"], 4096);
+    assert_eq!(reading["count-upper-bound"], 4087);
     assert_eq!(
         classes["http://example.org/Order"]["properties"]["http://example.org/store"]
             ["ref-classes-upper-bound"]["http://example.org/Store"],

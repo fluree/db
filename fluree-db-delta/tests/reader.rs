@@ -539,8 +539,11 @@ async fn a_handle_kept_while_a_table_grows_reads_every_new_version() {
             .map(|i| vec![int(i)])
             .collect::<Vec<_>>()
     );
-    // Rows a deletion vector hides make the log's count unusable.
-    assert_eq!(latest.exact_row_count(&[]).await.unwrap(), None);
+    // The grown listing still carries how many rows each vector removes.
+    assert_eq!(
+        latest.exact_row_count(&[]).await.unwrap(),
+        Some(4096 - removed.len() as u64)
+    );
 
     let sales = Growing::new("partitioned", 0);
     for version in 0..6_u64 {
@@ -1201,23 +1204,23 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
         None
     );
 
-    // Deletion vectors make the recorded counts an over-count, which the log
-    // still answers with, saying so.
+    // The log records how many rows each deletion vector removes, so it
+    // still counts what a scan returns.
     let vectors = latest("deletion_vectors").await;
-    assert_eq!(vectors.exact_row_count(&[]).await.unwrap(), None);
     assert_eq!(rows(&vectors, &["id"]).await.len(), 4096 - 9);
+    assert_eq!(vectors.exact_row_count(&[]).await.unwrap(), Some(4096 - 9));
     assert_eq!(
         vectors.logged_rows().await.unwrap(),
         Some(LoggedRows {
             rows: 4096,
-            deletion_vectors: true
+            deleted: 9
         })
     );
     assert_eq!(
         partitioned.logged_rows().await.unwrap(),
         Some(LoggedRows {
             rows: 24,
-            deletion_vectors: false
+            deleted: 0
         })
     );
 

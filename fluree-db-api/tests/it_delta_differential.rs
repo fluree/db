@@ -780,6 +780,84 @@ async fn a_filter_skips_files_and_a_bare_count_reads_none() {
     assert!(err.to_string().contains("can no longer be read"), "{err}");
 }
 
+/// A bare count of a table whose files carry deletion vectors is the log's:
+/// each file's rows less the rows its vector is recorded as removing. With
+/// the data files and the vectors gone, only the log can answer.
+#[tokio::test]
+async fn a_bare_count_over_deletion_vectors_reads_no_file() {
+    let lake = tempfile::tempdir().unwrap();
+    let lake_root = lake.path().canonicalize().unwrap();
+    let table = lake_root.join("deletion_vectors");
+    copy_dir_all(&fixtures().join("deletion_vectors"), &table);
+    for entry in std::fs::read_dir(&table).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "_delta_log" {
+            continue;
+        }
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::remove_dir_all(entry.path()).unwrap();
+        } else {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        <http://example.org/mapping#Reading> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "deletion_vectors" ; f:key ( "id" ) ] ;
+            rr:subjectMap [ rr:template "http://example.org/reading/{id}" ; rr:class ex:Reading ] ;
+            rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("vectored", lake_root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("registration reads the log, not the data");
+
+    // 4096 rows written, 9 deleted in place.
+    let count = fluree
+        .query_from()
+        .sparql(
+            "PREFIX ex: <http://example.org/> \
+             SELECT (COUNT(?s) AS ?n) FROM <vectored:main> WHERE { ?s a ex:Reading }",
+        )
+        .execute_formatted()
+        .await
+        .expect("count from the log");
+    assert_eq!(
+        count["results"]["bindings"][0]["n"]["value"], "4087",
+        "{count}"
+    );
+    let count = fluree
+        .query_from()
+        .jsonld(&json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": "vectored:main",
+            "select": ["(count ?s)"],
+            "where": {"@id": "?s", "@type": "ex:Reading"},
+        }))
+        .execute_formatted()
+        .await
+        .expect("count from the log, from JSON-LD");
+    assert_eq!(count, json!([[4087]]));
+
+    // A count that reads rows does need the files.
+    let err = fluree
+        .query_from()
+        .sparql(
+            "PREFIX ex: <http://example.org/> \
+             SELECT (COUNT(?s) AS ?n) FROM <vectored:main> WHERE { ?s ex:region \"0\" }",
+        )
+        .execute_formatted()
+        .await
+        .expect_err("a count of some rows reads them");
+    assert!(err.to_string().contains("can no longer be read"), "{err}");
+}
+
 /// An aggregate folded over a join pushes the filter on the table it
 /// aggregates: with the `west` partition's files gone, a query for the east
 /// succeeds only if the scan of the orders never opens them.
