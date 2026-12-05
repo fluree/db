@@ -33,6 +33,7 @@ use crate::binding::{Batch, Binding, BindingRow};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::eval::PreparedBoolExpression;
+use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::ir::grouping::{AggregateFn, Grouping, InputSemantics};
 use crate::ir::{Expression, Function, GraphName, Pattern, Query, R2rmlPattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
@@ -449,25 +450,6 @@ pub fn detect_fused_r2rml_aggregate(query: &Query) -> Option<FusedAggregatePlan>
             Pattern::Bind { var, expr } => agg_binds.push((*var, expr.clone())),
             _ => return None,
         }
-    }
-
-    // Cost guard: an explicit SPARQL `FILTER` is only fused alongside a GROUP BY.
-    // There the fused path's win (skipping the subject + the many grouped/aggregated
-    // columns) dwarfs the per-row filter eval. For a filtered single aggregate the
-    // normal pipeline's file pruning + vectorized filter is faster, so decline.
-    //
-    // F1 NOTE (the q038 class): this guard is NOT what declines the ungrouped
-    // filtered COUNT `SELECT (COUNT(*)) WHERE { ?s a edw:Customer ; edw:isCurrent
-    // true }`. A constant-object triple stays a `Pattern::Triple` (SPARQL lowering
-    // never desugars `edw:isCurrent true` to `?v` + `FILTER(?v = true)`), so `filter`
-    // is `None` here and this guard does not fire — q038 is ADMITTED. Its decline is
-    // downstream, at the single-`[R2rml]` shape gate in `resolve_at_open`, because
-    // the rewrite splits its class + const-object members into separate scans;
-    // `combine_constrained_class_scan` recombines them. This guard remains for a
-    // genuine residual FILTER (`?s edw:score ?v . FILTER(?v > 100)`), where the
-    // cost argument above still holds.
-    if filter.is_some() && group_by.is_empty() {
-        return None;
     }
 
     // Every aggregate must be a column fold this operator supports.
@@ -1534,7 +1516,51 @@ struct FilterPlan {
     /// object maps.
     eval_vars: Arc<[VarId]>,
     encoder: LiteralEncoder,
+    /// The expression as comparisons of single columns with constants, when
+    /// it is nothing but those: where each is exactly a test on the column's
+    /// cells ([`CellFilter`]), no term is built to evaluate it.
+    comparisons: Option<Vec<crate::r2rml::ScanFilter>>,
 }
+
+/// A FILTER as tests on the cells of one batch, for the batches whose columns
+/// are of types the tests are the comparisons on.
+struct CellFilter<'b>(Vec<(&'b Column, crate::r2rml::cells::CellTest)>);
+
+impl<'b> CellFilter<'b> {
+    fn of(plan: &FilterPlan, batch: &'b ColumnBatch) -> Option<Self> {
+        let mut tests = Vec::new();
+        for comparison in plan.comparisons.as_ref()? {
+            let column = batch.column_by_name(&comparison.column)?;
+            let on_cells = crate::r2rml::cells::on_cells(
+                column.field_type(),
+                comparison.datatype.as_deref(),
+                comparison.op,
+                &comparison.value,
+            )
+            .filter(|on_cells| on_cells.exact)?;
+            tests.extend(on_cells.tests.into_iter().map(|test| (column, test)));
+        }
+        Some(Self(tests))
+    }
+
+    fn passes(&self, row: usize) -> Result<bool> {
+        for (column, test) in &self.0 {
+            match test.passes(column, row) {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None => {
+                    return Err(QueryError::Internal(
+                        "a cell test met a column of another type".to_string(),
+                    ))
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Routing stamp site: a fused aggregate evaluated its FILTER on cells.
+pub const FUSED_CELL_FILTER_SITE: &str = "fused_aggregate_cell_filter";
 
 /// Fused R2RML aggregate operator. Folds COUNT/SUM/AVG aggregates straight from
 /// column batches; falls back to the normal pipeline when its soundness gates
@@ -1874,11 +1900,24 @@ impl FusedR2rmlAggregateOperator {
             }
             eval_objmaps.push(om);
         }
+        let mut compared = Vec::new();
+        let comparisons = super::rewrite::collect_pushdowns(expr, &mut compared)
+            .then(|| {
+                compared
+                    .into_iter()
+                    .map(|(var, op, value)| {
+                        let pushdown = crate::ir::adapters::ScanPushdown { var, op, value };
+                        super::operator::comparison_scan_filter(pattern, tm, &pushdown)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
         Some(FilterPlan {
             prepared: PreparedBoolExpression::new(expr.clone()),
             eval_objmaps,
             eval_vars: Arc::from(eval_vars),
             encoder: LiteralEncoder::build(tm, ctx.active_snapshot),
+            comparisons,
         })
     }
 
@@ -2177,6 +2216,7 @@ impl Operator for FusedR2rmlAggregateOperator {
         let mut fold_seen = crate::r2rml::set_semantics::ArenaSet::new();
         let fold_hasher = rustc_hash::FxBuildHasher;
         let mut fold_scratch: Vec<u8> = Vec::new();
+        let mut stamped = false;
         'scan: while let Some(batch) = stream.next().await {
             // Checkpoint per fused-aggregate scan batch (deadline + memory budget): a
             // deadline/abort stops a large fused rollup mid-sweep, and a high-cardinality
@@ -2248,6 +2288,19 @@ impl Operator for FusedR2rmlAggregateOperator {
             // pay no owned-`Vec` allocation — the alloc is paid once per batch. (The
             // component `String`s still allocate per fill; interning them is deferred.)
             let mut fk_scratch: Vec<String> = Vec::new();
+            let filter_on_cells = resolved
+                .filter
+                .as_ref()
+                .and_then(|fp| CellFilter::of(fp, &batch));
+            if resolved.filter.is_some() && !std::mem::replace(&mut stamped, true) {
+                stamp_fast_path(
+                    FUSED_CELL_FILTER_SITE,
+                    match filter_on_cells {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+            }
             for row in 0..batch.num_rows {
                 // Row-validity (R2RML star row-drop): the subject and every
                 // predicate's object column must be non-null.
@@ -2281,7 +2334,11 @@ impl Operator for FusedR2rmlAggregateOperator {
                     // ObjectMap — all `build_filter_plan` produces — never returns Err, so
                     // this is behavior-identical to the prior inline block on every
                     // reachable input.)
-                    if !Self::row_passes_filter_plan(fp, &batch, row, ctx)? {
+                    let passes = match &filter_on_cells {
+                        Some(on_cells) => on_cells.passes(row)?,
+                        None => Self::row_passes_filter_plan(fp, &batch, row, ctx)?,
+                    };
+                    if !passes {
                         continue;
                     }
                 }
@@ -4249,6 +4306,9 @@ impl FusedR2rmlAggregateOperator {
                     .iter()
                     .map(|g| g.key_column(&batch))
                     .collect();
+                let filter_on_cells = terminal_dim_filter
+                    .as_ref()
+                    .and_then(|fp| CellFilter::of(fp, &batch));
                 for row in 0..batch.num_rows {
                     let Some(key) = get_join_key_from_batch(&terminal_parent_cols, &batch, row)
                     else {
@@ -4272,7 +4332,11 @@ impl FusedR2rmlAggregateOperator {
                     // member drops the row, BGP parity). No-op unless the filter is
                     // terminal-dim-owned.
                     if let Some(fp) = &terminal_dim_filter {
-                        if !Self::row_passes_filter_plan(fp, &batch, row, ctx)? {
+                        let passes = match &filter_on_cells {
+                            Some(on_cells) => on_cells.passes(row)?,
+                            None => Self::row_passes_filter_plan(fp, &batch, row, ctx)?,
+                        };
+                        if !passes {
                             continue;
                         }
                     }
@@ -5740,6 +5804,347 @@ mod tests {
         assert!(
             !pass_inv(3),
             "NULL reorder → unbound operand → EXCLUDED (not 'less than')"
+        );
+    }
+
+    /// Each row's verdict from its cell and from its term, or `None` where
+    /// the FILTER is not evaluated on cells.
+    fn cell_and_term_verdicts(
+        column: Column,
+        datatype: Option<&str>,
+        filter: &dyn Fn(Expression) -> Expression,
+    ) -> Option<Vec<(bool, bool)>> {
+        use crate::context::ExecutionContext;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+        use fluree_db_tabular::{BatchSchema, FieldInfo};
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let value = VarId(1);
+        let tm = TriplesMap::new("#T", "T").with_predicate_object(PredicateObjectMap {
+            predicate_map: PredicateMap::constant("http://ex/v"),
+            object_map: match datatype {
+                Some(datatype) => ObjectMap::column_typed("V", datatype),
+                None => ObjectMap::column("V"),
+            },
+        });
+        let mut pattern = R2rmlPattern::new("gs", VarId(0), None);
+        pattern.star_bindings = vec![("http://ex/v".to_string(), value)];
+        let plan = FusedR2rmlAggregateOperator::build_filter_plan(
+            &pattern,
+            &tm,
+            &filter(Expression::Var(value)),
+            &ctx,
+            &mut Vec::new(),
+        )
+        .expect("the fold takes the filter");
+        let rows = column.len();
+        let schema = Arc::new(BatchSchema::new(vec![FieldInfo {
+            name: "V".to_string(),
+            field_type: column.field_type(),
+            nullable: true,
+            field_id: 1,
+        }]));
+        let batch = ColumnBatch::new(schema, vec![column]).unwrap();
+        let on_cells = CellFilter::of(&plan, &batch)?;
+        Some(
+            (0..rows)
+                .map(|row| {
+                    let by_term = FusedR2rmlAggregateOperator::row_passes_filter_plan(
+                        &plan, &batch, row, &ctx,
+                    )
+                    .unwrap();
+                    (on_cells.passes(row).unwrap(), by_term)
+                })
+                .collect(),
+        )
+    }
+
+    fn decimal_constant(numeral: &str) -> FlakeValue {
+        FlakeValue::Decimal(Box::new(numeral.parse().unwrap()))
+    }
+
+    #[test]
+    fn a_filter_on_cells_keeps_the_rows_its_terms_pass() {
+        use fluree_vocab::xsd;
+
+        let floats = [
+            0.1_f32,
+            0.45,
+            f32::from_bits(0.45_f32.to_bits() + 1),
+            f32::from_bits(0.45_f32.to_bits() - 1),
+            -0.0,
+            0.0,
+            5.0,
+            16_777_216.0,
+            1e14,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let doubles = [
+            0.1_f64,
+            f64::from(0.1_f32),
+            0.45,
+            f64::from(0.45_f32),
+            f64::from_bits(0.45_f64.to_bits() + 1),
+            -0.0,
+            0.0,
+            5.0,
+            16_777_217.0,
+            1e14,
+            100_000_000_376_832.0,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let longs = [
+            0,
+            5,
+            -5,
+            16_777_215,
+            16_777_216,
+            16_777_217,
+            1 << 53,
+            (1 << 53) + 1,
+            i64::MAX,
+            i64::MIN,
+        ];
+        let float_column =
+            || Column::Float32(floats.iter().copied().map(Some).chain([None]).collect());
+        let double_column =
+            || Column::Float64(doubles.iter().copied().map(Some).chain([None]).collect());
+        let long_column = || Column::Int64(longs.iter().copied().map(Some).chain([None]).collect());
+        let int_column = || Column::Int32(vec![Some(0), Some(5), Some(-5), Some(i32::MAX), None]);
+        let decimal_column = || Column::Decimal {
+            values: vec![
+                Some(999),
+                Some(1000),
+                Some(1001),
+                Some(-1000),
+                Some(0),
+                Some(10_i128.pow(17)),
+                None,
+            ],
+            precision: 18,
+            scale: 2,
+        };
+        let fractions = || {
+            vec![
+                FlakeValue::Double(0.45),
+                FlakeValue::Double(f64::from(0.45_f32)),
+                FlakeValue::Double(0.1),
+                FlakeValue::Double(-0.0),
+                FlakeValue::Double(1e14),
+                FlakeValue::Double(f64::INFINITY),
+                FlakeValue::Long(0),
+                FlakeValue::Long(5),
+                FlakeValue::Long(16_777_217),
+                FlakeValue::Long(100_000_000_000_000),
+                FlakeValue::Long(100_000_000_376_832),
+                decimal_constant("0.1"),
+                decimal_constant("0.45"),
+                decimal_constant("0.450000017881393"),
+            ]
+        };
+        let wholes = || {
+            vec![
+                FlakeValue::Long(0),
+                FlakeValue::Long(5),
+                FlakeValue::Long(-5),
+                FlakeValue::Long(16_777_216),
+                FlakeValue::Long(16_777_217),
+                FlakeValue::Long(1 << 53),
+                FlakeValue::Long((1 << 53) + 1),
+                FlakeValue::Long(i64::MAX),
+            ]
+        };
+        let amounts = || {
+            vec![
+                FlakeValue::Long(10),
+                FlakeValue::Long(0),
+                FlakeValue::Long(-10),
+                decimal_constant("10.00"),
+                decimal_constant("10.005"),
+                decimal_constant("9.99"),
+                decimal_constant("1000000000000000"),
+            ]
+        };
+        let cases: Vec<(&str, Column, &str, Vec<FlakeValue>)> = vec![
+            ("float", float_column(), xsd::FLOAT, fractions()),
+            ("float", float_column(), xsd::DOUBLE, fractions()),
+            ("double", double_column(), xsd::DOUBLE, fractions()),
+            ("double", double_column(), xsd::FLOAT, fractions()),
+            ("long", long_column(), xsd::LONG, wholes()),
+            ("long", long_column(), xsd::INTEGER, wholes()),
+            ("long", long_column(), xsd::DECIMAL, wholes()),
+            ("long", long_column(), xsd::FLOAT, wholes()),
+            ("long", long_column(), xsd::DOUBLE, wholes()),
+            ("int", int_column(), xsd::INT, wholes()),
+            ("int", int_column(), xsd::LONG, wholes()),
+            ("decimal", decimal_column(), xsd::DECIMAL, amounts()),
+        ];
+        type Comparison = fn(Expression, Expression) -> Expression;
+        let comparisons: [(&str, Comparison); 6] = [
+            ("=", Expression::eq),
+            ("!=", Expression::ne),
+            ("<", Expression::lt),
+            ("<=", Expression::le),
+            (">", Expression::gt),
+            (">=", Expression::ge),
+        ];
+
+        let mut on_cells = 0;
+        for (column_type, column, datatype, constants) in &cases {
+            let before = on_cells;
+            for constant in constants {
+                for (symbol, comparison) in comparisons {
+                    let filter =
+                        |cell: Expression| comparison(cell, Expression::Const(constant.clone()));
+                    let Some(verdicts) =
+                        cell_and_term_verdicts(column.clone(), Some(datatype), &filter)
+                    else {
+                        continue;
+                    };
+                    on_cells += 1;
+                    for (row, (by_cell, by_term)) in verdicts.into_iter().enumerate() {
+                        assert_eq!(
+                            by_cell, by_term,
+                            "row {row} of a {column_type} column as {datatype}, {symbol} {constant:?}"
+                        );
+                    }
+                }
+            }
+            let members = constants
+                .iter()
+                .take(3)
+                .cloned()
+                .map(Expression::Const)
+                .collect::<Vec<_>>();
+            let among = |cell: Expression| Expression::Call {
+                func: Function::In,
+                args: std::iter::once(cell).chain(members.clone()).collect(),
+            };
+            if let Some(verdicts) = cell_and_term_verdicts(column.clone(), Some(datatype), &among) {
+                on_cells += 1;
+                for (row, (by_cell, by_term)) in verdicts.into_iter().enumerate() {
+                    assert_eq!(
+                        by_cell, by_term,
+                        "row {row} of a {column_type} column as {datatype}, IN {members:?}"
+                    );
+                }
+            }
+            // A double read as `xsd:float` is rounded, so it is never its cell.
+            let rounded = *column_type == "double" && *datatype == xsd::FLOAT;
+            assert_eq!(
+                on_cells - before > constants.len(),
+                !rounded,
+                "a {column_type} column as {datatype}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_filter_is_evaluated_on_cells_only_where_the_cells_are_its_terms() {
+        use fluree_vocab::xsd;
+
+        let longs = || Column::Int64(vec![Some(3), Some(5), Some(16_777_217), None]);
+        let five = || Expression::Const(FlakeValue::Long(5));
+        let under_five = |cell: Expression| Expression::lt(cell, five());
+        let on_cells =
+            |column: Column, datatype: Option<&str>, filter: &dyn Fn(Expression) -> Expression| {
+                cell_and_term_verdicts(column, datatype, filter).map(|verdicts| {
+                    verdicts
+                        .into_iter()
+                        .map(|(by_cell, _)| by_cell)
+                        .collect::<Vec<_>>()
+                })
+            };
+
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &under_five),
+            Some(vec![true, false, false, false])
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::and(vec![
+                Expression::gt(cell.clone(), Expression::Const(FlakeValue::Long(3))),
+                Expression::lt(cell, Expression::Const(FlakeValue::Long(16_777_217))),
+            ])),
+            Some(vec![false, true, false, false])
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::FLOAT), &under_five),
+            Some(vec![true, false, false, false])
+        );
+
+        // A term that is no number, or one many cells share.
+        assert_eq!(on_cells(longs(), None, &under_five), None);
+        assert_eq!(on_cells(longs(), Some(xsd::STRING), &under_five), None);
+        assert_eq!(on_cells(longs(), Some(xsd::BYTE), &under_five), None);
+        assert_eq!(
+            on_cells(longs(), Some(xsd::FLOAT), &|cell| Expression::eq(
+                cell,
+                Expression::Const(FlakeValue::Long(16_777_216))
+            )),
+            None
+        );
+        // More than comparisons of a column with a constant.
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::or(vec![
+                Expression::lt(cell.clone(), five()),
+                Expression::gt(cell, five()),
+            ])),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                Expression::add(cell, Expression::Const(FlakeValue::Long(0))),
+                five()
+            )),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                cell.clone(),
+                cell
+            )),
+            None
+        );
+        // A column or a constant that is no number, and a value no cell holds.
+        assert_eq!(
+            on_cells(
+                Column::String(vec![Some("5".to_string())]),
+                Some(xsd::STRING),
+                &|cell| Expression::eq(
+                    cell,
+                    Expression::Const(FlakeValue::String("5".to_string()))
+                )
+            ),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                cell,
+                Expression::Const(FlakeValue::Double(5.5))
+            )),
+            None
+        );
+        assert_eq!(
+            on_cells(
+                Column::Decimal {
+                    values: vec![Some(1000)],
+                    precision: 18,
+                    scale: 2
+                },
+                Some(xsd::DECIMAL),
+                &|cell| Expression::eq(cell, Expression::Const(decimal_constant("10.005")))
+            ),
+            None
         );
     }
 

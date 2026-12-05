@@ -462,7 +462,11 @@ value, since the query compares the mapped terms and the scan compares cells:
 A mapping that rounds what the column holds — a decimal as `xsd:double`, a
 `double` as `xsd:float`, a large integer as either — leaves the comparison to
 the query engine, because cells either side of the value can be one term. So
-does any other expression. A constant object (`?s ex:weight 100`) is matched
+does any other expression. An aggregate over the table (`COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, grouped or not) folds the rows the scan passes on straight from
+their columns, and compares a number there on the column's own values
+wherever the mapping's `rr:datatype` holds them exactly, so no RDF term is
+built for a row at all. A constant object (`?s ex:weight 100`) is matched
 by the text of the value, so it is pushed for an integer, string, boolean or
 date column and left to the query engine on a decimal or a float one. A decimal or float comparison skips row groups and
 pages by each file's own footer and never a whole file by the log's

@@ -3492,6 +3492,58 @@ fn temporal_range_literal(
     super::rewrite::to_scan_value(&typed)
 }
 
+/// The scan filter a FILTER comparison on one of `pattern`'s variables
+/// pushes to a scan of `triples_map`'s table, or `None` where the variable is
+/// not the verbatim value of one column.
+pub(crate) fn comparison_scan_filter(
+    pattern: &R2rmlPattern,
+    triples_map: &TriplesMap,
+    pd: &crate::ir::adapters::ScanPushdown,
+) -> Option<crate::r2rml::ScanFilter> {
+    let pred_iri = if Some(pd.var) == pattern.object_var {
+        pattern.predicate_filter.as_deref()
+    } else {
+        pattern
+            .star_bindings
+            .iter()
+            .find(|(_, v)| *v == pd.var)
+            .map(|(p, _)| p.as_str())
+    };
+    let pred_iri = pred_iri?;
+
+    // The predicate's values come from EVERY matching object map, so a
+    // file-level prune is only sound when the predicate maps to exactly
+    // one scalar object map backed by exactly one column. Otherwise a row
+    // could match via a column we didn't prune on — skip the pushdown and
+    // let the in-engine FILTER handle it.
+    let mut matching = triples_map
+        .predicate_object_maps
+        .iter()
+        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
+    let (Some(pom), None) = (matching.next(), matching.next()) else {
+        return None;
+    };
+    let col = value_pushdown_column(&pom.object_map)?;
+    // Defensive, unreachable today: `rewrite::cmp_op` pushes no `!=`. A term
+    // never equals a literal of another kind (equality does not coerce: an
+    // un-annotated column's "10" is not 10, an `xsd:integer` term is not
+    // "10"), so `!=` holds on every row, and the physical comparison
+    // (`i32 != 10`, or `text != '10'` under an `xsd:integer` map) would
+    // prune rows the FILTER keeps.
+    if pd.op == crate::r2rml::ScanCmpOp::NotEq
+        && literal_order(&pd.value) != term_order(&pom.object_map)
+    {
+        return None;
+    }
+    Some(crate::r2rml::ScanFilter {
+        column: col.to_string(),
+        op: pd.op,
+        value: temporal_range_literal(&pd.value, pd.op, &pom.object_map)
+            .unwrap_or_else(|| pd.value.clone()),
+        datatype: object_map_datatype(&pom.object_map).map(str::to_string),
+    })
+}
+
 /// The scan filters `pattern` pushes to a scan of `triples_map`'s table: its
 /// FILTER comparisons, scalar constant objects, and a bound subject's template
 /// keys. Every one restates a condition the pattern's consumer enforces, so a
@@ -3500,53 +3552,11 @@ pub(crate) fn pattern_scan_filters(
     pattern: &R2rmlPattern,
     triples_map: &TriplesMap,
 ) -> Vec<crate::r2rml::ScanFilter> {
-    let mut out = Vec::new();
-    for pd in &pattern.scan_filters {
-        let pred_iri = if Some(pd.var) == pattern.object_var {
-            pattern.predicate_filter.as_deref()
-        } else {
-            pattern
-                .star_bindings
-                .iter()
-                .find(|(_, v)| *v == pd.var)
-                .map(|(p, _)| p.as_str())
-        };
-        let Some(pred_iri) = pred_iri else { continue };
-
-        // The predicate's values come from EVERY matching object map, so a
-        // file-level prune is only sound when the predicate maps to exactly
-        // one scalar object map backed by exactly one column. Otherwise a row
-        // could match via a column we didn't prune on — skip the pushdown and
-        // let the in-engine FILTER handle it.
-        let mut matching = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-        let (Some(pom), None) = (matching.next(), matching.next()) else {
-            continue;
-        };
-        let Some(col) = value_pushdown_column(&pom.object_map) else {
-            continue;
-        };
-        // Defensive, unreachable today: `rewrite::cmp_op` pushes no `!=`. A term
-        // never equals a literal of another kind (equality does not coerce: an
-        // un-annotated column's "10" is not 10, an `xsd:integer` term is not
-        // "10"), so `!=` holds on every row, and the physical comparison
-        // (`i32 != 10`, or `text != '10'` under an `xsd:integer` map) would
-        // prune rows the FILTER keeps.
-        if pd.op == crate::r2rml::ScanCmpOp::NotEq
-            && literal_order(&pd.value) != term_order(&pom.object_map)
-        {
-            continue;
-        }
-        out.push(crate::r2rml::ScanFilter {
-            column: col.to_string(),
-            op: pd.op,
-            value: temporal_range_literal(&pd.value, pd.op, &pom.object_map)
-                .unwrap_or_else(|| pd.value.clone()),
-            datatype: object_map_datatype(&pom.object_map).map(str::to_string),
-        });
-    }
+    let mut out: Vec<crate::r2rml::ScanFilter> = pattern
+        .scan_filters
+        .iter()
+        .filter_map(|pd| comparison_scan_filter(pattern, triples_map, pd))
+        .collect();
 
     // A scalar constant-object equality pushes as a scan filter too
     // (optimization; the operator enforces correctness). IRI constants are

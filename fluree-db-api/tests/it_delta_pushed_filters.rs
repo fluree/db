@@ -3,15 +3,25 @@
 //! for their terms. Agreement with a native ledger (`it_delta_differential`)
 //! cannot show that: a scan of the whole table agrees too. What a query read
 //! is taken from the process-wide count of decoded rows, which is why this is
-//! its own test binary, with one test.
+//! its own test binary, with one test. The aggregate that folds the rows left
+//! then compares cells too, in place of building a term for each, which its
+//! routing stamp shows.
 //!
 //! Run with:
 //!   cargo test -p fluree-db-api --features delta --test it_delta_pushed_filters
 
 #![cfg(all(feature = "delta", feature = "native"))]
 
+#[path = "support/span_capture.rs"]
+mod span_capture;
+
 use fluree_db_api::{DeltaCreateConfig, FlureeBuilder};
 use fluree_db_delta::rows_decoded;
+use fluree_db_query::r2rml::FUSED_CELL_FILTER_SITE;
+
+/// How the aggregate evaluated its FILTER on the rows the reader passed on.
+const CELLS: &str = "proceed";
+const TERMS: &str = "fallback:gate_declined";
 
 /// `numbers`: 2000 rows in two files, in row groups of 166. Row `id` holds
 /// `amount` `id * 0.37`, `wide` `(id - 1000) * 12345.6789`, and up to id 1989
@@ -51,16 +61,20 @@ async fn a_decimal_or_float_filter_is_applied_by_the_reader() {
         .await
         .expect("create delta graph source");
 
-    // How many subjects pass a filter, and how many rows were decoded to
-    // find them.
+    let (store, _tracing) = span_capture::init_test_tracing();
+
+    // How many subjects pass a filter, how many rows were decoded to find
+    // them, and what the aggregate compared.
     let run = |pattern: &'static str| {
         let fluree = fluree.clone();
+        let store = store.clone();
         async move {
             let sparql = format!(
                 "PREFIX ex: <http://example.org/> SELECT (COUNT(?s) AS ?n) \
                  FROM <delta-numbers:main> WHERE {{ ?s {pattern} }}"
             );
             let before = rows_decoded();
+            let stamps_before = store.find_events("fast-path outcome").len();
             let result = fluree
                 .query_from()
                 .sparql(&sparql)
@@ -72,36 +86,86 @@ async fn a_decimal_or_float_filter_is_applied_by_the_reader() {
                 .unwrap_or_else(|| panic!("{sparql}: {result}"))
                 .parse()
                 .unwrap();
-            (count, rows_decoded() - before)
+            let compared = cell_filter_stamps(&store, stamps_before);
+            let [compared] = compared.as_slice() else {
+                panic!("{sparql}: one stamp for its FILTER, got {compared:?}");
+            };
+            let compared = if compared == CELLS { CELLS } else { TERMS };
+            (count, rows_decoded() - before, compared)
         }
     };
 
     // One row group of the first file holds every amount under 10.
-    assert_eq!(run("ex:charge ?v FILTER(?v < 10)").await, (28, 166));
-    assert_eq!(run("ex:charge ?v FILTER(?v <= 9.99)").await, (28, 166));
-    assert_eq!(run("ex:charge ?v FILTER(?v = 370)").await, (1, 166));
+    assert_eq!(run("ex:charge ?v FILTER(?v < 10)").await, (28, 166, CELLS));
+    assert_eq!(
+        run("ex:charge ?v FILTER(?v <= 9.99)").await,
+        (28, 166, CELLS)
+    );
+    assert_eq!(run("ex:charge ?v FILTER(?v = 370)").await, (1, 166, CELLS));
     // The last four rows are a row group of their own.
-    assert_eq!(run("ex:wide ?v FILTER(?v > 12300000.00005)").await, (3, 4));
+    assert_eq!(
+        run("ex:wide ?v FILTER(?v > 12300000.00005)").await,
+        (3, 4, CELLS)
+    );
     // The first row group of each file (rows 0 to 4, 1000 to 1004) and the
     // last two of the second, which hold 0, -0, -INF, 7e-26 and 0.1.
-    assert_eq!(run("ex:weight ?v FILTER(?v < 0.45)").await, (15, 502));
+    assert_eq!(
+        run("ex:weight ?v FILTER(?v < 0.45)").await,
+        (15, 502, CELLS)
+    );
     assert_eq!(
         run("ex:weightAsDouble ?v FILTER(?v < 0.45)").await,
-        (15, 502)
+        (15, 502, CELLS)
     );
-    assert_eq!(run("ex:ratio ?v FILTER(?v > 0 && ?v < 1)").await, (10, 336));
+    assert_eq!(
+        run("ex:ratio ?v FILTER(?v > 0 && ?v < 1)").await,
+        (10, 336, CELLS)
+    );
 
     // A datatype that rounds the cells leaves the filter to the engine: a
     // decimal as a double, a double as a float, an integer past 2^24 as a
     // float (16777217 is 16777216 there, and under the bound).
     assert_eq!(
         run("ex:chargeAsDouble ?v FILTER(?v < 10)").await,
-        (28, 2000)
+        (28, 2000, TERMS)
     );
-    assert_eq!(run("ex:ratioAsFloat ?v FILTER(?v < 1)").await, (14, 2000));
+    assert_eq!(
+        run("ex:ratioAsFloat ?v FILTER(?v < 1)").await,
+        (14, 2000, TERMS)
+    );
     assert_eq!(
         run("ex:tallyAsFloat ?v FILTER(?v < 16777217)").await,
-        (1995, 2000)
+        (1995, 2000, TERMS)
     );
-    assert_eq!(run("ex:tallyAsFloat ?v FILTER(?v < 28)").await, (31, 170));
+    assert_eq!(
+        run("ex:tallyAsFloat ?v FILTER(?v < 28)").await,
+        (31, 170, CELLS)
+    );
+
+    // The same from JSON-LD.
+    let decoded = rows_decoded();
+    let stamps = store.find_events("fast-path outcome").len();
+    let result = fluree
+        .query_from()
+        .jsonld(&serde_json::json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": "delta-numbers:main",
+            "select": ["(count ?s)"],
+            "where": [{"@id": "?s", "ex:charge": "?v"}, ["filter", "(< ?v 10)"]],
+        }))
+        .execute_formatted()
+        .await
+        .expect("JSON-LD count");
+    assert_eq!(result, serde_json::json!([[28]]));
+    assert_eq!(rows_decoded() - decoded, 166);
+    assert_eq!(cell_filter_stamps(&store, stamps), [CELLS]);
+}
+
+/// What an aggregate's FILTER stamped since event `from`.
+fn cell_filter_stamps(store: &span_capture::SpanStore, from: usize) -> Vec<String> {
+    store.find_events("fast-path outcome")[from..]
+        .iter()
+        .filter(|e| e.fields.get("site").map(String::as_str) == Some(FUSED_CELL_FILTER_SITE))
+        .filter_map(|e| e.fields.get("outcome").cloned())
+        .collect()
 }
