@@ -5464,6 +5464,55 @@ async fn sparql_nested_group_exports_what_it_binds() {
     assert_eq!(annotated[0]["y"]["value"], json!("2020"));
 }
 
+/// A nested group's `GRAPH ?g` joins the `?g` bound outside it. When the group
+/// did not export `?g`, each outer row paired with both graphs' values: 20 rows
+/// where 10 are right.
+#[tokio::test]
+async fn sparql_nested_group_joins_on_its_graph_variable() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..10 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:home <http://example.org/g{}> ; ex:p ex:x .\n",
+            i % 2
+        ));
+    }
+    for g in 0..2 {
+        ttl.push_str(&format!("GRAPH <http://example.org/g{g}> {{\n"));
+        for i in 0..10 {
+            ttl.push_str(&format!("  ex:s{i} ex:v \"g{g}-{i}\" .\n"));
+        }
+        ttl.push_str("}\n");
+    }
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "nested-group:graph-join").await)
+        .upsert_turtle(&ttl)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+
+    let query = r"PREFIX ex: <http://example.org/>
+        SELECT ?s ?o WHERE { ?s ex:home ?g . { ?s ex:p ?x . GRAPH ?g { ?s ex:v ?o } } }";
+    let result = support::query_sparql(&fluree, &ledger, query)
+        .await
+        .expect("query");
+    let mut rows: Vec<String> = result.to_sparql_json(&ledger.snapshot).expect("json")["results"]
+        ["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .map(|b| format!("{} {}", b["s"]["value"], b["o"]["value"]))
+        .collect();
+    rows.sort();
+    let mut expected: Vec<String> = (0..10)
+        .map(|i| format!("\"http://example.org/s{i}\" \"g{}-{i}\"", i % 2))
+        .collect();
+    expected.sort();
+    assert_eq!(rows, expected);
+}
+
 /// `FILTER(?x = ?y)` folds into a join by renaming `?y` to `?x`. An `EXISTS`
 /// in a neighbouring filter that reads `?y` must still test the row it sits
 /// on: through a property path the rename cannot reach, so the fold stands
