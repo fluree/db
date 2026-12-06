@@ -313,3 +313,99 @@ async fn refresh_with_min_t_follows_a_ledger_created_under_the_name_elsewhere() 
         "the new ledger"
     );
 }
+
+/// An instance that catches up on another's commit registers the commit's
+/// strings against its index, as the commit did. The indexed `ex:a` and the
+/// caught-up `ex:b` hold the same strings, and a query of the caught-up
+/// state finds both: a plain literal, a language-tagged one, and one a
+/// `FILTER` compares.
+#[tokio::test]
+async fn catch_up_matches_an_indexed_string_a_caught_up_commit_wrote() {
+    use fluree_db_api::{GraphDb, QueryInput};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().to_string();
+    let id = "it/refresh-catch-up-strings:main";
+    {
+        let seed = FlureeBuilder::file(path.clone()).build().expect("build");
+        seed.create_ledger(id).await.expect("create");
+        seed.graph(id)
+            .transact()
+            .sparql_update(
+                r#"PREFIX ex: <http://example.org/ns/>
+                   INSERT DATA {
+                     ex:a ex:label "x" ; ex:name "nom"@fr ; ex:code "k" .
+                     ex:other ex:label "y" ; ex:name "nom"@en ; ex:code "j" .
+                   }"#,
+            )
+            .commit()
+            .await
+            .expect("seed");
+        support::rebuild_and_publish_index(&seed, id).await;
+    }
+    let open = || {
+        FlureeBuilder::file(path.clone())
+            .without_indexing()
+            .without_storage_lock()
+            .build()
+            .expect("build")
+    };
+    // Two handles on one store: neither hears the other's commits.
+    let (here, elsewhere) = (open(), open());
+    let cached = here.ledger_cached(id).await.expect("load");
+    assert!(
+        cached.snapshot().await.snapshot.range_provider.is_some(),
+        "the index is attached"
+    );
+
+    elsewhere
+        .graph(id)
+        .transact()
+        .sparql_update(
+            r#"PREFIX ex: <http://example.org/ns/>
+               INSERT DATA { ex:b ex:label "x" ; ex:name "nom"@fr ; ex:code "k" }"#,
+        )
+        .commit()
+        .await
+        .expect("commit elsewhere");
+
+    let refreshed = here
+        .refresh(id, RefreshOpts::default())
+        .await
+        .expect("refresh")
+        .expect("the name resolves");
+    assert_eq!(
+        refreshed.action,
+        NotifyResult::CommitsApplied { count: 1 },
+        "caught up incrementally"
+    );
+
+    let ledger = cached.snapshot().await.to_ledger_state();
+    let db = GraphDb::from_ledger_state(&ledger);
+    let both = vec![
+        "http://example.org/ns/a".to_string(),
+        "http://example.org/ns/b".to_string(),
+    ];
+    for pattern in [
+        r#"?s ex:label "x""#,
+        r#"?s ex:name "nom"@fr"#,
+        r#"?s ex:code ?c FILTER(?c = "k")"#,
+    ] {
+        let query = format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT ?s WHERE {{ {pattern} }} ORDER BY ?s"
+        );
+        let json = here
+            .query(&db, QueryInput::Sparql(&query))
+            .await
+            .expect("query")
+            .to_sparql_json(&db.snapshot)
+            .expect("sparql json");
+        let subjects: Vec<String> = json["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .map(|row| row["s"]["value"].as_str().expect("subject").to_string())
+            .collect();
+        assert_eq!(subjects, both, "{pattern}");
+    }
+}

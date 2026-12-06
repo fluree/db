@@ -354,7 +354,7 @@ fn detect_star_const_numeric_label_order_limit(query: &Query) -> Option<StarCons
         }
     }
     let subject_var = subject_var?;
-    if !select_vars.contains(&subject_var) {
+    if label_var == subject_var || !select_vars.contains(&subject_var) {
         return None;
     }
 
@@ -548,7 +548,7 @@ fn detect_label_regex_type(query: &Query) -> Option<LabelRegexTypeSpec> {
         }
     }
     let (label_pred, label_var, class_term) = (label_pred?, label_var?, class_term?);
-    if !select.contains(&label_var) {
+    if label_var == subject_var || !select.contains(&label_var) {
         return None;
     }
 
@@ -1058,7 +1058,8 @@ fn detect_sum_strlen_group_concat_subquery(query: &Query) -> Option<(Ref, Arc<st
     let Term::Var(o_var) = &tp.o else {
         return None;
     };
-    if tp.dtc.is_some() {
+    // `?s <p> ?s` keeps only self-loops; the fused fold reads the whole predicate.
+    if tp.dtc.is_some() || s_var == o_var {
         return None;
     }
     if *sq_group_by.first() != *s_var {
@@ -1176,6 +1177,10 @@ fn detect_class_property_count(query: &Query) -> Option<(Ref, Ref, Ref, VarId)> 
             continue;
         };
         let Term::Var(po) = &prop_tp.o else { continue };
+        // `?s <prop> ?s` keeps only self-loops; the property count holds them all.
+        if po == cs {
+            continue;
+        }
         // COUNT(?v): v must be the subject or the property's object (both bound).
         if let Some(v) = input_var {
             if v != *cs && v != *po {
@@ -1300,7 +1305,12 @@ fn detect_count_rows_with_encoded_filters(
     let mut filters: Vec<&crate::ir::Expression> = Vec::new();
     for p in &query.patterns {
         match p {
-            Pattern::Triple(tp) => triple = Some(tp),
+            // A second triple is a join the single scan cannot count.
+            Pattern::Triple(tp) => {
+                if triple.replace(tp).is_some() {
+                    return None;
+                }
+            }
             Pattern::Filter(expr) => filters.push(expr),
             _ => return None,
         }
@@ -1719,6 +1729,10 @@ fn detect_stats_count_by_predicate(query: &Query) -> Option<(VarId, VarId, bool)
     let Term::Var(o_var) = &tp.o else {
         return None;
     };
+    // A repeated variable is an equality join the directory counts never apply.
+    if s_var == p_var || s_var == o_var || p_var == o_var {
+        return None;
+    }
 
     // GROUP BY must be exactly the predicate variable, with a single COUNT
     // aggregate, no HAVING.
@@ -1967,10 +1981,15 @@ fn detect_count_literal_objects(query: &Query) -> Option<VarId> {
         (Pattern::Triple(tp), Pattern::Filter(expr)) => (tp, expr),
         _ => return None,
     };
-    let Ref::Var(_sv) = &tp.s else { return None };
-    let Ref::Var(_pv) = &tp.p else { return None };
+    let Ref::Var(sv) = &tp.s else { return None };
+    let Ref::Var(pv) = &tp.p else { return None };
     let Term::Var(ov) = &tp.o else { return None };
     if tp.dtc.is_some() {
+        return None;
+    }
+    // As `detect_count_blank_node_subjects`: the count reads whole-permutation
+    // metadata and cannot honour a repeated variable.
+    if sv == pv || sv == ov || pv == ov {
         return None;
     }
 
@@ -2078,7 +2097,7 @@ fn detect_transitive_path_plus_count_all(query: &Query) -> Option<(Ref, Ref, Var
     };
 
     // ?s <p1> ?x
-    let (_s, p1, x1) = validate_simple_triple(t1)?;
+    let (s, p1, x1) = validate_simple_triple(t1)?;
 
     // ?x <p2>+ ?o
     let Ref::Var(x2) = &pp.subject else {
@@ -2090,9 +2109,13 @@ fn detect_transitive_path_plus_count_all(query: &Query) -> Option<(Ref, Ref, Var
     if pp.modifier != PathModifier::OneOrMore {
         return None;
     }
-    let Ref::Var(_o) = &pp.object else {
+    let Ref::Var(o) = &pp.object else {
         return None;
     };
+    // The reachability count never compares the path's end to `?s` or `?x`.
+    if *o == s || *o == x1 {
+        return None;
+    }
 
     // Single-predicate only — an alternation path falls back to the operator.
     Some((p1, Ref::Sid(pp.single_predicate()?.clone()), out_var))
@@ -5056,6 +5079,16 @@ mod tests {
         assert_eq!(spec.const_constraints.len(), 2);
         assert_eq!(spec.numeric_pred, p_num);
         assert_eq!(spec.label_pred, p_label);
+
+        // `?s <label> ?s` ordered by `?s`: the label var is the subject, so
+        // the fused scan would emit it twice and never compare the two.
+        let other = VarId(3);
+        let mut self_label = query;
+        self_label.output = QueryOutput::select_distinct(vec![s, other]);
+        self_label.ordering = vec![SortSpec::asc(s)];
+        self_label.patterns[0] =
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), p_label, Term::Var(s)));
+        assert!(detect_star_const_numeric_label_order_limit(&self_label).is_none());
     }
 
     #[test]

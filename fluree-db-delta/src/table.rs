@@ -471,6 +471,17 @@ impl DeltaTable {
     }
 }
 
+/// The rows one version's log records ([`DeltaSnapshot::logged_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedRows {
+    /// Every live file's recorded row count, summed.
+    pub rows: u64,
+    /// Some file carries a deletion vector, so `rows` also counts the rows it
+    /// removes and is only an upper bound. Kernel does not expose how many
+    /// rows a vector removes.
+    pub deletion_vectors: bool,
+}
+
 /// One version of a table.
 #[derive(Clone)]
 pub struct DeltaSnapshot {
@@ -868,21 +879,39 @@ impl DeltaSnapshot {
                     return Ok(None);
                 }
             }
-            let mut total = 0u64;
-            for file in this.files(&this.build_scan(None, None)?)? {
-                match file.stats {
-                    Some(stats) if !file.dv_info.has_vector() => {
-                        total = match total.checked_add(stats.num_records) {
-                            Some(total) => total,
-                            None => return Ok(None),
-                        }
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            Ok(Some(total))
+            Ok(this
+                .logged()?
+                .filter(|logged| !logged.deletion_vectors)
+                .map(|logged| logged.rows))
         })
         .await
+    }
+
+    /// The rows this version's log records, without reading a data file:
+    /// `None` when a live file records no row count. Unlike
+    /// [`Self::exact_row_count`] it answers for a table with deletion vectors,
+    /// as an over-count that says so.
+    pub async fn logged_rows(&self) -> Result<Option<LoggedRows>> {
+        let this = self.clone();
+        blocking(move || this.logged()).await
+    }
+
+    fn logged(&self) -> Result<Option<LoggedRows>> {
+        let mut logged = LoggedRows {
+            rows: 0,
+            deletion_vectors: false,
+        };
+        for file in self.files(&self.build_scan(None, None)?)? {
+            let Some(stats) = file.stats else {
+                return Ok(None);
+            };
+            let Some(rows) = logged.rows.checked_add(stats.num_records) else {
+                return Ok(None);
+            };
+            logged.rows = rows;
+            logged.deletion_vectors |= file.dv_info.has_vector();
+        }
+        Ok(Some(logged))
     }
 
     fn build_scan(

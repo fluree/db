@@ -35,6 +35,16 @@ reqwest = { workspace = true, features = ["json"] }
 percent-encoding = "2"
 tracing.workspace = true
 url = "2"
+# An Azure service principal's certificate sign-in (`azure_cert`): a PS256
+# client assertion. All already linked through `fluree-db-iceberg`'s Google
+# auth (`jsonwebtoken` brings `pem`, `base64` and `ring`, which reads the
+# key to find its certificate), so they add no crate.
+jsonwebtoken.workspace = true
+pem = "3"
+ring = "0.17"
+base64 = "0.22"
+sha2.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile = "3.19"

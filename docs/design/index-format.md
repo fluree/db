@@ -780,6 +780,13 @@ decoding the others.
 - Content-addressed artifacts are immutable; caches can key by ContentId.
 - `IndexRoot` (FIR6) provides a GC chain (`prev_index`) and an optional garbage manifest pointer to
   support retention-based cleanup of replaced artifacts.
+- A structure that keeps a copy of a value a commit states (an arena, a dictionary, a statistics
+  table) has to be reachable by a [permanent erasure](../transactions/permanent-erasure.md)'s purge.
+  Register it as an `IndexStructure` in `fluree-db-api/src/retention/erasure/purge/structures.rs`,
+  which says whether erasing leaf by leaf reaches it and how the purge's scan reads it. A new section
+  of the root does not compile there until it is given a structure, and each structure needs a case in
+  `purge/tests/everywhere.rs`. A graph source that keeps a copy of its ledger is classified the same
+  way, as a `SourceCopy` in `purge/sources.rs`.
 
 ## Versioning notes
 

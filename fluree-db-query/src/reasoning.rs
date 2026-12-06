@@ -186,9 +186,9 @@ impl OverlayProvider for ReasoningOverlay<'_> {
 
 /// Global reasoning cache for cross-query result reuse.
 ///
-/// This uses a lazy_static pattern to maintain a shared cache across
-/// queries. The cache is keyed by (ledger, epoch, time, config) so
-/// results are reused when the database state hasn't changed.
+/// Keyed by the [`ReadState`](fluree_db_core::ReadState) the facts were
+/// derived from, plus the ontology epoch and rule configuration, so
+/// results are reused only for a read of the same state.
 pub fn global_reasoning_cache() -> &'static ReasoningCache {
     use once_cell::sync::Lazy;
     static CACHE: Lazy<ReasoningCache> = Lazy::new(ReasoningCache::with_default_capacity);

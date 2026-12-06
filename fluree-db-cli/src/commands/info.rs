@@ -62,8 +62,7 @@ pub async fn run(
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
 
-            // Detect graph source response (has graph_source_id but no ledger_id)
-            if info.get("graph_source_id").is_some() {
+            if crate::graph_source_display::graph_source_view(&info).is_some() {
                 if graph.is_some() {
                     return Err(CliError::Usage(
                         "--graph is not applicable to graph sources".to_string(),

@@ -181,7 +181,7 @@ impl NamespaceRegistry {
     /// write would store once the table is full, else the EMPTY-namespace
     /// full-IRI Sid, which matches no stored data. Lookup-only — never
     /// allocates a code.
-    fn encode_iri_with_fallback(&self, iri: &str) -> fluree_db_core::Sid {
+    pub fn encode_iri_with_fallback(&self, iri: &str) -> fluree_db_core::Sid {
         fluree_db_core::ns_encoding::encode_registered(
             iri,
             self.split_mode(),

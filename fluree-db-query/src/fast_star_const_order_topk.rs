@@ -537,8 +537,8 @@ fn filter_subjects_by_numeric_gt(
 type LabelRow = (u64, String, Option<String>);
 
 /// The label rows of `subjects_sorted`.
-/// `None` declines: novelty with no tree to merge into, or a language tag
-/// the index's dictionary doesn't hold.
+/// `None` declines: novelty with no tree to merge into, a label that isn't a
+/// string, or a language tag the index's dictionary doesn't hold.
 fn collect_label_pairs(
     ctx: &ExecutionContext<'_>,
     read: &PredicateRead<'_>,
@@ -548,13 +548,14 @@ fn collect_label_pairs(
     let dict_novelty = ctx.dict_novelty.as_ref();
     let mut out: Vec<LabelRow> = Vec::new();
     let mut unknown_language = false;
+    let mut not_a_string = false;
     let merged = for_each_subject_row_psot(ctx, read, subjects_sorted, |s_id, batch, i| {
         let ot_u16 = batch.o_type.get_or(i, 0);
         let ot = OType::from_u16(ot_u16);
         if !matches!(ot, OType::XSD_STRING) && !ot.is_lang_string() {
-            return Err(QueryError::execution(
-                "label fast-path encountered non-string object".to_string(),
-            ));
+            // The general pipeline orders a label that isn't a string.
+            not_a_string = true;
+            return Ok(());
         }
         let str_id = batch.o_key.get(i) as u32;
         // Watermark-based routing: novel IDs (above watermark) resolve from
@@ -589,5 +590,5 @@ fn collect_label_pairs(
         out.push((s_id, s, lang));
         Ok(())
     })?;
-    Ok((merged && !unknown_language).then_some(out))
+    Ok((merged && !unknown_language && !not_a_string).then_some(out))
 }
