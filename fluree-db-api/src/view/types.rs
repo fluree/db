@@ -1266,9 +1266,8 @@ impl GraphDb {
     /// Hash everything about this view that decides a query's answer, for
     /// the query-result cache. `Err` names what the cache cannot key.
     ///
-    /// The ledger state is the overlay's content version, unique to its
-    /// contents, and the content-addressed index root: a commit, an index
-    /// build or a recreated ledger changes one of them.
+    /// The ledger state is the view's [`fluree_db_core::ReadState`]: a
+    /// commit, an index build or a recreated ledger changes it.
     pub(crate) fn hash_for_result_cache<H: std::hash::Hasher>(
         &self,
         h: &mut H,
@@ -1322,13 +1321,14 @@ impl GraphDb {
         if !cross_ledger_resolved_heads.is_empty() {
             return Err("cross-ledger governance");
         }
-        let content_version = overlay
-            .content_version()
-            .ok_or("overlay without a content version")?;
-        let index_root = snapshot.index_root_id();
-        if snapshot.t > 0 && index_root.is_none() {
-            return Err("index root unknown");
-        }
+        let state =
+            fluree_db_core::ReadState::of(GraphDbRef::new(snapshot, *graph_id, &**overlay, *t))
+                .map_err(|unnamed| match unnamed {
+                    fluree_db_core::read_state::Unnamed::Overlay => {
+                        "overlay without a content version"
+                    }
+                    fluree_db_core::read_state::Unnamed::IndexRoot => "index root unknown",
+                })?;
         // Which ledger, which incarnation of the branch, which commit and
         // which erasures: a ledger dropped and created again, a rebased
         // branch or an erasure changes one of them.
@@ -1338,11 +1338,7 @@ impl GraphDb {
         commit_id.hash(h);
         erasure_generation.hash(h);
         historical.hash(h);
-        t.hash(h);
-        snapshot.t.hash(h);
-        index_root.hash(h);
-        content_version.hash(h);
-        graph_id.hash(h);
+        state.hash(h);
         union_default_graph.hash(h);
         match default_context {
             None => 0u8.hash(h),
