@@ -261,6 +261,20 @@ grows. Remote blobs are fetched through a single-flight disk cache
 ([`disk_cache.rs`](../../fluree-db-core/src/disk_cache.rs)), so concurrent
 requests for the same blob share one fetch.
 
+**Caches of derived data.** A process cache of anything derived from ledger
+state (a query result, materialized reasoning, a GraphQL schema, class
+memberships, the planner's statistics view) keys on a
+[`ReadState`](../../fluree-db-core/src/read_state.rs) and adds only what is its
+own, such as the query text or a rule set. A `ReadState` names one graph of a
+ledger in one index, through one overlay, as of one `t`. The index root is part
+of it because `t`, the index `t` and the overlay's content version do not tell a
+ledger from one dropped and created again under its id, a rebased branch, or a
+rewritten index. A state that nothing names apart (indexed facts with no root
+id, an overlay with no content version) is not cached. The statistics view uses
+the ledger-wide form that names the overlay by its epoch, so that a historical
+read, which replays its novelty on every call, finds the view the last replay
+built.
+
 ## Layer 3: The planner
 
 The entry point is `reorder_patterns_with_seed` in
