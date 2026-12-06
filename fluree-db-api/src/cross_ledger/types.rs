@@ -445,7 +445,7 @@ impl ShapesArtifactWire {
                         // nothing on D until D registers the namespace. It
                         // is never re-typed (to xsd:string, say), which
                         // would change the shape's meaning on D.
-                        let dt_sid = staged_ns.encode_iri_with_fallback(datatype);
+                        let dt_sid = data_term(staged_ns, datatype);
                         let parsed = literal_to_flake_value(value, datatype)
                             .map_err(fluree_db_query::error::QueryError::Internal)?;
                         (parsed, dt_sid, None)
