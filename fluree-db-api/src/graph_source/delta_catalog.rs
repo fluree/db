@@ -6,8 +6,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use fluree_db_delta::{
-    BrowseDepth, DeclaredForeignKey, DeltaError, DeltaIoConfig, TableDescription, UnityConfig,
-    UnityListing, VersionSelector,
+    BrowseDepth, DeclaredForeignKey, DeltaError, DeltaIoConfig, RootListing, TableDescription,
+    UnityConfig, UnityListing, VersionSelector,
 };
 use fluree_db_r2rml::emit::{
     self, emit_r2rml, naming::xsd_datatype, DiagCode, Diagnostic, EmitColumn, EmitColumnStats,
@@ -285,6 +285,26 @@ impl crate::Fluree {
     ) -> Result<UnityListing> {
         let unity = self.hydrate_unity(unity).await?;
         fluree_db_delta::browse_unity(&unity, depth, self.identity_context())
+            .await
+            .map_err(config_error)
+    }
+
+    /// List the Delta tables under a lake root (or one schema of it), named
+    /// as a source under `root` would name them. `io`'s secret references
+    /// are resolved with the instance's resolver, and the host's own
+    /// credentials are used only as its host-identity policy allows: the
+    /// same credentials a table under the root is read with.
+    pub async fn browse_delta_root(
+        &self,
+        root: &str,
+        schema: Option<&str>,
+        io: &DeltaIoConfig,
+    ) -> Result<RootListing> {
+        let io = io
+            .hydrate(self.secret_resolver())
+            .await
+            .map_err(config_error)?;
+        fluree_db_delta::list_root(root, schema, &io, self.identity_context())
             .await
             .map_err(config_error)
     }

@@ -198,6 +198,14 @@ fn range_translation_cache() -> &'static std::sync::Mutex<RangeTranslationLru> {
     &CACHE
 }
 
+/// Drop every range-provider overlay translation kept across calls.
+pub(crate) fn clear_range_translations() {
+    range_translation_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 /// Every `store_id` that has put an entry in [`range_translation_cache`]. A
 /// test that rules an insertion out reads this, not the LRU: other tests'
 /// insertions can evict the entry before it looks.

@@ -229,7 +229,8 @@ pub use import::{
 };
 pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{
-    redact_graph_source_config, redact_graph_source_record_config, LedgerInfoBuilder,
+    is_secret_config_key, redact_graph_source_config, redact_graph_source_record_config,
+    LedgerInfoBuilder,
 };
 pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{
@@ -315,12 +316,14 @@ pub use graph_source::{
 
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
-    AzureAuth as DeltaAzureAuth, DeltaIoConfig, UnityConfig as DeltaUnityConfig,
+    check_client_certificate_pem, AzureAuth as DeltaAzureAuth, DeltaIoConfig,
+    UnityConfig as DeltaUnityConfig,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
     BrowseDepth as DeltaBrowseDepth, DeclaredForeignKey as DeltaDeclaredForeignKey,
-    ListedTable as DeltaListedTable, UnityListing as DeltaUnityListing,
+    ListedTable as DeltaListedTable, RootListing as DeltaRootListing,
+    UnityListing as DeltaUnityListing,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_iceberg::ConfigValue as DeltaConfigValue;

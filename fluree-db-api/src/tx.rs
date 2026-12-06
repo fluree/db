@@ -1248,6 +1248,7 @@ pub(crate) async fn open_cross_ledger_shapes_model(
 #[cfg(feature = "shacl")]
 pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     ledger: &LedgerState,
+    staged_ns: Option<&fluree_db_transact::namespace::NamespaceRegistry>,
     config: Option<&LedgerConfig>,
     ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
 ) -> std::result::Result<
@@ -1261,13 +1262,24 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     let Some(reasoning) = config.reasoning.as_ref() else {
         return Ok(None);
     };
-    crate::cross_ledger::resolve_schema_closure_bundle(reasoning, &ledger.snapshot, ctx)
-        .await
-        .map_err(|e| {
-            fluree_db_transact::TransactError::Parse(format!(
-                "f:schemaSource cross-ledger resolution failed: {e}"
-            ))
-        })
+    // The staged registry, so a class the transaction is first to write
+    // has in the hierarchy the term its flakes carry.
+    let bundle = match staged_ns {
+        Some(ns) => crate::cross_ledger::resolve_schema_closure_bundle(reasoning, ns, ctx).await,
+        None => {
+            crate::cross_ledger::resolve_schema_closure_bundle(
+                reasoning,
+                ledger.snapshot.as_ref(),
+                ctx,
+            )
+            .await
+        }
+    };
+    bundle.map_err(|e| {
+        fluree_db_transact::TransactError::Parse(format!(
+            "f:schemaSource cross-ledger resolution failed: {e}"
+        ))
+    })
 }
 
 /// Identity of the shape source a compiled-SHACL cache entry was built from.
@@ -1280,6 +1292,14 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
 /// already-translated, already-parsed shapes (including pre-parsed sh:sparql
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
+///
+/// `data_namespace_count` is the size of D's namespace table the wire was
+/// translated against. An IRI of M's whose namespace D has no code for
+/// translates to a term that matches no data; once D registers the namespace
+/// the same IRI translates to the term D's data uses. Along committed history
+/// the table only grows, so its size names it; an entry is only stored for a
+/// write staged on the governing state's own table, never on one holding a
+/// multi-operation request's uncommitted namespaces.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
@@ -1290,6 +1310,7 @@ enum CachedShapeSource {
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
+        data_namespace_count: usize,
     },
 }
 
@@ -1302,8 +1323,9 @@ enum CachedShapeSource {
 /// origin including M's resolved `t`). Inline `opts.shapes` and cross-ledger
 /// `f:schemaSource` bypass the cache (per-txn), and a cross-ledger entry is
 /// only written/read when the transaction introduced no namespaces (the wire
-/// compiles against the staged registry, so a namespace delta can change
-/// which of M's shapes translate).
+/// compiles against the staged registry, so a namespace delta changes how
+/// M's IRIs translate) and is keyed on D's namespace table for the same
+/// reason.
 #[cfg(feature = "shacl")]
 struct CachedShaclCompile {
     snapshot_t: i64,
@@ -1580,7 +1602,9 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // cross-ledger ontology (SHACL targeting for either pass) and, for the
     // stored pass, a cross-ledger shapes source with its model ledger.
     let cross_ledger_schema = match resolve_ctx.as_deref_mut() {
-        Some(resolver) => resolve_cross_ledger_schema_for_tx(base, config, resolver).await?,
+        Some(resolver) => {
+            resolve_cross_ledger_schema_for_tx(base, ctx.staged_ns, config, resolver).await?
+        }
         None => None,
     };
     let shapes_model = match (&stored_policy, resolve_ctx) {
@@ -1664,73 +1688,79 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             // steady-state cross-ledger cost is then just the head-`t` lookup
             // that produced `resolved_t`.
             let mut precompiled: Option<std::sync::Arc<fluree_db_shacl::ShaclCache>> = None;
-            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> =
-                if let (Some(wire), Some(staged_ns)) = (
-                    shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
-                    ctx.staged_ns,
-                ) {
-                    // Cross-ledger shapes: compile the threaded
-                    // `ShapesArtifactWire` against the staged
-                    // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
-                    // the in-flight transaction registered), so IRIs the
-                    // transaction introduces (e.g. the very `ex:Person` instance
-                    // being validated) are encodable. M-only IRIs that D has
-                    // never seen drop their triples — the shape can't apply to
-                    // data D doesn't have. The wire is the authoritative shape
-                    // source; the same-ledger `f:shapesSource` resolution is
-                    // skipped.
-                    membership_g_ids = vec![0];
-                    // Reuse is only sound when this transaction introduced no
-                    // namespaces: the wire compiles against the staged registry,
-                    // and a namespace delta can change which of M's shapes
-                    // translate.
-                    let no_new_namespaces =
-                        ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty);
-                    if no_new_namespaces && cross_ledger_schema.is_none() {
-                        let source = CachedShapeSource::CrossLedger {
-                            model_ledger_id: wire.origin.model_ledger_id.clone(),
-                            model_instance: wire.model_instance,
-                            graph_iri: wire.origin.graph_iri.clone(),
-                            resolved_t: wire.origin.resolved_t,
-                            commit_id: wire.origin.commit_id.clone(),
-                        };
-                        precompiled = probe_shacl_compile_cache(base, &source);
-                        cache_source = Some(source);
-                    }
-                    if precompiled.is_some() {
-                        Vec::new()
-                    } else {
-                        let bundle =
-                            wire.translate_to_schema_bundle_flakes(staged_ns)
-                                .map_err(|e| {
-                                    fluree_db_transact::TransactError::Parse(format!(
-                                        "cross-ledger shapes wire translation failed: {e}"
-                                    ))
-                                })?;
-                        cl_overlay_holder =
-                            Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
-                                base.novelty.as_ref(),
-                                bundle,
-                            ));
-                        vec![fluree_db_core::GraphDbRef::new(
-                            &base.snapshot,
-                            0,
-                            cl_overlay_holder.as_ref().expect("just set above"),
-                            base.t(),
-                        )]
-                    }
+            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> = if let (
+                Some(wire),
+                Some(staged_ns),
+            ) = (
+                shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
+                ctx.staged_ns,
+            ) {
+                // Cross-ledger shapes: compile the threaded
+                // `ShapesArtifactWire` against the staged
+                // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
+                // the in-flight transaction registered), so IRIs the
+                // transaction introduces (e.g. the very `ex:Person` instance
+                // being validated) are encodable. An IRI in a namespace D
+                // has no code for encodes to a term that matches no data
+                // in D. The wire is the authoritative shape
+                // source; the same-ledger `f:shapesSource` resolution is
+                // skipped.
+                membership_g_ids = vec![0];
+                // Reuse is only sound when the staged registry is the
+                // governing state's own table: the wire compiles against
+                // it, and a namespace delta changes how M's IRIs
+                // translate. An operation after the first in a
+                // multi-operation request stages on a table holding the
+                // earlier operations' namespaces, which the request may
+                // never commit.
+                let no_new_namespaces = ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty)
+                    && view.base().snapshot.namespaces().len() == base.snapshot.namespaces().len();
+                if no_new_namespaces && cross_ledger_schema.is_none() {
+                    let source = CachedShapeSource::CrossLedger {
+                        model_ledger_id: wire.origin.model_ledger_id.clone(),
+                        model_instance: wire.model_instance,
+                        graph_iri: wire.origin.graph_iri.clone(),
+                        resolved_t: wire.origin.resolved_t,
+                        commit_id: wire.origin.commit_id.clone(),
+                        data_namespace_count: staged_ns.code_count(),
+                    };
+                    precompiled = probe_shacl_compile_cache(base, &source);
+                    cache_source = Some(source);
+                }
+                if precompiled.is_some() {
+                    Vec::new()
                 } else {
-                    // Same-ledger path. Resolve `f:shapesSource` into concrete
-                    // graph IDs; default to `[0]` when unset.
-                    let base_t = base.t();
-                    let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
-                    membership_g_ids = shapes_g_ids.clone();
-                    cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
-                    shapes_g_ids
-                        .iter()
-                        .map(|g_id| base.as_graph_db_ref(*g_id))
-                        .collect()
-                };
+                    let bundle =
+                        wire.translate_to_schema_bundle_flakes(staged_ns)
+                            .map_err(|e| {
+                                fluree_db_transact::TransactError::Parse(format!(
+                                    "cross-ledger shapes wire translation failed: {e}"
+                                ))
+                            })?;
+                    cl_overlay_holder =
+                        Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
+                            base.novelty.as_ref(),
+                            bundle,
+                        ));
+                    vec![fluree_db_core::GraphDbRef::new(
+                        &base.snapshot,
+                        0,
+                        cl_overlay_holder.as_ref().expect("just set above"),
+                        base.t(),
+                    )]
+                }
+            } else {
+                // Same-ledger path. Resolve `f:shapesSource` into concrete
+                // graph IDs; default to `[0]` when unset.
+                let base_t = base.t();
+                let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
+                membership_g_ids = shapes_g_ids.clone();
+                cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
+                shapes_g_ids
+                    .iter()
+                    .map(|g_id| base.as_graph_db_ref(*g_id))
+                    .collect()
+            };
 
             // Cross-transaction compile reuse: skip the ~40 predicate scans of
             // ShapeCompiler (and, for cross-ledger sources, the wire
@@ -2252,8 +2282,15 @@ async fn enforce_unique_after_staging(
     let mut per_graph_unique: HashMap<GraphId, FxHashSet<Sid>> = match config {
         Some(cfg) => {
             let annotations_from = governance.unwrap_or_else(|| view.base());
-            resolve_per_graph_unique_sids(view, cfg, graph_delta, resolve_ctx, annotations_from)
-                .await?
+            resolve_per_graph_unique_sids(
+                view,
+                cfg,
+                graph_delta,
+                resolve_ctx,
+                annotations_from,
+                staged_ns,
+            )
+            .await?
         }
         None => HashMap::new(),
     };
@@ -2521,6 +2558,7 @@ async fn resolve_per_graph_unique_sids(
     graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     resolve_ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     annotations_from: &LedgerState,
+    staged_ns: &NamespaceRegistry,
 ) -> std::result::Result<HashMap<GraphId, FxHashSet<Sid>>, fluree_db_transact::TransactError> {
     let snapshot = view.db();
     let affected_g_ids = affected_graph_ids(view);
@@ -2579,7 +2617,7 @@ async fn resolve_per_graph_unique_sids(
             }
 
             // Cross-ledger: materialize via the resolver, translate
-            // each property IRI back to a Sid on D.
+            // each property IRI to its term in the staged registry.
             for source in cross_sources {
                 let resolved = crate::cross_ledger::resolve_graph_ref(
                     source,
@@ -2609,7 +2647,7 @@ async fn resolve_per_graph_unique_sids(
                             .into(),
                     ));
                 };
-                for sid in wire.translate_to_sids(snapshot) {
+                for sid in wire.translate_to_sids(staged_ns) {
                     unique_sids.insert(sid);
                 }
             }
@@ -4662,7 +4700,8 @@ impl crate::Fluree {
         // Carries f:modify policy for the parsed flakes. Without it a Turtle
         // write would skip transaction-time enforcement entirely (the JSON/IR
         // path applies it via StageOptions; the direct flake path must too).
-        let options = stage_options(index_config, policy, tracker);
+        let options =
+            stage_options(index_config, policy, tracker).with_new_namespaces(ns_registry.delta());
         let mut view = match stage_flakes(ledger, flakes, options).await {
             Ok(view) => view,
             Err(e) => {

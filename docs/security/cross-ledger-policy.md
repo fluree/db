@@ -468,10 +468,12 @@ Specifics:
   ns_registry sees the IRIs the transaction is introducing
   (e.g., `ex:Person` declared by the same tx the shape is
   validating), which the pre-stage snapshot doesn't.
-- IRIs the staged registry has never seen are dropped silently —
-  M-only IRIs can't apply to data D doesn't have, and
-  allocating a fresh namespace code for an M-only term would
-  introduce namespace churn into D for no benefit.
+- An IRI in a namespace D holds no data under — M's own
+  namespace for its shapes, say — is encoded without adding to
+  D's namespace table. It matches no data in D until D writes
+  something under that namespace: a class with no instances, a
+  path with no values, a value no node carries, a literal in a
+  datatype D has never written.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per

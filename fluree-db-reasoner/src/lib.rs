@@ -230,10 +230,10 @@ impl ReasoningOptions {
 ///
 /// # Cache Behavior
 ///
-/// Results are cached by (ledger_id, db_epoch, to_t, overlay content version,
-/// ontology_epoch, config). Cache hits return immediately without
-/// recomputation. An overlay that cannot vouch for a content version is
-/// materialized fresh and never cached.
+/// Results are cached by the state read ([`fluree_db_core::ReadState`]),
+/// ontology_epoch and config. Cache hits return immediately without
+/// recomputation. A state with no name is materialized fresh and never
+/// cached.
 pub async fn reason_owl2rl(
     db: GraphDbRef<'_>,
     opts: &ReasoningOptions,
@@ -244,15 +244,11 @@ pub async fn reason_owl2rl(
     // Get ontology epoch from schema (or 0 if no schema)
     let ontology_epoch = db.snapshot.schema_epoch().unwrap_or(0);
 
-    // Build cache key with real values from snapshot and execution context
-    let key = db
-        .overlay
-        .content_version()
-        .map(|overlay_version| ReasoningCacheKey {
+    let key = fluree_db_core::ReadState::of(db)
+        .ok()
+        .map(|state| ReasoningCacheKey {
             ledger_id: db.snapshot.ledger_id.as_str().into(),
-            db_epoch: db.snapshot.t as u64,
-            to_t: db.t,
-            overlay_version,
+            state,
             ontology_epoch,
             rule_config_hash: opts.config_hash(),
         });

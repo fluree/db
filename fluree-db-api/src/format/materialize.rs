@@ -7,7 +7,6 @@
 use super::{FormatError, Result};
 use crate::QueryResult;
 use fluree_db_binary_index::BinaryGraphView;
-use fluree_db_core::{DatatypeConstraint, FlakeValue, Sid};
 use fluree_db_query::binding::Binding;
 
 /// Materialize an encoded binding to a concrete `Binding` (Sid/Lit/etc).
@@ -39,70 +38,7 @@ pub(crate) fn materialize_with_graph(
         )
     })?;
 
-    materialize_encoded_binding(binding, gv).map_err(|e| {
+    fluree_db_query::decode_binding(binding, gv.terms()).map_err(|e| {
         FormatError::InvalidBinding(format!("Failed to materialize encoded binding: {e}"))
     })
-}
-
-fn materialize_encoded_binding(
-    binding: &Binding,
-    gv: &BinaryGraphView,
-) -> std::io::Result<Binding> {
-    let store = gv.store();
-    match binding {
-        // Novelty-aware: subjects first seen after the index snapshot resolve
-        // from DictNovelty (watermark routing), not the persisted packs.
-        Binding::EncodedSid { s_id, .. } => {
-            let sid = gv.resolve_subject_sid(*s_id)?;
-            Ok(Binding::sid(sid))
-        }
-        Binding::EncodedPid { p_id } => match store.resolve_predicate_iri(*p_id) {
-            Some(iri) => Ok(Binding::sid(store.encode_iri(iri))),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Unknown predicate ID: {p_id}"),
-            )),
-        },
-        Binding::EncodedLit { .. } => materialize_encoded_lit(binding, gv),
-        _ => Ok(binding.clone()),
-    }
-}
-
-fn materialize_encoded_lit(binding: &Binding, gv: &BinaryGraphView) -> std::io::Result<Binding> {
-    let Binding::EncodedLit {
-        o_kind,
-        o_key,
-        p_id,
-        dt_id,
-        lang_id,
-        i_val,
-        t,
-        arena_g_id,
-    } = binding
-    else {
-        return Ok(binding.clone());
-    };
-
-    let store = gv.store();
-    let val = gv.decode_value_from_kind(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id)?;
-    match val {
-        FlakeValue::Ref(sid) => Ok(Binding::sid(sid)),
-        other => {
-            let dt_sid = store
-                .resolve_dt_id_sid_for_value(*dt_id, &other)
-                .unwrap_or_else(|| Sid::new(0, ""));
-            let meta = store.decode_meta(*lang_id, *i_val);
-            let dtc = match meta.and_then(|m| m.lang.map(std::sync::Arc::from)) {
-                Some(lang) => DatatypeConstraint::LangTag(lang),
-                None => DatatypeConstraint::Explicit(dt_sid),
-            };
-            Ok(Binding::Lit {
-                val: other,
-                dtc,
-                t: Some(*t),
-                op: None,
-                p_id: Some(*p_id),
-            })
-        }
-    }
 }

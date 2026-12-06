@@ -363,7 +363,7 @@ mod sql;
 pub use sql::{SqlCheckResult, SqlCreateConfig, SqlCreateResult};
 
 #[cfg(feature = "delta")]
-mod delta;
+pub(crate) mod delta;
 
 #[cfg(feature = "delta")]
 mod delta_catalog;
