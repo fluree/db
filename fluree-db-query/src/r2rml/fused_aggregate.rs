@@ -68,6 +68,10 @@ use std::sync::Arc;
 enum NumKind {
     Decimal,
     Integer,
+    /// `xsd:int`: an integer where the cell fits 32 bits. A cell past them is
+    /// no number as that term, and the fold leaves its row to the generic
+    /// pipeline.
+    Int,
     Double,
     /// `xsd:float`: summed as doubles, each the double a float is held as.
     Float,
@@ -86,8 +90,10 @@ fn numeric_kind(datatype: Option<&str>) -> Option<NumKind> {
     let dt = datatype?;
     if dt == xsd::DECIMAL {
         Some(NumKind::Decimal)
-    } else if dt == xsd::INTEGER || dt == xsd::LONG || dt == xsd::INT {
+    } else if dt == xsd::INTEGER || dt == xsd::LONG {
         Some(NumKind::Integer)
+    } else if dt == xsd::INT {
+        Some(NumKind::Int)
     } else if dt == xsd::DOUBLE {
         Some(NumKind::Double)
     } else if dt == xsd::FLOAT {
@@ -377,6 +383,15 @@ fn eval_dec(expr: &Expression, vars: &[(VarId, Option<Dec>)]) -> DecEval {
         },
         _ => DecEval::Overflow,
     }
+}
+
+/// Whether the cell is an integer past what `kind`'s datatype holds: no
+/// number as its term, so no operand the fold can read.
+fn past_width(col: Option<&Column>, kind: DecKind, row: usize) -> bool {
+    let (DecKind::Int, Some(Column::Int64(values))) = (kind, col) else {
+        return false;
+    };
+    matches!(values.get(row), Some(Some(v)) if i32::try_from(*v).is_err())
 }
 
 /// Read a numeric column's value at a row as an exact decimal.
@@ -694,9 +709,9 @@ impl Acc {
                 Acc::Exact {
                     sum, scale, count, ..
                 },
-                Fold::Numeric { .. },
+                Fold::Numeric { kind, .. },
             ) => match col {
-                Some(c) => accumulate_exact_row(c, row, sum, scale, count),
+                Some(c) => accumulate_exact_row(c, *kind == NumKind::Int, row, sum, scale, count),
                 None => true,
             },
             (Acc::Double { sum, count, .. }, Fold::Numeric { kind, .. }) => match col {
@@ -760,8 +775,13 @@ impl Acc {
 /// the cell does not parse as a decimal — and the caller falls back to the
 /// BigDecimal pipeline, which computes the row or poisons the group as the
 /// generic lane would. A null cell is a legitimate drop and returns `true`.
+///
+/// So is a row left to that pipeline whose cell is no number as its term: an
+/// integer past 32 bits where the datatype is `xsd:int` (`as_int`), and a cell
+/// of a kind that is not a number's at all.
 fn accumulate_exact_row(
     col: &Column,
+    as_int: bool,
     row: usize,
     sum: &mut i128,
     scale: &mut i64,
@@ -778,7 +798,7 @@ fn accumulate_exact_row(
     match col {
         Column::Decimal {
             values, scale: s, ..
-        } => {
+        } if !as_int => {
             *scale = *s as i64;
             match values.get(row) {
                 Some(Some(v)) => add(sum, count, *v),
@@ -786,13 +806,18 @@ fn accumulate_exact_row(
             }
         }
         Column::Int64(values) => match values.get(row) {
+            Some(Some(v)) if as_int && i32::try_from(*v).is_err() => false,
             Some(Some(v)) => add(sum, count, *v as i128),
             _ => true,
         },
-        Column::Int32(values) | Column::Date(values) => match values.get(row) {
+        Column::Int32(values) => match values.get(row) {
             Some(Some(v)) => add(sum, count, *v as i128),
             _ => true,
         },
+        _ if col.is_null(row) => true,
+        // A decimal, a float or text is a 32-bit integer only where its
+        // text is one; which it is, the generic pipeline decides.
+        _ if as_int => false,
         // The declared datatype is exact but the physical column is not: a
         // double (SQLite `NUMERIC` behind the bridge) or text (a CSV-shaped
         // table). The generic path converts each value, so the fold must too —
@@ -817,7 +842,8 @@ fn accumulate_exact_row(
             Some(Some(text)) => accumulate_lexical(text, sum, scale, count),
             _ => true,
         },
-        _ => true,
+        // A boolean, a date, a timestamp: no number.
+        _ => false,
     }
 }
 
@@ -962,7 +988,9 @@ fn floating_term(col: &Column, as_float: bool, row: usize) -> Option<Option<f64>
             }
             Some(_) => return None,
         },
-        _ => None,
+        _ if col.is_null(row) => None,
+        // A boolean, a date, a timestamp: no number.
+        _ => return None,
     };
     Some(cell)
 }
@@ -2688,6 +2716,10 @@ impl Operator for FusedR2rmlAggregateOperator {
                     let ok = match fold {
                         Fold::NumericExpr { index, .. } => {
                             let ef = &resolved.expr_folds[*index];
+                            let past_width =
+                                ef.var_cols.iter().enumerate().any(|(k, (_, _, kind))| {
+                                    past_width(expr_cols[*index][k], *kind, row)
+                                });
                             // Read each referenced variable's value, then evaluate
                             // the arithmetic natively (no allocation).
                             let vars: Vec<(VarId, Option<Dec>)> = ef
@@ -2699,6 +2731,9 @@ impl Operator for FusedR2rmlAggregateOperator {
                                 })
                                 .collect();
                             match (&mut accs[i], eval_dec(&ef.expr, &vars)) {
+                                // An operand that is no number as its term → the
+                                // generic pipeline.
+                                _ if past_width => false,
                                 (
                                     Acc::Expr {
                                         sum, scale, count, ..
@@ -3479,6 +3514,7 @@ impl FusedR2rmlAggregateOperator {
                             let deck = match numeric_kind(datatype.as_deref()) {
                                 Some(NumKind::Decimal) => DecKind::Decimal,
                                 Some(NumKind::Integer) => DecKind::Integer,
+                                Some(NumKind::Int) => DecKind::Int,
                                 // floats aren't exact decimals → engine path.
                                 _ => return None,
                             };
@@ -8901,6 +8937,61 @@ mod tests {
         }
     }
 
+    /// A cell that is no number as its term is the generic pipeline's to
+    /// decide: an integer past the 32 bits of `xsd:int`, and a boolean or a
+    /// date under any numeric datatype. Only a null is dropped.
+    #[test]
+    fn a_cell_that_is_no_number_as_its_term_is_left_to_the_generic_pipeline() {
+        let exact = |col: &Column, as_int: bool, row: usize| {
+            let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
+            let folded = accumulate_exact_row(col, as_int, row, &mut sum, &mut scale, &mut count);
+            folded.then_some((sum, count))
+        };
+        let floating = |col: &Column, row: usize| {
+            let (mut sum, mut count) = (0.0f64, 0u64);
+            accumulate_double_row(col, false, row, &mut sum, &mut count).then_some((sum, count))
+        };
+
+        // 2^53 + 1 and the ends of 32 bits.
+        let wide = Column::Int64(vec![
+            Some(9_007_199_254_740_993),
+            Some(i64::from(i32::MAX)),
+            Some(i64::from(i32::MIN)),
+            Some(i64::from(i32::MAX) + 1),
+            None,
+        ]);
+        assert_eq!(exact(&wide, false, 0), Some((9_007_199_254_740_993, 1)));
+        assert_eq!(exact(&wide, true, 0), None);
+        assert_eq!(exact(&wide, true, 1), Some((i128::from(i32::MAX), 1)));
+        assert_eq!(exact(&wide, true, 2), Some((i128::from(i32::MIN), 1)));
+        assert_eq!(exact(&wide, true, 3), None);
+        assert_eq!(exact(&wide, true, 4), Some((0, 0)));
+        assert!(past_width(Some(&wide), DecKind::Int, 0));
+        assert!(!past_width(Some(&wide), DecKind::Int, 1));
+        assert!(!past_width(Some(&wide), DecKind::Int, 4));
+        assert!(!past_width(Some(&wide), DecKind::Integer, 0));
+        // A cell of 32 bits is an `xsd:int` whatever it holds; a decimal or
+        // text is one only by its text, which is not read here.
+        let narrow = Column::Int32(vec![Some(i32::MAX)]);
+        assert_eq!(exact(&narrow, true, 0), Some((i128::from(i32::MAX), 1)));
+        let text = Column::String(vec![Some("7".to_string()), None]);
+        assert_eq!(exact(&text, false, 0), Some((7, 1)));
+        assert_eq!(exact(&text, true, 0), None);
+        assert_eq!(exact(&text, true, 1), Some((0, 0)));
+
+        for col in [
+            Column::Boolean(vec![Some(true), None]),
+            Column::Date(vec![Some(20_148), None]),
+        ] {
+            for as_int in [false, true] {
+                assert_eq!(exact(&col, as_int, 0), None);
+                assert_eq!(exact(&col, as_int, 1), Some((0, 0)));
+            }
+            assert_eq!(floating(&col, 0), None);
+            assert_eq!(floating(&col, 1), Some((0.0, 0)));
+        }
+    }
+
     #[test]
     fn accumulate_double_row_sums_nan_and_infinities() {
         // SUM is op:numeric-add (SPARQL 1.1 §18.5.1.3): a NaN member makes the
@@ -8955,7 +9046,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..4 {
             assert!(accumulate_exact_row(
-                &col, row, &mut sum, &mut scale, &mut count
+                &col, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 3);
@@ -8971,7 +9062,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..3 {
             assert!(accumulate_exact_row(
-                &dbl, row, &mut sum, &mut scale, &mut count
+                &dbl, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 2);
@@ -9037,7 +9128,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..3 {
             assert!(
-                accumulate_exact_row(&dbl, row, &mut sum, &mut scale, &mut count),
+                accumulate_exact_row(&dbl, false, row, &mut sum, &mut scale, &mut count),
                 "a non-dyadic double must fold, not escalate"
             );
         }
@@ -9048,7 +9139,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..2 {
             assert!(accumulate_exact_row(
-                &flt, row, &mut sum, &mut scale, &mut count
+                &flt, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 2);
@@ -9073,7 +9164,7 @@ mod tests {
         ] {
             let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
             assert!(
-                !accumulate_exact_row(&col, 0, &mut sum, &mut scale, &mut count),
+                !accumulate_exact_row(&col, false, 0, &mut sum, &mut scale, &mut count),
                 "an unconvertible cell must escalate, not be omitted"
             );
         }
@@ -9082,7 +9173,7 @@ mod tests {
         let nulls = Column::String(vec![None]);
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         assert!(accumulate_exact_row(
-            &nulls, 0, &mut sum, &mut scale, &mut count
+            &nulls, false, 0, &mut sum, &mut scale, &mut count
         ));
         assert_eq!(count, 0);
     }

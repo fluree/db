@@ -1345,3 +1345,92 @@ async fn a_commit_between_two_queries_is_seen_without_replaying_the_log() {
     assert_eq!(ask(COUNT).await, [16]);
     assert_eq!(ask(NEWEST).await, [200, 201, 202, 203, 300, 301, 302, 303]);
 }
+
+/// A cell that is no number as its mapped term sums as the generic pipeline
+/// sums the term: a boolean or a date under a numeric datatype leaves the
+/// aggregate unbound, where a fold reading the cells alone would answer 0.
+#[tokio::test]
+async fn an_aggregate_of_cells_that_are_no_numbers_is_the_terms() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        <http://example.org/mapping#Typed> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "types" ; f:key ( "id" ) ] ;
+            rr:subjectMap [ rr:template "http://example.org/typed/{id}" ; rr:class ex:Typed ] ;
+            rr:predicateObjectMap [ rr:predicate ex:flagAsDouble ; rr:objectMap [ rr:column "flag" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:flagAsInteger ; rr:objectMap [ rr:column "flag" ; rr:datatype xsd:integer ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:dayAsDouble ; rr:objectMap [ rr:column "day" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:dayAsInteger ; rr:objectMap [ rr:column "day" ; rr:datatype xsd:integer ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:num ; rr:objectMap [ rr:column "num" ; rr:datatype xsd:integer ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("untermed", fixtures().to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree.create_delta_graph_source(config).await.unwrap();
+
+    // The fold does answer where the cells are numbers.
+    let summed = fluree
+        .query_from()
+        .sparql(
+            "PREFIX ex: <http://example.org/> SELECT (COUNT(?v) AS ?n) (SUM(?v) AS ?t) \
+             FROM <untermed:main> WHERE { ?s ex:num ?v }",
+        )
+        .execute_formatted()
+        .await
+        .unwrap();
+    let row = &summed["results"]["bindings"][0];
+    assert!(
+        row["n"]["value"] != "0" && row.get("t").is_some(),
+        "{summed}"
+    );
+
+    for predicate in [
+        "flagAsDouble",
+        "flagAsInteger",
+        "dayAsDouble",
+        "dayAsInteger",
+    ] {
+        let listed = fluree
+            .query_from()
+            .sparql(&format!(
+                "PREFIX ex: <http://example.org/> SELECT ?v FROM <untermed:main> \
+                 WHERE {{ ?s ex:{predicate} ?v }}"
+            ))
+            .execute_formatted()
+            .await
+            .unwrap();
+        assert!(
+            !listed["results"]["bindings"].as_array().unwrap().is_empty(),
+            "{predicate} holds values"
+        );
+        let result = fluree
+            .query_from()
+            .sparql(&format!(
+                "PREFIX ex: <http://example.org/> SELECT (SUM(?v) AS ?t) (AVG(?v) AS ?a) \
+                 FROM <untermed:main> WHERE {{ ?s ex:{predicate} ?v }}"
+            ))
+            .execute_formatted()
+            .await
+            .unwrap();
+        let rows = result["results"]["bindings"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{predicate}: {result}");
+        assert!(
+            rows[0].get("t").is_none() && rows[0].get("a").is_none(),
+            "{predicate}: {result}"
+        );
+        let result = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "untermed:main",
+                "select": ["(sum ?v)", "(avg ?v)"],
+                "where": {"@id": "?s", format!("ex:{predicate}"): "?v"},
+            }))
+            .execute_formatted()
+            .await
+            .unwrap();
+        assert_eq!(result, json!([[null, null]]), "{predicate}");
+    }
+}
