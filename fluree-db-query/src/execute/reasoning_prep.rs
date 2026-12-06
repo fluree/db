@@ -229,22 +229,19 @@ async fn compute_derived_facts_with_cache(
         // graphs the query's default graph merges.
         refuse_non_monotone_rules_under_rewrites(reasoning, &rule_set)?;
         refuse_unreadable_inputs(&rule_set, base_db, inputs).await?;
-        let key = overlay.content_version().map(|overlay_version| {
+        let key = fluree_db_core::ReadState::of(base_db).ok().map(|state| {
             let mut h = DefaultHasher::new();
             "datalog-v3".hash(&mut h);
             budget.config_hash().hash(&mut h);
-            // A defaulted evaluation time is the commit time at `to_t`, which
-            // the key already pins; a requested one is part of the key.
+            // A defaulted evaluation time is the commit time at the state's
+            // `t`; a requested one is part of the key.
             reasoning.evaluation_time.hash(&mut h);
             reasoning.owl2rl.hash(&mut h);
-            g_id.hash(&mut h);
             rules_source_g_id.hash(&mut h);
             rule_set.content_hash().hash(&mut h);
             ReasoningCacheKey {
                 ledger_id: snapshot.ledger_id.as_str().into(),
-                db_epoch: snapshot.t as u64,
-                to_t,
-                overlay_version,
+                state,
                 ontology_epoch: snapshot.schema_epoch().unwrap_or(0),
                 rule_config_hash: h.finish(),
             }
@@ -718,7 +715,6 @@ mod maintenance_tests {
                 budget.config_hash().hash(&mut h);
                 modes.evaluation_time.hash(&mut h);
                 modes.owl2rl.hash(&mut h);
-                db.g_id.hash(&mut h);
                 Option::<GraphId>::None.hash(&mut h);
                 rules.content_hash().hash(&mut h);
                 h.finish()
@@ -731,9 +727,7 @@ mod maintenance_tests {
             };
             let key = ReasoningCacheKey {
                 ledger_id: snapshot.ledger_id.as_str().into(),
-                db_epoch: snapshot.t as u64,
-                to_t: db.t,
-                overlay_version: overlay.content_version().unwrap(),
+                state: fluree_db_core::ReadState::of(db).unwrap(),
                 ontology_epoch: snapshot.schema_epoch().unwrap_or(0),
                 rule_config_hash,
             };
