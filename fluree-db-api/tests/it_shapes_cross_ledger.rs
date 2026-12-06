@@ -1615,3 +1615,249 @@ async fn dropped_schema_model_does_not_block_writes_where_shacl_is_off() {
         .await
         .expect("SHACL is off: the data write never resolves the dropped ontology model");
 }
+
+/// Model ledger M holding `shapes` (Turtle statements, placed in the shapes
+/// graph) and data ledger D whose `f:shapesSource` points at it. `m:` is a
+/// namespace only M uses. Returns D's post-config `LedgerState`.
+async fn seed_model_namespace_shapes(
+    fluree: &fluree_db_api::Fluree,
+    model_id: &str,
+    data_id: &str,
+    shapes: &str,
+    extra_shacl_config: &str,
+) -> fluree_db_api::LedgerState {
+    let shapes_graph_iri = "http://example.org/governance/shapes";
+    fluree
+        .stage_owned(genesis_ledger(fluree, model_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix sh:   <http://www.w3.org/ns/shacl#> .
+            @prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+            @prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+            @prefix ex:   <http://example.org/ns/> .
+            @prefix m:    <http://model.example/shapes/> .
+
+            GRAPH <{shapes_graph_iri}> {{
+                {shapes}
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed M shapes");
+    seed_shapes_source_config(fluree, data_id, model_id, extra_shacl_config).await
+}
+
+fn model_namespace_doc(body: serde_json::Value) -> serde_json::Value {
+    let mut doc = json!({
+        "@context": {
+            "ex": "http://example.org/ns/",
+            "m": "http://model.example/shapes/"
+        },
+        "@type": "ex:Person"
+    });
+    doc.as_object_mut()
+        .expect("object")
+        .extend(body.as_object().expect("object").clone());
+    doc
+}
+
+/// Shapes whose own IRIs, or whose constraint terms, sit in the model
+/// ledger's namespace.
+#[tokio::test]
+async fn cross_ledger_shapes_with_model_namespace_terms() {
+    // (label, M's shapes, a Person the shapes refuse, a Person they accept)
+    let cases = [
+        (
+            "node shape IRI",
+            r"m:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_name .
+              ex:pshape_name sh:path ex:name ; sh:minCount 1 .",
+            json!({"@id": "ex:alice"}),
+            json!({"@id": "ex:bob", "ex:name": "Bob"}),
+        ),
+        (
+            "property shape IRI",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:property m:pshape_name .
+              m:pshape_name sh:path ex:name ; sh:minCount 1 .",
+            json!({"@id": "ex:alice"}),
+            json!({"@id": "ex:bob", "ex:name": "Bob"}),
+        ),
+        (
+            "urn shape IRIs",
+            r"<urn:shape:Person> sh:targetClass ex:Person ; sh:property <urn:shape:Person-name> .
+              <urn:shape:Person-name> sh:path ex:name ; sh:minCount 1 .",
+            json!({"@id": "ex:alice"}),
+            json!({"@id": "ex:bob", "ex:name": "Bob"}),
+        ),
+        (
+            "sh:node shape IRI",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:node m:NamedShape .
+              m:NamedShape sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+            json!({"@id": "ex:alice"}),
+            json!({"@id": "ex:bob", "ex:name": "Bob"}),
+        ),
+        (
+            "sh:path property",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_name .
+              ex:pshape_name sh:path m:name ; sh:minCount 1 .",
+            json!({"@id": "ex:alice"}),
+            json!({"@id": "ex:bob", "m:name": "Bob"}),
+        ),
+        (
+            "sh:hasValue IRI",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_state .
+              ex:pshape_state sh:path ex:state ; sh:hasValue m:Active .",
+            json!({"@id": "ex:alice", "ex:state": {"@id": "ex:Other"}}),
+            json!({"@id": "ex:bob", "ex:state": {"@id": "m:Active"}}),
+        ),
+        (
+            "sh:in IRIs",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_state .
+              ex:pshape_state sh:path ex:state ; sh:in ( m:Active m:Closed ) .",
+            json!({"@id": "ex:alice", "ex:state": {"@id": "ex:Other"}}),
+            json!({"@id": "ex:bob", "ex:state": {"@id": "m:Active"}}),
+        ),
+        (
+            "sh:class IRI",
+            r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_state .
+              ex:pshape_state sh:path ex:state ; sh:class m:State .",
+            json!({"@id": "ex:alice", "ex:state": {"@id": "ex:Other"}}),
+            json!({"@id": "ex:bob", "ex:state": {"@id": "ex:Open", "@type": "m:State"}}),
+        ),
+    ];
+
+    // Every case runs, so one failure does not hide the others.
+    let mut failures = Vec::new();
+    for (i, (label, shapes, refused, accepted)) in cases.into_iter().enumerate() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let data_id = format!("test/cross-ledger-shapes/model-ns-data-{i}:main");
+        let data = seed_model_namespace_shapes(
+            &fluree,
+            &format!("test/cross-ledger-shapes/model-ns-model-{i}:main"),
+            &data_id,
+            shapes,
+            "",
+        )
+        .await;
+
+        match fluree.insert(data, &model_namespace_doc(refused)).await {
+            Err(fluree_db_api::ApiError::Transact(
+                fluree_db_transact::TransactError::ShaclViolation(_),
+            )) => {}
+            Err(e) => failures.push(format!("{label}: expected a ShaclViolation, got: {e:?}")),
+            Ok(_) => failures.push(format!("{label}: the refused Person committed")),
+        }
+
+        if let Err(e) = fluree
+            .graph(&data_id)
+            .transact()
+            .insert(&model_namespace_doc(accepted))
+            .commit()
+            .await
+        {
+            failures.push(format!("{label}: the accepted Person was refused: {e:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `validate_ledger` reads the same shapes as the transaction path, and its
+/// results name the model ledger's shape IRIs.
+#[tokio::test]
+async fn validate_ledger_names_model_namespace_shapes() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "test/cross-ledger-shapes/model-ns-validate-data:main";
+    let data = seed_model_namespace_shapes(
+        &fluree,
+        "test/cross-ledger-shapes/model-ns-validate-model:main",
+        data_id,
+        r"m:PersonShape sh:targetClass ex:Person ; sh:property m:pshape_name .
+          m:pshape_name sh:path ex:name ; sh:minCount 1 .",
+        "<urn:cfg:shacl> f:validationMode f:ValidationWarn .",
+    )
+    .await;
+
+    fluree
+        .insert(data, &model_namespace_doc(json!({"@id": "ex:alice"})))
+        .await
+        .expect("warn mode must admit the violating write");
+
+    let report = fluree
+        .validate_ledger(
+            data_id,
+            &fluree_db_api::validate::ValidateOptions::default(),
+        )
+        .await
+        .expect("validate_ledger must resolve the cross-ledger shapes source");
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| r.constraint_component.contains("MinCount")),
+        "expected a MinCount violation, got: {:?}",
+        report.results
+    );
+    assert!(
+        report.results.iter().any(|r| {
+            r.source_shape == "http://model.example/shapes/PersonShape"
+                && r.source_constraint.as_deref() == Some("http://model.example/shapes/pshape_name")
+        }),
+        "the result names the model's shape IRIs, got: {:?}",
+        report.results
+    );
+}
+
+/// Shapes are compiled again when the data ledger registers a namespace: the
+/// property a shape names is then the one the data carries.
+#[tokio::test]
+async fn compiled_shapes_follow_the_data_ledgers_namespace_table() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "test/cross-ledger-shapes/model-ns-late-data:main";
+    let data = seed_model_namespace_shapes(
+        &fluree,
+        "test/cross-ledger-shapes/model-ns-late-model:main",
+        data_id,
+        r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_name .
+          ex:pshape_name sh:path m:name ; sh:minCount 1 .",
+        "",
+    )
+    .await;
+    let insert = |doc: serde_json::Value| {
+        let fluree = &fluree;
+        async move {
+            fluree
+                .graph(data_id)
+                .transact()
+                .insert(&model_namespace_doc(doc))
+                .commit()
+                .await
+        }
+    };
+
+    // Registers `ex:`, so the next transaction adds no namespace and its
+    // compile is the one kept for reuse.
+    fluree
+        .insert(
+            data,
+            &json!({"@id": "http://example.org/ns/thing", "http://example.org/ns/label": "x"}),
+        )
+        .await
+        .expect("seed the ex: namespace");
+    let err = insert(json!({"@id": "ex:alice"}))
+        .await
+        .expect_err("a Person without m:name is refused before D uses m:");
+    assert_shacl_violation(err, "before D uses m:");
+
+    // Registers `m:`.
+    insert(json!({"@id": "ex:bob", "m:name": "Bob"}))
+        .await
+        .expect("the first m:name commits");
+
+    insert(json!({"@id": "ex:carol", "m:name": "Carol"}))
+        .await
+        .expect("m:name satisfies the shape once D uses m:");
+    let err = insert(json!({"@id": "ex:dave"}))
+        .await
+        .expect_err("a Person without m:name is still refused");
+    assert_shacl_violation(err, "after D uses m:");
+}
