@@ -244,7 +244,10 @@ impl SequentialStager {
     /// `stage` receives the virtual state and the request's governance, which
     /// it must stage under (the staging entry points take it as `request`),
     /// and returns its [`StageResult`]. A stage that fails, or whose future is
-    /// dropped, leaves the stager as it was.
+    /// dropped, before `stage` returns leaves the stager as it was. One that
+    /// fails or is dropped after it, applying the result (a read of the
+    /// index's dictionaries can fail there), leaves it with no state
+    /// ([`Self::has_state`] is false), to be staged again from the base.
     pub(crate) async fn stage_with<F, Fut>(&mut self, advance: bool, stage: F) -> Result<usize>
     where
         F: FnOnce(LedgerState, RequestGovernance) -> Fut,

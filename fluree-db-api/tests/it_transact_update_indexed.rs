@@ -991,3 +991,103 @@ async fn a_multi_op_update_ends_where_its_last_op_leaves_a_datetime_held_in_nove
 async fn a_multi_op_update_ends_where_its_last_op_leaves_an_indexed_datetime() {
     multi_op_last_op_matrix(Base::Indexed, Kind::DateTime).await;
 }
+
+/// Moves every `dicts` directory under `root` aside to `dicts.away`, or
+/// back when `back` is set, and returns how many it moved.
+fn move_dict_dirs(root: &std::path::Path, back: bool) -> usize {
+    let (from, to) = if back {
+        ("dicts.away", "dicts")
+    } else {
+        ("dicts", "dicts.away")
+    };
+    let mut moved = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(from) {
+                std::fs::rename(&path, path.with_file_name(to)).expect("move dicts");
+                moved += 1;
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    moved
+}
+
+/// An operation whose staging fails reading the index's dictionaries is not
+/// committed, and the transaction stages and reads on after it.
+#[tokio::test]
+async fn a_transaction_stage_that_fails_reading_the_index_leaves_it_whole() {
+    use fluree_db_api::{CommitOpts, TransactionOptions, TxnOperation};
+    use serde_json::json;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let ledger_id = "it/txn-torn:main";
+    let fluree = indexed_strings(&tmp, ledger_id).await;
+
+    let context = json!({ "ex": "http://example.org/ns/" });
+    let mut txn = fluree
+        .begin_transaction(ledger_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+
+    assert!(
+        move_dict_dirs(tmp.path(), false) > 0,
+        "the index has dictionaries"
+    );
+    let failed = txn
+        .stage(TxnOperation::Insert(json!({
+            "@context": context,
+            "@id": "ex:b",
+            "ex:label": "x"
+        })))
+        .await;
+    move_dict_dirs(tmp.path(), true);
+    assert!(
+        failed.is_err(),
+        "the dictionaries were unreadable: {failed:?}"
+    );
+
+    txn.stage(TxnOperation::Insert(json!({
+        "@context": context,
+        "@id": "ex:c",
+        "ex:plain": true
+    })))
+    .await
+    .expect("a stage after the failed one");
+    txn.db().await.expect("the staged view");
+    txn.commit(CommitOpts::default()).await.expect("commit");
+
+    assert_eq!(
+        marked_subjects(&fluree, ledger_id).await,
+        vec![
+            ("plain", vec!["http://example.org/ns/c".to_string()]),
+            ("tagged", vec![]),
+            ("filtered", vec![]),
+        ],
+        "the failed operation's ex:b is not committed"
+    );
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let labelled = query_sparql(
+        &fluree,
+        &ledger,
+        "PREFIX ex: <http://example.org/ns/> SELECT ?s WHERE { ?s ex:label \"x\" }",
+    )
+    .await
+    .expect("query")
+    .to_sparql_json(&ledger.snapshot)
+    .expect("sparql json");
+    assert_eq!(
+        labelled["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .len(),
+        1,
+        "only the indexed ex:a holds the label"
+    );
+}

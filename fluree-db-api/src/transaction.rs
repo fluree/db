@@ -321,7 +321,14 @@ impl Transaction {
 
     async fn push(&mut self, staged: Staged) -> Result<Option<CypherReturn>> {
         self.settle().await?;
-        let pending = stage_one(&self.fluree, &mut self.stager, &staged, &self.context).await?;
+        // A stage can fail after the stager let go of its state (a dictionary
+        // read of the index failing as it registers the operation's terms),
+        // or be dropped there. Either leaves the recorded operations to be
+        // staged again; a failure before that leaves the stager as it was.
+        self.stale = true;
+        let pending = stage_one(&self.fluree, &mut self.stager, &staged, &self.context).await;
+        self.stale = !self.stager.has_state();
+        let pending = pending?;
         let rows = match pending {
             None => None,
             Some(PendingReturn::Rows(table)) => Some(table),
