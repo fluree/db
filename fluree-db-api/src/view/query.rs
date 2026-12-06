@@ -1174,8 +1174,7 @@ impl Fluree {
         format_config: Option<crate::format::FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         let input = q.into();
 
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
@@ -1335,15 +1334,19 @@ impl Fluree {
 
         // Format with tracking (boxed — the hydration crawl can itself recurse;
         // see the note above and fluree/db#1408).
-        let result_json =
-            Box::pin(query_result.format_async_for_view_tracked(db, &format_config, &tracker))
-                .await
-                .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
-
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
+        let result = Box::pin(query_result.render_for_view_tracked(
+            db,
+            &format_config,
+            &tracker,
+            options.render,
+            options.byte_limit(),
         ))
+        .await;
+
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     pub(crate) async fn query_tracked_with_r2rml_options(
@@ -1354,8 +1357,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: crate::R2rmlProviders<'_>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         let input = q.into();
 
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
@@ -1486,15 +1488,20 @@ impl Fluree {
             format_config = crate::format::FormatterConfig::jsonld();
         }
 
-        let result_json = query_result
-            .format_async_for_view_tracked(db, &format_config, &tracker)
-            .await
-            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let result = query_result
+            .render_for_view_tracked(
+                db,
+                &format_config,
+                &tracker,
+                options.render,
+                options.byte_limit(),
+            )
+            .await;
 
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
-        ))
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     /// The dataset a SPARQL query's `FROM` / `FROM NAMED` clauses name within

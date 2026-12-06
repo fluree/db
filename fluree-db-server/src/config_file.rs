@@ -63,6 +63,8 @@ pub struct ServerFileConfig {
     pub body_limit: Option<usize>,
     pub query_timeout_ms: Option<u64>,
     pub query_min_t_timeout_ms: Option<u64>,
+    pub max_response_bytes: Option<usize>,
+    pub multi_query_max_response_bytes: Option<usize>,
     pub graphql_max_depth: Option<usize>,
     pub graphql_max_complexity: Option<usize>,
     pub cache_max_mb: Option<usize>,
@@ -448,6 +450,8 @@ pub const CONFIG_FILE_ARG_IDS: &[&str] = &[
     "body_limit",
     "query_timeout_ms",
     "query_min_t_timeout_ms",
+    "max_response_bytes",
+    "multi_query_max_response_bytes",
     "graphql_max_depth",
     "graphql_max_complexity",
     "query_refresh_enabled",
@@ -581,6 +585,16 @@ pub fn apply_to_server_config(
     if is_default("query_min_t_timeout_ms") {
         if let Some(v) = file.query_min_t_timeout_ms {
             config.query_min_t_timeout_ms = v;
+        }
+    }
+    if is_default("max_response_bytes") {
+        if let Some(v) = file.max_response_bytes {
+            config.max_response_bytes = Some(v);
+        }
+    }
+    if is_default("multi_query_max_response_bytes") {
+        if let Some(v) = file.multi_query_max_response_bytes {
+            config.multi_query_max_response_bytes = v;
         }
     }
     if is_default("graphql_max_depth") {

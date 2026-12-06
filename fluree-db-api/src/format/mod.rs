@@ -40,6 +40,7 @@
 //! ```
 
 mod agent_json;
+mod answer;
 pub mod config;
 mod construct;
 mod cypher;
@@ -145,6 +146,8 @@ pub(crate) fn triple_term_node(
 pub(crate) use fluree_db_query::var_registry::is_internal_var_name;
 mod xml_escape;
 
+pub use answer::JsonParts;
+pub(crate) use answer::{tree_text, ByteLimit, PartsWriter, Render, Rendered};
 pub use config::{AgentJsonContext, FormatterConfig, OutputFormat, QueryOutput};
 pub use iri::{IriCompactor, NodeRef};
 pub use service_description::sparql_service_description;
@@ -292,6 +295,19 @@ pub enum FormatError {
     /// and answer 400 to something a retry can fix.
     #[error("Residency fetch failed: {0}")]
     ResidencyFetch(String),
+
+    /// The answer passed the response size limit (see
+    /// [`QueryExecutionOptions::with_max_response_bytes`](crate::QueryExecutionOptions::with_max_response_bytes))
+    /// while it was being written, and was dropped unfinished.
+    #[error(
+        "the query answer passed the response size limit of {limit} bytes while it was being \
+         written; page through it with LIMIT and OFFSET, or read it from the streaming query \
+         endpoint, which this limit does not apply to"
+    )]
+    ResponseTooLarge {
+        /// The limit, in bytes.
+        limit: usize,
+    },
 }
 
 /// Result type for formatting operations
@@ -444,18 +460,20 @@ fn json_stream_eligible(result: &QueryResult, config: &FormatterConfig) -> bool 
 
 /// Dispatch a stream-eligible result to the matching streaming JSON serializer.
 /// Each `format_string` is parity-tested to be byte-identical to
-/// `serde_json::to_string(&<dom format>(...))`.
+/// `serde_json::to_string(&<dom format>(...))`. Each stops as soon as its text
+/// passes `limit`.
 fn stream_json(
     result: &QueryResult,
     compactor: &IriCompactor,
     config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     let _units = fluree_db_binary_index::UnitMemoScope::enter();
     match config.format {
-        OutputFormat::JsonLd => jsonld::format_string(result, compactor, config),
-        OutputFormat::SparqlJson => sparql::format_string(result, compactor, config),
-        OutputFormat::TypedJson => typed::format_string(result, compactor, config),
-        OutputFormat::AgentJson => agent_json::format_string(result, compactor, config),
+        OutputFormat::JsonLd => jsonld::format_string(result, compactor, config, limit),
+        OutputFormat::SparqlJson => sparql::format_string(result, compactor, config, limit),
+        OutputFormat::TypedJson => typed::format_string(result, compactor, config, limit),
+        OutputFormat::AgentJson => agent_json::format_string(result, compactor, config, limit),
         _ => unreachable!("stream_json only called for JSON formats (see json_stream_eligible)"),
     }
 }
@@ -472,25 +490,15 @@ pub fn format_results_string(
     snapshot: &LedgerSnapshot,
     config: &FormatterConfig,
 ) -> Result<String> {
-    // Delimited-text fast-path: skip JSON DOM and JSON serialization entirely
-    match config.format {
-        OutputFormat::Tsv | OutputFormat::Csv => {
-            return delimited::format_string_for(result, snapshot, config)
-        }
-        OutputFormat::SparqlXml => {
-            let compactor = IriCompactor::new(snapshot.shared_namespaces(), context)
-                .with_absolute_iris(config.absolute_iris);
-            return sparql_xml::format(result, &compactor, config);
-        }
-        OutputFormat::RdfXml
-        | OutputFormat::Turtle
-        | OutputFormat::NTriples
-        | OutputFormat::TriG
-        | OutputFormat::NQuads => {
-            let compactor = IriCompactor::new(snapshot.shared_namespaces(), context);
-            return graph_text::format(result, &compactor, config);
-        }
-        _ => {}
+    // The state the query read, as `format_results` reads it.
+    let snapshot = result
+        .read_view
+        .as_ref()
+        .map_or(snapshot, |v| v.snapshot.as_ref());
+    // Delimited, XML and graph text: no JSON DOM, no JSON serialization.
+    if let Some(text) = format_text_without_tree(result, context, snapshot, config, ByteLimit::NONE)
+    {
+        return text;
     }
 
     // Stream JSON straight to a String for the common SELECT case, skipping the
@@ -498,7 +506,7 @@ pub fn format_results_string(
     if json_stream_eligible(result, config) {
         let compactor = IriCompactor::new(snapshot.shared_namespaces(), context)
             .with_absolute_iris(config.absolute_iris);
-        return stream_json(result, &compactor, config);
+        return stream_json(result, &compactor, config, ByteLimit::NONE);
     }
 
     let value = format_results(result, context, snapshot, config)?;
@@ -844,39 +852,60 @@ pub async fn format_results_string_async(
     config: &FormatterConfig,
     policy: Option<&fluree_db_policy::PolicyContext>,
 ) -> Result<String> {
-    // Delimited-text fast-path: skip JSON DOM and JSON serialization entirely
+    format_results_text_async(result, context, db, config, policy, ByteLimit::NONE).await
+}
+
+/// [`format_results_string_async`], stopping as soon as the text passes
+/// `limit`.
+pub(crate) async fn format_results_text_async(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+    policy: Option<&fluree_db_policy::PolicyContext>,
+    limit: ByteLimit,
+) -> Result<String> {
+    render_async(
+        result,
+        context,
+        db,
+        config,
+        policy,
+        None,
+        Render::Text,
+        limit,
+    )
+    .await?
+    .into_text(limit)
+}
+
+/// The text of a format no tree is built for (TSV, CSV, SPARQL Results XML
+/// and the graph text formats), from `snapshot`; `None` for a JSON format.
+fn format_text_without_tree(
+    result: &QueryResult,
+    context: &ParsedContext,
+    snapshot: &LedgerSnapshot,
+    config: &FormatterConfig,
+    limit: ByteLimit,
+) -> Option<Result<String>> {
     match config.format {
-        OutputFormat::Tsv | OutputFormat::Csv => {
-            return delimited::format_string_for(result, db.snapshot, config)
-        }
+        OutputFormat::Tsv | OutputFormat::Csv => Some(delimited::format_string_capped(
+            result, snapshot, config, limit,
+        )),
         OutputFormat::SparqlXml => {
-            let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context);
-            return sparql_xml::format(result, &compactor, config);
+            let compactor = IriCompactor::new(snapshot.shared_namespaces(), context)
+                .with_absolute_iris(config.absolute_iris);
+            Some(sparql_xml::format(result, &compactor, config, limit))
         }
         OutputFormat::RdfXml
         | OutputFormat::Turtle
         | OutputFormat::NTriples
         | OutputFormat::TriG
         | OutputFormat::NQuads => {
-            let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context);
-            return graph_text::format(result, &compactor, config);
+            let compactor = IriCompactor::new(snapshot.shared_namespaces(), context);
+            Some(graph_text::format(result, &compactor, config, limit))
         }
-        _ => {}
-    }
-
-    // Stream JSON straight to a String for the common SELECT case (mirrors the
-    // compactor that `format_results_async` would build internally).
-    if json_stream_eligible(result, config) {
-        let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context);
-        return stream_json(result, &compactor, config);
-    }
-
-    let value = format_results_async(result, context, db, config, policy, None).await?;
-
-    if config.pretty {
-        Ok(serde_json::to_string_pretty(&value)?)
-    } else {
-        Ok(serde_json::to_string(&value)?)
+        _ => None,
     }
 }
 
@@ -892,44 +921,141 @@ pub async fn format_results_string_async_dataset(
     config: &FormatterConfig,
     tracker: Option<&Tracker>,
 ) -> Result<String> {
-    let primary = dataset.primary().ok_or_else(|| {
-        FormatError::InvalidBinding("dataset has no graphs for formatting".to_string())
-    })?;
-    let primary_db = primary.as_graph_db_ref();
-    match config.format {
-        OutputFormat::Tsv | OutputFormat::Csv => {
-            return delimited::format_string_for(result, primary_db.snapshot, config)
-        }
-        OutputFormat::SparqlXml => {
-            let compactor = IriCompactor::new(primary_db.snapshot.shared_namespaces(), context);
-            return sparql_xml::format(result, &compactor, config);
-        }
-        OutputFormat::RdfXml
-        | OutputFormat::Turtle
-        | OutputFormat::NTriples
-        | OutputFormat::TriG
-        | OutputFormat::NQuads => {
-            let compactor = IriCompactor::new(primary_db.snapshot.shared_namespaces(), context);
-            return graph_text::format(result, &compactor, config);
-        }
-        _ => {}
-    }
+    render_async_dataset(
+        result,
+        context,
+        dataset,
+        config,
+        tracker,
+        Render::Text,
+        ByteLimit::NONE,
+    )
+    .await?
+    .into_text(ByteLimit::NONE)
+}
 
-    // Non-hydration JSON formats against the primary view, exactly as the DOM
-    // dataset path does — so the streaming compactor matches. Hydration is not
-    // stream-eligible and continues through the dataset-aware DOM path below.
-    if json_stream_eligible(result, config) {
-        let compactor = IriCompactor::new(primary_db.snapshot.shared_namespaces(), context);
-        return stream_json(result, &compactor, config);
+/// The text [`stream_json`] writes for `result`, when it is the text
+/// `serde_json` writes for [`format_results_async`]'s value: a stream-eligible
+/// result, rendered from the state that path renders from (the result's read
+/// view, when it carries one) through the compactor it builds. `None` for
+/// every other result, and on a residency-backed target, where only the tree
+/// path retries a formatting miss.
+fn stream_json_as_dom_text(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+    limit: ByteLimit,
+) -> Option<Result<String>> {
+    if !json_stream_eligible(result, config) {
+        return None;
     }
+    let db = result
+        .read_view
+        .as_ref()
+        .map_or(db, crate::view::ReadView::as_graph_db_ref);
+    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+    if crate::residency::content_store(db.snapshot).is_some() {
+        return None;
+    }
+    let compactor = IriCompactor::new(db.snapshot.shared_namespaces(), context)
+        .with_absolute_iris(config.absolute_iris);
+    Some(stream_json(result, &compactor, config, limit))
+}
 
+/// `result` formatted against one view, in the form `render` asks for.
+///
+/// Every form is written from what [`format_results_async`] renders from: the
+/// state the query read (its read view, when it carries one), through a
+/// compactor that honours `config.absolute_iris`.
+///
+/// [`Render::Json`] writes the compact text `serde_json` writes for
+/// [`format_results_async`]'s value, whatever `config.pretty` says: a result
+/// the string formatter writes byte-identically (a non-pretty SELECT in a
+/// JSON format; see [`json_stream_eligible`]) is written without building the
+/// value, so an answer is never held as a `serde_json::Value` tree beside its
+/// text. Both text forms stop as soon as the text passes `limit`; a tree has
+/// no bytes to measure, so [`Render::Tree`] ignores it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_async(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+    policy: Option<&fluree_db_policy::PolicyContext>,
+    tracker: Option<&Tracker>,
+    render: Render,
+    limit: ByteLimit,
+) -> Result<Rendered> {
+    if let Some(text) = text_without_tree(result, context, db, config, render, limit) {
+        return text.map(Rendered::Text);
+    }
+    let value = format_results_async(result, context, db, config, policy, tracker).await?;
+    render_tree(value, config, render, limit)
+}
+
+/// [`render_async`] against a multi-ledger dataset (see
+/// [`format_results_async_dataset`]). Text written without a tree has no
+/// hydration, and is dict-independent for cross-ledger IRIs (carried as
+/// `IriMatch.iri`), so it is written against the primary view, as the tree
+/// path writes it.
+pub(crate) async fn render_async_dataset(
+    result: &QueryResult,
+    context: &ParsedContext,
+    dataset: &crate::view::DataSetDb,
+    config: &FormatterConfig,
+    tracker: Option<&Tracker>,
+    render: Render,
+    limit: ByteLimit,
+) -> Result<Rendered> {
+    if let Some(primary) = dataset.primary() {
+        let db = primary.as_graph_db_ref();
+        if let Some(text) = text_without_tree(result, context, db, config, render, limit) {
+            return text.map(Rendered::Text);
+        }
+    }
     let value = format_results_async_dataset(result, context, dataset, config, tracker).await?;
+    render_tree(value, config, render, limit)
+}
 
-    if config.pretty {
-        Ok(serde_json::to_string_pretty(&value)?)
-    } else {
-        Ok(serde_json::to_string(&value)?)
+/// `result`'s text, when `render` asks for text a writer produces without
+/// building the value; `None` when the value is needed.
+fn text_without_tree(
+    result: &QueryResult,
+    context: &ParsedContext,
+    db: GraphDbRef<'_>,
+    config: &FormatterConfig,
+    render: Render,
+    limit: ByteLimit,
+) -> Option<Result<String>> {
+    if render == Render::Tree {
+        return None;
     }
+    if render == Render::Text {
+        let read = result
+            .read_view
+            .as_ref()
+            .map_or(db, crate::view::ReadView::as_graph_db_ref);
+        if let Some(text) = format_text_without_tree(result, context, read.snapshot, config, limit)
+        {
+            return Some(text);
+        }
+    }
+    stream_json_as_dom_text(result, context, db, config, limit)
+}
+
+/// `value` in the form `render` asks for.
+fn render_tree(
+    value: JsonValue,
+    config: &FormatterConfig,
+    render: Render,
+    limit: ByteLimit,
+) -> Result<Rendered> {
+    Ok(match render {
+        Render::Tree => Rendered::Tree(value),
+        Render::Json => Rendered::Text(tree_text(&value, false, limit)?),
+        Render::Text => Rendered::Text(tree_text(&value, config.pretty, limit)?),
+    })
 }
 
 #[cfg(test)]
@@ -1142,11 +1268,119 @@ mod tests {
         }
     }
 
+    /// A result whose last row no formatter can write: an encoded subject with
+    /// no index to decode it from.
+    fn result_with_a_poisoned_tail(shape: &str, rows: usize) -> QueryResult {
+        let mut result = bench_result(shape, rows);
+        let vars: Vec<_> = result.output.projected_vars_or_empty().to_vec();
+        let poison = vars
+            .iter()
+            .map(|_| {
+                vec![Binding::EncodedSid {
+                    s_id: 7,
+                    t: None,
+                    op: None,
+                }]
+            })
+            .collect();
+        result
+            .batches
+            .push(Batch::new(Arc::from(vars.into_boxed_slice()), poison).unwrap());
+        result
+    }
+
+    /// Every writer stops as soon as its text passes the limit, rather than
+    /// measuring a finished answer: with a limit its first batch passes, it
+    /// reports the limit without reaching the row it cannot write.
+    #[test]
+    fn writers_stop_as_soon_as_the_limit_is_passed() {
+        let result = result_with_a_poisoned_tail("strings", 500);
+        let compactor = bench_compactor();
+        let too_large = |r: Result<String>, what: &str| {
+            assert!(
+                matches!(r, Err(FormatError::ResponseTooLarge { limit: 1_000 })),
+                "{what}: {:?}",
+                r.map(|t| t.len())
+            );
+        };
+        let poisoned = |r: Result<String>, what: &str| {
+            let err = r.expect_err(what);
+            assert!(
+                !matches!(err, FormatError::ResponseTooLarge { .. }),
+                "{what}: reached the last row, got {err}"
+            );
+        };
+        let limit = ByteLimit::new(Some(1_000));
+        let none = ByteLimit::NONE;
+
+        let cfg = FormatterConfig::sparql_json();
+        too_large(
+            sparql::format_string(&result, &compactor, &cfg, limit),
+            "sparql_json",
+        );
+        poisoned(
+            sparql::format_string(&result, &compactor, &cfg, none),
+            "sparql_json",
+        );
+        let cfg = FormatterConfig::jsonld();
+        too_large(
+            jsonld::format_string(&result, &compactor, &cfg, limit),
+            "jsonld",
+        );
+        poisoned(
+            jsonld::format_string(&result, &compactor, &cfg, none),
+            "jsonld",
+        );
+        let cfg = FormatterConfig::typed_json();
+        too_large(
+            typed::format_string(&result, &compactor, &cfg, limit),
+            "typed_json",
+        );
+        poisoned(
+            typed::format_string(&result, &compactor, &cfg, none),
+            "typed_json",
+        );
+        let cfg = FormatterConfig::agent_json();
+        too_large(
+            agent_json::format_string(&result, &compactor, &cfg, limit),
+            "agent_json",
+        );
+        poisoned(
+            agent_json::format_string(&result, &compactor, &cfg, none),
+            "agent_json",
+        );
+        let cfg = FormatterConfig::sparql_xml();
+        too_large(
+            sparql_xml::format(&result, &compactor, &cfg, limit),
+            "sparql_xml",
+        );
+        poisoned(
+            sparql_xml::format(&result, &compactor, &cfg, none),
+            "sparql_xml",
+        );
+        // The delimited writer decodes IRIs from the snapshot, which here holds
+        // none of the namespaces the strings shape names.
+        let result = result_with_a_poisoned_tail("numbers", 500);
+        let snapshot = LedgerSnapshot::genesis("it/limit:main");
+        for cfg in [FormatterConfig::tsv(), FormatterConfig::csv()] {
+            let what = format!("{:?}", cfg.format);
+            too_large(
+                delimited::format_string_capped(&result, &snapshot, &cfg, limit),
+                &what,
+            );
+            poisoned(
+                delimited::format_string_capped(&result, &snapshot, &cfg, none),
+                &what,
+            );
+        }
+    }
+
     #[test]
     #[ignore = "perf benchmark; run with --release --ignored --nocapture"]
     fn bench_stream_vs_dom() {
         type DomFn = fn(&QueryResult, &IriCompactor, &FormatterConfig) -> Result<JsonValue>;
-        type StreamFn = fn(&QueryResult, &IriCompactor, &FormatterConfig) -> Result<String>;
+        type StreamFn =
+            fn(&QueryResult, &IriCompactor, &FormatterConfig, ByteLimit) -> Result<String>;
 
         const ROWS: usize = 10_000;
         const ITERS: usize = 100;
@@ -1194,7 +1428,7 @@ mod tests {
                 // Correctness at scale: streaming must equal DOM-then-serialize.
                 let dom_once =
                     serde_json::to_string(&dom(&result, &compactor, cfg).unwrap()).unwrap();
-                let stream_once = stream(&result, &compactor, cfg).unwrap();
+                let stream_once = stream(&result, &compactor, cfg, ByteLimit::NONE).unwrap();
                 assert_eq!(
                     dom_once, stream_once,
                     "parity mismatch at {ROWS} rows: shape={shape} format={name}"
@@ -1206,7 +1440,7 @@ mod tests {
                     black_box(
                         serde_json::to_string(&dom(&result, &compactor, cfg).unwrap()).unwrap(),
                     );
-                    black_box(stream(&result, &compactor, cfg).unwrap());
+                    black_box(stream(&result, &compactor, cfg, ByteLimit::NONE).unwrap());
                 }
 
                 let t0 = Instant::now();
@@ -1218,7 +1452,11 @@ mod tests {
 
                 let t1 = Instant::now();
                 for _ in 0..ITERS {
-                    black_box(stream(&result, &compactor, cfg).unwrap().len());
+                    black_box(
+                        stream(&result, &compactor, cfg, ByteLimit::NONE)
+                            .unwrap()
+                            .len(),
+                    );
                 }
                 let stream_elapsed = t1.elapsed();
 

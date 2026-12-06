@@ -1,45 +1,189 @@
 //! Multi-query envelope response assembly.
 //!
-//! Turns the dispatcher's `Vec<AliasOutcome>` into a wire-shape
-//! [`MultiQueryResponse`], measuring serialized byte size as each result
-//! is added so an oversized response surfaces as an envelope-level error
-//! rather than blowing memory.
-//!
-//! Sizing is incremental and approximate: each per-alias successful
-//! result is serialized once with `serde_json::to_vec`, its byte length
-//! is added to a running total alongside a small fudge for envelope
-//! overhead, and the assembler aborts with
-//! [`ResponseAssemblyError::ResponseSizeExceeded`] once the running
-//! total crosses [`MultiQueryBounds::max_response_size_bytes`].
+//! Turns the dispatcher's `Vec<AliasOutcome>` into the envelope response.
+//! Each successful sub-query's result arrives as the JSON text its formatter
+//! wrote (held to the per-sub-query limit as it was written), so assembly
+//! never serializes a result again: [`AssembledEnvelope::into_parts`] writes
+//! the envelope around the results, keeping each as a piece of its own, and
+//! stops with [`ResponseAssemblyError::ResponseSizeExceeded`] as soon as the
+//! bytes written pass the envelope's limit
+//! ([`MultiQueryBounds::max_response_size_bytes`](crate::query::multi::MultiQueryBounds::max_response_size_bytes)).
+//! [`AssembledEnvelope::into_response`] measures the same bytes and parses
+//! each result into the value [`MultiQueryResponse`] carries.
 
 use indexmap::IndexMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use super::dispatch::{AliasOutcome, AliasOutcomeKind};
 use super::snapshot::EnvelopeSnapshot;
-use crate::query::multi::{
-    MultiQueryBounds, MultiQueryMeta, MultiQueryResponse, MultiQueryStatus, SnapshotInfo,
-};
+use crate::format::{ByteLimit, JsonParts, PartsWriter};
+use crate::query::multi::{MultiQueryMeta, MultiQueryResponse, MultiQueryStatus, SnapshotInfo};
 use crate::TrackingTally;
 
-/// Envelope-level failure during response assembly. Maps to a 5xx HTTP
-/// response when used by the server handler; per-alias failures stay
-/// inside [`MultiQueryResponse::errors`] and do not surface here.
+/// Envelope-level failure during response assembly. The server answers it
+/// with a 400 (`err:db/ResponseTooLarge`), as it does a single answer past
+/// the response-size limit; per-alias failures stay inside
+/// [`MultiQueryResponse::errors`] and do not surface here.
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseAssemblyError {
     #[error(
-        "assembled response would exceed response-size cap of {limit} bytes \
-         (reached {actual} bytes at alias '{alias}')"
+        "the multi-query response passed its size limit of {limit} bytes \
+         (reached {actual} bytes at alias '{alias}'); split the envelope, or \
+         page the larger sub-queries with LIMIT and OFFSET"
     )]
     ResponseSizeExceeded {
         alias: String,
         actual: usize,
         limit: usize,
     },
+    /// The envelope or a result could not be written or read as JSON.
+    #[error("multi-query response JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
-/// Assemble a [`MultiQueryResponse`] from the dispatcher's per-alias
-/// outcomes, the resolved envelope snapshot, and the bounds.
+/// A multi-query response whose results are still the text their formatters
+/// wrote: [`Self::into_parts`] writes it, [`Self::into_response`] builds the
+/// value.
+#[derive(Debug)]
+pub(crate) struct AssembledEnvelope {
+    status: MultiQueryStatus,
+    snapshot: SnapshotInfo,
+    /// Per alias, in submission order: the result's JSON text.
+    results: Vec<(String, String)>,
+    errors: JsonMap<String, JsonValue>,
+    tracking: IndexMap<String, TrackingTally>,
+    meta: Option<MultiQueryMeta>,
+}
+
+/// The envelope's text around its results.
+struct Frame {
+    /// `{"status":…,"snapshot":…,"results":{`
+    head: String,
+    /// Per result, its member key: `"alias":`, with a leading comma after
+    /// the first.
+    keys: Vec<String>,
+    /// `}` closing `results`, then the members after it and the closing `}`.
+    tail: String,
+}
+
+impl AssembledEnvelope {
+    /// The aggregate status.
+    pub(crate) fn status(&self) -> MultiQueryStatus {
+        self.status
+    }
+
+    /// The envelope's text around its results, written by the response
+    /// type's own serialization so the whole is what `serde_json` writes for
+    /// [`MultiQueryResponse`].
+    fn frame(&mut self) -> Result<Frame, ResponseAssemblyError> {
+        let shell = MultiQueryResponse {
+            status: self.status,
+            snapshot: self.snapshot.clone(),
+            results: JsonMap::new(),
+            errors: std::mem::take(&mut self.errors),
+            tracking: std::mem::take(&mut self.tracking),
+            meta: self.meta.take(),
+        };
+        let text = serde_json::to_string(&shell)?;
+        let head = format!(
+            "{{\"status\":{},\"snapshot\":{},\"results\":{{",
+            serde_json::to_string(&shell.status)?,
+            serde_json::to_string(&shell.snapshot)?,
+        );
+        // Restore what the shell borrowed: `into_response` builds from them.
+        self.errors = shell.errors;
+        self.tracking = shell.tracking;
+        self.meta = shell.meta;
+        let tail = text
+            .strip_prefix(head.as_str())
+            .ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::other("unexpected envelope shape"))
+            })?
+            .to_string();
+        let mut keys = Vec::with_capacity(self.results.len());
+        for (i, (alias, _)) in self.results.iter().enumerate() {
+            let mut key = String::with_capacity(alias.len() + 4);
+            if i > 0 {
+                key.push(',');
+            }
+            key.push_str(&serde_json::to_string(alias)?);
+            key.push(':');
+            keys.push(key);
+        }
+        Ok(Frame { head, keys, tail })
+    }
+
+    /// The response as `serde_json` writes [`MultiQueryResponse`], in pieces
+    /// so no result is copied, stopping as soon as it passes `limit`.
+    pub(crate) fn into_parts(
+        mut self,
+        limit: ByteLimit,
+    ) -> Result<JsonParts, ResponseAssemblyError> {
+        let frame = self.frame()?;
+        let mut out = PartsWriter::new(limit);
+        let exceeded = |alias: &str, actual: usize| ResponseAssemblyError::ResponseSizeExceeded {
+            alias: alias.to_string(),
+            actual,
+            limit: limit.get().unwrap_or(usize::MAX),
+        };
+        out.push_str(&frame.head)
+            .map_err(|_| exceeded("", frame.head.len()))?;
+        for ((alias, text), key) in self.results.into_iter().zip(frame.keys) {
+            let actual = out.len() + key.len() + text.len();
+            out.push_str(&key).map_err(|_| exceeded(&alias, actual))?;
+            out.push_answer(text)
+                .map_err(|_| exceeded(&alias, actual))?;
+        }
+        let actual = out.len() + frame.tail.len();
+        out.push_str(&frame.tail)
+            .map_err(|_| exceeded("", actual))?;
+        Ok(out.finish())
+    }
+
+    /// The response as a value, held to `limit` as [`Self::into_parts`] holds
+    /// its bytes: the length is measured without writing the results again,
+    /// and each result is parsed into its value.
+    pub(crate) fn into_response(
+        mut self,
+        limit: ByteLimit,
+    ) -> Result<MultiQueryResponse, ResponseAssemblyError> {
+        let frame = self.frame()?;
+        let mut len = frame.head.len();
+        for ((alias, text), key) in self.results.iter().zip(&frame.keys) {
+            len += key.len() + text.len();
+            if limit.check(len).is_err() {
+                return Err(ResponseAssemblyError::ResponseSizeExceeded {
+                    alias: alias.clone(),
+                    actual: len,
+                    limit: limit.get().unwrap_or(usize::MAX),
+                });
+            }
+        }
+        len += frame.tail.len();
+        if limit.check(len).is_err() {
+            return Err(ResponseAssemblyError::ResponseSizeExceeded {
+                alias: String::new(),
+                actual: len,
+                limit: limit.get().unwrap_or(usize::MAX),
+            });
+        }
+        let mut results = JsonMap::with_capacity(self.results.len());
+        for (alias, text) in self.results {
+            results.insert(alias, serde_json::from_str(&text)?);
+        }
+        Ok(MultiQueryResponse {
+            status: self.status,
+            snapshot: self.snapshot,
+            results,
+            errors: self.errors,
+            tracking: self.tracking,
+            meta: self.meta,
+        })
+    }
+}
+
+/// Assemble the envelope from the dispatcher's per-alias outcomes and the
+/// resolved envelope snapshot.
 ///
 /// Crate-internal — fed by `run_envelope` which the builder calls.
 /// External callers reach the assembled response via the builder.
@@ -50,19 +194,17 @@ pub enum ResponseAssemblyError {
 pub(crate) fn assemble_response(
     outcomes: Vec<AliasOutcome>,
     snapshot: &EnvelopeSnapshot,
-    bounds: &MultiQueryBounds,
     include_meta: bool,
     envelope_elapsed_ms: u64,
-) -> Result<MultiQueryResponse, ResponseAssemblyError> {
+) -> AssembledEnvelope {
     let snapshot_info = build_snapshot_info(snapshot);
-    let mut results: JsonMap<String, JsonValue> = JsonMap::new();
+    let mut results: Vec<(String, String)> = Vec::new();
     let mut errors: JsonMap<String, JsonValue> = JsonMap::new();
     // Per-alias tracking telemetry, preserved in submission order via
     // IndexMap so a client can correlate `tracking[alias]` against
     // `results[alias]` without re-sorting.
     let mut tracking: IndexMap<String, TrackingTally> = IndexMap::new();
 
-    let mut byte_total: usize = ENVELOPE_OVERHEAD_BYTES;
     let mut success_count: usize = 0;
     let mut failure_count: usize = 0;
     let mut fuel_total: Option<f64> = None;
@@ -70,59 +212,25 @@ pub(crate) fn assemble_response(
     for outcome in outcomes {
         let alias = outcome.alias;
         match outcome.kind {
-            AliasOutcomeKind::Success { data, tally } => {
+            AliasOutcomeKind::Success { text, tally } => {
                 success_count += 1;
                 if include_meta {
                     accumulate_fuel(&mut fuel_total, tally.as_deref());
                 }
-
-                let entry = data;
-                let entry_bytes = approximate_serialized_len(&entry);
-                let per_alias_overhead = PER_ENTRY_OVERHEAD_BYTES + alias.len();
-                byte_total = byte_total.saturating_add(entry_bytes + per_alias_overhead);
-                if byte_total > bounds.max_response_size_bytes {
-                    return Err(ResponseAssemblyError::ResponseSizeExceeded {
-                        alias,
-                        actual: byte_total,
-                        limit: bounds.max_response_size_bytes,
-                    });
-                }
                 if let Some(t) = tally {
                     tracking.insert(alias.clone(), *t);
                 }
-                results.insert(alias, entry);
+                results.push((alias, text));
             }
             AliasOutcomeKind::Error { code, message } => {
                 failure_count += 1;
-                let entry = error_entry(&code, &message);
-                let entry_bytes = approximate_serialized_len(&entry);
-                let per_alias_overhead = PER_ENTRY_OVERHEAD_BYTES + alias.len();
-                byte_total = byte_total.saturating_add(entry_bytes + per_alias_overhead);
-                if byte_total > bounds.max_response_size_bytes {
-                    return Err(ResponseAssemblyError::ResponseSizeExceeded {
-                        alias,
-                        actual: byte_total,
-                        limit: bounds.max_response_size_bytes,
-                    });
-                }
-                errors.insert(alias, entry);
+                errors.insert(alias, error_entry(&code, &message));
             }
             AliasOutcomeKind::Timeout {
                 effective_timeout_ms,
             } => {
                 failure_count += 1;
-                let entry = timeout_entry(effective_timeout_ms);
-                let entry_bytes = approximate_serialized_len(&entry);
-                let per_alias_overhead = PER_ENTRY_OVERHEAD_BYTES + alias.len();
-                byte_total = byte_total.saturating_add(entry_bytes + per_alias_overhead);
-                if byte_total > bounds.max_response_size_bytes {
-                    return Err(ResponseAssemblyError::ResponseSizeExceeded {
-                        alias,
-                        actual: byte_total,
-                        limit: bounds.max_response_size_bytes,
-                    });
-                }
-                errors.insert(alias, entry);
+                errors.insert(alias, timeout_entry(effective_timeout_ms));
             }
         }
     }
@@ -137,14 +245,14 @@ pub(crate) fn assemble_response(
         None
     };
 
-    Ok(MultiQueryResponse {
+    AssembledEnvelope {
         status,
         snapshot: snapshot_info,
         results,
         errors,
         tracking,
         meta,
-    })
+    }
 }
 
 /// Status corresponds to the per-alias success/failure counts.
@@ -203,23 +311,6 @@ fn accumulate_fuel(total: &mut Option<f64>, tally: Option<&TrackingTally>) {
     *total = Some(total.unwrap_or(0.0) + t);
 }
 
-/// Approximate serialized length of a JSON value without owning the
-/// bytes. Uses `serde_json::to_vec` which is allocating but reliable.
-fn approximate_serialized_len(value: &JsonValue) -> usize {
-    serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
-}
-
-/// Approximate bytes consumed by the outer envelope skeleton (status,
-/// snapshot block keys, brackets, separators, etc.). Conservative so we
-/// err on the side of cutting off slightly earlier than the strict cap.
-const ENVELOPE_OVERHEAD_BYTES: usize = 256;
-
-/// Approximate bytes per per-alias entry beyond the entry's own JSON
-/// (quoted alias key, colon, comma). The alias's character length is
-/// added separately at the call site so non-ASCII alias keys are
-/// accounted for.
-const PER_ENTRY_OVERHEAD_BYTES: usize = 6;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +330,10 @@ mod tests {
     fn success(alias: &str, data: JsonValue) -> AliasOutcome {
         AliasOutcome {
             alias: alias.to_string(),
-            kind: AliasOutcomeKind::Success { data, tally: None },
+            kind: AliasOutcomeKind::Success {
+                text: data.to_string(),
+                tally: None,
+            },
         }
     }
 
@@ -269,8 +363,9 @@ mod tests {
             success("b", serde_json::json!([{"x": 2}])),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(resp.status, MultiQueryStatus::Ok);
         assert_eq!(resp.results.len(), 2);
         assert!(resp.errors.is_empty());
@@ -280,8 +375,9 @@ mod tests {
     fn all_failure_yields_all_failed_status() {
         let outcomes = vec![err("a", "api_error", "syntax"), timeout("b", 1_000)];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(resp.status, MultiQueryStatus::AllFailed);
         assert!(resp.results.is_empty());
         assert_eq!(resp.errors.len(), 2);
@@ -295,8 +391,9 @@ mod tests {
             err("b", "api_error", "boom"),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(resp.status, MultiQueryStatus::Partial);
         assert_eq!(resp.results.len(), 1);
         assert_eq!(resp.errors.len(), 1);
@@ -306,8 +403,9 @@ mod tests {
     fn snapshot_info_echoes_as_of_and_ledgers() {
         let outcomes = vec![success("a", serde_json::json!([]))];
         let snap = snapshot_with(&[("ledgerA", 42), ("ledgerB", 99)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(
             resp.snapshot.as_of.as_deref(),
             Some("2024-01-01T00:00:00.000Z")
@@ -320,8 +418,9 @@ mod tests {
     fn snapshot_ledgers_are_sorted_for_determinism() {
         let outcomes = vec![success("a", serde_json::json!([]))];
         let snap = snapshot_with(&[("ledgerC", 3), ("ledgerA", 1), ("ledgerB", 2)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         let keys: Vec<&String> = resp.snapshot.ledgers.keys().collect();
         assert_eq!(keys, vec!["ledgerA", "ledgerB", "ledgerC"]);
     }
@@ -329,18 +428,16 @@ mod tests {
     #[test]
     fn response_size_cap_aborts_with_alias_attribution() {
         let big = serde_json::Value::String("x".repeat(2_000));
-        let outcomes = vec![
-            success("a", big.clone()),
-            success("b", big.clone()),
-            success("c", big),
-        ];
-        let snap = snapshot_with(&[("ledgerA", 42)]);
-        let bounds = MultiQueryBounds {
-            max_response_size_bytes: 2_500,
-            ..MultiQueryBounds::DEFAULT
+        let outcomes = || {
+            vec![
+                success("a", big.clone()),
+                success("b", big.clone()),
+                success("c", big.clone()),
+            ]
         };
-        let err = assemble_response(outcomes, &snap, &bounds, false, 5).unwrap_err();
-        match err {
+        let snap = snapshot_with(&[("ledgerA", 42)]);
+        let limit = ByteLimit::new(Some(2_500));
+        let check = |err: ResponseAssemblyError| match err {
             ResponseAssemblyError::ResponseSizeExceeded {
                 alias,
                 actual,
@@ -352,7 +449,65 @@ mod tests {
                 // pushes the running total over.
                 assert_eq!(alias, "b");
             }
-        }
+            other => panic!("expected a size error, got {other}"),
+        };
+        check(
+            assemble_response(outcomes(), &snap, false, 5)
+                .into_parts(limit)
+                .unwrap_err(),
+        );
+        check(
+            assemble_response(outcomes(), &snap, false, 5)
+                .into_response(limit)
+                .unwrap_err(),
+        );
+    }
+
+    #[test]
+    fn written_envelope_is_the_response_as_serde_writes_it() {
+        let outcomes = || {
+            vec![
+                success("a", serde_json::json!([{"x": 1}, {"y": "z\"q"}])),
+                err("b", "api_error", "boom"),
+                success_with_tally(
+                    "c",
+                    serde_json::json!({"head": {"vars": []}}),
+                    TrackingTally {
+                        time: Some("2ms".into()),
+                        fuel: Some(3.0),
+                        policy: None,
+                        policy_enforcement: None,
+                        reasoning: None,
+                        sql: None,
+                        sql_elided: None,
+                    },
+                ),
+                timeout("d", 7),
+            ]
+        };
+        let snap = snapshot_with(&[("ledgerA", 42), ("ledgerB", 7)]);
+        let value = assemble_response(outcomes(), &snap, true, 9)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
+        let parts = assemble_response(outcomes(), &snap, true, 9)
+            .into_parts(ByteLimit::NONE)
+            .unwrap();
+        let expected = serde_json::to_string(&value).unwrap();
+        assert_eq!(parts.len(), expected.len());
+        assert_eq!(String::from_utf8(parts.concat()).unwrap(), expected);
+
+        // Exactly at the limit is allowed; one byte under is not.
+        let at = ByteLimit::new(Some(expected.len()));
+        assert!(assemble_response(outcomes(), &snap, true, 9)
+            .into_parts(at)
+            .is_ok());
+        let under = ByteLimit::new(Some(expected.len() - 1));
+        assert!(assemble_response(outcomes(), &snap, true, 9)
+            .into_parts(under)
+            .is_err());
+        assert!(assemble_response(outcomes(), &snap, true, 9)
+            .into_response(under)
+            .is_err());
     }
 
     #[test]
@@ -360,7 +515,7 @@ mod tests {
         let outcomes = vec![AliasOutcome {
             alias: "a".into(),
             kind: AliasOutcomeKind::Success {
-                data: serde_json::json!([]),
+                text: "[]".to_string(),
                 tally: Some(Box::new(TrackingTally {
                     time: Some("3ms".into()),
                     fuel: Some(123.0),
@@ -373,8 +528,9 @@ mod tests {
             },
         }];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, true, 10).unwrap();
+        let resp = assemble_response(outcomes, &snap, true, 10)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         let meta = resp.meta.unwrap();
         assert_eq!(meta.elapsed_ms, Some(10));
         assert_eq!(meta.fuel_total, Some(123.0));
@@ -384,8 +540,9 @@ mod tests {
     fn meta_omitted_when_not_requested() {
         let outcomes = vec![success("a", serde_json::json!([]))];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert!(resp.meta.is_none());
     }
 
@@ -393,7 +550,7 @@ mod tests {
         AliasOutcome {
             alias: alias.to_string(),
             kind: AliasOutcomeKind::Success {
-                data,
+                text: data.to_string(),
                 tally: Some(Box::new(tally)),
             },
         }
@@ -430,8 +587,9 @@ mod tests {
             ),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, true, 87).unwrap();
+        let resp = assemble_response(outcomes, &snap, true, 87)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(resp.tracking.len(), 2);
         let alice = &resp.tracking["alice"];
         assert_eq!(alice.time.as_deref(), Some("5ms"));
@@ -467,8 +625,9 @@ mod tests {
             success("brian", serde_json::json!([])),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert_eq!(resp.tracking.len(), 1);
         assert!(resp.tracking.contains_key("alice"));
         assert!(!resp.tracking.contains_key("brian"));
@@ -505,8 +664,9 @@ mod tests {
             ),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         let keys: Vec<&String> = resp.tracking.keys().collect();
         assert_eq!(keys, vec!["zulu", "alpha"]);
     }
@@ -518,8 +678,9 @@ mod tests {
             success("b", serde_json::json!([])),
         ];
         let snap = snapshot_with(&[("ledgerA", 42)]);
-        let resp =
-            assemble_response(outcomes, &snap, &MultiQueryBounds::DEFAULT, false, 5).unwrap();
+        let resp = assemble_response(outcomes, &snap, false, 5)
+            .into_response(ByteLimit::NONE)
+            .unwrap();
         assert!(resp.tracking.is_empty());
     }
 }
