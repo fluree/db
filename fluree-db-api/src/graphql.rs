@@ -263,6 +263,9 @@ pub async fn derive_schema(db: &GraphDb) -> Arc<DerivedSchema> {
 /// Everything the derived schema depends on, reduced to something comparable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SchemaCacheKey {
+    /// Compared exactly, so no digest collision serves one ledger another's
+    /// schema.
+    ledger_id: fluree_db_core::LedgerId,
     /// The view's graph (whether its config enables SHACL decides which
     /// `sh:minCount` fields are non-null), the index whose statistics are the
     /// schema's base, the overlay merged into them and the as-of time that
@@ -290,6 +293,7 @@ fn cache_key(db: &GraphDb) -> Option<SchemaCacheKey> {
         return None;
     }
     Some(SchemaCacheKey {
+        ledger_id: db.snapshot.ledger_id.clone(),
         state: fluree_db_core::ReadState::of(db.as_graph_db_ref()).ok()?,
         context: hash_context(db.default_context.as_ref()),
     })
