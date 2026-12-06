@@ -4,8 +4,7 @@
 
 #![cfg(feature = "native")]
 
-#[path = "support/span_capture.rs"]
-mod span_capture;
+use crate::support::span_capture;
 
 use fluree_db_api::{Fluree, FlureeBuilder, GraphDb, LedgerHandle, QueryInput, ReindexOptions};
 use serde_json::{json, Value};
