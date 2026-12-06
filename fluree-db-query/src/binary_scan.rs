@@ -4064,6 +4064,7 @@ impl TranslationCache {
 pub fn clear_translated_overlay_ops() {
     global_translation_cache().clear();
     crate::fast_path_common::shared_ops_clear();
+    crate::binary_range::clear_range_translations();
 }
 
 /// Overlay translations kept across executions for `ledger_id`.

@@ -1380,7 +1380,7 @@ impl Fluree {
             {
                 Some(reasoning) => crate::cross_ledger::resolve_schema_closure_bundle(
                     reasoning,
-                    &view.snapshot,
+                    view.snapshot.as_ref(),
                     &mut ctx,
                 )
                 .await
@@ -1441,7 +1441,7 @@ impl Fluree {
                 );
                 let schema = crate::cross_ledger::resolve_schema_closure_bundle(
                     reasoning,
-                    &view.snapshot,
+                    view.snapshot.as_ref(),
                     &mut ctx,
                 )
                 .await

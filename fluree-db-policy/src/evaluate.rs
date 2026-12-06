@@ -185,6 +185,10 @@ pub struct PolicyContext {
     /// those models at these versions too. Empty for a policy read from no
     /// other ledger.
     model_heads: Arc<std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>>,
+    /// The size of the namespace table the rules' terms were encoded against,
+    /// when known. A term in a namespace that table lacks is held whole, as
+    /// `Sid(EMPTY, iri)`; a state whose table is larger may encode it.
+    terms_table: Option<usize>,
 }
 
 impl PolicyContext {
@@ -199,7 +203,21 @@ impl PolicyContext {
             reasoned: false,
             class_cache: Arc::new(RwLock::new(HashMap::new())),
             model_heads: Arc::default(),
+            terms_table: None,
         }
+    }
+
+    /// This context, recording the size of the namespace table its rules'
+    /// terms were encoded against.
+    pub fn with_terms_table(mut self, namespace_count: usize) -> Self {
+        self.terms_table = Some(namespace_count);
+        self
+    }
+
+    /// The size of the namespace table the rules' terms were encoded
+    /// against, when recorded.
+    pub fn terms_table(&self) -> Option<usize> {
+        self.terms_table
     }
 
     /// This context, recording the model ledger versions it was read from.
@@ -225,6 +243,16 @@ impl PolicyContext {
             reasoned: true,
             ..self.clone()
         }
+    }
+
+    /// This context with its modify rules' terms replaced as `term` gives
+    /// ([`PolicySet::with_terms`]), or `None` when none is. It shares the
+    /// class cache, which keys entries by the state they read.
+    pub fn with_modify_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<Self> {
+        Some(Self {
+            wrapper: self.wrapper.with_modify_terms(term)?,
+            ..self.clone()
+        })
     }
 
     /// The view policy set this context judges reads by.

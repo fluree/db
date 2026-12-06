@@ -1889,6 +1889,49 @@ mod tests {
         }
     }
 
+    /// A nested `{ }` group lowers to a sub-select of what the group binds,
+    /// whichever pattern binds it. A `MINUS` binds nothing.
+    #[test]
+    fn a_nested_group_selects_every_variable_it_binds() {
+        let selected = |sparql: &str| -> Vec<String> {
+            let (query, vars) = lower_query_with_vars(sparql).expect("lowers");
+            let sub = query
+                .patterns
+                .iter()
+                .find_map(|p| match p {
+                    Pattern::Subquery(sq) => Some(sq),
+                    _ => None,
+                })
+                .expect("the nested group is a sub-select");
+            let mut names: Vec<String> = sub
+                .select
+                .iter()
+                .map(|v| vars.name(*v).to_string())
+                .filter(|name| !fluree_db_query::var_registry::is_internal_var_name(name))
+                .collect();
+            names.sort();
+            names
+        };
+        let nested = |group: &str| {
+            selected(&format!(
+                "PREFIX ex: <http://example.org/> SELECT * WHERE {{ ?s ex:p ?o . {{ {group} }} }}"
+            ))
+        };
+
+        assert_eq!(
+            [
+                nested("GRAPH ?g { ?s ex:q ?x } FILTER(?x > 1)"),
+                nested("?s ex:knows ?f ~ ?r {| ex:since ?y |} . FILTER(?y > 1)"),
+                nested("?s ex:q ?x MINUS { ?s ex:r ?hidden } FILTER(?x > 1)"),
+            ],
+            [
+                vec!["?g", "?s", "?x"],
+                vec!["?f", "?r", "?s", "?y"],
+                vec!["?s", "?x"],
+            ]
+        );
+    }
+
     #[test]
     fn test_values_pattern() {
         let query = lower_query(

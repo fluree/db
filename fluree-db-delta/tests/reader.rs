@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use fluree_db_delta::{
     ColumnFilter, DeltaError, DeltaIoConfig, DeltaSnapshot, DeltaTable, FilterOp, FilterValue,
-    VersionSelector,
+    LoggedRows, VersionSelector,
 };
 use fluree_db_iceberg::auth::IdentityContext;
 use fluree_db_tabular::{Column, ColumnBatch};
@@ -1112,10 +1112,25 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
         None
     );
 
-    // Deletion vectors make the recorded counts an over-count.
+    // Deletion vectors make the recorded counts an over-count, which the log
+    // still answers with, saying so.
     let vectors = latest("deletion_vectors").await;
     assert_eq!(vectors.exact_row_count(&[]).await.unwrap(), None);
     assert_eq!(rows(&vectors, &["id"]).await.len(), 4096 - 9);
+    assert_eq!(
+        vectors.logged_rows().await.unwrap(),
+        Some(LoggedRows {
+            rows: 4096,
+            deletion_vectors: true
+        })
+    );
+    assert_eq!(
+        partitioned.logged_rows().await.unwrap(),
+        Some(LoggedRows {
+            rows: 24,
+            deletion_vectors: false
+        })
+    );
 
     // Statistics are optional. Without a null count for a counted column, or
     // without any statistics, the log proves nothing.
@@ -1160,6 +1175,7 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
         .await
         .unwrap();
     assert_eq!(snapshot.exact_row_count(&[]).await.unwrap(), None);
+    assert_eq!(snapshot.logged_rows().await.unwrap(), None);
     assert_eq!(rows(&snapshot, &["id"]).await.len(), 24);
 }
 

@@ -336,6 +336,7 @@ impl UnityClient {
                 let record: TableRecord = serde_json::from_value(row)
                     .map_err(|e| about.failed(format!("unreadable table record: {e}")))?;
                 Ok(ListedTable {
+                    path: None,
                     full_name: record
                         .full_name
                         .clone()

@@ -315,14 +315,61 @@ fn predicate_ref_only(pred: &Ref, stats: &StatsView) -> bool {
     }
 }
 
-/// True if the dropped variable appears only in patterns that
-/// [`Pattern::substitute_var`] can rewrite (triple / filter / bind). Any other
-/// top-level pattern (property path, search adapter, container, VALUES, …) that
-/// references it makes the fold ineligible.
+/// True if renaming the dropped variable across `patterns` is sound. In the
+/// scope itself it may appear only in a triple, or in a filter or bind (see
+/// [`rename_is_sound_in_embedded`] for an `EXISTS` inside one); any other
+/// pattern that mentions it (property path, search adapter, container,
+/// VALUES, …) makes the fold ineligible.
 fn drop_safe_to_substitute(patterns: &[Pattern], drop: VarId) -> bool {
     patterns.iter().all(|p| match p {
-        Pattern::Triple(_) | Pattern::Filter(_) | Pattern::Bind { .. } => true,
+        Pattern::Triple(_) => true,
+        Pattern::Filter(expr) | Pattern::Bind { expr, .. } => {
+            rename_is_sound_in_embedded(expr, drop)
+        }
         other => !other.referenced_vars().contains(&drop),
+    })
+}
+
+fn rename_is_sound_in_embedded(expr: &Expression, drop: VarId) -> bool {
+    let mut sound = true;
+    expr.for_each_embedded_patterns(&mut |body| sound &= rename_is_sound_in_body(body, drop));
+    sound
+}
+
+/// An `EXISTS` body is evaluated against the row, so a variable it shares with
+/// the row is the row's through every container, and renaming it there is
+/// sound. Two places are not: a pattern [`Pattern::substitute_var`] leaves as
+/// written, and a subquery, whose unprojected variables are its own, so a
+/// rename could merge two of them.
+fn rename_is_sound_in_body(body: &[Pattern], drop: VarId) -> bool {
+    let nested = |patterns: &[Pattern]| rename_is_sound_in_body(patterns, drop);
+    body.iter().all(|p| match p {
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Values { .. }
+        | Pattern::TermComponents(_) => true,
+        Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
+            rename_is_sound_in_embedded(expr, drop)
+        }
+        Pattern::Optional(inner)
+        | Pattern::Minus(inner)
+        | Pattern::Exists(inner)
+        | Pattern::NotExists(inner)
+        | Pattern::Graph {
+            patterns: inner, ..
+        }
+        | Pattern::DefaultGraphSource { patterns: inner }
+        | Pattern::EdgeAnnotation { body: inner, .. } => nested(inner),
+        Pattern::Service(sp) => nested(&sp.patterns),
+        Pattern::Union(branches) => branches.iter().all(|branch| nested(branch)),
+        Pattern::Subquery(_)
+        | Pattern::PropertyPath(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_) => !p.referenced_vars().contains(&drop),
     })
 }
 
@@ -595,5 +642,70 @@ mod tests {
             .patterns
             .iter()
             .any(|p| matches!(p, Pattern::Filter(_))));
+    }
+
+    /// The shared-feature query with `FILTER(EXISTS { body })` beside the
+    /// equality, folded.
+    fn folded_beside_an_exists(body: Vec<Pattern>) -> Query {
+        let mut query = shared_feature_query(Function::Eq);
+        query.patterns.push(Pattern::Filter(Expression::Exists {
+            patterns: body,
+            negated: false,
+        }));
+        fold_equijoin_filters(&mut query, Some(&stats_with_feature_ref_only(true)));
+        query
+    }
+
+    fn dropped_var_reaches_p1() -> Pattern {
+        Pattern::Triple(TriplePattern::new(
+            Ref::Var(VarId(1)),
+            Ref::Sid(feature_pred()),
+            Term::Sid(Sid::new(FEAT, "p1")),
+        ))
+    }
+
+    #[test]
+    fn does_not_fold_when_an_embedded_exists_holds_the_dropped_var_in_a_path() {
+        // The rename cannot reach a property path, so folding would leave the
+        // path reading a variable nothing binds.
+        let query = folded_beside_an_exists(vec![Pattern::PropertyPath(
+            crate::ir::PropertyPathPattern::new(
+                Ref::Var(VarId(1)),
+                feature_pred(),
+                crate::ir::PathModifier::OneOrMore,
+                Ref::Sid(Sid::new(FEAT, "p1")),
+            ),
+        )]);
+
+        assert_eq!(query.patterns.len(), 4);
+        assert_eq!(count_input_var(&query), Some(VarId(1)));
+    }
+
+    #[test]
+    fn does_not_fold_when_an_embedded_exists_holds_the_dropped_var_in_a_subquery() {
+        // The subquery's unprojected variables are its own: renaming one could
+        // merge it with another of the same name.
+        let query = folded_beside_an_exists(vec![Pattern::Subquery(SubqueryPattern::new(
+            vec![VarId(2)],
+            vec![dropped_var_reaches_p1()],
+        ))]);
+
+        assert_eq!(query.patterns.len(), 4);
+        assert_eq!(count_input_var(&query), Some(VarId(1)));
+    }
+
+    #[test]
+    fn folds_through_a_container_in_an_embedded_exists() {
+        let query =
+            folded_beside_an_exists(vec![Pattern::Optional(vec![dropped_var_reaches_p1()])]);
+
+        assert_eq!(query.patterns.len(), 3);
+        assert_eq!(count_input_var(&query), Some(VarId(0)));
+        let Some(Pattern::Filter(Expression::Exists { patterns: body, .. })) =
+            query.patterns.last()
+        else {
+            panic!("the EXISTS filter stays last: {:?}", query.patterns);
+        };
+        assert_eq!(body[0].referenced_vars(), vec![VarId(0)]);
     }
 }
