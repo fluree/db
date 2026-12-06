@@ -251,6 +251,8 @@ impl IndexStructure {
         match self {
             Self::Rows | Self::Strings | Self::Identifiers => false,
             Self::PooledRows => root.pool.as_ref().is_some_and(|p| p.contains(event.g_id)),
+            // No vector has a key yet, so its erasure rebuilds before this is
+            // asked; this arm is for when one does.
             Self::BigNumbers | Self::Vectors => kept_in == self,
             // A geometry's text is a string its graph's arena keeps too.
             Self::Geometries => {
