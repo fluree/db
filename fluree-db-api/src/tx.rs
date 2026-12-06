@@ -1240,6 +1240,7 @@ pub(crate) async fn open_cross_ledger_shapes_model(
 #[cfg(feature = "shacl")]
 pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     ledger: &LedgerState,
+    staged_ns: Option<&fluree_db_transact::namespace::NamespaceRegistry>,
     config: Option<&LedgerConfig>,
     ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
 ) -> std::result::Result<
@@ -1253,13 +1254,24 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     let Some(reasoning) = config.reasoning.as_ref() else {
         return Ok(None);
     };
-    crate::cross_ledger::resolve_schema_closure_bundle(reasoning, &ledger.snapshot, ctx)
-        .await
-        .map_err(|e| {
-            fluree_db_transact::TransactError::Parse(format!(
-                "f:schemaSource cross-ledger resolution failed: {e}"
-            ))
-        })
+    // The staged registry, so a class the transaction is first to write
+    // has in the hierarchy the term its flakes carry.
+    let bundle = match staged_ns {
+        Some(ns) => crate::cross_ledger::resolve_schema_closure_bundle(reasoning, ns, ctx).await,
+        None => {
+            crate::cross_ledger::resolve_schema_closure_bundle(
+                reasoning,
+                ledger.snapshot.as_ref(),
+                ctx,
+            )
+            .await
+        }
+    };
+    bundle.map_err(|e| {
+        fluree_db_transact::TransactError::Parse(format!(
+            "f:schemaSource cross-ledger resolution failed: {e}"
+        ))
+    })
 }
 
 /// Identity of the shape source a compiled-SHACL cache entry was built from.
@@ -1582,7 +1594,9 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // cross-ledger ontology (SHACL targeting for either pass) and, for the
     // stored pass, a cross-ledger shapes source with its model ledger.
     let cross_ledger_schema = match resolve_ctx.as_deref_mut() {
-        Some(resolver) => resolve_cross_ledger_schema_for_tx(base, config, resolver).await?,
+        Some(resolver) => {
+            resolve_cross_ledger_schema_for_tx(base, ctx.staged_ns, config, resolver).await?
+        }
         None => None,
     };
     let shapes_model = match (&stored_policy, resolve_ctx) {
@@ -2260,8 +2274,15 @@ async fn enforce_unique_after_staging(
     let mut per_graph_unique: HashMap<GraphId, FxHashSet<Sid>> = match config {
         Some(cfg) => {
             let annotations_from = governance.unwrap_or_else(|| view.base());
-            resolve_per_graph_unique_sids(view, cfg, graph_delta, resolve_ctx, annotations_from)
-                .await?
+            resolve_per_graph_unique_sids(
+                view,
+                cfg,
+                graph_delta,
+                resolve_ctx,
+                annotations_from,
+                staged_ns,
+            )
+            .await?
         }
         None => HashMap::new(),
     };
@@ -2529,6 +2550,7 @@ async fn resolve_per_graph_unique_sids(
     graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     resolve_ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     annotations_from: &LedgerState,
+    staged_ns: &NamespaceRegistry,
 ) -> std::result::Result<HashMap<GraphId, FxHashSet<Sid>>, fluree_db_transact::TransactError> {
     let snapshot = view.db();
     let affected_g_ids = affected_graph_ids(view);
@@ -2587,7 +2609,7 @@ async fn resolve_per_graph_unique_sids(
             }
 
             // Cross-ledger: materialize via the resolver, translate
-            // each property IRI back to a Sid on D.
+            // each property IRI to its term in the staged registry.
             for source in cross_sources {
                 let resolved = crate::cross_ledger::resolve_graph_ref(
                     source,
@@ -2617,7 +2639,7 @@ async fn resolve_per_graph_unique_sids(
                             .into(),
                     ));
                 };
-                for sid in wire.translate_to_sids(snapshot) {
+                for sid in wire.translate_to_sids(staged_ns) {
                     unique_sids.insert(sid);
                 }
             }
@@ -4670,7 +4692,8 @@ impl crate::Fluree {
         // Carries f:modify policy for the parsed flakes. Without it a Turtle
         // write would skip transaction-time enforcement entirely (the JSON/IR
         // path applies it via StageOptions; the direct flake path must too).
-        let options = stage_options(index_config, policy, tracker);
+        let options =
+            stage_options(index_config, policy, tracker).with_new_namespaces(ns_registry.delta());
         let mut view = match stage_flakes(ledger, flakes, options).await {
             Ok(view) => view,
             Err(e) => {
