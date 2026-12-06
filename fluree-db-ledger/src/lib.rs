@@ -1270,8 +1270,9 @@ impl LedgerState {
         let reverse_graph = self.snapshot.build_reverse_graph()?;
 
         // Validate the batch before mutating: `apply_commit` is atomic, but
-        // dict/small-dict population below is not — keep the all-or-nothing
-        // shape `apply_single_commit` provides.
+        // dict/small-dict population below is not. Past this check only
+        // `register` can fail, when it reads the index's dictionaries; the
+        // caller then discards this view.
         self.novelty.can_apply(&flakes, &reverse_graph)?;
 
         let registered =
@@ -1349,6 +1350,29 @@ impl LedgerState {
     /// Reuses the same delta-accumulation logic as `load_novelty()` but for a
     /// single commit, avoiding the stream/batch machinery.
     pub async fn apply_single_commit(&mut self, commit: Commit, ledger_id: &str) -> Result<()> {
+        self.apply_single_commit_registering(commit, ledger_id, |dict, flakes| {
+            dict.populate_from_flakes(flakes);
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`Self::apply_single_commit`], with `register` entering the commit's
+    /// subjects and strings in the dictionary novelty.
+    ///
+    /// A caller whose state has an index passes a registration that checks
+    /// the index's dictionaries, as a commit does: an entry they already have
+    /// must not get a second id here, or a query would encode the term to it
+    /// and miss the indexed rows.
+    ///
+    /// A failed registration of the commit's links comes after its flakes are
+    /// in novelty, and leaves this state part-applied: the caller replaces it.
+    pub async fn apply_single_commit_registering(
+        &mut self,
+        commit: Commit,
+        ledger_id: &str,
+        mut register: impl FnMut(&mut DictNovelty, &[Flake]) -> std::io::Result<()>,
+    ) -> Result<()> {
         let commit_t = commit.t;
         let current_t = self.t();
 
@@ -1452,9 +1476,9 @@ impl LedgerState {
 
         // Validate the batch before mutating any state: this state may be the
         // live, cache-shared ledger under a write lock, so a routing/overflow
-        // error must not leave it partially updated. After can_apply succeeds the
-        // in-place extends below are all infallible, restoring the all-or-nothing
-        // semantics the previous clone-then-swap provided — without the clone.
+        // error must not leave it partially updated. After can_apply succeeds
+        // only `register` can fail, when it reads the index's dictionaries;
+        // the caller then replaces this state rather than serve it.
         self.novelty.can_apply(&all_flakes, &reverse_graph)?;
 
         // Ownership probe: if a range provider is still attached it co-holds Arc
@@ -1475,12 +1499,15 @@ impl LedgerState {
         // uniquely owns them (Arc::make_mut), copy-on-write only when a reader or
         // cache still holds the prior Arc. Matches the snapshot handling above and
         // avoids the unconditional deep clone the previous clone-then-swap forced.
+        let registered = |e: std::io::Error| {
+            LedgerError::InvalidData(format!("commit t={commit_t} dictionary entries: {e}"))
+        };
         let covered = self.dict_novelty.covers(self.novelty.t);
-        Arc::make_mut(&mut self.dict_novelty).populate_from_flakes(&all_flakes);
+        register(Arc::make_mut(&mut self.dict_novelty), &all_flakes).map_err(registered)?;
         Arc::make_mut(&mut self.runtime_small_dicts).populate_from_flakes(&all_flakes);
         let links =
             Arc::make_mut(&mut self.novelty).apply_commit(all_flakes, commit_t, &reverse_graph)?;
-        Arc::make_mut(&mut self.dict_novelty).populate_from_flakes(&links);
+        register(Arc::make_mut(&mut self.dict_novelty), &links).map_err(registered)?;
         if covered {
             Arc::make_mut(&mut self.dict_novelty).mark_covered_through(self.novelty.t);
         }
