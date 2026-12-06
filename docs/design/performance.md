@@ -220,11 +220,15 @@ batches. A `ColumnProjection` / `ColumnSet`
 declares which columns the consumer needs, and unrequested columns are not
 decoded.
 
-**Late materialization.** When the persisted index is authoritative for decoding,
-scans emit encoded bindings (`EncodedSid`, `EncodedPid`, `EncodedLit`) instead of
-IRIs and values. Joins, filters on encoded keys, grouping, and deduplication
-operate on these integers, and values are decoded once, at projection, for the
-rows that remain.
+**Late materialization.** On an indexed ledger, scans emit encoded bindings
+(`EncodedSid`, `EncodedPid`, `EncodedLit`) instead of IRIs and values. With
+novelty pending, subjects and IRI objects stay encoded too: an overlay row
+carries the ids the store's dictionaries and the dictionary novelty give its
+terms. Predicates and literals from novelty, rows the overlay cannot translate,
+and contexts owed decoded bindings (rule bodies, config and policy reads) are
+decoded at the scan. Joins, filters on encoded keys, grouping, and
+deduplication operate on these integers, and values are decoded once, at
+projection, for the rows that remain.
 
 **Overlay merging in the cursor.** The cursor skips base rows retracted by the
 overlay, injects overlay assertions, and applies `to_t` before the operator above
@@ -475,8 +479,9 @@ numeric datatypes, and the join check compares terms.
 **Term equality across forms.** On an indexed ledger the scan emits terms
 encoded (`EncodedPid` for a predicate position, `EncodedSid` for a subject or
 reference object, `EncodedLit` for a literal); decoded producers such as
-`VALUES`, `BIND`, and scans over novelty carry the same terms decoded, and the
-batched lanes bind a subject minted since the last index by its novelty ID.
+`VALUES`, `BIND`, and the scan's own decoded rows (novelty literals and rows the
+overlay cannot translate) carry the same terms decoded, and a subject minted
+since the last index is bound by its novelty ID.
 The surfaces that key or compare terms (hash joins, `DISTINCT`, `GROUP BY` and
 its aggregates, `MINUS`, `EXISTS`, `VALUES`, `OPTIONAL`'s join check, the
 nested-loop join's check on a slot it could not bind, `BIND` onto a bound

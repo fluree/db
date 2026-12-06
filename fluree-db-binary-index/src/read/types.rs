@@ -64,7 +64,7 @@ impl DecodedRowV3 {
 /// Produced by translating `Flake` overlay ops via reverse dictionary lookups.
 /// Sorted by the cursor's sort order for streaming merge with decoded
 /// leaflet columns.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayOp {
     pub s_id: u64,
     pub p_id: u32,

@@ -411,3 +411,112 @@ async fn cached_handle_query_after_new_namespace_commit_still_works() {
 
     assert_eq!(jsonld, json!([["b:thing2", "Thing 2"]]));
 }
+
+/// FILTER and BIND read a subject or IRI object in a namespace first used
+/// after the index was built, on predicates the index already holds.
+#[tokio::test]
+async fn filter_and_bind_read_terms_in_new_namespace_after_index() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/ns-new-after-index-readers:main";
+
+    let ledger0 = fluree.create_ledger(ledger_id).await.unwrap();
+    let tx1 = json!({
+        "@context": { "a": "http://example.org/a/" },
+        "@graph": [
+            { "@id": "a:thing1", "a:val": "seed", "a:link": { "@id": "a:thing0" } },
+            { "@id": "a:thing0", "a:back": { "@id": "a:thing1" } }
+        ]
+    });
+    let _ = fluree.insert(ledger0, &tx1).await.unwrap();
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex at t=1");
+    let handle = fluree.ledger_cached(ledger_id).await.unwrap();
+    let ledger_indexed = handle.snapshot().await.to_ledger_state();
+    assert!(
+        ledger_indexed.binary_store.is_some(),
+        "expected binary_store"
+    );
+
+    let tx2 = json!({
+        "@context": { "a": "http://example.org/a/", "b": "http://example.org/b/" },
+        "@graph": [
+            { "@id": "a:thing1", "a:link": { "@id": "b:thing2" } },
+            { "@id": "b:thing2", "a:back": { "@id": "a:thing1" } }
+        ]
+    });
+    let ledger2 = fluree.insert(ledger_indexed, &tx2).await.unwrap().ledger;
+
+    // (label, WHERE body, the one projected var, the expected values)
+    let cases = [
+        (
+            "?s = b:thing2",
+            "?s a:back ?o FILTER(?s = b:thing2)",
+            "?s",
+            vec!["b:thing2"],
+        ),
+        (
+            "?s != b:thing2",
+            "?s a:back ?o FILTER(?s != b:thing2)",
+            "?s",
+            vec!["a:thing0"],
+        ),
+        (
+            "?o = b:thing2",
+            "?s a:link ?o FILTER(?o = b:thing2)",
+            "?o",
+            vec!["b:thing2"],
+        ),
+        (
+            "STRSTARTS(STR(?s))",
+            "?s a:back ?o FILTER(STRSTARTS(STR(?s), \"http://example.org/b/\"))",
+            "?s",
+            vec!["b:thing2"],
+        ),
+        (
+            "STR(?o)",
+            "?s a:link ?o FILTER(STR(?o) = \"http://example.org/b/thing2\")",
+            "?o",
+            vec!["b:thing2"],
+        ),
+        (
+            "BIND(STR(?s))",
+            "?s a:back ?o BIND(STR(?s) AS ?x)",
+            "?x",
+            vec!["http://example.org/a/thing0", "http://example.org/b/thing2"],
+        ),
+        (
+            "projection",
+            "?s a:back ?o",
+            "?s",
+            vec!["a:thing0", "b:thing2"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, body, var, expected) in cases {
+        let sparql = format!(
+            "PREFIX a: <http://example.org/a/>
+             PREFIX b: <http://example.org/b/>
+             SELECT {var} WHERE {{ {body} }}"
+        );
+        let rows = match support::query_sparql(&fluree, &ledger2, &sparql).await {
+            Ok(result) => result.to_jsonld(&ledger2.snapshot).expect("to_jsonld"),
+            Err(e) => {
+                failures.push(format!("{label}: {e}"));
+                continue;
+            }
+        };
+        let mut got: Vec<String> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row[0].as_str().expect("one string per row").to_string())
+            .collect();
+        got.sort();
+        if got != expected {
+            failures.push(format!("{label}: got {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

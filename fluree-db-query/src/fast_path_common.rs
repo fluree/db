@@ -2431,10 +2431,31 @@ pub fn collect_resolved_overlay_ops(
     order: RunSortOrder,
     pred_sid: &Sid,
 ) -> Result<Option<Vec<fluree_db_binary_index::read::types::OverlayOp>>> {
-    use std::collections::HashMap;
     let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
         Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized())
     });
+    if let Some(ops) = predicate_ops_by_segment(ctx, store, g_id, order, pred_sid, &dn) {
+        debug_assert_eq!(
+            walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)?.as_ref(),
+            Some(&ops),
+            "per-segment overlay ops differ from the overlay walk"
+        );
+        return Ok(Some(ops));
+    }
+    walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)
+}
+
+/// [`collect_resolved_overlay_ops`] by walking the overlay and translating
+/// every flake of the predicate.
+fn walk_predicate_overlay_ops(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    order: RunSortOrder,
+    pred_sid: &Sid,
+    dn: &Arc<fluree_db_core::dict_novelty::DictNovelty>,
+) -> Result<Option<Vec<fluree_db_binary_index::read::types::OverlayOp>>> {
+    use std::collections::HashMap;
     let mut ephemeral_preds = HashMap::new();
     let mut next_ep = store.predicate_count();
     let mut ops = Vec::new();
@@ -2462,7 +2483,7 @@ pub fn collect_resolved_overlay_ops(
             match crate::binary_scan::translate_one_flake_v3_pub(
                 flake,
                 store,
-                Some(&dn),
+                Some(dn),
                 ctx.runtime_small_dicts,
                 &mut ephemeral_preds,
                 &mut next_ep,
@@ -2500,6 +2521,147 @@ pub fn collect_resolved_overlay_ops(
         fluree_db_binary_index::read::types::resolve_overlay_ops(&mut ops);
     }
     Ok(Some(ops))
+}
+
+/// [`collect_resolved_overlay_ops`] from a translation kept per novelty
+/// segment, so a commit costs translating its own flakes of the predicate
+/// and not every flake since the index. `None` leaves the caller to walk the
+/// overlay: no segments to key on, no cache to keep them in, an order the
+/// predicate doesn't lead, or a flake that fails to translate.
+///
+/// The kept translation is keyed as a whole segment's is
+/// ([`fluree_db_binary_index::LeafletCache::segment_ops_key`]), so it holds
+/// for the store instance. A predicate the store has no id for is left out:
+/// its id depends on the runtime dictionaries the context carries.
+fn predicate_ops_by_segment(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    order: RunSortOrder,
+    pred_sid: &Sid,
+    dict_novelty: &Arc<fluree_db_core::dict_novelty::DictNovelty>,
+) -> Option<Vec<fluree_db_binary_index::read::types::OverlayOp>> {
+    use fluree_db_binary_index::read::types::{resolve_overlay_ops, sort_overlay_ops_stable};
+    use fluree_db_binary_index::{CachedOverlaySegment, LeafletCache};
+
+    if !matches!(order, RunSortOrder::Psot | RunSortOrder::Post) {
+        return None;
+    }
+    let cache = store.leaflet_cache()?;
+    store.sid_to_p_id(pred_sid)?;
+    // A layered dictionary's own ids are its view's.
+    if dict_novelty.parent().is_some() {
+        return None;
+    }
+    let dictionary = dict_novelty.frontier();
+    let overlay = ctx.overlay();
+    let segments = overlay.overlay_segments(g_id);
+    if segments.len() == 1 && segments[0].seg_id == u64::MAX {
+        return None;
+    }
+
+    let index = crate::binary_scan::sort_order_to_index_type(order);
+    let (first, rhs) = predicate_walk_bounds(pred_sid);
+    let mut ops = Vec::new();
+    let mut translated = 0usize;
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        if segment.min_t > ctx.to_t {
+            continue;
+        }
+        let key = LeafletCache::segment_predicate_ops_key(
+            store.store_id(),
+            segment.seg_id,
+            index,
+            pred_sid,
+        );
+        let kept = match cache.get_segment_ops(key) {
+            // Translated on a later dictionary than this read's.
+            Some(kept) if kept.dictionary.iter().zip(dictionary).any(|(&k, d)| k > d) => {
+                return None;
+            }
+            Some(kept) => kept,
+            None => {
+                let mut segment_ops = Vec::new();
+                let mut failed: Option<(fluree_db_core::Flake, std::io::ErrorKind)> = None;
+                let mut ephemeral_preds = std::collections::HashMap::new();
+                let mut next_ephemeral = store.predicate_count();
+                overlay.for_each_overlay_segment_range_flake(
+                    g_id,
+                    segment.seg_id,
+                    seg_idx,
+                    index,
+                    &first,
+                    &rhs,
+                    &mut |flake| {
+                        if failed.is_some() || flake.p != *pred_sid {
+                            return;
+                        }
+                        match crate::binary_scan::translate_one_flake_v3_pub(
+                            flake,
+                            store,
+                            Some(dict_novelty),
+                            ctx.runtime_small_dicts,
+                            &mut ephemeral_preds,
+                            &mut next_ephemeral,
+                            g_id,
+                        ) {
+                            Ok(op) => segment_ops.push(op),
+                            Err(e) => failed = Some((flake.clone(), e.kind())),
+                        }
+                    },
+                );
+                if segment_ops.is_empty() && failed.is_none() {
+                    continue;
+                }
+                translated += 1;
+                let kept = Arc::new(match failed {
+                    // A value the encoding can't hold stays that way for the
+                    // store, so the segment keeps the flake, and no ops: the
+                    // overlay walk decides what it means at this `to_t`.
+                    Some((flake, std::io::ErrorKind::Unsupported)) => CachedOverlaySegment {
+                        ops: Arc::from([]),
+                        untranslated: Arc::from([flake]),
+                        ephemeral_preds: Default::default(),
+                        dictionary,
+                    },
+                    // Any other failure may be this context's dictionaries.
+                    Some(_) => return None,
+                    None => {
+                        sort_overlay_ops_stable(&mut segment_ops, order);
+                        CachedOverlaySegment {
+                            ops: segment_ops.into(),
+                            untranslated: Arc::from([]),
+                            ephemeral_preds: Default::default(),
+                            dictionary,
+                        }
+                    }
+                });
+                cache.insert_segment_ops(key, Arc::clone(&kept));
+                kept
+            }
+        };
+        if !kept.untranslated.is_empty() {
+            return None;
+        }
+        let straddles = segment.max_t > ctx.to_t;
+        ops.extend(
+            kept.ops
+                .iter()
+                .filter(|op| !straddles || op.t <= ctx.to_t)
+                .copied(),
+        );
+    }
+    tracing::debug!(
+        ?order,
+        segments = segments.len(),
+        translated,
+        ops = ops.len(),
+        "overlay ops: assembled from segments"
+    );
+    // Each segment's ops are a sorted run.
+    sort_overlay_ops_stable(&mut ops, order);
+    resolve_overlay_ops(&mut ops);
+    Some(ops)
 }
 
 /// Shared, immutable translated overlay ops for one `(graph, order, predicate)`.
@@ -2727,9 +2889,9 @@ fn cached_ops_entry(
     Ok(computed)
 }
 
-/// A translation of fewer ops than this is made again by each execution:
-/// walking a few flakes costs less than keeping them.
-const SHARED_OPS_MIN: usize = 64;
+/// Bytes an entry is charged beyond its ops, for its key and its place in
+/// the LRU: a predicate with no novelty is kept too, and must still count.
+const SHARED_OPS_ENTRY_BYTES: usize = 160;
 /// Estimated bytes the translations kept across executions may hold; past
 /// it the least recently read are dropped.
 const SHARED_OPS_MAX_BYTES: usize = 32 << 20;
@@ -2801,6 +2963,7 @@ fn shared_ops() -> &'static parking_lot::Mutex<SharedOps> {
 
 fn shared_ops_bytes(ops: &SharedOverlayOps) -> usize {
     std::mem::size_of_val::<[fluree_db_binary_index::read::types::OverlayOp]>(ops)
+        + SHARED_OPS_ENTRY_BYTES
 }
 
 fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
@@ -2809,7 +2972,7 @@ fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
 
 fn shared_ops_put(key: SharedOpsKey, ops: &SharedOverlayOps) {
     let bytes = shared_ops_bytes(ops);
-    if ops.len() < SHARED_OPS_MIN || bytes > SHARED_OPS_MAX_BYTES / 4 {
+    if bytes > SHARED_OPS_MAX_BYTES / 4 {
         return;
     }
     let mut shared = shared_ops().lock();
@@ -3435,7 +3598,8 @@ pub fn star_probe_lane_plan(
         tracing::debug!("star probe: SPOT branch absent with novelty present; declining");
         return Ok(ProbeLanePlan::Decline);
     }
-    fluree_db_binary_index::read::types::sort_overlay_ops(&mut merged, RunSortOrder::Spot);
+    // Each predicate's ops are already a run in SPOT order.
+    fluree_db_binary_index::read::types::sort_overlay_ops_stable(&mut merged, RunSortOrder::Spot);
     Ok(ProbeLanePlan::Merge(merged.into()))
 }
 
