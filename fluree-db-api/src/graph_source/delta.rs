@@ -55,12 +55,16 @@ pub struct DeltaCreateConfig {
 /// The flat Azure service-principal fields the CLI and HTTP surfaces accept.
 /// `client_secret_env` names an environment variable read where the tables are
 /// read, so the secret itself is never stored; `client_secret` is a literal.
+/// A principal that signs in with a certificate gives `client_certificate`
+/// (PEM text: the private key and the certificate) or its `_env` instead.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaAzureFields {
     pub tenant_id: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub client_secret_env: Option<String>,
+    pub client_certificate: Option<String>,
+    pub client_certificate_env: Option<String>,
 }
 
 impl DeltaAzureFields {
@@ -75,10 +79,17 @@ impl DeltaAzureFields {
             "azure_client_secret_env",
             self.client_secret_env,
         )?;
+        let certificate = super::surface::secret_field(
+            "azure_client_certificate",
+            self.client_certificate,
+            "azure_client_certificate_env",
+            self.client_certificate_env,
+        )?;
         Ok(super::surface::azure_auth(
             self.tenant_id,
             self.client_id,
             client_secret,
+            certificate,
         )?)
     }
 }
@@ -222,7 +233,19 @@ impl DeltaCreateConfig {
         }
         self.to_gs_config("")
             .validate()
-            .map_err(|e| crate::ApiError::Config(e.to_string()))
+            .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        // Read once here, as given, rather than on every query that loads
+        // the stored config. A variable or a reference is read where it
+        // resolves, at the first sign-in.
+        if let Some(fluree_db_delta::AzureAuth::ClientCertificate {
+            certificate: fluree_db_iceberg::ConfigValue::Literal(text),
+            ..
+        }) = &self.io.azure
+        {
+            fluree_db_delta::check_client_certificate_pem(text)
+                .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -564,8 +587,18 @@ impl DeltaSource {
         fluree: &crate::Fluree,
         table_name: &str,
     ) -> QueryResult<i64> {
+        version_id(table_name, self.latest(fluree, table_name).await?.version())
+    }
+
+    /// The latest version of `table_name`, outside any query: what the
+    /// source's `info` describes.
+    pub(crate) async fn latest(
+        &self,
+        fluree: &crate::Fluree,
+        table_name: &str,
+    ) -> QueryResult<DeltaSnapshot> {
         let (_, _, snapshot) = self.replay(fluree, table_name, None).await?;
-        version_id(table_name, snapshot.version())
+        Ok(snapshot)
     }
 
     /// One materialize window of `table_name`, ending at version `to` (`None` =
@@ -1102,6 +1135,7 @@ mod tests {
             client_id: client.map(str::to_string),
             client_secret: secret.map(str::to_string),
             client_secret_env: secret_env.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -1217,6 +1251,26 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    /// A certificate given as text is read when the source is mapped, not
+    /// at its first sign-in; one named by a variable is read where it
+    /// resolves.
+    #[test]
+    fn a_literal_certificate_that_cannot_sign_in_is_refused_when_mapped() {
+        let with = |certificate| {
+            let mut config =
+                DeltaCreateConfig::new("sales", "abfss://c@a.dfs.core.windows.net/t", "");
+            config.io.azure = Some(fluree_db_delta::AzureAuth::ClientCertificate {
+                tenant_id: "contoso.onmicrosoft.com".to_string(),
+                client_id: "app".to_string(),
+                certificate,
+            });
+            config.validate()
+        };
+        let e = with(fluree_db_iceberg::ConfigValue::literal("not pem")).unwrap_err();
+        assert!(e.to_string().contains("is not PEM"), "{e}");
+        with(fluree_db_iceberg::ConfigValue::from_env("SP_CERT")).unwrap();
+    }
+
     #[test]
     fn no_azure_fields_means_ambient_credentials() {
         assert!(fields(None, None, None, None)
@@ -1246,7 +1300,54 @@ mod tests {
             .expect("service principal");
         let json = serde_json::to_string(&auth).unwrap();
         assert!(json.contains("DELTA_TEST_AZURE_SECRET"), "{json}");
-        let AzureAuth::ClientSecret { client_secret, .. } = auth;
+        let AzureAuth::ClientSecret { client_secret, .. } = auth else {
+            panic!("a secret principal: {auth:?}");
+        };
         assert!(!client_secret.is_literal());
+    }
+
+    fn certificate_principal(certificate: Option<&str>, env: Option<&str>) -> DeltaAzureFields {
+        DeltaAzureFields {
+            client_certificate: certificate.map(str::to_string),
+            client_certificate_env: env.map(str::to_string),
+            ..fields(Some("t"), Some("c"), None, None)
+        }
+    }
+
+    #[test]
+    fn a_principal_signs_in_with_a_certificate_or_a_secret_never_both() {
+        let auth = certificate_principal(None, Some("SP_CERT_PEM"))
+            .into_auth()
+            .unwrap()
+            .expect("service principal");
+        let AzureAuth::ClientCertificate {
+            tenant_id,
+            client_id,
+            certificate,
+        } = &auth
+        else {
+            panic!("a certificate principal: {auth:?}");
+        };
+        assert_eq!((tenant_id.as_str(), client_id.as_str()), ("t", "c"));
+        assert!(!certificate.is_literal());
+        let json = serde_json::to_value(&auth).unwrap();
+        assert_eq!(json["type"], "client_certificate");
+        assert_eq!(json["certificate"]["env_var"], "SP_CERT_PEM");
+
+        for refused in [
+            // Both ways to sign in: which one was meant?
+            DeltaAzureFields {
+                client_secret: Some("s".to_string()),
+                ..certificate_principal(Some("pem"), None)
+            },
+            certificate_principal(Some("pem"), Some("SP_CERT_PEM")),
+            // A certificate without the principal it belongs to.
+            DeltaAzureFields {
+                client_certificate: Some("pem".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(refused.clone().into_auth().is_err(), "{refused:?}");
+        }
     }
 }

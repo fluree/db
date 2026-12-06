@@ -189,8 +189,13 @@ impl EmitTableSchema {
     ///
     /// The namespace prefix is included deliberately — it is what the scan path
     /// matches against, and `LogicalTable::normalize_table_name` leaves an
-    /// already-dotted identifier untouched.
+    /// already-dotted identifier untouched. A table with no namespace (a Delta
+    /// table directly under its source's root) is named by itself: a leading
+    /// `.` would name no table.
     pub fn qualified_name(&self) -> String {
+        if self.namespace.is_empty() {
+            return self.name.clone();
+        }
         format!("{}.{}", self.namespace, self.name)
     }
 

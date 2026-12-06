@@ -74,6 +74,9 @@ pub enum InputErrorKind {
     SecretRefUnsupported,
     /// A Google service-account key given literally.
     LiteralKey,
+    /// A private key given literally to a server (see
+    /// [`ValueClass::PrivateKey`]).
+    LiteralPrivateKey,
     /// The Google metadata server's URL, which only the operator sets.
     MetadataUrl,
     /// An environment-variable reference with a `default_val` or
@@ -167,6 +170,11 @@ impl GraphSourceInputError {
                 "{field}: a service-account key cannot be given literally, because it would be \
                  stored with the graph source; name an environment variable that holds it"
             ),
+            InputErrorKind::LiteralPrivateKey => format!(
+                "{field}: a certificate's private key is not sent to a server literally, because \
+                 it would leave its holder and be stored with the graph source; name an \
+                 environment variable of the server that holds it"
+            ),
             InputErrorKind::MetadataUrl => format!(
                 "{field}: the Google metadata server's URL is not set per source (an operator \
                  sets {} for tests)",
@@ -212,21 +220,25 @@ pub struct SecretRules {
     env: Option<Vec<String>>,
     /// Whether a `secret_ref` is accepted.
     secret_refs: bool,
+    /// Whether a private key may be given literally: only to the caller's
+    /// own process.
+    literal_private_keys: bool,
 }
 
 impl SecretRules {
     /// A caller naming variables of its own process (the CLI, Python, an
-    /// embedder): any variable. A secret reference only when `secret_refs`,
-    /// i.e. the instance has a resolver.
+    /// embedder): any variable, and a private key literally. A secret
+    /// reference only when `secret_refs`, i.e. the instance has a resolver.
     pub fn local(secret_refs: bool) -> Self {
         Self {
             env: None,
             secret_refs,
+            literal_private_keys: true,
         }
     }
 
     /// A request naming variables of another process: only those in `list`
-    /// (comma-separated).
+    /// (comma-separated). A private key is never literal here.
     pub fn listed(list: &str, secret_refs: bool) -> Self {
         Self {
             env: Some(
@@ -237,6 +249,7 @@ impl SecretRules {
                     .collect(),
             ),
             secret_refs,
+            literal_private_keys: false,
         }
     }
 
@@ -267,6 +280,11 @@ impl SecretRules {
         match value {
             ConfigValue::Literal(_) if class == ValueClass::ServiceAccountKey => {
                 refuse(K::LiteralKey)
+            }
+            ConfigValue::Literal(_)
+                if class == ValueClass::PrivateKey && !self.literal_private_keys =>
+            {
+                refuse(K::LiteralPrivateKey)
             }
             ConfigValue::Literal(_) => Ok(()),
             ConfigValue::SecretRef { .. } if !self.secret_refs => refuse(K::SecretRefUnsupported),
@@ -1177,6 +1195,8 @@ struct FlatDeltaIo {
     azure_client_id: Option<String>,
     azure_client_secret: Option<String>,
     azure_client_secret_env: Option<String>,
+    azure_client_certificate: Option<String>,
+    azure_client_certificate_env: Option<String>,
 }
 
 #[cfg(feature = "delta")]
@@ -1333,30 +1353,48 @@ fn flat_delta_io(
         "azure_client_secret_env",
         flat.azure_client_secret_env,
     )?;
+    let certificate = secret_field(
+        "azure_client_certificate",
+        flat.azure_client_certificate,
+        "azure_client_certificate_env",
+        flat.azure_client_certificate_env,
+    )?;
     if let Some((field, value)) = &client_secret {
         rules.check_value(field, value, ValueClass::Secret)?;
+    }
+    if let Some((field, value)) = &certificate {
+        rules.check_value(field, value, ValueClass::PrivateKey)?;
     }
     Ok(fluree_db_delta::DeltaIoConfig {
         s3_region: flat.s3_region,
         s3_endpoint: flat.s3_endpoint,
         s3_path_style: flat.s3_path_style,
-        azure: azure_auth(flat.azure_tenant_id, flat.azure_client_id, client_secret)?,
+        azure: azure_auth(
+            flat.azure_tenant_id,
+            flat.azure_client_id,
+            client_secret,
+            certificate,
+        )?,
     })
 }
 
 /// An Azure service principal from its flat fields; `None` when none is
-/// given (ambient credentials). A partial set is refused: falling back to
-/// ambient credentials would read with an identity the caller did not name.
+/// given (ambient credentials). The principal proves itself with a client
+/// secret or a certificate, never both. A partial set is refused: falling
+/// back to ambient credentials would read with an identity the caller did
+/// not name.
 #[cfg(feature = "delta")]
 pub fn azure_auth(
     tenant_id: Option<String>,
     client_id: Option<String>,
     client_secret: Option<(&'static str, ConfigValue)>,
+    certificate: Option<(&'static str, ConfigValue)>,
 ) -> Result<Option<fluree_db_delta::AzureAuth>, GraphSourceInputError> {
     let first = [
         tenant_id.as_ref().map(|_| "azure_tenant_id"),
         client_id.as_ref().map(|_| "azure_client_id"),
         client_secret.as_ref().map(|(f, _)| *f),
+        certificate.as_ref().map(|(f, _)| *f),
     ]
     .into_iter()
     .flatten()
@@ -1364,25 +1402,43 @@ pub fn azure_auth(
     let Some(first) = first else {
         return Ok(None);
     };
-    match (tenant_id, client_id, client_secret) {
-        (Some(tenant_id), Some(client_id), Some((_, client_secret))) => {
-            Ok(Some(fluree_db_delta::AzureAuth::ClientSecret {
-                tenant_id,
-                client_id,
-                client_secret,
-            }))
+    let (tenant_id, client_id) = match (tenant_id, client_id) {
+        (Some(tenant_id), Some(client_id)) => (tenant_id, client_id),
+        (None, _) => {
+            return Err(GraphSourceInputError::incomplete(
+                first,
+                &["azure_tenant_id"],
+            ))
         }
-        (None, _, _) => Err(GraphSourceInputError::incomplete(
+        (_, None) => {
+            return Err(GraphSourceInputError::incomplete(
+                first,
+                &["azure_client_id"],
+            ))
+        }
+    };
+    match (client_secret, certificate) {
+        (Some((_, client_secret)), None) => Ok(Some(fluree_db_delta::AzureAuth::ClientSecret {
+            tenant_id,
+            client_id,
+            client_secret,
+        })),
+        (None, Some((_, certificate))) => Ok(Some(fluree_db_delta::AzureAuth::ClientCertificate {
+            tenant_id,
+            client_id,
+            certificate,
+        })),
+        (Some((secret, _)), Some((certificate, _))) => {
+            Err(GraphSourceInputError::conflict(secret, certificate))
+        }
+        (None, None) => Err(GraphSourceInputError::incomplete(
             first,
-            &["azure_tenant_id"],
-        )),
-        (_, None, _) => Err(GraphSourceInputError::incomplete(
-            first,
-            &["azure_client_id"],
-        )),
-        (_, _, None) => Err(GraphSourceInputError::incomplete(
-            first,
-            &["azure_client_secret", "azure_client_secret_env"],
+            &[
+                "azure_client_secret",
+                "azure_client_secret_env",
+                "azure_client_certificate",
+                "azure_client_certificate_env",
+            ],
         )),
     }
 }
