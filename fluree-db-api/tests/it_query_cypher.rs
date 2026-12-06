@@ -5530,6 +5530,21 @@ async fn cypher_shortest_path_node_predicate_pushed_into_search() {
         .await
         .expect("jsonld");
     assert_eq!(two[0][0], json!(2), "unfiltered shortest is 2 hops: {two}");
+
+    // A UNION branch is searched the same way.
+    let branch = r#"MATCH (a:Person {role: "start"}), (z:Person {role: "end"})
+               WITH a, z
+               MATCH p = shortestPath((a)-[:KNOWS*..15]->(z))
+               WHERE all(x IN nodes(p) WHERE x.age >= 18)
+               RETURN length(p) AS len"#;
+    let unioned = fluree
+        .query_cypher(&db, &format!("{branch} UNION {branch}"))
+        .await
+        .expect("filtered shortestPath in a UNION")
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await
+        .expect("jsonld");
+    assert_eq!(unioned, json!([[3]]), "each branch finds the 3-hop path");
 }
 
 #[tokio::test]
