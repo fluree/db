@@ -157,13 +157,32 @@ fn count_shortcut_eligible(
     counted_where.is_some() && group_cols.is_empty() && matches!(folds, [Fold::CountRows])
 }
 
+/// How a row condition compares a term with its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Equality {
+    /// A FILTER's `=`: the term is a value of the literal's own type, and
+    /// equal to it.
+    OfValues,
+    /// A constant object: the term's text reads as the value, whatever its
+    /// type (`rdf_term_eq_object_constant_cached`).
+    OfText,
+}
+
 /// What a term of `om` equal to `value` says of the cell it is read from, as
 /// the filter a provider counts by: the cell, where it is of the value's own
 /// kind, equals it. `None` for a map or a value an equality says anything
-/// else of. A plain string, an integer and a date are each rendered from a
-/// cell of their kind as the cell's own value, under no datatype or their
-/// own; a cell of another kind is the provider's to decline.
-fn equal_cell(om: &ObjectMap, value: &crate::r2rml::ScanValue) -> Option<crate::r2rml::ScanFilter> {
+/// else of.
+///
+/// A cell's text is its value under any of these datatypes, so a constant
+/// object matches it by that text. A FILTER compares the term: with no
+/// `rr:datatype` that is a string whatever the cell is, which equals a string
+/// and no number or date; and an integer is a number only as a type wide
+/// enough to hold it. A cell of another kind is the provider's to decline.
+fn equal_cell(
+    om: &ObjectMap,
+    value: &crate::r2rml::ScanValue,
+    equality: Equality,
+) -> Option<crate::r2rml::ScanFilter> {
     use crate::r2rml::ScanValue;
     use fluree_vocab::xsd;
     let ObjectMap::Column {
@@ -175,17 +194,21 @@ fn equal_cell(om: &ObjectMap, value: &crate::r2rml::ScanValue) -> Option<crate::
     else {
         return None;
     };
-    let rendered_as_held = match (value, datatype.as_deref()) {
-        (ScanValue::Str(_) | ScanValue::Int(_) | ScanValue::Date(_), None) => true,
-        (ScanValue::Str(_), Some(datatype)) => datatype == xsd::STRING,
-        (ScanValue::Int(_), Some(datatype)) => matches!(
-            datatype,
-            xsd::INTEGER | xsd::LONG | xsd::INT | xsd::SHORT | xsd::BYTE
-        ),
-        (ScanValue::Date(_), Some(datatype)) => datatype == xsd::DATE,
+    let by_text = equality == Equality::OfText;
+    let equal_as_held = match (value, datatype.as_deref()) {
+        (ScanValue::Str(_), None | Some(xsd::STRING)) => true,
+        (ScanValue::Int(_) | ScanValue::Date(_), None) => by_text,
+        (ScanValue::Int(n), Some(datatype)) => match datatype {
+            xsd::INTEGER | xsd::LONG => true,
+            xsd::INT => by_text || i32::try_from(*n).is_ok(),
+            xsd::SHORT => by_text || i16::try_from(*n).is_ok(),
+            xsd::BYTE => by_text || i8::try_from(*n).is_ok(),
+            _ => false,
+        },
+        (ScanValue::Date(_), Some(xsd::DATE)) => true,
         _ => false,
     };
-    rendered_as_held.then(|| crate::r2rml::ScanFilter {
+    equal_as_held.then(|| crate::r2rml::ScanFilter {
         column: column.clone(),
         op: crate::r2rml::ScanCmpOp::Eq,
         value: value.clone(),
@@ -199,6 +222,8 @@ fn equal_cell(om: &ObjectMap, value: &crate::r2rml::ScanValue) -> Option<crate::
 enum DecKind {
     Decimal,
     Integer,
+    /// `xsd:int`; see [`NumKind::Int`].
+    Int,
 }
 
 /// An exact fixed-point decimal `val * 10^-scale`, mirroring BigDecimal's
@@ -2041,7 +2066,7 @@ impl FusedR2rmlAggregateOperator {
             let object_map = &constraint.pom.object_map;
             let value = super::operator::coerce_scalar_for_pushdown(value, object_map)
                 .filter(|_| mapped == 1)?;
-            equal.push(equal_cell(object_map, &value)?);
+            equal.push(equal_cell(object_map, &value, Equality::OfText)?);
         }
         if let Some(expr) = filter {
             let mut compared = Vec::new();
@@ -2053,7 +2078,7 @@ impl FusedR2rmlAggregateOperator {
                     return None;
                 }
                 let object_map = Self::object_map_for_var(pattern, tm, var)?;
-                equal.push(equal_cell(&object_map, &value)?);
+                equal.push(equal_cell(&object_map, &value, Equality::OfValues)?);
             }
         }
         Some(equal)
@@ -6653,6 +6678,35 @@ mod tests {
             ]),
             None
         );
+
+        // A FILTER compares the term itself: an integer or a date mapped with
+        // no datatype is a string, and an integer past its declared width no
+        // number. A constant object matches each by its text.
+        let xsd_byte = fluree_vocab::xsd::BYTE;
+        let xsd_date = fluree_vocab::xsd::DATE;
+        let is_counted = |object_map: ObjectMap, value: ScanValue, equality| {
+            equal_cell(&object_map, &value, equality).is_some()
+        };
+        for (datatype, value, as_values, as_text) in [
+            (None, text("west"), true, true),
+            (None, ScanValue::Int(7), false, true),
+            (Some(xsd_integer), ScanValue::Int(7), true, true),
+            (Some(xsd_byte), ScanValue::Int(7), true, true),
+            (Some(xsd_byte), ScanValue::Int(300), false, true),
+            (None, ScanValue::Date(20_148), false, true),
+            (Some(xsd_date), ScanValue::Date(20_148), true, true),
+            (Some(xsd_date), ScanValue::Int(7), false, false),
+            (Some(xsd_integer), text("7"), false, false),
+        ] {
+            let counted =
+                |equality| is_counted(column("C", datatype, None), value.clone(), equality);
+            assert_eq!(
+                counted(Equality::OfValues),
+                as_values,
+                "{datatype:?} {value:?}"
+            );
+            assert_eq!(counted(Equality::OfText), as_text, "{datatype:?} {value:?}");
+        }
 
         let by_region = [equal("REGION", text("west"))];
         // Eligible: a single CountRows fold, no group, every condition counted.

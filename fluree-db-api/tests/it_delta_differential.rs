@@ -962,6 +962,181 @@ async fn a_count_over_deletion_vectors_reads_no_file() {
     }
 }
 
+/// A count is the log's only where the mapped term passes the condition
+/// exactly when the partition's value does. An integer or a date mapped with
+/// no datatype is a string term, which no number or date equals, though a
+/// constant object still matches it by its text; an integer past its declared
+/// width is no number either. Every count here is the number of rows the same
+/// condition lists.
+#[tokio::test]
+async fn a_partition_count_is_the_logs_only_where_the_mapped_term_passes() {
+    const COUNT_WHERE: &str = "fused_aggregate_count_where";
+    let lake = tempfile::tempdir().unwrap();
+    let lake_root = lake.path().canonicalize().unwrap();
+    let table = lake_root.join("partitioned");
+    copy_dir_all(&fixtures().join("partitioned"), &table);
+    // The fixture's files under two other partition columns: an integer and a
+    // date. East holds 7 on the first day, north 300 on the first, west 300
+    // on the second.
+    let schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "amount", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "n", "type": "integer", "nullable": true, "metadata": {}},
+        {"name": "day", "type": "date", "nullable": true, "metadata": {}},
+    ]});
+    for entry in std::fs::read_dir(table.join("_delta_log")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            std::fs::remove_file(&path).unwrap();
+            continue;
+        }
+        let rewritten: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut action: Value = serde_json::from_str(line).unwrap();
+                if let Some(meta) = action.get_mut("metaData") {
+                    meta["schemaString"] = schema.to_string().into();
+                    meta["partitionColumns"] = json!(["n", "day"]);
+                }
+                if let Some(add) = action.get_mut("add") {
+                    let (n, day) = match add["partitionValues"]["region"].as_str().unwrap() {
+                        "east" => ("7", "2025-03-01"),
+                        "north" => ("300", "2025-03-01"),
+                        _ => ("300", "2025-03-02"),
+                    };
+                    add["partitionValues"] = json!({"n": n, "day": day});
+                }
+                action.to_string()
+            })
+            .collect();
+        std::fs::write(&path, rewritten.join("\n")).unwrap();
+    }
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        <http://example.org/mapping#Sale> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "partitioned" ; f:key ( "id" ) ] ;
+            rr:subjectMap [ rr:template "http://example.org/sale/{id}" ; rr:class ex:Sale ] ;
+            rr:predicateObjectMap [ rr:predicate ex:nPlain ; rr:objectMap [ rr:column "n" ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:nInteger ; rr:objectMap [ rr:column "n" ; rr:datatype xsd:integer ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:nInt ; rr:objectMap [ rr:column "n" ; rr:datatype xsd:int ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:nByte ; rr:objectMap [ rr:column "n" ; rr:datatype xsd:byte ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:dayPlain ; rr:objectMap [ rr:column "day" ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:dayDate ; rr:objectMap [ rr:column "day" ; rr:datatype xsd:date ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("typed", lake_root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree.create_delta_graph_source(config).await.unwrap();
+
+    let (store, _tracing) = span_capture::init_test_tracing();
+    let counted_since = |from: usize| {
+        store.find_events("fast-path outcome")[from..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some(COUNT_WHERE))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect::<Vec<_>>()
+    };
+    let sparql = |select: &str, condition: &str| {
+        let fluree = fluree.clone();
+        let query = format!(
+            "PREFIX ex: <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+             SELECT {select} FROM <typed:main> WHERE {{ {condition} }}"
+        );
+        async move {
+            fluree
+                .query_from()
+                .sparql(&query)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+        }
+    };
+    const DAY: &str = "\"2025-03-01\"^^xsd:date";
+    // (condition, rows it lists, whether the log may count them)
+    let cases: Vec<(String, usize, bool)> = vec![
+        // A number equals a term of a type wide enough to hold it.
+        ("?s ex:nInteger ?n FILTER(?n = 7)".into(), 8, true),
+        ("?s ex:nInteger ?n FILTER(?n = 300)".into(), 16, true),
+        ("?s ex:nInt ?n FILTER(?n = 300)".into(), 16, true),
+        ("?s ex:nByte ?n FILTER(?n = 7)".into(), 8, true),
+        ("?s ex:nByte ?n FILTER(?n = 300)".into(), 0, false),
+        // With no datatype the term is a string, which equals no number.
+        ("?s ex:nPlain ?n FILTER(?n = 7)".into(), 0, false),
+        ("?s ex:nPlain ?n FILTER(?n = \"7\")".into(), 8, false),
+        ("?s ex:nInteger ?n FILTER(?n = \"7\")".into(), 0, false),
+        // A constant object is matched by the term's text.
+        ("?s ex:nPlain 7".into(), 8, true),
+        ("?s ex:nInteger 7".into(), 8, true),
+        ("?s ex:nInteger \"7\"".into(), 8, true),
+        ("?s ex:nInt 300".into(), 16, true),
+        ("?s ex:nByte 7".into(), 8, true),
+        ("?s ex:nByte 300".into(), 16, true),
+        // A date equals a date term, and matches a date's text.
+        (format!("?s ex:dayDate ?d FILTER(?d = {DAY})"), 16, true),
+        (format!("?s ex:dayPlain ?d FILTER(?d = {DAY})"), 0, false),
+        (
+            "?s ex:dayPlain ?d FILTER(?d = \"2025-03-01\")".into(),
+            16,
+            false,
+        ),
+        (format!("?s ex:dayDate {DAY}"), 16, true),
+        (format!("?s ex:dayPlain {DAY}"), 16, true),
+        // Two columns at once.
+        (
+            format!("?s ex:nInteger 300 ; ex:dayDate ?d FILTER(?d = {DAY})"),
+            8,
+            true,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (condition, rows, from_the_log) in &cases {
+        let listed = sparql("?s", condition).await;
+        let listed = listed["results"]["bindings"].as_array().unwrap().len();
+        let stamps = store.find_events("fast-path outcome").len();
+        let count = sparql("(COUNT(?s) AS ?c)", condition).await;
+        let count = count["results"]["bindings"][0]["c"]["value"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let counted = counted_since(stamps) == ["proceed"];
+        if listed != *rows || count != rows.to_string() || counted != *from_the_log {
+            wrong.push(format!(
+                "{condition}: lists {listed}, counts {count}, from the log: {counted}; \
+                 expected {rows}, from the log: {from_the_log}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The same from JSON-LD: a typed term counted from the log, an untyped
+    // one a number does not equal.
+    for (predicate, rows, from_the_log) in [("ex:nInteger", 8, true), ("ex:nPlain", 0, false)] {
+        let stamps = store.find_events("fast-path outcome").len();
+        let count = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "typed:main",
+                "select": ["(count ?s)"],
+                "where": [{"@id": "?s", predicate: "?n"}, ["filter", "(= ?n 7)"]],
+            }))
+            .execute_formatted()
+            .await
+            .expect("a count from JSON-LD");
+        assert_eq!(count, json!([[rows]]), "{predicate}");
+        assert_eq!(
+            counted_since(stamps) == ["proceed"],
+            from_the_log,
+            "{predicate}"
+        );
+    }
+}
+
 /// An aggregate folded over a join pushes the filter on the table it
 /// aggregates: with the `west` partition's files gone, a query for the east
 /// succeeds only if the scan of the orders never opens them.
