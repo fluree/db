@@ -1172,40 +1172,234 @@ enum KeySource {
     Dim { resolver: usize, slot: usize },
 }
 
-/// Insert a dim join-key → group-keys mapping for the fused-aggregate FK chain,
-/// declining (returns `false`) on a CONFLICTING duplicate — the same dim join-key
-/// mapping to *different* group-keys. There the generic pipeline (the reference
-/// semantics) gives the dim subject two attribute triples, so a joined fact row
-/// legitimately lands in two groups, while this single-value probe keeps one and
-/// silently under-counts; the caller must fall back (`Ok(None)`). Equal-value
-/// duplicates also decline — the fan-out under-counts even when the group-keys
-/// agree. Reachable via this stack's own #1450
-/// unverified subject-keys / name-based FK inference / hand-written mappings — SF01
-/// dims have unique PKs so the corpus can't catch it, hence a checked invariant
-/// rather than the old `last-wins` comment.
-fn insert_dim_gkeys(
-    map: &mut std::collections::HashMap<Vec<String>, Vec<GKey>>,
-    key: Vec<String>,
-    gkeys: Vec<GKey>,
-) -> bool {
-    // The FK→GKey map assumes the parent JOIN KEY is UNIQUE — true for a proper
-    // star schema (the RefObjectMap's parent columns are the dim's surrogate PK),
-    // but NOT guaranteed for a hand-written mapping whose parent columns are a
-    // non-key subset. A duplicate parent join key means the materialized inner
-    // join FANS OUT (one fact row matches multiple dim rows), which a single-entry
-    // per-key map cannot represent: conflicting group attrs would mis-attribute
-    // (last-wins), and even EQUAL group attrs would UNDER-COUNT the fan-out. So any
-    // duplicate parent key DECLINES the fused plan (caller returns `Ok(None)` →
-    // materialize), the conservative posture the whole operator takes when a shape
-    // is outside what it can fold soundly. Returns `false` on any duplicate (was
-    // previously `true` for an equal-value duplicate — that "harmless" case is a
-    // latent fan-out under-count, so it now declines too).
-    match map.get(&key) {
-        Some(_) => false,
-        None => {
-            map.insert(key, gkeys);
-            true
+/// A dimension's join key → the group-key tuple its row gives a fact row that
+/// refers to it.
+///
+/// A key is matched as the text of its columns' cells (`get_join_key_from_batch`),
+/// which is how the generic join matches it. Where the key is one integer
+/// column it is held as the integer instead — an integer's text is its own,
+/// so the two match the same rows — with each distinct tuple held once: a
+/// million customers in two countries are a million integers and two tuples,
+/// not a million strings and a million copies.
+enum DimLookup {
+    Int(IntLookup),
+    Text(std::collections::HashMap<Vec<String>, Vec<GKey>>),
+}
+
+#[derive(Default)]
+struct IntLookup {
+    /// Key → its tuple's place in `tuples`.
+    keys: std::collections::HashMap<i64, u32, std::hash::BuildHasherDefault<FxHasher>>,
+    tuples: Vec<Vec<GKey>>,
+    /// Each tuple's place, while they stay few: dropped past
+    /// [`INTERNED_TUPLES`], after which a tuple is held once per key.
+    places: Option<std::collections::HashMap<Vec<GKey>, u32>>,
+}
+
+/// Past this many distinct tuples a dimension's rows mostly differ, and
+/// telling a repeat costs more than it saves.
+const INTERNED_TUPLES: usize = 4096;
+
+/// A lookup key as one row gives it.
+enum DimKey {
+    Int(i64),
+    Text(Vec<String>),
+}
+
+/// The integer `text` is the text of, if it is one: `"07"` and `"+7"` are
+/// keys of their own, which no integer cell renders as.
+fn integer_of_text(text: &str) -> Option<i64> {
+    let n: i64 = text.parse().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// The integer a cell of an integer column holds; `None` for a null, or a
+/// column of another type.
+fn integer_cell(col: &Column, row: usize) -> Option<i64> {
+    match col {
+        Column::Int64(values) => values.get(row).copied().flatten(),
+        Column::Int32(values) => values.get(row).copied().flatten().map(i64::from),
+        _ => None,
+    }
+}
+
+/// How one batch gives a lookup's key: the column itself where the key is one
+/// integer column, and the columns' text otherwise.
+struct KeyColumns<'b> {
+    names: &'b [String],
+    batch: &'b ColumnBatch,
+    integer: Option<&'b Column>,
+}
+
+impl<'b> KeyColumns<'b> {
+    fn of(names: &'b [String], batch: &'b ColumnBatch) -> Self {
+        let integer = match names {
+            [name] => batch
+                .column_by_name(name)
+                .filter(|col| matches!(col, Column::Int64(_) | Column::Int32(_))),
+            _ => None,
+        };
+        Self {
+            names,
+            batch,
+            integer,
         }
+    }
+
+    /// The row's key; `None` where a key column is null.
+    fn at(&self, row: usize) -> Option<DimKey> {
+        match self.integer {
+            Some(col) => integer_cell(col, row).map(DimKey::Int),
+            None => get_join_key_from_batch(self.names, self.batch, row).map(DimKey::Text),
+        }
+    }
+}
+
+impl DimLookup {
+    /// Empty, and by integer until a key that is not one arrives.
+    fn new() -> Self {
+        Self::Int(IntLookup {
+            places: Some(Default::default()),
+            ..Default::default()
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Int(by_integer) => by_integer.keys.len(),
+            Self::Text(by_text) => by_text.len(),
+        }
+    }
+
+    fn get(&self, key: &DimKey) -> Option<&[GKey]> {
+        match (self, key) {
+            (Self::Int(by_integer), DimKey::Int(n)) => by_integer.get(*n),
+            (Self::Int(by_integer), DimKey::Text(text)) => by_integer.get_text(text),
+            (Self::Text(by_text), DimKey::Text(text)) => by_text.get(text).map(Vec::as_slice),
+            (Self::Text(by_text), DimKey::Int(n)) => {
+                by_text.get(&[n.to_string()][..]).map(Vec::as_slice)
+            }
+        }
+    }
+
+    /// Hold `gkeys` for `key`, unless the key is held already: `false` then,
+    /// with nothing changed.
+    ///
+    /// The lookup assumes the parent JOIN KEY is UNIQUE — true for a proper
+    /// star schema (the RefObjectMap's parent columns are the dim's surrogate
+    /// PK), but NOT guaranteed for a hand-written mapping whose parent columns
+    /// are a non-key subset. A duplicate parent join key means the
+    /// materialized inner join FANS OUT (one fact row matches multiple dim
+    /// rows), which one entry per key cannot represent: conflicting group
+    /// attrs would mis-attribute, and even EQUAL group attrs would UNDER-COUNT
+    /// the fan-out. A caller folding attributes declines the fused plan on
+    /// `false` (→ the generic pipeline).
+    fn insert_new(&mut self, key: DimKey, gkeys: Vec<GKey>) -> bool {
+        if self.get(&key).is_some() {
+            return false;
+        }
+        match (&mut *self, key) {
+            (Self::Int(by_integer), DimKey::Int(n)) => {
+                let place = by_integer.place_of(gkeys);
+                by_integer.keys.insert(n, place);
+            }
+            (Self::Text(by_text), DimKey::Text(text)) => {
+                by_text.insert(text, gkeys);
+            }
+            (Self::Text(by_text), DimKey::Int(n)) => {
+                by_text.insert(vec![n.to_string()], gkeys);
+            }
+            (Self::Int(by_integer), DimKey::Text(text)) => {
+                let mut by_text: std::collections::HashMap<Vec<String>, Vec<GKey>> = by_integer
+                    .keys
+                    .iter()
+                    .map(|(n, place)| {
+                        (
+                            vec![n.to_string()],
+                            by_integer.tuples[*place as usize].clone(),
+                        )
+                    })
+                    .collect();
+                by_text.insert(text, gkeys);
+                *self = Self::Text(by_text);
+            }
+        }
+        true
+    }
+
+    /// As built: what only the build used is let go.
+    fn built(mut self) -> Arc<Self> {
+        if let Self::Int(by_integer) = &mut self {
+            by_integer.places = None;
+            by_integer.tuples.shrink_to_fit();
+        }
+        Arc::new(self)
+    }
+
+    /// The tuple for the key a fact row holds in `fk_cols`; `None` where a key
+    /// column is null or the dimension holds no such key. `integer` is the
+    /// batch's key column where [`Self::integer_fact_key`] found one;
+    /// `scratch` is reused for a key read as text.
+    fn probe(
+        &self,
+        integer: Option<&Column>,
+        fk_cols: &[String],
+        batch: &ColumnBatch,
+        row: usize,
+        scratch: &mut Vec<String>,
+    ) -> Option<&[GKey]> {
+        if let (Self::Int(by_integer), Some(col)) = (self, integer) {
+            return by_integer.get(integer_cell(col, row)?);
+        }
+        if !fill_join_key_from_batch(fk_cols, batch, row, scratch) {
+            return None;
+        }
+        match self {
+            Self::Int(by_integer) => by_integer.get_text(scratch),
+            Self::Text(by_text) => by_text.get(scratch.as_slice()).map(Vec::as_slice),
+        }
+    }
+
+    /// The fact batch's key column, where both it and this lookup's keys are
+    /// integers: a probe then reads the cell and builds no text.
+    fn integer_fact_key<'b>(
+        &self,
+        fk_cols: &'b [String],
+        batch: &'b ColumnBatch,
+    ) -> Option<&'b Column> {
+        match self {
+            Self::Int(_) => KeyColumns::of(fk_cols, batch).integer,
+            Self::Text(_) => None,
+        }
+    }
+}
+
+impl IntLookup {
+    fn get(&self, key: i64) -> Option<&[GKey]> {
+        let place = *self.keys.get(&key)?;
+        Some(self.tuples[place as usize].as_slice())
+    }
+
+    fn get_text(&self, key: &[String]) -> Option<&[GKey]> {
+        match key {
+            [text] => self.get(integer_of_text(text)?),
+            _ => None,
+        }
+    }
+
+    fn place_of(&mut self, gkeys: Vec<GKey>) -> u32 {
+        if let Some(place) = self.places.as_ref().and_then(|places| places.get(&gkeys)) {
+            return *place;
+        }
+        let place = self.tuples.len() as u32;
+        match &mut self.places {
+            Some(places) if places.len() < INTERNED_TUPLES => {
+                places.insert(gkeys.clone(), place);
+            }
+            places => *places = None,
+        }
+        self.tuples.push(gkeys);
+        place
     }
 }
 
@@ -1540,7 +1734,7 @@ fn put_raw_value(column: &Column, row: usize, out: &mut Vec<u8>) -> bool {
 /// per key, or the build declined).
 /// `Arc`d so ref group keys resolving to the SAME dim on the SAME parent join cols
 /// (e.g. shipTo/billTo → Customer) share one built map, not two (id=3717398042).
-type SharedDimMap = Arc<std::collections::HashMap<Vec<String>, Vec<GKey>>>;
+type SharedDimMap = Arc<DimLookup>;
 
 /// Cache of built [`SharedDimMap`]s keyed by (parent TM IRI, parent join cols), so
 /// the second ref group key to a dim reuses the first's scan + map.
@@ -2510,6 +2704,15 @@ impl Operator for FusedR2rmlAggregateOperator {
             // pay no owned-`Vec` allocation — the alloc is paid once per batch. (The
             // component `String`s still allocate per fill; interning them is deferred.)
             let mut fk_scratch: Vec<String> = Vec::new();
+            let resolver_keys: Vec<Option<&Column>> = resolved
+                .group_resolvers
+                .iter()
+                .map(|resolver| {
+                    resolver
+                        .map
+                        .integer_fact_key(&resolver.fact_fk_cols, &batch)
+                })
+                .collect();
             let filter_on_cells = resolved
                 .filter
                 .as_ref()
@@ -2615,20 +2818,18 @@ impl Operator for FusedR2rmlAggregateOperator {
                     // K independent inner-join existence tests.
                     dim_probes.clear();
                     let mut resolver_miss = false;
-                    for resolver in &resolved.group_resolvers {
-                        // id=3717398040: fill the reused scratch and probe the map by a
-                        // borrowed slice — no owned key `Vec` per fact row per resolver.
-                        if !fill_join_key_from_batch(
+                    for (resolver, integer) in resolved.group_resolvers.iter().zip(&resolver_keys) {
+                        // id=3717398040: an integer key is read from its cell; any
+                        // other fills the reused scratch and is probed as a borrowed
+                        // slice — no owned key `Vec` per fact row per resolver.
+                        match resolver.map.probe(
+                            *integer,
                             &resolver.fact_fk_cols,
                             &batch,
                             row,
                             &mut fk_scratch,
                         ) {
-                            resolver_miss = true;
-                            break;
-                        }
-                        match resolver.map.get(fk_scratch.as_slice()) {
-                            Some(gk) => dim_probes.push(gk.as_slice()),
+                            Some(gk) => dim_probes.push(gk),
                             None => {
                                 resolver_miss = true;
                                 break;
@@ -3397,8 +3598,7 @@ impl FusedR2rmlAggregateOperator {
             parent_proj.sort();
             parent_proj.dedup();
             let gs = &pattern.graph_source_id;
-            let mut map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-                std::collections::HashMap::new();
+            let mut map = DimLookup::new();
             let mut s = scan_for_lookup(
                 ctx,
                 table_provider,
@@ -3413,8 +3613,9 @@ impl FusedR2rmlAggregateOperator {
                 ctx.checkpoint()?;
                 let batch = batch?;
                 let map_before = map.len();
+                let keys = KeyColumns::of(&parent_cols, &batch);
                 for row in 0..batch.num_rows {
-                    let Some(key) = get_join_key_from_batch(&parent_cols, &batch, row) else {
+                    let Some(key) = keys.at(row) else {
                         continue; // null join key → never matches
                     };
                     let iri =
@@ -3428,20 +3629,17 @@ impl FusedR2rmlAggregateOperator {
                     // subject (repeats of it, e.g. a history table's versions, are
                     // benign); a key minting a second subject declines to the
                     // generic path, which fans out.
-                    match map.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(vec![GKey::Str(iri)]);
+                    match map.get(&key) {
+                        None => {
+                            map.insert_new(key, vec![GKey::Str(iri)]);
                         }
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            if !matches!(e.get().first(), Some(GKey::Str(cur)) if *cur == iri) {
-                                return Ok(None);
-                            }
-                        }
+                        Some([GKey::Str(cur)]) if *cur == iri => {}
+                        Some(_) => return Ok(None),
                     }
                 }
                 ctx.record_alloc((map.len() - map_before) * crate::context::GROUP_EST_BYTES);
             }
-            let map = Arc::new(map);
+            let map = map.built();
             dim_map_cache.insert(cache_key, Arc::clone(&map));
             group_resolvers.push(GroupKeyResolver {
                 fact_fk_cols: fk_child_cols,
@@ -4496,8 +4694,7 @@ impl FusedR2rmlAggregateOperator {
         }
         terminal_proj.sort();
         terminal_proj.dedup();
-        let mut map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-            std::collections::HashMap::new();
+        let mut map = DimLookup::new();
         {
             let mut s = scan_for_lookup(
                 ctx,
@@ -4527,9 +4724,9 @@ impl FusedR2rmlAggregateOperator {
                 let filter_on_cells = terminal_dim_filter
                     .as_ref()
                     .and_then(|fp| CellFilter::of(fp, &batch));
+                let keys = KeyColumns::of(&terminal_parent_cols, &batch);
                 for row in 0..batch.num_rows {
-                    let Some(key) = get_join_key_from_batch(&terminal_parent_cols, &batch, row)
-                    else {
+                    let Some(key) = keys.at(row) else {
                         continue;
                     };
                     // E2: skip a terminal dim row that fails its folded constraint
@@ -4573,8 +4770,8 @@ impl FusedR2rmlAggregateOperator {
                     }
                     // Decline the fused plan on ANY duplicate dim join-key (B1: an
                     // equal-value duplicate also under-counts the materialized fan-out,
-                    // so it declines too — see `insert_dim_gkeys` for the argument).
-                    if !insert_dim_gkeys(&mut map, key, gkeys) {
+                    // so it declines too — see `DimLookup::insert_new` for the argument).
+                    if !map.insert_new(key, gkeys) {
                         return Ok(None);
                     }
                 }
@@ -4599,8 +4796,7 @@ impl FusedR2rmlAggregateOperator {
             }
             proj.sort();
             proj.dedup();
-            let mut next_map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-                std::collections::HashMap::new();
+            let mut next_map = DimLookup::new();
             let mut s =
                 scan_for_lookup(ctx, table_provider, gs, &inter_table, &proj, &[], as_of_t).await?;
             while let Some(batch) = s.next().await {
@@ -4611,11 +4807,15 @@ impl FusedR2rmlAggregateOperator {
                 ctx.checkpoint()?;
                 let batch = batch?;
                 let next_before = next_map.len();
+                let (keys, next_keys) = (
+                    KeyColumns::of(&key_cols, &batch),
+                    KeyColumns::of(&fk_next_cols, &batch),
+                );
                 for row in 0..batch.num_rows {
-                    let Some(pk) = get_join_key_from_batch(&key_cols, &batch, row) else {
+                    let Some(pk) = keys.at(row) else {
                         continue;
                     };
-                    let Some(fk_next) = get_join_key_from_batch(&fk_next_cols, &batch, row) else {
+                    let Some(fk_next) = next_keys.at(row) else {
                         continue;
                     };
                     // E2: skip an interior dim row that fails its folded constraint.
@@ -4624,7 +4824,7 @@ impl FusedR2rmlAggregateOperator {
                     }
                     if let Some(gkeys) = map.get(&fk_next) {
                         // Same any-duplicate soundness as the terminal scan (B1).
-                        if !insert_dim_gkeys(&mut next_map, pk, gkeys.clone()) {
+                        if !next_map.insert_new(pk, gkeys.to_vec()) {
                             return Ok(None);
                         }
                     }
@@ -4661,7 +4861,7 @@ impl FusedR2rmlAggregateOperator {
             // matching the `KeySource::Dim { resolver: 0, .. }` plan above.
             group_resolvers: vec![GroupKeyResolver {
                 fact_fk_cols,
-                map: Arc::new(map),
+                map: map.built(),
             }],
             semi_joins,
             group_key_plan,
@@ -7180,46 +7380,271 @@ mod tests {
 
     #[test]
     fn dim_dup_join_key_always_declines() {
-        // The dim-scan map's soundness gate (#1490 review, HARDENED by the R-1528
+        // The dim-scan lookup's soundness gate (#1490 review, HARDENED by the R-1528
         // duplicate-parent-key item): a duplicate parent join key means the
-        // materialized join FANS OUT, which the single-entry-per-key map cannot
-        // represent — so ANY duplicate (conflicting OR equal group-keys) declines
-        // the fused plan (caller returns Ok(None) → generic pipeline). The equal-value
-        // duplicate previously kept is a latent fan-out under-count, so it now declines
-        // too. Proper star schemas have unique parent keys, so this never fires there.
-        use std::collections::HashMap;
-        let mut m: HashMap<Vec<String>, Vec<GKey>> = HashMap::new();
-        let k = vec!["1".to_string()];
-        assert!(insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("A".into())]
+        // materialized join FANS OUT, which one entry per key cannot represent — so
+        // ANY duplicate (conflicting OR equal group-keys) declines the fused plan
+        // (caller returns Ok(None) → generic pipeline). Proper star schemas have
+        // unique parent keys, so this never fires there.
+        let integer = |n: i64| DimKey::Int(n);
+        let text = |t: &str| DimKey::Text(vec![t.to_string()]);
+        let pair = |a: &str, b: &str| DimKey::Text(vec![a.to_string(), b.to_string()]);
+        type Keys = [(fn() -> DimLookup, [DimKey; 3]); 3];
+        let by_text = || {
+            let mut lookup = DimLookup::new();
+            assert!(lookup.insert_new(DimKey::Text(vec!["x".to_string()]), vec![GKey::Null]));
+            lookup
+        };
+        let cases: Keys = [
+            (DimLookup::new, [integer(1), integer(1), integer(2)]),
+            (by_text, [text("1"), integer(1), text("2")]),
+            (
+                DimLookup::new,
+                [pair("1", "a"), pair("1", "a"), pair("1", "b")],
+            ),
+        ];
+        for (lookup, [first, again, other]) in cases {
+            let mut lookup = lookup();
+            let held = lookup.len();
+            assert!(lookup.insert_new(first, vec![GKey::Str("A".into())]));
+            assert_eq!(lookup.len(), held + 1);
+            // equal-value duplicate → declines: the fan-out would under-count.
+            assert!(!lookup.insert_new(
+                match &again {
+                    DimKey::Int(n) => DimKey::Int(*n),
+                    DimKey::Text(t) => DimKey::Text(t.clone()),
+                },
+                vec![GKey::Str("A".into())]
+            ));
+            // conflicting duplicate (different attrs) → declines (mis-attribution).
+            assert!(!lookup.insert_new(again, vec![GKey::Str("B".into())]));
+            assert_eq!(lookup.len(), held + 1, "a declined key changes nothing");
+            // a distinct key still inserts.
+            assert!(lookup.insert_new(other, vec![GKey::Int(9)]));
+        }
+    }
+
+    fn key_batch(columns: Vec<(&str, Column)>) -> ColumnBatch {
+        use fluree_db_tabular::{BatchSchema, FieldInfo, FieldType};
+        let fields = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, column))| FieldInfo {
+                name: name.to_string(),
+                field_type: match column {
+                    Column::Int64(_) => FieldType::Int64,
+                    Column::Int32(_) => FieldType::Int32,
+                    Column::Float64(_) => FieldType::Float64,
+                    Column::Boolean(_) => FieldType::Boolean,
+                    _ => FieldType::String,
+                },
+                nullable: true,
+                field_id: i as i32 + 1,
+            })
+            .collect();
+        ColumnBatch::new(
+            Arc::new(BatchSchema::new(fields)),
+            columns.into_iter().map(|(_, column)| column).collect(),
+        )
+        .unwrap()
+    }
+
+    /// A dimension's lookup as its build makes it, and the same keys as the
+    /// text they were matched by before a lookup held integers.
+    fn lookup_and_text_of(
+        key_cols: &[String],
+        dim: &ColumnBatch,
+    ) -> (DimLookup, std::collections::HashMap<Vec<String>, Vec<GKey>>) {
+        let mut lookup = DimLookup::new();
+        let mut by_text = std::collections::HashMap::new();
+        let keys = KeyColumns::of(key_cols, dim);
+        for row in 0..dim.num_rows {
+            let gkeys = vec![GKey::Int((row % 2) as i128)];
+            let Some(text) = get_join_key_from_batch(key_cols, dim, row) else {
+                assert!(keys.at(row).is_none(), "a null key is no key");
+                continue;
+            };
+            let new = !by_text.contains_key(&text);
+            assert_eq!(
+                lookup.insert_new(keys.at(row).unwrap(), gkeys.clone()),
+                new,
+                "row {row}: {text:?}"
+            );
+            by_text.entry(text).or_insert(gkeys);
+        }
+        (lookup, by_text)
+    }
+
+    #[test]
+    fn a_lookup_by_integer_joins_the_rows_the_text_of_the_keys_joins() {
+        let text = |values: &[Option<&str>]| {
+            Column::String(values.iter().map(|v| v.map(str::to_string)).collect())
+        };
+        let dims = [
+            (
+                Column::Int64(vec![
+                    Some(7),
+                    Some(-3),
+                    None,
+                    Some(0),
+                    Some(i64::MIN),
+                    Some(7),
+                ]),
+                true,
+            ),
+            (Column::Int32(vec![Some(7), Some(-3), None, Some(0)]), true),
+            (
+                text(&[Some("7"), Some("07"), Some("+7"), None, Some("x")]),
+                false,
+            ),
+            (Column::Float64(vec![Some(7.0), Some(0.5), None]), false),
+            (Column::Boolean(vec![Some(true), None]), false),
+        ];
+        let facts = [
+            Column::Int64(vec![
+                Some(7),
+                Some(-3),
+                Some(0),
+                Some(8),
+                None,
+                Some(i64::MIN),
+            ]),
+            Column::Int32(vec![Some(7), Some(-3), Some(0), Some(8), None]),
+            text(&[
+                Some("7"),
+                Some("07"),
+                Some("+7"),
+                Some("-3"),
+                Some("-0"),
+                Some("0"),
+                Some(" 7"),
+                Some("7.0"),
+                Some("0.5"),
+                Some("true"),
+                Some("x"),
+                Some("-9223372036854775808"),
+                Some("9223372036854775808"),
+                None,
+            ]),
+            Column::Float64(vec![Some(7.0), Some(0.5), Some(-3.0), None]),
+            Column::Boolean(vec![Some(true), Some(false), None]),
+        ];
+        let (key_cols, fk_cols) = (vec!["K".to_string()], vec!["FK".to_string()]);
+        for (dim_col, by_integer) in dims {
+            let dim = key_batch(vec![("K", dim_col)]);
+            let (lookup, by_text) = lookup_and_text_of(&key_cols, &dim);
+            assert_eq!(matches!(lookup, DimLookup::Int(_)), by_integer);
+            assert_eq!(lookup.len(), by_text.len());
+            let lookup = lookup.built();
+            for fact_col in &facts {
+                let fact = key_batch(vec![("FK", fact_col.clone())]);
+                let integer = lookup.integer_fact_key(&fk_cols, &fact);
+                assert_eq!(
+                    integer.is_some(),
+                    by_integer && matches!(fact_col, Column::Int64(_) | Column::Int32(_)),
+                    "an integer key against an integer lookup is read as its cell"
+                );
+                let mut scratch = Vec::new();
+                for row in 0..fact.num_rows {
+                    let joined = get_join_key_from_batch(&fk_cols, &fact, row)
+                        .and_then(|key| by_text.get(&key).map(Vec::as_slice));
+                    assert_eq!(
+                        lookup.probe(integer, &fk_cols, &fact, row, &mut scratch),
+                        joined,
+                        "fact row {row} of {fact_col:?} against {:?}",
+                        dim.columns[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lookup_holds_each_distinct_tuple_once_while_they_are_few() {
+        let rows = 3 * INTERNED_TUPLES as i64;
+        let key_cols = vec!["K".to_string()];
+        let dim = key_batch(vec![("K", Column::Int64((0..rows).map(Some).collect()))]);
+        let (lookup, _) = lookup_and_text_of(&key_cols, &dim);
+        let DimLookup::Int(by_integer) = &lookup else {
+            panic!("one integer column is held as integers");
+        };
+        assert_eq!(by_integer.keys.len(), rows as usize);
+        assert_eq!(by_integer.tuples.len(), 2, "two tuples, however many keys");
+
+        // A tuple per key: correct past the point where repeats stop being told.
+        let mut lookup = DimLookup::new();
+        for n in 0..rows {
+            assert!(lookup.insert_new(DimKey::Int(n), vec![GKey::Int(i128::from(n))]));
+        }
+        for n in 0..rows {
+            assert_eq!(
+                lookup.get(&DimKey::Int(n)),
+                Some(&[GKey::Int(i128::from(n))][..])
+            );
+        }
+        let DimLookup::Int(by_integer) = &lookup else {
+            panic!("one integer column is held as integers");
+        };
+        assert!(by_integer.places.is_none());
+        assert_eq!(by_integer.tuples.len(), rows as usize);
+    }
+
+    #[test]
+    fn a_key_of_several_columns_or_a_late_text_key_is_matched_as_text() {
+        let (key_cols, fk_cols) = (
+            vec!["A".to_string(), "B".to_string()],
+            vec!["FA".to_string(), "FB".to_string()],
+        );
+        let dim = key_batch(vec![
+            ("A", Column::Int64(vec![Some(1), Some(1), Some(2), None])),
+            (
+                "B",
+                Column::Int32(vec![Some(10), Some(11), Some(10), Some(10)]),
+            ),
+        ]);
+        let (lookup, by_text) = lookup_and_text_of(&key_cols, &dim);
+        assert!(matches!(lookup, DimLookup::Text(_)));
+        let fact = key_batch(vec![
+            ("FA", Column::Int64(vec![Some(1), Some(2), Some(2), None])),
+            (
+                "FB",
+                Column::Int64(vec![Some(11), Some(10), Some(11), Some(10)]),
+            ),
+        ]);
+        assert!(lookup.integer_fact_key(&fk_cols, &fact).is_none());
+        let mut scratch = Vec::new();
+        for row in 0..fact.num_rows {
+            let joined = get_join_key_from_batch(&fk_cols, &fact, row)
+                .and_then(|key| by_text.get(&key).map(Vec::as_slice));
+            assert_eq!(
+                lookup.probe(None, &fk_cols, &fact, row, &mut scratch),
+                joined
+            );
+        }
+
+        // Integers first, then a key that is no integer: every key keeps its tuple.
+        let mut lookup = DimLookup::new();
+        assert!(lookup.insert_new(DimKey::Int(5), vec![GKey::Str("five".into())]));
+        assert!(lookup.insert_new(
+            DimKey::Text(vec!["05".into()]),
+            vec![GKey::Str("o-five".into())]
         ));
-        // equal-value duplicate → now DECLINES (was previously kept): the fan-out
-        // the map can't represent would under-count.
-        assert!(!insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("A".into())]
-        ));
-        // conflicting duplicate (different attrs) → declines (mis-attribution).
-        assert!(!insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("B".into())]
-        ));
-        // a distinct key still inserts.
-        assert!(insert_dim_gkeys(
-            &mut m,
-            vec!["2".to_string()],
-            vec![GKey::Int(9)]
-        ));
+        assert!(matches!(lookup, DimLookup::Text(_)));
+        assert!(!lookup.insert_new(DimKey::Int(5), vec![GKey::Null]));
+        assert_eq!(
+            lookup.get(&DimKey::Int(5)),
+            Some(&[GKey::Str("five".into())][..])
+        );
+        assert_eq!(
+            lookup.get(&DimKey::Text(vec!["05".into()])),
+            Some(&[GKey::Str("o-five".into())][..])
+        );
     }
 
     /// D2 (#1514 review): this PR WIDENS fused-aggregate admission into the JOIN fold
     /// (W4-2 mixed fact+dim GROUP BY keys, and dim-side E2), which reaches
-    /// `insert_dim_gkeys` via `resolve_join_at_open`'s terminal-dim scan. B1 made
-    /// `insert_dim_gkeys` decline ANY duplicate parent join key; `dim_dup_join_key_
+    /// `DimLookup::insert_new` via `resolve_join_at_open`'s terminal-dim scan. B1 made
+    /// it decline ANY duplicate parent join key; `dim_dup_join_key_
     /// always_declines` guards that primitive. THIS test guards the other half — that
     /// the CALLER (`resolve_join_at_open`, reached only by the widened join shapes)
     /// propagates the decline to `Ok(None)` when the dim has a NON-PK (repeating) join
@@ -7229,7 +7654,7 @@ mod tests {
     /// rather than pass vacuously. SF01's unique PKs mean the corpus can never raise
     /// this, which is exactly why 0 hash mismatches is not evidence here.
     ///
-    /// BOUNDARY: only the JOIN fold reaches `insert_dim_gkeys`. E1 (disjoint-colocated
+    /// BOUNDARY: only the JOIN fold reaches `DimLookup::insert_new`. E1 (disjoint-colocated
     /// shared-predicate class fusion), C5 (single-data-view fold), and a fact-only E2
     /// flag all take the SINGLE-scan fold (`resolve_at_open`, `scan_table` n=1) and
     /// never build a FK→GKey map — so the widened-shape concern does not extend to
@@ -7390,7 +7815,7 @@ mod tests {
         );
 
         // A non-PK (repeating) dim join key must DECLINE the fused join fold — the
-        // widened shape reaches insert_dim_gkeys, which now refuses the fan-out.
+        // widened shape reaches DimLookup::insert_new, which now refuses the fan-out.
         let dup = DimProvider { dup: true };
         let ctx_d =
             ExecutionContext::new(&snapshot, &vars).with_r2rml_providers(&map_provider, &dup);
