@@ -1944,3 +1944,117 @@ async fn cross_ledger_schema_subclass_in_a_new_namespace() {
         .await
         .expect("a named Manager commits");
 }
+
+/// A compile made for an operation inside a multi-operation request is never
+/// reused by a later write. The request's earlier operations may have
+/// registered namespaces it never commits, and a later commit can then give
+/// those codes to other namespaces.
+#[tokio::test]
+async fn an_uncommitted_transactions_compile_is_not_reused() {
+    use fluree_db_api::{TransactionOptions, TxnOperation};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "test/cross-ledger-shapes/model-ns-txn-data:main";
+    let data = seed_model_namespace_shapes(
+        &fluree,
+        "test/cross-ledger-shapes/model-ns-txn-model:main",
+        data_id,
+        r"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_name .
+          ex:pshape_name sh:path m:name ; sh:minCount 1 .",
+        "",
+    )
+    .await;
+    fluree
+        .insert(
+            data,
+            &json!({"@id": "http://example.org/ns/thing", "http://example.org/ns/label": "x"}),
+        )
+        .await
+        .expect("seed the ex: namespace");
+
+    let mut txn = fluree
+        .begin_transaction(data_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+    txn.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/seed",
+        "http://model.example/shapes/other": 1
+    })))
+    .await
+    .expect("the first operation registers m:");
+    txn.stage(TxnOperation::Insert(model_namespace_doc(
+        json!({"@id": "ex:carol", "m:name": "Carol"}),
+    )))
+    .await
+    .expect("a Person with m:name conforms");
+    drop(txn);
+
+    // Takes the code the dropped request gave `m:`.
+    fluree
+        .graph(data_id)
+        .transact()
+        .insert(&json!({"@id": "http://example.org/ns/q", "http://q.example/label": "q"}))
+        .commit()
+        .await
+        .expect("register q:");
+
+    let err = fluree
+        .graph(data_id)
+        .transact()
+        .insert(&json!({
+            "@id": "http://example.org/ns/bob",
+            "@type": "http://example.org/ns/Person",
+            "http://q.example/name": "Bob"
+        }))
+        .commit()
+        .await
+        .expect_err("a Person without m:name is refused");
+    assert_shacl_violation(err, "after a dropped transaction");
+}
+
+/// A shape literal whose datatype the data ledger has never written matches
+/// nothing there until it does, and does not stop writes the shape is not
+/// about.
+#[tokio::test]
+async fn shape_literal_in_an_unseen_datatype_namespace() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "test/cross-ledger-shapes/model-dt-data:main";
+    let data = seed_model_namespace_shapes(
+        &fluree,
+        "test/cross-ledger-shapes/model-dt-model:main",
+        data_id,
+        r#"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_code .
+          ex:pshape_code sh:path ex:code ; sh:in ( "A"^^<http://model.example/dt#Code> ) ."#,
+        "",
+    )
+    .await;
+    fluree
+        .insert(
+            data,
+            &json!({"@id": "http://example.org/ns/thing", "http://example.org/ns/label": "x"}),
+        )
+        .await
+        .expect("a write the shape is not about commits");
+
+    let code = |id: &str, value: &str| {
+        json!({
+            "@id": format!("http://example.org/ns/{id}"),
+            "@type": "http://example.org/ns/Person",
+            "http://example.org/ns/code": {"@value": value, "@type": "http://model.example/dt#Code"}
+        })
+    };
+    let err = fluree
+        .graph(data_id)
+        .transact()
+        .insert(&code("bob", "B"))
+        .commit()
+        .await
+        .expect_err("a code outside sh:in is refused");
+    assert_shacl_violation(err, "a code outside sh:in");
+    fluree
+        .graph(data_id)
+        .transact()
+        .insert(&code("alice", "A"))
+        .commit()
+        .await
+        .expect("the code sh:in lists conforms");
+}

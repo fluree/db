@@ -73,6 +73,11 @@ pub enum DeltaError {
     #[error("Unity Catalog, {scope}: {message}")]
     CatalogListing { scope: String, message: String },
 
+    /// The store would not list a lake root's folders. `message` is the
+    /// store's own, which names the cause (a missing role, a network rule).
+    #[error("Delta lake root '{root}': {message}")]
+    RootListing { root: String, message: String },
+
     #[error("Delta reader internal error: {0}")]
     Internal(String),
 

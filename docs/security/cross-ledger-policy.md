@@ -472,7 +472,8 @@ Specifics:
   namespace for its shapes, say — is encoded without adding to
   D's namespace table. It matches no data in D until D writes
   something under that namespace: a class with no instances, a
-  path with no values, a value no node carries.
+  path with no values, a value no node carries, a literal in a
+  datatype D has never written.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per
