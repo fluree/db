@@ -13,7 +13,42 @@ use fluree_db_api::ledger_info::{build_generic_graph_source_info, redact_json_se
 
 /// Print graph source info from a JSON response (remote/server mode).
 pub(crate) fn print_remote_graph_source(info: &serde_json::Value) {
-    print!("{}", render_graph_source(info));
+    let view = graph_source_view(info);
+    print!("{}", render_graph_source(view.as_ref().unwrap_or(info)));
+}
+
+/// A server `/info` response as the graph-source view the renderer reads
+/// (`name`, `branch`, `type`, `graph_source_id`, `config`), or `None` for a
+/// ledger's. A mapped source (Iceberg, R2RML, SQL, Delta) answers `/info` in a
+/// ledger's shape, marked by a virtual `source` block, with its record (config
+/// redacted by the server) under `nameservice`; any other source answers with
+/// the view itself.
+pub(crate) fn graph_source_view(info: &serde_json::Value) -> Option<serde_json::Value> {
+    if info.get("graph_source_id").is_some() {
+        return Some(info.clone());
+    }
+    let source = info.get("source")?;
+    if source.get("virtual").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let record = info.get("nameservice");
+    let field = |key: &str| record.and_then(|r| r.get(key)).cloned();
+    let mut view = serde_json::json!({
+        "name": field("f:name"),
+        "branch": field("f:branch"),
+        "type": source.get("type"),
+        "graph_source_id": info.get("ledger_id"),
+        "retracted": field("f:status").map(|s| s == "retracted"),
+    });
+    let config = record
+        .and_then(|r| r.pointer("/f:graphSourceConfig/@value"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+        .filter(|c| !c.as_object().is_some_and(serde_json::Map::is_empty));
+    if let Some(config) = config {
+        view["config"] = config;
+    }
+    Some(view)
 }
 
 /// Print graph source info from a locally-read nameservice record.
@@ -141,6 +176,36 @@ mod tests {
         assert!(!rendered.contains("super-secret-pat"));
         assert!(!rendered.contains("live-bearer-token"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    /// A mapped source's `/info` is ledger-shaped; it renders as the source
+    /// it is, and a ledger's `/info` is no graph source at all.
+    #[test]
+    fn a_virtual_info_renders_as_its_graph_source() {
+        let config = json!({ "root": "abfss://fs@acct.dfs.core.windows.net/wh" });
+        let info = json!({
+            "ledger_id": "lake:main",
+            "t": null,
+            "ledger": { "alias": "lake:main", "t": null },
+            "nameservice": {
+                "f:name": "lake",
+                "f:branch": "main",
+                "f:status": "ready",
+                "f:graphSourceConfig": { "@value": config.to_string() }
+            },
+            "source": { "virtual": true, "type": "Delta", "tables": ["t"] }
+        });
+        let view = graph_source_view(&info).expect("a graph source");
+        let rendered = render_graph_source(&view);
+        assert!(rendered.contains("Name:           lake"), "{rendered}");
+        assert!(rendered.contains("Branch:         main"), "{rendered}");
+        assert!(rendered.contains("Type:           Delta"), "{rendered}");
+        assert!(rendered.contains("ID:             lake:main"), "{rendered}");
+        assert!(rendered.contains("Retracted:      false"), "{rendered}");
+        assert!(rendered.contains("abfss://fs@acct.dfs.core.windows.net/wh"));
+
+        let ledger = json!({ "ledger_id": "books:main", "t": 3, "ledger": { "t": 3 } });
+        assert!(graph_source_view(&ledger).is_none());
     }
 
     #[test]

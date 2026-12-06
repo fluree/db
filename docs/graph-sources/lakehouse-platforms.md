@@ -60,6 +60,31 @@ it has to be a *Storage Blob Data* role.
 For a server running in Azure (VM, AKS, Container Apps), assign the same role
 to its managed identity and give Fluree no Azure options at all.
 
+For a tenant that issues no client secrets, register a certificate on the app
+instead, and give Fluree the certificate with its private key as one PEM text:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -subj "/CN=fluree-reader" -keyout key.pem -out cert.pem
+az ad app credential reset --id <appId> --cert @cert.pem --append
+cat cert.pem key.pem > fluree-reader.pem
+```
+
+A certificate kept in Key Vault downloads with its key as a `.pfx`
+(`az keyvault secret download --encoding base64 --file cert.pfx …`, which needs
+an exportable key); `openssl pkcs12 -in cert.pfx -nodes -clcerts -passin pass: -out
+fluree-reader.pem` converts it. Map with `--azure-client-certificate-env` (or
+`--azure-client-certificate-file fluree-reader.pem`) in place of the secret
+option.
+
+**Over a private endpoint.** Reads go to the account's **blob** endpoint,
+`<account>.blob.core.windows.net`, even when the location is written with
+`dfs`. An account reachable only through a private endpoint therefore needs one
+for the `blob` sub-resource, with the `privatelink.blob.core.windows.net` DNS
+zone linked to the reading host's network; keep the public host name in the
+location. A service principal also needs outbound HTTPS to
+`login.microsoftonline.com`.
+
 **3. Map the source.**
 
 ```bash
@@ -310,6 +335,8 @@ HTTP API), the server's operator lists the variable in
 | Message | Cause |
 |---|---|
 | `403` from ADLS right after setup | The role assignment has not applied yet (1–2 minutes), or the role is *Reader* / *Contributor* rather than a *Storage Blob Data* role |
+| `403 AuthorizationFailure` from ADLS | The account's network rules refused the request, not the identity: the host is outside the allowed networks, or resolves the public address instead of a private endpoint for `blob` |
+| `AADSTS700027` | Entra could not verify the client assertion: the certificate is not registered on the app, or has expired |
 | `403 … not authorized … for workspace` from OneLake | The principal is a workspace *Viewer*; it needs *Contributor* or a OneLake data access role |
 | `(not readable yet)` when mapping | The mapping process could not open the table — often only because it lacks the credentials the server has. The source is registered; the first query reports the real error |
 | Delta S3 reads fail although `aws` works in the same shell | The Delta reader does not read `AWS_PROFILE` or SSO sessions (Iceberg sources, including Glue and S3 Tables, do). Export the profile's keys (`aws configure export-credentials --format env`) |

@@ -61,8 +61,8 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                         // visible inside (see W3C bind10).  We lower it as an
                         // anonymous subquery (SELECT * WHERE { ... }) to preserve
                         // the scope.  Only variables BOUND inside the group
-                        // (by triples, BIND, VALUES) appear in the subquery's
-                        // SELECT — not variables merely referenced by FILTERs.
+                        // appear in the subquery's SELECT — not variables merely
+                        // referenced by FILTERs.
                         //
                         // Invariant: the parser only produces nested Group nodes for
                         // explicitly braced `{ }` blocks inside a WHERE clause, not
@@ -307,83 +307,14 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
     }
 }
 
-/// Collect variables that are **bound** (produced) by patterns.
-///
-/// This includes variables from triple patterns, BIND outputs, VALUES vars,
-/// and subquery selects — but NOT variables merely referenced by FILTERs or
-/// BIND expressions.  Used to build the SELECT list for anonymous subqueries
-/// that enforce SPARQL scope boundaries.
+/// The variables `patterns` bind, in first-bound order: the SELECT list of the
+/// sub-select a nested `{ }` group lowers to. Variables a FILTER, a MINUS or a
+/// BIND expression only reads are not among them.
 fn collect_bound_variables(patterns: &[Pattern]) -> Vec<VarId> {
-    use fluree_db_query::ir::triple::Ref;
     let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-
-    fn collect(
-        patterns: &[Pattern],
-        seen: &mut std::collections::HashSet<VarId>,
-        out: &mut Vec<VarId>,
-    ) {
-        use fluree_db_query::ir::triple::Term;
-        fn add(v: VarId, seen: &mut std::collections::HashSet<VarId>, out: &mut Vec<VarId>) {
-            if seen.insert(v) {
-                out.push(v);
-            }
-        }
-        for p in patterns {
-            match p {
-                Pattern::Triple(tp) => {
-                    if let Ref::Var(v) = &tp.s {
-                        add(*v, seen, out);
-                    }
-                    if let Ref::Var(v) = &tp.p {
-                        add(*v, seen, out);
-                    }
-                    if let Term::Var(v) = &tp.o {
-                        add(*v, seen, out);
-                    }
-                }
-                Pattern::Bind { var, .. } if seen.insert(*var) => {
-                    out.push(*var);
-                }
-                Pattern::Values { vars, .. } => {
-                    for v in vars {
-                        if seen.insert(*v) {
-                            out.push(*v);
-                        }
-                    }
-                }
-                Pattern::Optional(inner) | Pattern::Minus(inner) => {
-                    collect(inner, seen, out);
-                }
-                Pattern::Union(branches) => {
-                    for branch in branches {
-                        collect(branch, seen, out);
-                    }
-                }
-                Pattern::Subquery(sq) => {
-                    for v in &sq.select {
-                        if seen.insert(*v) {
-                            out.push(*v);
-                        }
-                    }
-                }
-                Pattern::Graph { patterns, .. } => {
-                    collect(patterns, seen, out);
-                }
-                Pattern::Service(sp) => {
-                    collect(&sp.patterns, seen, out);
-                }
-                Pattern::PropertyPath(pp) => {
-                    for v in pp.produced_vars() {
-                        add(v, seen, out);
-                    }
-                }
-                // Filter, Exists, NotExists, etc. only reference vars
-                _ => {}
-            }
-        }
-    }
-
-    collect(patterns, &mut seen, &mut result);
-    result
+    patterns
+        .iter()
+        .flat_map(Pattern::produced_vars)
+        .filter(|v| seen.insert(*v))
+        .collect()
 }
