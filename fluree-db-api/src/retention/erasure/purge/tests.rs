@@ -1031,6 +1031,91 @@ async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
     );
 }
 
+/// A rebuild writes the statistics store's segments from the replacements.
+/// A write to the erased property while the pass waits puts that property's
+/// entry in a hot object, shadowing the rebuilt segment's copy, which does
+/// not count the erased value: the purge finishes.
+#[tokio::test]
+async fn a_write_after_a_rebuild_does_not_block_the_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-rebuilt").await.unwrap();
+    let id = "t/stats-rebuilt:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages (enough rows for an exact table and summary), 977 alice's
+    // alone; more entries than the default hot threshold, so the purge's
+    // rebuild writes segments.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60, ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977, ex("n"): 1200}));
+    let mut filler = serde_json::Map::new();
+    filler.insert("@id".into(), json!(ex("filler")));
+    for k in 0..5_100 {
+        filler.insert(ex(&format!("f{k}")), json!(k));
+    }
+    people.push(JsonValue::Object(filler));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    fluree.reindex(id, ReindexOptions::default()).await.unwrap();
+
+    let build = || async {
+        let built = fluree_db_indexer::build_index_for_ledger(
+            fluree.branched_content_store(id).await.unwrap(),
+            fluree.nameservice(),
+            id,
+            fluree_db_indexer::IndexerConfig::default(),
+        )
+        .await
+        .unwrap();
+        let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+        fluree
+            .publisher()
+            .unwrap()
+            .publish_index_allow_equal_fenced(
+                id,
+                record.write_basis(),
+                built.index_t,
+                &built.root_id,
+            )
+            .await
+            .unwrap();
+    };
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: ex("age"),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    build().await;
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    let first = fluree
+        .run_purge_pass(id, std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!((first.rebuilt, first.waiting), (1, true), "{first:?}");
+
+    insert(&fluree, id, json!({"@id": ex("bob"), ex("age"): 41})).await;
+    build().await;
+    let live_sum: i128 = (0..1200).map(|i| 20 + i128::from(i % 60)).sum::<i128>() + 41;
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (false, false),
+        "nothing counts the erased value"
+    );
+    purge(&fluree, id).await;
+}
+
 /// A root whose statistics store has no base segments carries its own copy
 /// of the hot object's value tables, which the value-statistics check reads
 /// as well as the store.

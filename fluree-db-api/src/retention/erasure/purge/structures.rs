@@ -489,10 +489,11 @@ fn resolves_an_erased_number(reading: &Reading<'_>, index: &BinaryIndexStore) ->
 }
 
 /// Whether the statistics may still count an erased value whose key is the
-/// value: a base segment's copy of its entry that the hot object shadows (a
-/// table or summary there may include it), or, when no surviving occurrence
-/// of its property uses the value, a table holding its key, in the store or
-/// in the root.
+/// value: a base segment's copy of its entry that the hot object shadows,
+/// when its table counts the value or it has a summary and no table to tell
+/// (the two describe the same rows), or, when no surviving occurrence of its
+/// property uses the value, a table holding its key, in the store or in the
+/// root.
 async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore) -> Result<bool> {
     // Each erased value, and whether its property still uses it.
     let mut erased: Vec<(RunRecordV2, bool)> = Vec::new();
@@ -552,12 +553,18 @@ async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore)
             subjects: _,
         } = entry;
         let key = (key.g_id, key.p_id);
-        let tabled = match values {
-            ValueState::Exact(table) => unused_in(key, table),
-            ValueState::Unknown | ValueState::Declined => false,
+        // As an earlier copy, it may count an erased value whether or not a
+        // surviving occurrence uses it.
+        let (tabled, may_count) = match values {
+            ValueState::Exact(table) => (
+                unused_in(key, table),
+                erased
+                    .iter()
+                    .any(|(r, _)| (r.g_id, r.p_id) == key && table.count_of(r.o_type, r.o_key) > 0),
+            ),
+            ValueState::Unknown | ValueState::Declined => (false, integers.is_some()),
         };
-        let holds_values = integers.is_some() || matches!(values, ValueState::Exact(_));
-        (key, tabled, holds_values)
+        (key, tabled, may_count)
     };
     let keys: HashSet<(u32, u32)> = erased.iter().map(|(r, _)| (r.g_id, r.p_id)).collect();
     let mut hot_keys = HashSet::new();
@@ -572,11 +579,11 @@ async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore)
     }
     for segment in &refs.segments {
         for entry in decode(&segment.cid, &content.get(&segment.cid).await?)?.entries {
-            let (key, tabled, holds_values) = read(&entry);
+            let (key, tabled, may_count) = read(&entry);
             if !keys.contains(&key) {
                 continue;
             }
-            if tabled || (hot_keys.contains(&key) && holds_values) {
+            if tabled || (hot_keys.contains(&key) && may_count) {
                 return Ok(true);
             }
         }
