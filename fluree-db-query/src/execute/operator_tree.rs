@@ -1176,6 +1176,10 @@ fn detect_class_property_count(query: &Query) -> Option<(Ref, Ref, Ref, VarId)> 
             continue;
         };
         let Term::Var(po) = &prop_tp.o else { continue };
+        // `?s <prop> ?s` keeps only self-loops; the property count holds them all.
+        if po == cs {
+            continue;
+        }
         // COUNT(?v): v must be the subject or the property's object (both bound).
         if let Some(v) = input_var {
             if v != *cs && v != *po {

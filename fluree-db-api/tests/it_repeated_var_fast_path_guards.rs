@@ -73,6 +73,7 @@ const GUARDED_SITES: &[&str] = &[
     "SUM(?o)",
     "SUM(ABS)",
     "COUNT by predicate (directory)",
+    "COUNT class-property",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -221,6 +222,15 @@ fn cases() -> Vec<Case> {
             expected: "n=2",
             routing: NoGuardedSite,
         },
+        // ---- fused multi-pattern lanes: the repeated variable sits in one
+        // leg of a join, a subquery, or a path end, not a lone triple.
+        Case {
+            name: "COUNT(*) {?s a C . ?s rel ?s} (class-property)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://ex/C> . \
+                     ?s <http://ex/rel> ?s }",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -305,6 +315,13 @@ fn cases() -> Vec<Case> {
             sparql: "SELECT ?p (COUNT(?s) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p",
             expected: "rows=4",
             routing: MustFire("COUNT by predicate (directory)"),
+        },
+        Case {
+            name: "CTRL COUNT(*) {?s a C . ?s rel ?o}",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://ex/C> . \
+                     ?s <http://ex/rel> ?o }",
+            expected: "n=5",
+            routing: MustFire("COUNT class-property"),
         },
     ]
 }
