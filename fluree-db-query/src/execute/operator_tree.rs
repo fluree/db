@@ -548,7 +548,7 @@ fn detect_label_regex_type(query: &Query) -> Option<LabelRegexTypeSpec> {
         }
     }
     let (label_pred, label_var, class_term) = (label_pred?, label_var?, class_term?);
-    if !select.contains(&label_var) {
+    if label_var == subject_var || !select.contains(&label_var) {
         return None;
     }
 

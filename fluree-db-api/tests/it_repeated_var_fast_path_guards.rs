@@ -76,6 +76,7 @@ const GUARDED_SITES: &[&str] = &[
     "COUNT class-property",
     "SUM(STRLEN(GROUP_CONCAT))",
     "transitive-path+ COUNT(*)",
+    "label-regex-type",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -255,6 +256,13 @@ fn cases() -> Vec<Case> {
             expected: "n=3",
             routing: NoGuardedSite,
         },
+        Case {
+            name: "label-regex-type {?s a C . ?s label ?s} (label var is subject)",
+            sparql: "SELECT ?s ?o WHERE { ?s a <http://ex/C> . ?s <http://ex/label> ?s \
+                     FILTER(regex(?s, \"a\")) }",
+            expected: "rows=0",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -361,6 +369,13 @@ fn cases() -> Vec<Case> {
                      ?x <http://ex/rel>+ ?o }",
             expected: "n=11",
             routing: MustFire("transitive-path+ COUNT(*)"),
+        },
+        Case {
+            name: "CTRL label-regex-type {?s a C . ?s label ?l}",
+            sparql: "SELECT ?s ?l WHERE { ?s a <http://ex/C> . ?s <http://ex/label> ?l \
+                     FILTER(regex(?l, \"a\")) }",
+            expected: "rows=2",
+            routing: MustFire("label-regex-type"),
         },
     ]
 }
