@@ -869,17 +869,12 @@ async fn compile_shapes(db: &GraphDb) -> Option<Arc<fluree_db_shacl::ShaclCache>
 type ShapeCache =
     parking_lot::Mutex<lru::LruCache<ShapeCacheKey, Arc<fluree_db_shacl::ShaclCache>>>;
 
+/// The shapes graphs and the hierarchy the compiled shapes expand targets
+/// with are both read in the view's state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShapeCacheKey {
     ledger_id: fluree_db_core::LedgerId,
-    /// A ledger dropped and created again under its name starts its `t` and
-    /// epochs over, so only the instance tells the two apart.
-    instance: u128,
-    index_t: i64,
-    shacl_epoch: u64,
-    /// The compiled shapes bake in subclass expansion, so a hierarchy change
-    /// invalidates them even when no `sh:*` flake moved.
-    schema_epoch: u64,
+    state: fluree_db_core::ReadState,
 }
 
 fn shape_cache() -> &'static ShapeCache {
@@ -892,13 +887,9 @@ fn shape_cache() -> &'static ShapeCache {
 }
 
 fn shape_cache_key(db: &GraphDb) -> Option<ShapeCacheKey> {
-    let novelty = db.novelty_for_stats()?;
     Some(ShapeCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
-        instance: db.instance_bits,
-        index_t: db.snapshot.t,
-        shacl_epoch: novelty.shacl_epoch,
-        schema_epoch: novelty.schema_epoch,
+        state: fluree_db_core::ReadState::of(db.as_graph_db_ref()).ok()?,
     })
 }
 

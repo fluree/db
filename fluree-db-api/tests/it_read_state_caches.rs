@@ -221,6 +221,77 @@ async fn a_rebased_branch_reads_its_own_schema_source() {
     assert_eq!(people(&fluree, &after).await, ["ex:alice", "ex:bob"]);
 }
 
+/// A rebase that skips the branch's one commit leaves it at the source's
+/// head: the same id, instance, `t` and SHACL epoch as the state it replaced.
+#[cfg(feature = "graphql")]
+#[tokio::test]
+async fn a_rebased_branch_compiles_its_own_shapes() {
+    use fluree_db_api::graphql::schema_sdl;
+
+    async fn sdl(fluree: &MemoryFluree, id: &str) -> String {
+        let db = fluree
+            .db(id)
+            .await
+            .expect("view")
+            .with_default_context(Some(json!({"ex": "http://example.org/"})));
+        schema_sdl(&db).await.expect("sdl")
+    }
+    const PREFIXES: &str = "
+        @prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    ";
+    let fluree = FlureeBuilder::memory().build_memory();
+    genesis_ledger(&fluree, "state/rebase-shapes:main").await;
+    upsert(
+        &fluree,
+        "state/rebase-shapes:main",
+        &format!(
+            "{PREFIXES}
+             ex:one a ex:Person ; ex:name \"one\" .
+             ex:PersonShape a sh:NodeShape ;
+                 sh:targetClass ex:Person ;
+                 sh:property ex:nameShape .
+             ex:nameShape sh:path ex:name ; sh:datatype xsd:string ;
+                 sh:minCount 1 ; sh:maxCount 1 .
+             GRAPH <urn:fluree:state/rebase-shapes:main#config> {{
+                 <urn:config:main> a f:LedgerConfig ;
+                     f:shaclDefaults <urn:config:shacl> .
+                 <urn:config:shacl> f:shaclEnabled true .
+             }}"
+        ),
+    )
+    .await;
+    fluree
+        .create_branch("state/rebase-shapes", "dev", None, None)
+        .await
+        .expect("branch");
+    upsert(
+        &fluree,
+        "state/rebase-shapes:dev",
+        &format!("{PREFIXES} ex:nameShape sh:minCount 0 ."),
+    )
+    .await;
+    let before = sdl(&fluree, "state/rebase-shapes:dev").await;
+    assert!(before.contains("name: String\n"), "{before}");
+
+    upsert(
+        &fluree,
+        "state/rebase-shapes:main",
+        &format!("{PREFIXES} ex:nameShape sh:minCount 2 ."),
+    )
+    .await;
+    let report = fluree
+        .rebase_branch("state/rebase-shapes", "dev", ConflictStrategy::Skip)
+        .await
+        .expect("rebase");
+    assert_eq!((report.skipped, report.replayed), (1, 0));
+
+    let after = sdl(&fluree, "state/rebase-shapes:dev").await;
+    assert!(after.contains("name: String!"), "{after}");
+}
+
 /// Two graphs of one ledger state differ in nothing but the graph.
 #[tokio::test]
 async fn each_graph_of_a_state_derives_its_own_facts() {
