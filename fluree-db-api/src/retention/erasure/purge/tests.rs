@@ -272,6 +272,44 @@ async fn cleanup_drops_the_overlay_translations_kept_across_queries() {
     assert_eq!(held(), 0);
 }
 
+/// A query's answer kept in the result cache is dropped by a purge's
+/// cleanup. The cleanup changes nothing an answer is keyed by, but nothing
+/// reads one after it either: the pool itself must be empty.
+#[tokio::test]
+async fn cleanup_drops_the_answers_kept_across_queries() {
+    use crate::{ResultCacheOutcome, ResultCacheStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/answers").await.unwrap();
+    let id = "t/answers:main";
+    insert(
+        &fluree,
+        id,
+        json!({"@id": "http://example.org/alice", "http://example.org/email": "a@secret"}),
+    )
+    .await;
+    let run = || async {
+        let outcome = ResultCacheOutcome::new();
+        let answer = fluree
+            .db(id)
+            .await
+            .unwrap()
+            .query(&fluree)
+            .sparql("SELECT ?o WHERE { ?s <http://example.org/email> ?o }")
+            .result_cache(&outcome)
+            .execute_formatted_string()
+            .await
+            .unwrap();
+        assert!(answer.contains("a@secret"), "{answer}");
+        outcome.status().unwrap()
+    };
+    assert_eq!(run().await, ResultCacheStatus::Miss);
+    assert_eq!(run().await, ResultCacheStatus::Hit);
+    assert_eq!(fluree.result_cache.held(), 1);
+    fluree.clean_after_purge(&[id.to_string()]).await.unwrap();
+    assert_eq!(fluree.result_cache.held(), 0);
+}
+
 /// On a cluster a purge plans only the jobs every member has installed: a
 /// member that has not still reads the originals, and may write them back.
 #[tokio::test]
