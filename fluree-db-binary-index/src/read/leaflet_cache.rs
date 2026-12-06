@@ -192,6 +192,12 @@ pub struct CachedOverlaySegment {
     pub ops: Arc<[OverlayOp]>,
     pub untranslated: Arc<[Flake]>,
     pub ephemeral_preds: Arc<std::collections::HashMap<Sid, u32>>,
+    /// The translating dictionary's
+    /// [`frontier`](fluree_db_core::dict_novelty::DictNovelty::frontier). An
+    /// op can name an entry a later commit added (a duration's text, once
+    /// some commit writes it as a string), which a reader on an earlier
+    /// dictionary cannot decode.
+    pub dictionary: [usize; 3],
 }
 
 impl CachedOverlaySegment {
@@ -1227,6 +1233,25 @@ impl LeafletCache {
         bytes[0..8].copy_from_slice(&store_id.to_le_bytes());
         bytes[8..16].copy_from_slice(&seg_id.to_le_bytes());
         bytes[16] = index as u8;
+        xxhash_rust::xxh3::xxh3_128(&bytes)
+    }
+
+    /// [`Self::segment_ops_key`] for one predicate's flakes in the segment.
+    /// The leading tag and the length keep it apart from a whole segment's.
+    pub fn segment_predicate_ops_key(
+        store_id: u64,
+        seg_id: u64,
+        index: fluree_db_core::IndexType,
+        pred: &Sid,
+    ) -> u128 {
+        let name = pred.name_str().as_bytes();
+        let mut bytes = Vec::with_capacity(20 + name.len());
+        bytes.push(b'p');
+        bytes.extend_from_slice(&store_id.to_le_bytes());
+        bytes.extend_from_slice(&seg_id.to_le_bytes());
+        bytes.push(index as u8);
+        bytes.extend_from_slice(&pred.namespace_code.to_le_bytes());
+        bytes.extend_from_slice(name);
         xxhash_rust::xxh3::xxh3_128(&bytes)
     }
 
