@@ -238,7 +238,10 @@ impl DatasetSpec {
 ///
 /// A named member is known by its [`GraphSource::name`]: its alias when it has
 /// one, else the text as written, pin included, so `FROM NAMED <L@t:2>` is
-/// `GRAPH <L@t:2>` and two pins of one ledger are two members.
+/// `GRAPH <L@t:2>` and two pins of one ledger are two members. A member with no
+/// alias also answers to every other spelling of the address its name spells
+/// ([`GraphSource::name_address`]): `GRAPH <L:main@t:2>` and
+/// `GRAPH <urn:fluree:L:main@t:2>` are `GRAPH <L@t:2>`.
 ///
 /// Two fields stay public for callers that read which ledgers a query names
 /// before running it (an authorizer, for one): [`GraphSource::identifier`] and
@@ -395,15 +398,39 @@ impl GraphSource {
         self
     }
 
-    /// The written text minus its `@` pin (`L@t:2#g` → `L#g`): the name a
-    /// pinned member was known by before members were named as written, kept
-    /// as a non-enumerated alias so a `GRAPH <L>` over `FROM NAMED <L@t:2>`
-    /// still matches. `None` for a member with no pin in its text.
-    pub(crate) fn unpinned_name(&self) -> Option<String> {
+    /// The address a named member's name spells, pin included, when the
+    /// member is known by an address (it has no alias): `L@t:2`,
+    /// `L:main@t:2` and `urn:fluree:L:main@t:2` all spell one. Another
+    /// spelling of that address names the same member.
+    pub(crate) fn name_address(&self) -> Option<LedgerRef> {
+        if self.alias.is_some() {
+            return None;
+        }
+        self.written_address()
+    }
+
+    /// The address the member's text as written spells, pin included, when it
+    /// names one. The parsed reference holds no pin (the member's time does,
+    /// and a `t` key or a host's snapshot may set that time without the text
+    /// spelling it), so the text is read again for the pin it spells.
+    pub(crate) fn written_address(&self) -> Option<LedgerRef> {
         self.address()?;
-        let text = AddressText::split(self.written());
-        text.pin()?;
-        Some(text.unpinned().into_owned())
+        LedgerRef::parse(self.written()).ok()
+    }
+
+    /// Whether this member and `other` are one member: neither has an alias,
+    /// and both read one address at one time under one per-source policy,
+    /// however each spells it (`FROM NAMED <L@t:2> FROM NAMED <L:main@t:2>`,
+    /// or `{"@id": "L", "t": 2}` and `"L@t:2"`). A dataset keeps the first and
+    /// names it as the first is written, so `GRAPH ?g` binds each solution
+    /// once, as it does for one member written twice alike.
+    pub(crate) fn same_member_as(&self, other: &GraphSource) -> bool {
+        self.alias.is_none()
+            && other.alias.is_none()
+            && self.address().is_some()
+            && self.address() == other.address()
+            && self.at == other.at
+            && self.policy_override == other.policy_override
     }
 }
 
@@ -426,7 +453,7 @@ impl std::str::FromStr for GraphSource {
 /// A subset of `GovernanceOptions` that can be applied per-source.
 /// When present on a `GraphSource`, this policy takes precedence over any
 /// global policy specified in `GovernanceOptions`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcePolicyOverride {
     pub identity: Option<String>,
     pub policy_class: Option<Vec<String>>,
@@ -1262,7 +1289,13 @@ fn parse_source_policy_override(
 /// (across both 'from' and 'fromNamed'), return an error."
 ///
 /// Also validates that an alias does not collide with another member's text as
-/// written, since a member without an alias is known by that text.
+/// written, since a member without an alias is known by that text, nor spell
+/// an address another member answers to any other way: that member's address
+/// (`"L"` or `"urn:fluree:L:main"` beside a member written `L:main`), or, for a
+/// pinned named member with no alias, its address without the pin (`"L"`
+/// beside `L@t:2`). Every spelling of such an address reaches that member, so
+/// the alias would make two spellings of one address name two members. An
+/// alias spelling its own member's address names one member and stays.
 fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError> {
     use std::collections::HashSet;
 
@@ -1272,6 +1305,44 @@ fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError
             if !all_keys.insert(alias) {
                 return Err(DatasetParseError::DuplicateAlias(alias.to_string()));
             }
+        }
+    }
+
+    // The addresses each member answers to besides its text as written.
+    let answers_to: Vec<(Option<LedgerRef>, Option<LedgerRef>)> = spec
+        .sources()
+        .enumerate()
+        .map(|(i, source)| {
+            let unpinned = (i >= spec.default_graphs.len())
+                .then(|| source.name_address())
+                .flatten()
+                .filter(|address| address.at().is_some())
+                .map(LedgerRef::without_at);
+            (source.written_address(), unpinned)
+        })
+        .collect();
+    for (i, source) in spec.sources().enumerate() {
+        let Some(alias) = source.alias() else {
+            continue;
+        };
+        let Ok(spelled) = LedgerRef::parse(alias) else {
+            continue;
+        };
+        let other =
+            spec.sources()
+                .zip(&answers_to)
+                .enumerate()
+                .find(|(j, (_, (written, unpinned)))| {
+                    *j != i
+                        && (written.as_ref() == Some(&spelled)
+                            || unpinned.as_ref() == Some(&spelled))
+                });
+        if let Some((_, (other, _))) = other {
+            return Err(DatasetParseError::InvalidGraphSource(format!(
+                "alias '{alias}' spells an address member '{}' answers to; choose an alias \
+                 that spells no member's address",
+                other.written()
+            )));
         }
     }
     Ok(())
@@ -2570,6 +2641,67 @@ mod tests {
         );
         let err = result.unwrap_err();
         assert!(matches!(err, DatasetParseError::DuplicateAlias(ref a) if a == "ledger1:main"));
+    }
+
+    /// An alias spelling an address another member answers to is refused
+    /// however it spells it; one spelling its own member's address, an
+    /// aliased member's address without its pin, or another time, is kept.
+    #[test]
+    fn test_alias_spelling_another_members_address_error() {
+        for (from, from_named, member) in [
+            (
+                json!(null),
+                json!([{"@id": "other", "alias": "mydb"}, "mydb:main"]),
+                "mydb:main",
+            ),
+            (
+                json!(null),
+                json!([{"@id": "other", "alias": "urn:fluree:mydb:main"}, "mydb"]),
+                "mydb",
+            ),
+            (
+                json!(null),
+                json!([{"@id": "other", "alias": "mydb:main@t:1"}, "mydb@t:1"]),
+                "mydb@t:1",
+            ),
+            // A pinned member answers to its address without the pin.
+            (
+                json!(null),
+                json!([{"@id": "other", "alias": "mydb"}, "mydb@t:1"]),
+                "mydb@t:1",
+            ),
+            // A `from` member's text counts, as it does for the text check.
+            (
+                json!("mydb:main"),
+                json!({"mydb": {"@id": "other"}}),
+                "mydb:main",
+            ),
+        ] {
+            let mut query = json!({"fromNamed": from_named, "select": ["?s"]});
+            if !from.is_null() {
+                query["from"] = from;
+            }
+            let err = DatasetSpec::from_json(&query).expect_err(&query.to_string());
+            assert!(
+                err.to_string()
+                    .contains(&format!("spells an address member '{member}' answers to")),
+                "{query}: {err}"
+            );
+        }
+
+        for from_named in [
+            json!({"mydb": {"@id": "mydb:main@t:1"}}),
+            json!({"old": {"@id": "mydb@t:1"}, "mydb": {"@id": "mydb:main"}}),
+            json!([{"@id": "other", "alias": "mydb@t:2"}, "mydb@t:1"]),
+            json!([{"@id": "other", "alias": "products"}, "mydb:main"]),
+        ] {
+            let query = json!({"fromNamed": from_named, "select": ["?s"]});
+            assert!(
+                DatasetSpec::from_json(&query).is_ok(),
+                "{query}: {:?}",
+                DatasetSpec::from_json(&query).err()
+            );
+        }
     }
 
     #[test]

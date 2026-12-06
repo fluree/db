@@ -484,7 +484,11 @@ impl<'a> AddressText<'a> {
 /// The fields are private: a `LedgerRef` exists only by parsing an address or
 /// by building one from an already-valid [`LedgerId`], and a pin is applied to
 /// the value ([`LedgerRef::with_at`]), never spliced into text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two spellings of one address (`mydb@t:5`, `mydb:main@t:5`,
+/// `urn:fluree:mydb:main@t:5`) parse to equal values, so a `LedgerRef` is the
+/// key a reader compares addresses by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LedgerRef {
     id: LedgerId,
     at: Option<TimeSpec>,

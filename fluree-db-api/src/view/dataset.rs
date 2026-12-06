@@ -3,11 +3,83 @@
 //! Provides `DataSetDb`, a collection of `GraphDb`s representing
 //! a SPARQL-style dataset with default and named graphs.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use fluree_db_core::{DatasetRef, GraphPosition, LedgerRef, TargetLedger, DEFAULT_GRAPH_ID};
+
 use crate::view::GraphDb;
 use crate::OverlayProvider;
+
+/// How a `GRAPH` name that is neither a member's name nor an alias reaches a
+/// member: as another spelling of a member's name ([`DataSetDb::member_name`]).
+#[derive(Clone, Default)]
+enum Spellings {
+    /// Only names and aliases reach members (a dataset assembled by hand).
+    #[default]
+    None,
+    /// Members named by ledger addresses (a connection dataset): a name
+    /// reaches the member whose own name spells the same address, unless
+    /// several members claim it.
+    Addresses(Arc<HashMap<LedgerRef, Claim>>),
+    /// Members that are graphs of one ledger (a within-ledger dataset): a name
+    /// reaches the member holding the graph that name reads in a graph
+    /// position of the ledger ([`TargetLedger::graph_position`]).
+    LedgerGraphs,
+}
+
+/// The members that claim one address in a dataset's address index
+/// ([`DataSetDb::named_by_address`]).
+#[derive(Clone, Debug)]
+enum Claim {
+    /// One member: every spelling of the address reaches it.
+    Member(Arc<str>),
+    /// Two or more members, in dataset order: no spelling of the address
+    /// reaches any of them, and a `GRAPH` constant spelling it is refused
+    /// ([`DataSetDb::rename_graphs`]) rather than read as empty.
+    Ambiguous(Vec<Arc<str>>),
+}
+
+impl Claim {
+    fn add(&mut self, name: &str) {
+        match self {
+            Self::Member(member) if member.as_ref() == name => {}
+            Self::Member(member) => *self = Self::Ambiguous(vec![member.clone(), name.into()]),
+            Self::Ambiguous(members) => {
+                if !members.iter().any(|m| m.as_ref() == name) {
+                    members.push(name.into());
+                }
+            }
+        }
+    }
+}
+
+/// How a name that is neither a member's name nor an alias resolves.
+enum Spelled<'d> {
+    /// It reaches no member.
+    Nothing,
+    /// It is another spelling of this member's name.
+    Member(Arc<str>),
+    /// It spells an address these members' names all claim.
+    Ambiguous(&'d [Arc<str>]),
+}
+
+/// The 400 for a `GRAPH <name>` that could mean several members.
+fn ambiguous_graph_name(name: &str, members: &[Arc<str>]) -> crate::ApiError {
+    let mut listed = String::new();
+    for (i, member) in members.iter().enumerate() {
+        if i > 0 {
+            listed.push_str(if i + 1 == members.len() { " or " } else { ", " });
+        }
+        listed.push('<');
+        listed.push_str(member);
+        listed.push('>');
+    }
+    crate::ApiError::invalid_query(format!(
+        "GRAPH <{name}> could mean {listed}; name one as the dataset clause wrote it"
+    ))
+}
 
 /// A dataset view composed of multiple `GraphDb`s.
 ///
@@ -44,6 +116,8 @@ pub struct DataSetDb {
     /// the alias maps to, but `GRAPH ?g` does not enumerate it, so one graph
     /// never binds `?g` twice. Keys are aliases, values member names.
     pub named_aliases: HashMap<Arc<str>, Arc<str>>,
+    /// Which other spellings of a member's name reach it.
+    spellings: Spellings,
     /// Optional history range (from_t, to_t) for history/changes queries.
     ///
     /// When set, query execution runs in history mode (`@op` support) and applies
@@ -60,6 +134,7 @@ impl DataSetDb {
             named: HashMap::new(),
             named_order: Vec::new(),
             named_aliases: HashMap::new(),
+            spellings: Spellings::None,
             history_range: None,
         }
     }
@@ -100,6 +175,155 @@ impl DataSetDb {
             self.named_aliases.insert(alias.into(), member);
         }
         self
+    }
+
+    /// Let each member also answer to every other spelling of the address its
+    /// name spells: `members` pairs each member's name with that address
+    /// ([`crate::dataset::GraphSource::name_address`]); a member listed under
+    /// two names (two spellings of one member, merged when the dataset was
+    /// built) is listed once per name. A member whose address names a time
+    /// (`L@t:2`) also answers to the address without it (`L`, `L:main`) when
+    /// no member's name spells that address outright.
+    ///
+    /// When two or more members claim one address (their names spell it with
+    /// different per-source options, or two pins claim it with no time), each
+    /// keeps its own name, a `GRAPH` constant spelling it any other way is
+    /// refused, and a `?g` a row binds to such a spelling reads nothing.
+    pub(crate) fn named_by_address<'n>(
+        mut self,
+        members: impl IntoIterator<Item = (LedgerRef, &'n str)>,
+    ) -> Self {
+        fn claim(index: &mut HashMap<LedgerRef, Claim>, address: LedgerRef, name: &str) {
+            match index.entry(address) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Claim::Member(name.into()));
+                }
+                Entry::Occupied(mut slot) => slot.get_mut().add(name),
+            }
+        }
+        let mut index = HashMap::new();
+        let mut unpinned = HashMap::new();
+        for (address, name) in members {
+            if address.at().is_some() {
+                claim(&mut unpinned, address.clone().without_at(), name);
+            }
+            claim(&mut index, address, name);
+        }
+        for (address, claim) in unpinned {
+            index.entry(address).or_insert(claim);
+        }
+        self.spellings = Spellings::Addresses(Arc::new(index));
+        self
+    }
+
+    /// Let each member, a graph of the one ledger every member reads, also
+    /// answer to every other name of its graph in a graph position of that
+    /// ledger ([`TargetLedger::graph_position`]): `L#<g>` for `<g>`, the
+    /// ledger's own address in any spelling for its default graph.
+    pub(crate) fn named_in_ledger(mut self) -> Self {
+        self.spellings = Spellings::LedgerGraphs;
+        self
+    }
+
+    /// The name of the member `name` reaches: a member's own name, an alias,
+    /// or another spelling of a member's name (see [`Self::named_by_address`]
+    /// and [`Self::named_in_ledger`]). An exact name or alias always wins; a
+    /// spelling several members claim reaches none.
+    pub(crate) fn member_name(&self, name: &str) -> Option<Arc<str>> {
+        if let Some((key, _)) = self.named.get_key_value(name) {
+            return Some(Arc::clone(key));
+        }
+        if let Some(member) = self.named_aliases.get(name) {
+            return Some(Arc::clone(member));
+        }
+        self.spelled_member(name)
+    }
+
+    /// The member another spelling of its name, `name`, reaches.
+    fn spelled_member(&self, name: &str) -> Option<Arc<str>> {
+        match self.spelled(name) {
+            Spelled::Member(member) => Some(member),
+            Spelled::Nothing | Spelled::Ambiguous(_) => None,
+        }
+    }
+
+    /// What `name`, read as another spelling of a member's name, reaches.
+    fn spelled(&self, name: &str) -> Spelled<'_> {
+        match &self.spellings {
+            Spellings::None => Spelled::Nothing,
+            Spellings::Addresses(index) => {
+                let Ok(reference) = DatasetRef::parse(name) else {
+                    return Spelled::Nothing;
+                };
+                match reference.address().and_then(|a| index.get(a)) {
+                    None => Spelled::Nothing,
+                    Some(Claim::Member(member)) => Spelled::Member(Arc::clone(member)),
+                    Some(Claim::Ambiguous(members)) => Spelled::Ambiguous(members),
+                }
+            }
+            Spellings::LedgerGraphs => {
+                let Some(view) = self.primary() else {
+                    return Spelled::Nothing;
+                };
+                let names = fluree_db_binary_index::HeadGraphNames::new(
+                    &view.snapshot.graph_registry,
+                    view.binary_store.as_deref(),
+                );
+                let g_id = match TargetLedger::new(&view.snapshot.ledger_id, &names)
+                    .graph_position(name)
+                {
+                    GraphPosition::Default => DEFAULT_GRAPH_ID,
+                    GraphPosition::Registered { g_id, .. } => g_id,
+                    GraphPosition::New(_)
+                    | GraphPosition::NotAGraph
+                    | GraphPosition::OtherLedgersSystemGraph(_) => return Spelled::Nothing,
+                };
+                // One member per graph: the builder merges two names of one
+                // graph into the first.
+                self.named_order
+                    .iter()
+                    .find(|member| self.named.get(*member).is_some_and(|v| v.graph_id == g_id))
+                    .map_or(Spelled::Nothing, |member| {
+                        Spelled::Member(Arc::clone(member))
+                    })
+            }
+        }
+    }
+
+    /// Rename each `GRAPH <name>` of `query` that names a member by another
+    /// spelling to that member's own name, once, before the query is planned:
+    /// every reader of the plan then finds the member by its key, and a name
+    /// is parsed once per query rather than once per lookup.
+    ///
+    /// A `GRAPH <name>` that several members claim (see
+    /// [`Self::named_by_address`]) is refused with a 400 naming them, rather
+    /// than read as an empty graph: the caller meant one of them. A name that
+    /// reaches no member stays as written, and reads nothing.
+    pub(crate) fn rename_graphs(
+        &self,
+        query: &mut fluree_db_query::ir::Query,
+    ) -> crate::Result<()> {
+        if matches!(self.spellings, Spellings::None) && self.named_aliases.is_empty() {
+            return Ok(());
+        }
+        let mut refused = None;
+        fluree_db_query::ir::rename_graphs(query, &mut |name| {
+            if self.named.contains_key(name) {
+                return None;
+            }
+            if let Some(member) = self.named_aliases.get(name) {
+                return Some(Arc::clone(member));
+            }
+            match self.spelled(name) {
+                Spelled::Member(member) => Some(member),
+                Spelled::Nothing => None,
+                Spelled::Ambiguous(members) => {
+                    refused.get_or_insert_with(|| ambiguous_graph_name(name, members));
+                    None
+                }
+            }
+        });
+        refused.map_or(Ok(()), Err)
     }
 
     /// Attach a history time range (from_t, to_t) for history/changes queries.
@@ -197,12 +421,12 @@ impl DataSetDb {
         self.named.get_mut(&iri)
     }
 
-    /// Get a named graph by name or alias.
+    /// Get a named graph by name, alias, or another spelling of its name (see
+    /// [`Self::member_name`]).
     pub fn get_named(&self, name: &str) -> Option<&GraphDb> {
         self.named.get(name).or_else(|| {
-            self.named_aliases
-                .get(name)
-                .and_then(|member| self.named.get(member))
+            self.member_name(name)
+                .and_then(|member| self.named.get(&member))
         })
     }
 
@@ -277,6 +501,12 @@ impl DataSetDb {
             if let Some(view) = self.named.get(member) {
                 ds = ds.with_named_graph_alias(Arc::clone(alias), graph_ref(view, graph_t(view)));
             }
+        }
+        // A `GRAPH <name>` the query spells is renamed to its member before
+        // planning (`rename_graphs`); this reads a name a row binds at run
+        // time (`VALUES ?g { … } GRAPH ?g`) the same way.
+        if !matches!(self.spellings, Spellings::None) {
+            ds = ds.with_name_resolver(|name: &str| self.spelled_member(name));
         }
 
         ds
