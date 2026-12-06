@@ -391,8 +391,9 @@ impl ShapesArtifactWire {
     ///
     /// Literal object values reconstruct via the same datatype
     /// dispatch the schema translator uses — xsd:integer → Long,
-    /// xsd:boolean → Boolean, etc. A literal whose datatype IRI has
-    /// no code on D fails the translation.
+    /// xsd:boolean → Boolean, etc. The datatype IRI encodes like any
+    /// other term, so a literal in a datatype D has never written
+    /// matches nothing on D.
     pub fn translate_to_schema_bundle_flakes(
         &self,
         staged_ns: &fluree_db_transact::namespace::NamespaceRegistry,
@@ -432,22 +433,12 @@ impl ShapesArtifactWire {
                             Some(fluree_db_core::flake::FlakeMeta::with_lang(tag.as_str())),
                         )
                     } else {
-                        // Fail-closed on unknown datatype IRI. The
-                        // legacy fallback (re-type to xsd:string)
-                        // silently changed the shape's
-                        // `sh:datatype` semantics on D; the
-                        // legacy literal-parse fallback did the
-                        // same when "100"^^xsd:integer failed to
-                        // parse. Either is a real fidelity loss
-                        // — surface as TranslationFailed instead.
-                        let Some(dt_sid) = staged_ns.lookup_sid_for_iri(datatype) else {
-                            return Err(fluree_db_query::error::QueryError::Internal(format!(
-                                "cross-ledger shape literal datatype {datatype} \
-                                     is not registered on the data ledger; \
-                                     register the datatype IRI on D before \
-                                     referencing it from M's shapes"
-                            )));
-                        };
+                        // A datatype in a namespace D has no code for
+                        // encodes like any other term: the literal matches
+                        // nothing on D until D registers the namespace. It
+                        // is never re-typed (to xsd:string, say), which
+                        // would change the shape's meaning on D.
+                        let dt_sid = staged_ns.encode_iri_with_fallback(datatype);
                         let parsed = literal_to_flake_value(value, datatype)
                             .map_err(fluree_db_query::error::QueryError::Internal)?;
                         (parsed, dt_sid, None)

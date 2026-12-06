@@ -1927,3 +1927,51 @@ async fn an_uncommitted_transactions_compile_is_not_reused() {
         .expect_err("a Person without m:name is refused");
     assert_shacl_violation(err, "after a dropped transaction");
 }
+
+/// A shape literal whose datatype the data ledger has never written matches
+/// nothing there until it does, and does not stop writes the shape is not
+/// about.
+#[tokio::test]
+async fn shape_literal_in_an_unseen_datatype_namespace() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = "test/cross-ledger-shapes/model-dt-data:main";
+    let data = seed_model_namespace_shapes(
+        &fluree,
+        "test/cross-ledger-shapes/model-dt-model:main",
+        data_id,
+        r#"ex:PersonShape sh:targetClass ex:Person ; sh:property ex:pshape_code .
+          ex:pshape_code sh:path ex:code ; sh:in ( "A"^^<http://model.example/dt#Code> ) ."#,
+        "",
+    )
+    .await;
+    fluree
+        .insert(
+            data,
+            &json!({"@id": "http://example.org/ns/thing", "http://example.org/ns/label": "x"}),
+        )
+        .await
+        .expect("a write the shape is not about commits");
+
+    let code = |id: &str, value: &str| {
+        json!({
+            "@id": format!("http://example.org/ns/{id}"),
+            "@type": "http://example.org/ns/Person",
+            "http://example.org/ns/code": {"@value": value, "@type": "http://model.example/dt#Code"}
+        })
+    };
+    let err = fluree
+        .graph(data_id)
+        .transact()
+        .insert(&code("bob", "B"))
+        .commit()
+        .await
+        .expect_err("a code outside sh:in is refused");
+    assert_shacl_violation(err, "a code outside sh:in");
+    fluree
+        .graph(data_id)
+        .transact()
+        .insert(&code("alice", "A"))
+        .commit()
+        .await
+        .expect("the code sh:in lists conforms");
+}
