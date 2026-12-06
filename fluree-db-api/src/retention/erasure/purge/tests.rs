@@ -821,9 +821,9 @@ async fn erasing_leaf_by_leaf_reads_as_a_rebuild() {
     assert_eq!(leafwise, rebuilt);
 }
 
-/// What the statistics store of `id`'s index says about `ex:age`'s value
-/// 977: whether a table holds it, and whether an integer sum includes it
-/// over `live_sum`, the sum without it.
+/// What the statistics of `id`'s index say about `ex:age`'s value 977, in
+/// the store or in the root's own copy: whether a table holds it, and
+/// whether an integer sum includes it over `live_sum`, the sum without it.
 async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (bool, bool) {
     use fluree_db_binary_index::format::stats_store::StoreObject;
     use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
@@ -862,10 +862,25 @@ async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (boo
             .unwrap(),
     )
     .unwrap();
-    let Some(refs) = root.stats_store else {
-        return (false, false);
-    };
     let (mut tabled, mut summed) = (false, false);
+    let inline = root
+        .stats
+        .iter()
+        .flat_map(|s| s.graphs.iter().flatten())
+        .flat_map(|g| g.properties.iter())
+        .filter(|p| p.p_id == p_id);
+    for property in inline {
+        if let Some(table) = &property.values {
+            tabled |= table.counts.count_of(o_type.as_u16(), o_key) > 0;
+        }
+        summed |= property
+            .integers
+            .as_ref()
+            .is_some_and(|i| i.sum == live_sum + 977);
+    }
+    let Some(refs) = root.stats_store else {
+        return (tabled, summed);
+    };
     for cid in refs.hot.iter().chain(refs.segments.iter().map(|s| &s.cid)) {
         let object = StoreObject::decode(&content.get(cid).await.unwrap()).unwrap();
         for entry in object.entries.iter().filter(|e| e.summary.key.p_id == p_id) {
@@ -975,6 +990,92 @@ async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
         statistics_count_977(&fluree, id, live_sum).await,
         (false, false),
         "no store object counts the erased value"
+    );
+}
+
+/// A root whose statistics store has no base segments carries its own copy
+/// of the hot object's value tables, which the value-statistics check reads
+/// as well as the store.
+#[tokio::test]
+async fn the_statistics_check_reads_a_roots_own_value_tables() {
+    use super::structures::{IndexStructure, Reading, Residue};
+    use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
+    use fluree_db_core::{
+        range, ContentStore as _, IndexType, RangeMatch, RangeOptions, RangeTest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-inline").await.unwrap();
+    let id = "t/stats-inline:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages, enough rows for an exact table, 977 alice's alone.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977}));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    fluree.reindex(id, ReindexOptions::default()).await.unwrap();
+
+    let state = fluree.ledger(id).await.unwrap();
+    let index = state
+        .binary_store
+        .as_ref()
+        .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>())
+        .expect("a binary index");
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let mut root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // The root's own copy alone.
+    assert!(root.stats_store.is_some_and(|s| s.segments.is_empty()));
+    root.stats_store = None;
+    assert!(IndexStructure::present_in(&root).contains(&IndexStructure::ValueStatistics));
+
+    let sid = |name: &str| state.snapshot.encode_iri(&ex(name)).unwrap();
+    let flakes = range(
+        &state.snapshot,
+        0,
+        IndexType::Spot,
+        RangeTest::Eq,
+        RangeMatch::subject_predicate(sid("alice"), sid("age")),
+        RangeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let erased: Vec<super::Captured> = flakes
+        .into_iter()
+        .map(|flake| super::Captured {
+            flake,
+            commit: record.commit_head_id.clone().unwrap(),
+            current_until: None,
+        })
+        .collect();
+    assert_eq!(erased.len(), 1);
+    let reading = Reading {
+        snapshot: &state.snapshot,
+        index: Some(index),
+        content: content.as_ref(),
+        root: &root,
+        current_format: true,
+        erased: &erased,
+        in_use: &Default::default(),
+        unused_strings: &[],
+    };
+    assert_eq!(
+        IndexStructure::ValueStatistics
+            .residue(&reading)
+            .await
+            .unwrap(),
+        Residue::Found
     );
 }
 

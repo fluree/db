@@ -18,9 +18,12 @@ use fluree_db_binary_index::format::class_store::ClassObject;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::format::stats_store::{EntrySummary, StatsEntry, StoreObject};
 use fluree_db_binary_index::{BinaryIndexStore, DictRefs, GraphArenaRefs, IndexRoot};
-use fluree_db_core::index_stats::{ClassPropertyUsage, ClassStatEntry, IndexStats};
+use fluree_db_core::index_stats::{
+    ClassPropertyUsage, ClassStatEntry, GraphPropertyStatEntry, GraphStatsEntry, IndexStats,
+    PropertyStatEntry,
+};
 use fluree_db_core::o_type::{DecodeKind, OType};
-use fluree_db_core::value_counts::{ValueCounts, ValueState};
+use fluree_db_core::value_counts::{ValueCounts, ValueState, ValueTable};
 use fluree_db_core::{
     range, ContentId, ContentStore, FlakeValue, IndexType, LedgerSnapshot, RangeMatch,
     RangeOptions, RangeTest, Sid,
@@ -62,8 +65,8 @@ index_structures! {
     /// The terms of each full-text value.
     FullText,
     TripleTerms,
-    /// A property's exact value table and integer sum in the statistics
-    /// store.
+    /// A property's exact value table and integer sum, in the statistics
+    /// store and in the root's copy of its hot object.
     ValueStatistics,
     /// Class tables, in the root or in the statistics store's class family.
     ClassStatistics,
@@ -189,7 +192,11 @@ impl IndexStructure {
         if term_dict.is_some() {
             present.push(Self::TripleTerms);
         }
-        if stats_store.is_some() {
+        if stats_store.is_some()
+            || stats
+                .as_ref()
+                .is_some_and(|s| inline_tables(s).next().is_some())
+        {
             present.push(Self::ValueStatistics);
         }
         if class_store.is_some() || stats.as_ref().is_some_and(has_class_tables) {
@@ -323,6 +330,63 @@ impl IndexStructure {
     }
 }
 
+/// The value tables a root's statistics carry inline, by `(graph,
+/// property)`: a copy of the statistics store's hot object, kept while the
+/// store has no base segments. Every field is named, so one that holds
+/// values is read here.
+fn inline_tables(stats: &IndexStats) -> impl Iterator<Item = ((u32, u32), &ValueTable)> {
+    let IndexStats {
+        flakes: _,
+        size: _,
+        properties,
+        // Class tables, which the class statistics are read for.
+        classes: _,
+        graph_classes: _,
+        historical_since_t: _,
+        links: _,
+        class_placement: _,
+        graphs,
+    } = stats;
+    // The ledger-wide entries, which hold counts alone.
+    for property in properties.iter().flatten() {
+        let PropertyStatEntry {
+            sid: _,
+            count: _,
+            ndv_values: _,
+            ndv_subjects: _,
+            last_modified_t: _,
+            datatypes: _,
+            observed_datatypes: _,
+            historical_datatypes: _,
+        } = property;
+    }
+    graphs.iter().flatten().flat_map(|graph| {
+        let GraphStatsEntry {
+            g_id,
+            flakes: _,
+            size: _,
+            properties,
+            classes: _,
+        } = graph;
+        properties.iter().filter_map(move |property| {
+            let GraphPropertyStatEntry {
+                p_id,
+                count: _,
+                ndv_values: _,
+                ndv_subjects: _,
+                last_modified_t: _,
+                datatypes: _,
+                observed_datatypes: _,
+                historical_datatypes: _,
+                // A sum of live values, as the hot object's is.
+                integers: _,
+                values,
+            } = property;
+            values.as_ref().map(|table| ((*g_id, *p_id), table))
+        })
+    })
+}
+
 fn has_class_tables(stats: &IndexStats) -> bool {
     stats.classes.as_ref().is_some_and(|c| !c.is_empty())
         || stats.per_graph_classes().any(|(_, c)| !c.is_empty())
@@ -424,19 +488,12 @@ fn resolves_an_erased_number(reading: &Reading<'_>, index: &BinaryIndexStore) ->
     Ok(false)
 }
 
-/// Whether the statistics store may still count an erased value whose key
-/// is the value: a base segment's copy of its entry that the hot object
-/// shadows (a table or summary there may include it), or, when no surviving
-/// occurrence of its property uses the value, a table holding its key.
+/// Whether the statistics may still count an erased value whose key is the
+/// value: a base segment's copy of its entry that the hot object shadows (a
+/// table or summary there may include it), or, when no surviving occurrence
+/// of its property uses the value, a table holding its key, in the store or
+/// in the root.
 async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore) -> Result<bool> {
-    let Some(refs) = reading
-        .root
-        .stats_store
-        .as_ref()
-        .filter(|_| reading.current_format)
-    else {
-        return Ok(false);
-    };
     // Each erased value, and whether its property still uses it.
     let mut erased: Vec<(RunRecordV2, bool)> = Vec::new();
     for c in reading.erased {
@@ -452,6 +509,24 @@ async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore)
     if erased.is_empty() {
         return Ok(false);
     }
+    let unused_in = |key: (u32, u32), table: &ValueCounts| {
+        erased.iter().any(|(r, used)| {
+            !used && (r.g_id, r.p_id) == key && table.count_of(r.o_type, r.o_key) > 0
+        })
+    };
+    if let Some(stats) = &reading.root.stats {
+        if inline_tables(stats).any(|(key, table)| unused_in(key, &table.counts)) {
+            return Ok(true);
+        }
+    }
+    let Some(refs) = reading
+        .root
+        .stats_store
+        .as_ref()
+        .filter(|_| reading.current_format)
+    else {
+        return Ok(false);
+    };
     let content = reading.content;
     let decode = |cid: &ContentId, bytes: &[u8]| {
         StoreObject::decode(bytes)
@@ -478,9 +553,7 @@ async fn counts_an_erased_value(reading: &Reading<'_>, index: &BinaryIndexStore)
         } = entry;
         let key = (key.g_id, key.p_id);
         let tabled = match values {
-            ValueState::Exact(table) => erased.iter().any(|(r, used)| {
-                !used && (r.g_id, r.p_id) == key && table.count_of(r.o_type, r.o_key) > 0
-            }),
+            ValueState::Exact(table) => unused_in(key, table),
             ValueState::Unknown | ValueState::Declined => false,
         };
         let holds_values = integers.is_some() || matches!(values, ValueState::Exact(_));
