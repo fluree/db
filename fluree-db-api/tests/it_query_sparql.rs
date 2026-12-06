@@ -374,7 +374,7 @@ async fn sparql_basic_query_outputs_jsonld_and_sparql_json() {
     assert_eq!(
         sparql_json,
         json!({
-            "head": {"vars": ["fullName", "person"]},
+            "head": {"vars": ["person", "fullName"]},
             "results": {"bindings": [
                 {
                     "person": {"type": "uri", "value": "http://example.org/ns/jdoe"},
@@ -432,7 +432,7 @@ async fn sparql_filter_query_outputs_jsonld_and_sparql_json() {
     assert_eq!(
         normalize_sparql_bindings(&sparql_json),
         normalize_sparql_bindings(&json!({
-            "head": {"vars": ["favNum", "handle"]},
+            "head": {"vars": ["handle", "favNum"]},
             "results": {"bindings": [
                 {
                     "handle": {"type": "literal", "value": "bbob"},
@@ -448,6 +448,96 @@ async fn sparql_filter_query_outputs_jsonld_and_sparql_json() {
                 }
             ]}
         }))
+    );
+}
+
+/// The head of every results format, in the order it names its columns.
+fn head_in_each_format(
+    result: &fluree_db_api::QueryResult,
+    snapshot: &fluree_db_core::LedgerSnapshot,
+) -> (JsonValue, String, String) {
+    let json = result.to_sparql_json(snapshot).expect("to_sparql_json")["head"]["vars"].clone();
+    let xml = fluree_db_api::format::format_results_string(
+        result,
+        &result.context,
+        snapshot,
+        &FormatterConfig::sparql_xml(),
+    )
+    .expect("sparql xml");
+    let xml_head = xml[xml.find("<head>").unwrap()..xml.find("</head>").unwrap()].to_string();
+    let csv = result.to_csv(snapshot).expect("to_csv");
+    let csv_head = csv.lines().next().unwrap_or_default().to_string();
+    (json, xml_head, csv_head)
+}
+
+/// A results head lists a named projection in SELECT order, an aggregate alias
+/// included (here `favTotal` sorts before `handle`); only `SELECT *` is sorted.
+#[tokio::test]
+async fn sparql_head_vars_follow_select_order() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_people(&fluree, "people:main").await;
+
+    let named = r"
+        PREFIX person: <http://example.org/Person#>
+        SELECT ?handle (SUM(?favNum) AS ?favTotal)
+        WHERE { ?person person:handle ?handle ; person:favNums ?favNum . }
+        GROUP BY ?handle
+    ";
+    let result = support::query_sparql(&fluree, &ledger, named)
+        .await
+        .expect("named projection");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["handle", "favTotal"]),
+            r#"<head><variable name="handle"/><variable name="favTotal"/>"#.to_string(),
+            "handle,favTotal".to_string(),
+        )
+    );
+
+    let wildcard = r"
+        PREFIX person: <http://example.org/Person#>
+        SELECT * WHERE { ?person person:handle ?handle ; person:fullName ?fullName . }
+    ";
+    let result = support::query_sparql(&fluree, &ledger, wildcard)
+        .await
+        .expect("wildcard");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["fullName", "handle", "person"]),
+            r#"<head><variable name="fullName"/><variable name="handle"/><variable name="person"/>"#
+                .to_string(),
+            "fullName,handle,person".to_string(),
+        )
+    );
+}
+
+/// JSON-LD twin of [`sparql_head_vars_follow_select_order`]: the same IR
+/// projection, written as SPARQL results.
+#[tokio::test]
+async fn jsonld_head_vars_follow_select_order() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_people(&fluree, "people:main").await;
+
+    let query = json!({
+        "@context": {"person": "http://example.org/Person#"},
+        "select": ["?handle", "(as (sum ?favNum) ?favTotal)"],
+        "where": {"@id": "?person", "person:handle": "?handle", "person:favNums": "?favNum"},
+        "groupBy": ["?handle"]
+    });
+    let result = support::query_jsonld(&fluree, &ledger, &query)
+        .await
+        .expect("jsonld query");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["handle", "favTotal"]),
+            r#"<head><variable name="handle"/><variable name="favTotal"/>"#.to_string(),
+            "handle,favTotal".to_string(),
+        )
     );
 }
 

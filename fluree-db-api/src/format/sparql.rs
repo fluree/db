@@ -69,14 +69,18 @@ pub fn format(
     }))
 }
 
-/// Compute the `head.vars` names (without `?`) and the parallel `VarId` list,
-/// ordered lexicographically by name. Shared by the DOM, the buffered streaming
-/// String path, and the NDJSON streaming path so the head order can never drift
-/// between them.
+/// Compute the `head.vars` names (without `?`) and the parallel `VarId` list.
+/// Shared by every SPARQL results writer (JSON, XML, CSV/TSV, and the
+/// streaming paths) so the head order can never drift between them.
+///
+/// A named projection keeps its SELECT-clause order, as the results specs
+/// require. `SELECT *` has no such order (its columns come out in whatever
+/// order the plan produced), so it is sorted by name to stay stable.
 pub(crate) fn compute_head(result: &QueryResult) -> (Vec<String>, Vec<fluree_db_query::VarId>) {
+    let wildcard = result.output.is_wildcard();
     // For wildcard, use the operator schema (all variables); fall back to the
     // VarRegistry when batches are empty (W3C: exists-02 etc.).
-    let head_vars: Vec<fluree_db_query::VarId> = if result.output.is_wildcard() {
+    let head_vars: Vec<fluree_db_query::VarId> = if wildcard {
         result
             .batches
             .first()
@@ -101,12 +105,13 @@ pub(crate) fn compute_head(result: &QueryResult) -> (Vec<String>, Vec<fluree_db_
         result.output.projected_vars_or_empty()
     };
 
-    // Order head vars lexicographically by name (stable across planner reorderings).
     let mut head_pairs: Vec<(String, fluree_db_query::VarId)> = head_vars
         .iter()
         .map(|&var_id| (strip_question_mark(result.vars.name(var_id)), var_id))
         .collect();
-    head_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if wildcard {
+        head_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    }
 
     let vars: Vec<String> = head_pairs.iter().map(|(name, _)| name.clone()).collect();
     let head_vars: Vec<fluree_db_query::VarId> = head_pairs.into_iter().map(|(_, id)| id).collect();
