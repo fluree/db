@@ -82,6 +82,21 @@ impl ResultCache {
         })
     }
 
+    /// Drop every answer.
+    #[cfg(feature = "native")]
+    pub(crate) fn clear(&self) {
+        if let Some(pool) = self.pool.get() {
+            pool.invalidate_all();
+            pool.run_pending_tasks();
+        }
+    }
+
+    /// The answers held, counted one by one: the pool's own count lags.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn held(&self) -> usize {
+        self.pool.get().map_or(0, |pool| pool.iter().count())
+    }
+
     /// Entries and weighted bytes; `None` until a query has opted in.
     pub(crate) fn usage(&self) -> Option<(u64, u64)> {
         self.pool

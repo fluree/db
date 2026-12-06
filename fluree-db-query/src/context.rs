@@ -2129,6 +2129,9 @@ impl<'a> ExecutionContext<'a> {
     pub fn with_graph_ref(&self, graph: &crate::dataset::GraphRef<'a>) -> Self {
         let binary_store = Self::extract_binary_store(graph.snapshot);
         let dict_novelty = Self::extract_dict_novelty(graph.snapshot);
+        let binary_store_namespaces = binary_store
+            .as_ref()
+            .map(|_| graph.snapshot.shared_namespaces());
         // An id names a term in one store and one dictionary novelty. A graph
         // read through others than this context's (the ledger at another
         // time) binds ids this context's readers cannot decode, so its scans
@@ -2186,7 +2189,7 @@ impl<'a> ExecutionContext<'a> {
             binary_store,
             binary_g_id: graph.g_id,
             dict_novelty,
-            namespace_codes_fallback: None,
+            namespace_codes_fallback: binary_store_namespaces,
             runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2278,6 +2281,9 @@ impl<'a> ExecutionContext<'a> {
     /// the `range_with_overlay` fallback for reading from binary columnar indexes.
     pub fn with_binary_store(mut self, store: Arc<BinaryIndexStore>, g_id: GraphId) -> Self {
         self.binary_store = Some(store);
+        // A namespace registered since the store was built is spelled from the
+        // snapshot's table: the term view decodes ids the scan hands out.
+        self.namespace_codes_fallback = Some(self.active_snapshot.shared_namespaces());
         self.term_view_once = TermViewMemo::default();
         self.binary_g_id = g_id;
         // Store identity is part of the overlay-ops cache binding.

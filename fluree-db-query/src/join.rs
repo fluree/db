@@ -4816,6 +4816,18 @@ fn decode_overlay_object(
                 ov.resolve_string_value(o_key as u32)
                     .map_err(|e| decode_err("resolve_string_value", &e))?,
             ),
+            // A generic duration's key is the string id of its canonical
+            // lexical form, which novelty may hold; parsed as the store's
+            // decoder parses it.
+            (DecodeKind::Duration, Some(ov)) => {
+                let lexical = ov
+                    .resolve_string_value(o_key as u32)
+                    .map_err(|e| decode_err("resolve_string_value", &e))?;
+                match fluree_db_core::temporal::Duration::parse(&lexical) {
+                    Ok(d) => FlakeValue::Duration(Box::new(d)),
+                    Err(_) => FlakeValue::String(lexical),
+                }
+            }
             (DecodeKind::TripleTermDict, _)
                 if fluree_db_core::triple_term::novelty_term_index(o_key).is_some() =>
             {

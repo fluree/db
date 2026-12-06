@@ -16,7 +16,9 @@ use crate::error::{DeltaError, Result};
 /// A source names its tables by path. `rr:tableName` values in the mapping
 /// resolve through [`Self::table_location`]: an explicit `tables` entry wins,
 /// otherwise the name's dot-separated segments become directories under
-/// `root` (`dbo.orders` → `<root>/dbo/orders`, the OneLake `Tables/` layout).
+/// `root` (`dbo.orders` → `<root>/dbo/orders`, the OneLake `Tables/` layout),
+/// a segment in double quotes being one directory whose name may hold a `.`
+/// (`"sales.db".orders` → `<root>/sales.db/orders`; see [`table_folders`]).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DeltaGsConfig {
     /// Directory the mapping's table names resolve beneath.
@@ -174,6 +176,15 @@ pub enum AzureAuth {
         /// with the graph source.
         client_secret: ConfigValue,
     },
+    /// Microsoft Entra service principal that signs in with a certificate (a
+    /// signed client assertion), for tenants that issue no client secrets.
+    ClientCertificate {
+        tenant_id: String,
+        client_id: String,
+        /// PEM text: the unencrypted RSA private key and the certificate the
+        /// app registration holds. A secret, like `client_secret`.
+        certificate: ConfigValue,
+    },
 }
 
 impl AzureAuth {
@@ -181,16 +192,55 @@ impl AzureAuth {
     /// the `azure` object; see [`fluree_db_iceberg::auth::fields`].
     pub fn config_values(&self) -> Vec<ConfigValueField<'_>> {
         match self {
-            AzureAuth::ClientSecret {
-                tenant_id: _,
-                client_id: _,
-                client_secret,
-            } => vec![ConfigValueField::new(
+            AzureAuth::ClientSecret { client_secret, .. } => vec![ConfigValueField::new(
                 "client_secret",
                 client_secret,
                 ValueClass::Secret,
             )],
+            AzureAuth::ClientCertificate { certificate, .. } => vec![ConfigValueField::new(
+                "certificate",
+                certificate,
+                ValueClass::PrivateKey,
+            )],
         }
+    }
+
+    fn identifiers(&self) -> (&str, &str) {
+        match self {
+            AzureAuth::ClientSecret {
+                tenant_id,
+                client_id,
+                ..
+            }
+            | AzureAuth::ClientCertificate {
+                tenant_id,
+                client_id,
+                ..
+            } => (tenant_id, client_id),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let (tenant_id, client_id) = self.identifiers();
+        if tenant_id.trim().is_empty() || client_id.trim().is_empty() {
+            return Err(DeltaError::Config(
+                "an Azure service principal needs a tenant_id and a client_id".to_string(),
+            ));
+        }
+        // The tenant is a segment of the token endpoint's path, and a
+        // certificate sign-in is built here rather than by the store: a GUID
+        // or a domain, and a real tenant, not a multi-tenant alias.
+        if let AzureAuth::ClientCertificate { .. } = self {
+            let named = tenant_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+            if !named || matches!(tenant_id, "common" | "organizations" | "consumers") {
+                return Err(DeltaError::Config(format!(
+                    "'{tenant_id}' is not a tenant: give the tenant's id or its domain"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -200,11 +250,20 @@ impl DeltaIoConfig {
     /// this result, or every secret rotation re-keys it.
     pub async fn hydrate(&self, resolver: Option<&Arc<dyn SecretResolver>>) -> Result<Self> {
         let mut hydrated = self.clone();
-        if let Some(AzureAuth::ClientSecret { client_secret, .. }) = &mut hydrated.azure {
-            *client_secret = client_secret
-                .hydrate(resolver)
-                .await
-                .map_err(|e| DeltaError::Config(format!("Azure client secret: {e}")))?;
+        match &mut hydrated.azure {
+            Some(AzureAuth::ClientSecret { client_secret, .. }) => {
+                *client_secret = client_secret
+                    .hydrate(resolver)
+                    .await
+                    .map_err(|e| DeltaError::Config(format!("Azure client secret: {e}")))?;
+            }
+            Some(AzureAuth::ClientCertificate { certificate, .. }) => {
+                *certificate = certificate
+                    .hydrate(resolver)
+                    .await
+                    .map_err(|e| DeltaError::Config(format!("Azure client certificate: {e}")))?;
+            }
+            None => {}
         }
         Ok(hydrated)
     }
@@ -245,17 +304,8 @@ impl DeltaGsConfig {
                 .validate()
                 .map_err(|e| DeltaError::Config(format!("delete convention: {e}")))?;
         }
-        if let Some(AzureAuth::ClientSecret {
-            tenant_id,
-            client_id,
-            ..
-        }) = &self.io.azure
-        {
-            if tenant_id.trim().is_empty() || client_id.trim().is_empty() {
-                return Err(DeltaError::Config(
-                    "Azure client-secret auth needs a tenant_id and a client_id".to_string(),
-                ));
-            }
+        if let Some(azure) = &self.io.azure {
+            azure.validate()?;
         }
         Ok(())
     }
@@ -281,22 +331,81 @@ impl DeltaGsConfig {
                 "table '{table_name}' has no `tables` entry and the source has no `root`"
             ))
         })?;
-        let segments: Vec<&str> = table_name.split('.').collect();
-        if segments
-            .iter()
-            .any(|s| s.is_empty() || *s == ".." || s.contains(['/', '\\']))
-        {
-            return Err(DeltaError::Config(format!(
+        let folders = table_folders(table_name).ok_or_else(|| {
+            DeltaError::Config(format!(
                 "table name '{table_name}' cannot be resolved beneath `root`; \
                  give it an explicit `tables` entry"
-            )));
-        }
+            ))
+        })?;
         Ok(format!(
             "{}/{}",
             root.trim_end_matches('/'),
-            segments.join("/")
+            folders.join("/")
         ))
     }
+}
+
+/// The folders beneath a root that `table_name` names, one per segment.
+/// Segments are separated by `.`. A segment that begins with `"` is a SQL
+/// delimited identifier: it ends at the next lone `"`, may hold `.`, and
+/// writes a `"` as `""`, so `"sales.db".orders` is `sales.db/orders` (the
+/// folder a Spark or Hive warehouse keeps a database in). Any other segment is
+/// taken as written. `None` for a name no folder path can carry: an empty
+/// segment, a segment that is `.` or `..` or holds `/` or `\`, an unclosed
+/// quote, or text after a closing quote.
+pub fn table_folders(table_name: &str) -> Option<Vec<String>> {
+    let mut folders = Vec::new();
+    let mut rest = table_name;
+    loop {
+        let (folder, after) = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let mut folder = String::new();
+                let mut chars = quoted.char_indices().peekable();
+                let end = loop {
+                    match chars.next()? {
+                        (i, '"') => {
+                            if chars.next_if(|&(_, c)| c == '"').is_none() {
+                                break i + 1;
+                            }
+                            folder.push('"');
+                        }
+                        (_, c) => folder.push(c),
+                    }
+                };
+                (folder, &quoted[end..])
+            }
+            None => match rest.find('.') {
+                Some(i) => (rest[..i].to_string(), &rest[i..]),
+                None => (rest.to_string(), ""),
+            },
+        };
+        if folder.is_empty() || folder == "." || folder == ".." || folder.contains(['/', '\\']) {
+            return None;
+        }
+        folders.push(folder);
+        if after.is_empty() {
+            return Some(folders);
+        }
+        rest = after.strip_prefix('.')?;
+    }
+}
+
+/// The table name [`table_folders`] reads back as `folders`: each folder as
+/// is, or delimited when it holds a `.` or begins with `"`. A folder that no
+/// name can carry (see [`table_folders`]) does not read back.
+pub fn table_name_of<S: AsRef<str>>(folders: &[S]) -> String {
+    folders
+        .iter()
+        .map(|folder| {
+            let folder = folder.as_ref();
+            if folder.contains('.') || folder.starts_with('"') {
+                format!("\"{}\"", folder.replace('"', "\"\""))
+            } else {
+                folder.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Which store serves a location.
@@ -506,8 +615,63 @@ mod tests {
     #[test]
     fn names_that_would_escape_root_are_refused() {
         let config = rooted("s3://bucket/lake");
-        for name in ["..", "a..b", "a/b", "../x", "", "a.", r"a\b"] {
+        for name in [
+            "..",
+            "a..b",
+            "a/b",
+            "../x",
+            "",
+            "a.",
+            r"a\b",
+            r#""..".x"#,
+            r#""a/b".c"#,
+        ] {
             assert!(config.table_location(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_delimited_segment_is_one_folder_whose_name_may_hold_a_dot() {
+        let config = rooted("abfss://fs@acct.dfs.core.windows.net/warehouse/");
+        assert_eq!(
+            config
+                .table_location(r#""bronze_rv.db".accountbase"#)
+                .unwrap(),
+            "abfss://fs@acct.dfs.core.windows.net/warehouse/bronze_rv.db/accountbase"
+        );
+        let folders = |name: &str| table_folders(name);
+        let owned = |f: &[&str]| Some(f.iter().map(ToString::to_string).collect::<Vec<_>>());
+        // A plain name reads as it always has: every dot is a folder.
+        assert_eq!(folders("a.b.c"), owned(&["a", "b", "c"]));
+        // `""` is a quote inside a delimited segment; a quote inside a plain
+        // segment is the folder's own.
+        assert_eq!(
+            folders(r#""say ""hi"".db".t"#),
+            owned(&[r#"say "hi".db"#, "t"])
+        );
+        assert_eq!(folders(r#"a"b.c"#), owned(&[r#"a"b"#, "c"]));
+        for bad in [
+            r#""a"#,
+            r#""a"b"#,
+            r#""".b"#,
+            r#"".".b"#,
+            r#""a".b."#,
+            r#""a"."#,
+        ] {
+            assert_eq!(folders(bad), None, "{bad}");
+        }
+        assert_eq!(
+            table_name_of(&["bronze_rv.db", "accountbase"]),
+            r#""bronze_rv.db".accountbase"#
+        );
+        assert_eq!(table_name_of(&["sales", "orders"]), "sales.orders");
+        for path in [
+            &["sales.db", "orders"][..],
+            &["orders"],
+            &[r#""q"#, "a.b"],
+            &[r#"a"b"#, "c"],
+        ] {
+            assert_eq!(folders(&table_name_of(path)), owned(path), "{path:?}");
         }
     }
 
@@ -567,6 +731,28 @@ mod tests {
             back.io.azure,
             Some(AzureAuth::ClientSecret { ref client_id, .. }) if client_id == "app"
         ));
+    }
+
+    /// A certificate sign-in posts to `<authority>/<tenant>/oauth2/…`, built
+    /// here: the tenant is one tenant's id or domain, not a path or a
+    /// multi-tenant alias, which Entra serves no client assertion under.
+    #[test]
+    fn a_certificate_principal_names_one_tenant() {
+        let with = |tenant: &str| {
+            let mut config = rooted("abfss://lake@acct.dfs.core.windows.net/Tables");
+            config.io.azure = Some(AzureAuth::ClientCertificate {
+                tenant_id: tenant.to_string(),
+                client_id: "app".to_string(),
+                certificate: ConfigValue::from_env("SP_CERT"),
+            });
+            config.validate()
+        };
+        for refused in ["common", "organizations", "consumers", "../t", "t/oauth2"] {
+            let said = with(refused).unwrap_err().to_string();
+            assert!(said.contains("is not a tenant"), "{refused}: {said}");
+        }
+        with("contoso.onmicrosoft.com").unwrap();
+        with("11111111-2222-3333-4444-555555555555").unwrap();
     }
 
     #[test]
