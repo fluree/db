@@ -1,7 +1,7 @@
 //! What a process keeps of one ledger state is not served for another.
 
 use crate::support::{genesis_ledger, MemoryFluree};
-use fluree_db_api::{DropMode, FlureeBuilder, GraphDb, ReindexOptions};
+use fluree_db_api::{ConflictStrategy, DropMode, FlureeBuilder, GraphDb, ReindexOptions};
 use serde_json::json;
 
 const PART_OF: &str = "
@@ -56,6 +56,16 @@ async fn dropped_then_created_again(
         after.snapshot.index_root_id()
     );
     after
+}
+
+async fn upsert(fluree: &MemoryFluree, id: &str, turtle: &str) {
+    let ledger = fluree.ledger(id).await.expect("ledger");
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(turtle)
+        .execute()
+        .await
+        .expect("upsert");
 }
 
 async fn parts_of_d(fluree: &MemoryFluree, db: &GraphDb) -> Vec<String> {
@@ -129,6 +139,86 @@ async fn a_recreated_ledger_derives_its_own_graphql_schema() {
 
     let sdl = schema_sdl(&view(&after)).await.expect("sdl");
     assert!(sdl.contains("Widget") && !sdl.contains("Person"), "{sdl}");
+}
+
+/// A rebase keeps the branch's id and instance, and its `t` reaches the
+/// rebased-away commit's again on another commit.
+#[tokio::test]
+async fn a_rebased_branch_reads_its_own_schema_source() {
+    async fn people(fluree: &MemoryFluree, db: &GraphDb) -> Vec<String> {
+        let query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": "?s",
+            "where": {"@id": "?s", "@type": "ex:Person"},
+            "reasoning": "rdfs"
+        });
+        let rows = db
+            .query(fluree)
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .expect("query");
+        let mut people: Vec<String> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row.as_str().expect("an id").to_string())
+            .collect();
+        people.sort();
+        people
+    }
+    const PREFIXES: &str = "
+        @prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+    ";
+    let fluree = FlureeBuilder::memory().build_memory();
+    genesis_ledger(&fluree, "state/rebase:main").await;
+    upsert(
+        &fluree,
+        "state/rebase:main",
+        &format!(
+            "{PREFIXES}
+             ex:alice a ex:Employee .
+             ex:bob a ex:Person .
+             GRAPH ex:ontology {{ ex:Manager rdfs:subClassOf ex:Employee . }}
+             GRAPH <urn:fluree:state/rebase:main#config> {{
+                 <urn:config:main> a f:LedgerConfig ;
+                     f:reasoningDefaults <urn:config:reasoning> .
+                 <urn:config:reasoning> f:schemaSource <urn:config:schema-ref> .
+                 <urn:config:schema-ref> a f:GraphRef ;
+                     f:graphSource <urn:config:schema-source> .
+                 <urn:config:schema-source> f:graphSelector ex:ontology .
+             }}"
+        ),
+    )
+    .await;
+    fluree
+        .create_branch("state/rebase", "dev", None, None)
+        .await
+        .expect("branch");
+    upsert(
+        &fluree,
+        "state/rebase:dev",
+        &format!("{PREFIXES} ex:carol a ex:Manager ."),
+    )
+    .await;
+    let before = fluree.db_at_t("state/rebase:dev", 2).await.expect("view");
+    assert_eq!(people(&fluree, &before).await, ["ex:bob"]);
+
+    upsert(
+        &fluree,
+        "state/rebase:main",
+        &format!("{PREFIXES} GRAPH ex:ontology {{ ex:Employee rdfs:subClassOf ex:Person . }}"),
+    )
+    .await;
+    fluree
+        .rebase_branch("state/rebase", "dev", ConflictStrategy::default())
+        .await
+        .expect("rebase");
+
+    let after = fluree.db_at_t("state/rebase:dev", 2).await.expect("view");
+    assert_eq!(people(&fluree, &after).await, ["ex:alice", "ex:bob"]);
 }
 
 /// Two graphs of one ledger state differ in nothing but the graph.
